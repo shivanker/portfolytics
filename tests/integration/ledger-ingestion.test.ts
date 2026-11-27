@@ -1,0 +1,1023 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  AccountType,
+  ConnectionMethod,
+  PrismaClient,
+  RawPayloadKind,
+  ReplayStatus,
+  TransactionSource
+} from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { parseTransactionsCsv } from "@/lib/import/csv";
+import { getLedgerHoldings } from "@/lib/ledger/holdings";
+import {
+  classifyCanonicalTransaction,
+  commitImportBatch,
+  createImportPreview,
+  rollbackImportBatch
+} from "@/lib/ledger/ingestion";
+import type { CanonicalTransaction } from "@/lib/ledger/types";
+import { storeRawPayload } from "@/lib/raw-payloads";
+
+const fixture = fs.readFileSync(
+  path.join(process.cwd(), "tests/fixtures/trading212.csv"),
+  "utf8"
+);
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+
+if (!testDatabaseUrl) {
+  throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
+}
+
+const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
+if (databaseName !== "portfolytics_test") {
+  throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
+}
+
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+
+function transactions(content = fixture) {
+  return parseTransactionsCsv(content, {
+    institutionSlug: "trading212",
+    accountName: "Integration Test ISA",
+    accountType: AccountType.ISA,
+    accountCurrency: "GBP",
+    durableAccountKey: "integration-test-isa"
+  });
+}
+
+async function createUser(email: string) {
+  return prisma.user.create({
+    data: {
+      email,
+      passwordHash: "integration-test-only"
+    }
+  });
+}
+
+async function stageImport(params: {
+  userId: string;
+  content?: string;
+  canonical?: CanonicalTransaction[];
+  filename?: string;
+}) {
+  const content = params.content ?? fixture;
+  const filename = params.filename ?? "trading212.csv";
+  const raw = await storeRawPayload({
+    prisma,
+    userId: params.userId,
+    kind: RawPayloadKind.CSV_TEXT,
+    provider: "trading212",
+    sourceRef: filename,
+    content,
+    metadata: { filename }
+  });
+
+  return createImportPreview({
+    prisma,
+    userId: params.userId,
+    filename,
+    rawPayloadId: raw.id,
+    provider: "trading212",
+    source: TransactionSource.CSV,
+    transactions: params.canonical ?? transactions(content)
+  });
+}
+
+async function resetDatabase() {
+  await prisma.user.deleteMany();
+  await prisma.instrument.deleteMany();
+  await prisma.institution.deleteMany();
+}
+
+beforeAll(async () => {
+  await prisma.$connect();
+  const [database] = await prisma.$queryRaw<Array<{ name: string }>>`
+    SELECT current_database() AS name
+  `;
+  if (database?.name !== "portfolytics_test") {
+    throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
+  }
+});
+
+beforeEach(resetDatabase);
+
+afterAll(async () => {
+  await resetDatabase();
+  await prisma.$disconnect();
+});
+
+describe.sequential("ledger ingestion against Postgres", () => {
+  it("stores identical bytes as distinct immutable occurrences", async () => {
+    const user = await createUser("occurrences@example.com");
+    const first = await storeRawPayload({
+      prisma,
+      userId: user.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "first.csv",
+      content: fixture,
+      metadata: { filename: "first.csv", marker: "first" }
+    });
+    await prisma.rawPayload.update({
+      where: { id: first.id },
+      data: { replayStatus: ReplayStatus.PARSED }
+    });
+
+    const second = await storeRawPayload({
+      prisma,
+      userId: user.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "second.csv",
+      content: fixture,
+      metadata: { filename: "second.csv", marker: "second" }
+    });
+
+    expect(second.id).not.toBe(first.id);
+    expect(second.sha256).toBe(first.sha256);
+    expect(second.content).toBe(first.content);
+    expect(await prisma.rawPayload.count({ where: { userId: user.id } })).toBe(2);
+    await expect(prisma.rawPayload.findUniqueOrThrow({ where: { id: first.id } })).resolves.toMatchObject({
+      sourceRef: "first.csv",
+      metadata: { filename: "first.csv", marker: "first" },
+      replayStatus: "PARSED"
+    });
+    await expect(prisma.rawPayload.findUniqueOrThrow({ where: { id: second.id } })).resolves.toMatchObject({
+      sourceRef: "second.csv",
+      metadata: { filename: "second.csv", marker: "second" },
+      replayStatus: "PENDING"
+    });
+  });
+
+  it("previews and commits transactions, then derives holdings and cash", async () => {
+    const user = await createUser("commit@example.com");
+    const preview = await stageImport({ userId: user.id });
+
+    expect(preview.status).toBe("STAGED");
+    expect(preview.rows.map((row) => row.disposition)).toEqual(["NEW", "NEW", "NEW"]);
+    expect(preview).toMatchObject({
+      rowCount: 3,
+      insertedCount: 3,
+      duplicateCount: 0,
+      conflictCount: 0,
+      errorCount: 0
+    });
+    expect(await prisma.account.count()).toBe(0);
+    expect(await prisma.instrument.count()).toBe(0);
+    expect(await prisma.transaction.count()).toBe(0);
+
+    const committed = await commitImportBatch(prisma, user.id, preview.id);
+    expect(committed).toMatchObject({ status: "COMMITTED", insertedCount: 3 });
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
+
+    const ledger = await getLedgerHoldings(prisma, user.id);
+    expect(ledger.holdings).toHaveLength(1);
+    expect(ledger.holdings[0]).toMatchObject({ symbol: "VWRP" });
+    expect(ledger.holdings[0].quantity.toString()).toBe("8");
+    expect(ledger.holdings[0].bookCost.toString()).toBe("720");
+    expect(ledger.holdings[0].averageCost.toString()).toBe("90");
+    expect(ledger.cash).toHaveLength(1);
+    expect(ledger.cash[0].currency).toBe("GBP");
+    expect(ledger.cash[0].balance.toString()).toBe("290");
+    await expect(commitImportBatch(prisma, user.id, preview.id)).rejects.toMatchObject({
+      status: 409
+    });
+  });
+
+  it("keeps an account's type when a later import does not carry one", async () => {
+    const user = await createUser("account-type@example.com");
+    const first = await stageImport({ userId: user.id });
+    await commitImportBatch(prisma, user.id, first.id);
+
+    const [template] = transactions();
+    const untyped: CanonicalTransaction = {
+      ...template,
+      account: { ...template.account, accountType: undefined },
+      externalId: "untyped-follow-up",
+      description: "Follow-up row from a source without an account type"
+    };
+    const second = await stageImport({ userId: user.id, canonical: [untyped], filename: "follow-up.csv", content: "follow-up" });
+    await commitImportBatch(prisma, user.id, second.id);
+
+    const accounts = await prisma.account.findMany({ where: { userId: user.id } });
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0].accountType).toBe(AccountType.ISA);
+  });
+
+  it("classifies an exact re-import as duplicate", async () => {
+    const user = await createUser("duplicate@example.com");
+    const first = await stageImport({ userId: user.id });
+    await commitImportBatch(prisma, user.id, first.id);
+
+    const duplicate = await stageImport({
+      userId: user.id,
+      filename: "same-transactions-again.csv"
+    });
+
+    expect(duplicate.rows.map((row) => row.disposition)).toEqual([
+      "DUPLICATE",
+      "DUPLICATE",
+      "DUPLICATE"
+    ]);
+    expect(duplicate).toMatchObject({
+      insertedCount: 0,
+      duplicateCount: 3,
+      conflictCount: 0,
+      errorCount: 0
+    });
+    expect(duplicate.rawPayloadId).not.toBe(first.rawPayloadId);
+    const occurrences = await prisma.importBatch.findMany({
+      where: { id: { in: [first.id, duplicate.id] } },
+      orderBy: { createdAt: "asc" },
+      include: { rawPayload: true }
+    });
+    expect(occurrences).toHaveLength(2);
+    expect(occurrences.map((batch) => batch.filename)).toEqual([
+      "trading212.csv",
+      "same-transactions-again.csv"
+    ]);
+    expect(occurrences.map((batch) => batch.rawPayload.sourceRef)).toEqual([
+      "trading212.csv",
+      "same-transactions-again.csv"
+    ]);
+    expect(occurrences[0].rawPayload.sha256).toBe(occurrences[1].rawPayload.sha256);
+    const originalTransactionIds = await prisma.transaction.findMany({
+      where: { userId: user.id },
+      select: { id: true },
+      orderBy: { id: "asc" }
+    });
+    expect(duplicate.rows.map((row) => row.transactionId).sort()).toEqual(
+      originalTransactionIds.map((transaction) => transaction.id).sort()
+    );
+
+    const committedDuplicate = await commitImportBatch(prisma, user.id, duplicate.id);
+    expect(committedDuplicate).toMatchObject({
+      status: "COMMITTED",
+      insertedCount: 0,
+      duplicateCount: 3
+    });
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
+    expect(
+      await prisma.transaction.count({
+        where: { userId: user.id, rawPayloadId: first.rawPayloadId }
+      })
+    ).toBe(3);
+  });
+
+  it("flags changed economic fields under the same provider transaction ID", async () => {
+    const user = await createUser("conflict@example.com");
+    const first = await stageImport({ userId: user.id });
+    await commitImportBatch(prisma, user.id, first.id);
+
+    const changedContent = fixture.replace(",900,GBP,t212-1", ",999,GBP,t212-1");
+    expect(transactions(changedContent)[0].amount?.toString()).toBe("-999");
+    const conflict = await stageImport({
+      userId: user.id,
+      content: changedContent,
+      filename: "economically-changed.csv"
+    });
+
+    expect(conflict.rows[0]).toMatchObject({
+      disposition: "CONFLICT",
+      errors: ["amount"]
+    });
+    expect(conflict).toMatchObject({ insertedCount: 0, conflictCount: 1, duplicateCount: 2 });
+    const committedConflict = await commitImportBatch(prisma, user.id, conflict.id);
+    expect(committedConflict).toMatchObject({
+      status: "COMMITTED",
+      insertedCount: 0,
+      conflictCount: 1,
+      duplicateCount: 2
+    });
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
+    const original = await prisma.transaction.findFirstOrThrow({
+      where: { userId: user.id, externalId: "t212-1" }
+    });
+    expect(original.amount.toString()).toBe("-900");
+  });
+
+  it("reclassifies changed economics when two previews were staged as new", async () => {
+    const user = await createUser("stale-preview-conflict@example.com");
+    const original = transactions()[0];
+    const first = await stageImport({ userId: user.id, canonical: [original] });
+    const second = await stageImport({
+      userId: user.id,
+      filename: "changed-after-preview.csv",
+      canonical: [{ ...original, amount: "-999" }]
+    });
+    expect(first.rows[0].disposition).toBe("NEW");
+    expect(second.rows[0].disposition).toBe("NEW");
+
+    await commitImportBatch(prisma, user.id, first.id);
+    const committed = await commitImportBatch(prisma, user.id, second.id);
+
+    expect(committed).toMatchObject({
+      insertedCount: 0,
+      duplicateCount: 0,
+      conflictCount: 1
+    });
+    expect(committed.rows[0]).toMatchObject({
+      disposition: "CONFLICT",
+      errors: ["amount"]
+    });
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(1);
+    const retained = await prisma.transaction.findFirstOrThrow({
+      where: { userId: user.id }
+    });
+    expect(retained.amount.toString()).toBe("-900");
+  });
+
+  it("promotes a staged duplicate to new after its referenced transaction is rolled back", async () => {
+    const user = await createUser("stale-preview-rollback@example.com");
+    const original = await stageImport({ userId: user.id });
+    await commitImportBatch(prisma, user.id, original.id);
+    const duplicate = await stageImport({
+      userId: user.id,
+      filename: "duplicate-before-rollback.csv"
+    });
+    expect(duplicate.rows.every((row) => row.disposition === "DUPLICATE")).toBe(true);
+
+    await rollbackImportBatch(prisma, user.id, original.id);
+    expect(
+      await prisma.importRow.count({
+        where: { importBatchId: duplicate.id, transactionId: null }
+      })
+    ).toBe(3);
+
+    const committed = await commitImportBatch(prisma, user.id, duplicate.id);
+    expect(committed).toMatchObject({
+      insertedCount: 3,
+      duplicateCount: 0,
+      conflictCount: 0
+    });
+    expect(committed.rows.every((row) => row.disposition === "NEW")).toBe(true);
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
+    expect(
+      await prisma.transaction.count({
+        where: { userId: user.id, importBatchId: duplicate.id }
+      })
+    ).toBe(3);
+  });
+
+  it("compares resolved instruments and full transaction instants", async () => {
+    const user = await createUser("commit-identity@example.com");
+    const original = {
+      ...transactions()[0],
+      settleDate: new Date("2024-01-04T10:00:00Z")
+    };
+    const first = await stageImport({ userId: user.id, canonical: [original] });
+    const otherInstrument = await stageImport({
+      userId: user.id,
+      filename: "other-instrument.csv",
+      canonical: [
+        {
+          ...original,
+          instrument: {
+            name: "Different instrument",
+            symbol: "DIFF",
+            isin: "GB00DIFFERENT1",
+            currency: "GBP",
+            aliases: [
+              { source: "trading212", aliasType: "symbol", aliasValue: "DIFF" }
+            ]
+          }
+        }
+      ]
+    });
+    await commitImportBatch(prisma, user.id, first.id);
+    const instrumentConflict = await commitImportBatch(
+      prisma,
+      user.id,
+      otherInstrument.id
+    );
+    expect(instrumentConflict.rows[0]).toMatchObject({
+      disposition: "CONFLICT",
+      errors: ["instrumentId"]
+    });
+
+    const shifted = await stageImport({
+      userId: user.id,
+      filename: "shifted-time.csv",
+      canonical: [
+        { ...original, tradeDate: new Date(original.tradeDate.getTime() + 1) }
+      ]
+    });
+    expect(shifted.rows[0]).toMatchObject({
+      disposition: "CONFLICT",
+      errors: ["tradeDate"]
+    });
+    const shiftedSettlement = await stageImport({
+      userId: user.id,
+      filename: "shifted-settlement.csv",
+      canonical: [
+        { ...original, settleDate: new Date(original.settleDate.getTime() + 1) }
+      ]
+    });
+    expect(shiftedSettlement.rows[0]).toMatchObject({
+      disposition: "CONFLICT",
+      errors: ["settleDate"]
+    });
+    const sameInstant = await stageImport({
+      userId: user.id,
+      filename: "same-instant.csv",
+      canonical: [
+        { ...original, tradeDate: new Date("2024-01-02T11:00:00+01:00") }
+      ]
+    });
+    expect(sameInstant.rows[0].disposition).toBe("DUPLICATE");
+  });
+
+  it("recognizes alternate aliases that converge on one canonical instrument", async () => {
+    const user = await createUser("alias-convergence@example.com");
+    const original = transactions()[0];
+    const first = await stageImport({ userId: user.id, canonical: [original] });
+    await commitImportBatch(prisma, user.id, first.id);
+    const transaction = await prisma.transaction.findFirstOrThrow({
+      where: { userId: user.id }
+    });
+    await prisma.instrumentAlias.create({
+      data: {
+        instrumentId: transaction.instrumentId!,
+        source: "canonical",
+        aliasType: "symbol",
+        aliasValue: "ALT"
+      }
+    });
+
+    const alternate = await stageImport({
+      userId: user.id,
+      filename: "alternate-alias.csv",
+      canonical: [
+        {
+          ...original,
+          instrument: {
+            name: original.instrument?.name,
+            symbol: "ALT",
+            currency: "GBP"
+          }
+        }
+      ]
+    });
+
+    expect(alternate.rows[0].disposition).toBe("DUPLICATE");
+    const committed = await commitImportBatch(prisma, user.id, alternate.id);
+    expect(committed.rows[0].disposition).toBe("DUPLICATE");
+  });
+
+  it("rejects contradictory strong identifiers even when a weak alias matches", async () => {
+    const user = await createUser("strong-identifier-conflict@example.com");
+    const fixtureTransaction = transactions()[0];
+    const original = {
+      ...fixtureTransaction,
+      instrument: {
+        ...fixtureTransaction.instrument!,
+        cusip: "123456789",
+        figi: "BBG000ORIGINAL"
+      }
+    };
+    const first = await stageImport({ userId: user.id, canonical: [original] });
+    await commitImportBatch(prisma, user.id, first.id);
+
+    for (const [field, value] of [
+      ["isin", "IE00DIFFERENT1"],
+      ["cusip", "987654321"],
+      ["figi", "BBG000DIFFERENT"]
+    ] as const) {
+      const contradictory = await stageImport({
+        userId: user.id,
+        filename: `contradictory-${field}.csv`,
+        canonical: [
+          {
+            ...original,
+            instrument: { ...original.instrument, [field]: value }
+          }
+        ]
+      });
+      expect(contradictory.rows[0]).toMatchObject({
+        disposition: "CONFLICT",
+        errors: ["instrumentId"]
+      });
+      const committed = await commitImportBatch(prisma, user.id, contradictory.id);
+      expect(committed.rows[0]).toMatchObject({
+        disposition: "CONFLICT",
+        errors: ["instrumentId"]
+      });
+    }
+
+    expect(
+      await prisma.instrumentAlias.count({
+        where: {
+          OR: [
+            { aliasType: "isin", aliasValue: "IE00DIFFERENT1" },
+            { aliasType: "cusip", aliasValue: "987654321" },
+            { aliasType: "figi", aliasValue: "BBG000DIFFERENT" }
+          ]
+        }
+      })
+    ).toBe(0);
+    expect(await prisma.instrument.count()).toBe(1);
+  });
+
+  it("requires a strong anchor before enriching an instrument identity", async () => {
+    const user = await createUser("strong-identifier-anchor@example.com");
+    const fixtureTransaction = transactions()[0];
+    const weakIdentity = {
+      name: fixtureTransaction.instrument?.name,
+      symbol: fixtureTransaction.instrument?.symbol,
+      currency: fixtureTransaction.instrument?.currency,
+      aliases: fixtureTransaction.instrument?.aliases
+    };
+    const weak = await stageImport({
+      userId: user.id,
+      canonical: [{ ...fixtureTransaction, instrument: weakIdentity }]
+    });
+    const weakCommitted = await commitImportBatch(prisma, user.id, weak.id);
+    const weakTransaction = await prisma.transaction.findUniqueOrThrow({
+      where: { id: weakCommitted.rows[0].transactionId! }
+    });
+
+    const unanchored = await stageImport({
+      userId: user.id,
+      filename: "unanchored-isin.csv",
+      canonical: [
+        {
+          ...fixtureTransaction,
+          instrument: { ...weakIdentity, isin: fixtureTransaction.instrument?.isin }
+        }
+      ]
+    });
+    expect(unanchored.rows[0]).toMatchObject({
+      disposition: "CONFLICT",
+      errors: ["instrumentId"]
+    });
+    await expect(
+      commitImportBatch(prisma, user.id, unanchored.id)
+    ).resolves.toMatchObject({ conflictCount: 1 });
+    expect(
+      await prisma.instrumentAlias.count({ where: { aliasType: "isin" } })
+    ).toBe(0);
+
+    const unanchoredNewRow = await stageImport({
+      userId: user.id,
+      filename: "unanchored-new-row.csv",
+      canonical: [
+        {
+          ...fixtureTransaction,
+          externalId: "unanchored-new-row",
+          instrument: { ...weakIdentity, isin: fixtureTransaction.instrument?.isin }
+        }
+      ]
+    });
+    await expect(
+      commitImportBatch(prisma, user.id, unanchoredNewRow.id)
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      prisma.importBatch.findUniqueOrThrow({ where: { id: unanchoredNewRow.id } })
+    ).resolves.toMatchObject({ status: "STAGED" });
+
+    const anchoredIdentity = {
+      ...fixtureTransaction.instrument!,
+      symbol: "ANCHORED",
+      aliases: []
+    };
+    const anchored = await stageImport({
+      userId: user.id,
+      filename: "anchored.csv",
+      canonical: [
+        {
+          ...fixtureTransaction,
+          externalId: "anchored-original",
+          instrument: anchoredIdentity
+        }
+      ]
+    });
+    const anchoredCommitted = await commitImportBatch(prisma, user.id, anchored.id);
+    const anchoredTransaction = await prisma.transaction.findUniqueOrThrow({
+      where: { id: anchoredCommitted.rows[0].transactionId! }
+    });
+    const enriched = await stageImport({
+      userId: user.id,
+      filename: "anchored-enrichment.csv",
+      canonical: [
+        {
+          ...fixtureTransaction,
+          externalId: "anchored-enrichment",
+          instrument: { ...anchoredIdentity, figi: "BBG00ENRICHED" }
+        }
+      ]
+    });
+    const enrichedCommitted = await commitImportBatch(prisma, user.id, enriched.id);
+    const enrichedTransaction = await prisma.transaction.findUniqueOrThrow({
+      where: { id: enrichedCommitted.rows[0].transactionId! }
+    });
+    expect(enrichedTransaction.instrumentId).toBe(anchoredTransaction.instrumentId);
+    expect(enrichedTransaction.instrumentId).not.toBe(weakTransaction.instrumentId);
+    expect(
+      await prisma.instrumentAlias.count({
+        where: { aliasType: "figi", aliasValue: "BBG00ENRICHED" }
+      })
+    ).toBe(1);
+  });
+
+  it("serializes concurrent commits without leaking uniqueness errors", async () => {
+    const user = await createUser("concurrent-commit@example.com");
+    const canonical = [transactions()[0]];
+    const first = await stageImport({ userId: user.id, canonical });
+    const second = await stageImport({
+      userId: user.id,
+      filename: "concurrent-identical.csv",
+      canonical
+    });
+
+    const committed = await Promise.all([
+      commitImportBatch(prisma, user.id, first.id),
+      commitImportBatch(prisma, user.id, second.id)
+    ]);
+
+    expect(committed.reduce((sum, batch) => sum + batch.insertedCount, 0)).toBe(1);
+    expect(committed.reduce((sum, batch) => sum + batch.duplicateCount, 0)).toBe(1);
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(1);
+    expect(await prisma.instrument.count()).toBe(1);
+
+    const sameBatch = await stageImport({
+      userId: user.id,
+      filename: "same-batch-race.csv",
+      canonical: [{ ...canonical[0], externalId: "same-batch-race" }]
+    });
+    const sameBatchResults = await Promise.allSettled([
+      commitImportBatch(prisma, user.id, sameBatch.id),
+      commitImportBatch(prisma, user.id, sameBatch.id)
+    ]);
+    expect(
+      sameBatchResults.filter((result) => result.status === "fulfilled")
+    ).toHaveLength(1);
+    expect(
+      sameBatchResults.find((result) => result.status === "rejected")
+    ).toMatchObject({ status: "rejected", reason: { status: 409 } });
+  });
+
+  it("serializes concurrent economic conflicts and shared instrument creation", async () => {
+    const user = await createUser("concurrent-conflict@example.com");
+    const original = transactions()[0];
+    const first = await stageImport({ userId: user.id, canonical: [original] });
+    const changed = await stageImport({
+      userId: user.id,
+      filename: "concurrent-changed.csv",
+      canonical: [{ ...original, amount: "-999" }]
+    });
+
+    const conflicting = await Promise.all([
+      commitImportBatch(prisma, user.id, first.id),
+      commitImportBatch(prisma, user.id, changed.id)
+    ]);
+    expect(conflicting.reduce((sum, batch) => sum + batch.insertedCount, 0)).toBe(1);
+    expect(conflicting.reduce((sum, batch) => sum + batch.conflictCount, 0)).toBe(1);
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(1);
+
+    const sharedIdentity = {
+      name: "Shared concurrent instrument",
+      symbol: "SHARED",
+      isin: "GB00SHARED0001",
+      currency: "GBP"
+    };
+    const sharedA = await stageImport({
+      userId: user.id,
+      filename: "shared-a.csv",
+      canonical: [
+        {
+          ...original,
+          externalId: "shared-a",
+          instrument: sharedIdentity
+        }
+      ]
+    });
+    const sharedB = await stageImport({
+      userId: user.id,
+      filename: "shared-b.csv",
+      canonical: [
+        {
+          ...original,
+          externalId: "shared-b",
+          instrument: sharedIdentity
+        }
+      ]
+    });
+
+    const shared = await Promise.all([
+      commitImportBatch(prisma, user.id, sharedA.id),
+      commitImportBatch(prisma, user.id, sharedB.id)
+    ]);
+    expect(shared.every((batch) => batch.insertedCount === 1)).toBe(true);
+    const sharedTransactions = await prisma.transaction.findMany({
+      where: { userId: user.id, externalId: { in: ["shared-a", "shared-b"] } }
+    });
+    expect(sharedTransactions).toHaveLength(2);
+    expect(new Set(sharedTransactions.map((transaction) => transaction.instrumentId)).size).toBe(
+      1
+    );
+    expect(
+      await prisma.instrument.count({ where: { symbol: "SHARED" } })
+    ).toBe(1);
+  });
+
+  it("rolls back only the selected batch and treats repeated rollback as idempotent", async () => {
+    const user = await createUser("rollback@example.com");
+    const preview = await stageImport({ userId: user.id });
+    await commitImportBatch(prisma, user.id, preview.id);
+
+    const rolledBack = await rollbackImportBatch(prisma, user.id, preview.id);
+    expect(rolledBack.status).toBe("ROLLED_BACK");
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
+    const retained = await prisma.importBatch.findUniqueOrThrow({
+      where: { id: preview.id },
+      include: { rawPayload: true, rows: { orderBy: { rowNumber: "asc" } } }
+    });
+    expect(retained.rawPayload).toBeTruthy();
+    expect(retained.rows).toHaveLength(3);
+    expect(retained.rows.every((row) => row.transactionId === null)).toBe(true);
+
+    const repeated = await rollbackImportBatch(prisma, user.id, preview.id);
+    expect(repeated.status).toBe("ROLLED_BACK");
+    expect(repeated.rolledBackAt).toEqual(rolledBack.rolledBackAt);
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
+  });
+
+  it("does not delete transactions confirmed by another committed batch", async () => {
+    const user = await createUser("rollback-observation@example.com");
+    const original = await stageImport({ userId: user.id });
+    await commitImportBatch(prisma, user.id, original.id);
+    const duplicate = await stageImport({
+      userId: user.id,
+      filename: "committed-duplicate.csv"
+    });
+    await commitImportBatch(prisma, user.id, duplicate.id);
+
+    await expect(
+      rollbackImportBatch(prisma, user.id, original.id)
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
+    await expect(
+      prisma.importBatch.findUniqueOrThrow({ where: { id: original.id } })
+    ).resolves.toMatchObject({ status: "COMMITTED", rolledBackAt: null });
+
+    await rollbackImportBatch(prisma, user.id, duplicate.id);
+    const rolledBack = await rollbackImportBatch(prisma, user.id, original.id);
+    expect(rolledBack.status).toBe("ROLLED_BACK");
+    expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
+  });
+
+  it("keeps dedupe, batch operations, accounts, and transactions isolated by user", async () => {
+    const firstUser = await createUser("first-user@example.com");
+    const secondUser = await createUser("second-user@example.com");
+    const firstPreview = await stageImport({ userId: firstUser.id });
+    await commitImportBatch(prisma, firstUser.id, firstPreview.id);
+
+    await expect(
+      commitImportBatch(prisma, secondUser.id, firstPreview.id)
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      rollbackImportBatch(prisma, secondUser.id, firstPreview.id)
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      classifyCanonicalTransaction(prisma, secondUser.id, transactions()[0])
+    ).resolves.toMatchObject({ disposition: "NEW" });
+
+    const secondPreview = await stageImport({ userId: secondUser.id });
+    expect(secondPreview.rows.every((row) => row.disposition === "NEW")).toBe(true);
+    await commitImportBatch(prisma, secondUser.id, secondPreview.id);
+
+    expect(await prisma.account.count({ where: { userId: firstUser.id } })).toBe(1);
+    expect(await prisma.account.count({ where: { userId: secondUser.id } })).toBe(1);
+    expect(await prisma.transaction.count({ where: { userId: firstUser.id } })).toBe(3);
+    expect(await prisma.transaction.count({ where: { userId: secondUser.id } })).toBe(3);
+    expect(await prisma.rawPayload.count({ where: { userId: firstUser.id } })).toBe(1);
+    expect(await prisma.rawPayload.count({ where: { userId: secondUser.id } })).toBe(1);
+  });
+
+  it("allows an occurrence to be claimed by exactly one batch", async () => {
+    const user = await createUser("claim@example.com");
+    const canonical = transactions();
+    const raw = await storeRawPayload({
+      prisma,
+      userId: user.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "claim.csv",
+      content: fixture
+    });
+    const previewParams = {
+      prisma,
+      userId: user.id,
+      filename: "claim.csv",
+      rawPayloadId: raw.id,
+      provider: "trading212",
+      source: TransactionSource.CSV,
+      transactions: canonical
+    };
+
+    await createImportPreview(previewParams);
+    await expect(createImportPreview(previewParams)).rejects.toMatchObject({ status: 409 });
+    expect(await prisma.importBatch.count({ where: { rawPayloadId: raw.id } })).toBe(1);
+
+    const concurrentRaw = await storeRawPayload({
+      prisma,
+      userId: user.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "concurrent.csv",
+      content: fixture
+    });
+    const concurrentParams = {
+      ...previewParams,
+      filename: "concurrent.csv",
+      rawPayloadId: concurrentRaw.id
+    };
+    const results = await Promise.allSettled([
+      createImportPreview(concurrentParams),
+      createImportPreview(concurrentParams)
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected).toMatchObject({ status: "rejected", reason: { status: 409 } });
+    expect(await prisma.importBatch.count({ where: { rawPayloadId: concurrentRaw.id } })).toBe(1);
+  });
+
+  it("rejects payload ownership and import-context mismatches without creating a batch", async () => {
+    const owner = await createUser("raw-owner@example.com");
+    const other = await createUser("raw-other@example.com");
+    const raw = await storeRawPayload({
+      prisma,
+      userId: owner.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "owned.csv",
+      content: fixture
+    });
+    const base = {
+      prisma,
+      userId: other.id,
+      filename: "owned.csv",
+      rawPayloadId: raw.id,
+      provider: "trading212",
+      source: TransactionSource.CSV,
+      transactions: transactions()
+    };
+
+    await expect(createImportPreview(base)).rejects.toMatchObject({ status: 404 });
+
+    const wrongKind = await storeRawPayload({
+      prisma,
+      userId: other.id,
+      kind: RawPayloadKind.MANUAL_JSON,
+      provider: "trading212",
+      sourceRef: "wrong-kind.csv",
+      content: fixture
+    });
+    await expect(
+      createImportPreview({ ...base, rawPayloadId: wrongKind.id, filename: "wrong-kind.csv" })
+    ).rejects.toMatchObject({ status: 400 });
+
+    const wrongProvider = await storeRawPayload({
+      prisma,
+      userId: other.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "other-provider",
+      sourceRef: "wrong-provider.csv",
+      content: fixture
+    });
+    await expect(
+      createImportPreview({
+        ...base,
+        rawPayloadId: wrongProvider.id,
+        filename: "wrong-provider.csv"
+      })
+    ).rejects.toMatchObject({ status: 400 });
+
+    const wrongFilename = await storeRawPayload({
+      prisma,
+      userId: other.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "actual.csv",
+      content: fixture
+    });
+    await expect(
+      createImportPreview({ ...base, rawPayloadId: wrongFilename.id, filename: "claimed.csv" })
+    ).rejects.toMatchObject({ status: 400 });
+
+    const wrongTransactionSource = await storeRawPayload({
+      prisma,
+      userId: other.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "wrong-source.csv",
+      content: fixture
+    });
+    await expect(
+      createImportPreview({
+        ...base,
+        rawPayloadId: wrongTransactionSource.id,
+        filename: "wrong-source.csv",
+        transactions: transactions().map((transaction) => ({
+          ...transaction,
+          source: TransactionSource.MANUAL
+        }))
+      })
+    ).rejects.toMatchObject({ status: 400 });
+
+    const syncRun = await prisma.syncRun.create({ data: { userId: other.id } });
+    const syncRaw = await storeRawPayload({
+      prisma,
+      userId: other.id,
+      syncRunId: syncRun.id,
+      kind: RawPayloadKind.API_JSON,
+      provider: "snaptrade",
+      sourceRef: "sync.json",
+      content: "{}"
+    });
+    await expect(
+      createImportPreview({
+        ...base,
+        rawPayloadId: syncRaw.id,
+        filename: "sync.json",
+        provider: "snaptrade",
+        source: TransactionSource.SNAPTRADE,
+        transactions: transactions().map((transaction) => ({
+          ...transaction,
+          source: TransactionSource.SNAPTRADE
+        }))
+      })
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect(await prisma.importBatch.count()).toBe(0);
+    expect(await prisma.importRow.count()).toBe(0);
+  });
+
+  it("rejects cross-user and mismatched connection associations", async () => {
+    const owner = await createUser("connection-owner@example.com");
+    const other = await createUser("connection-other@example.com");
+    const institution = await prisma.institution.create({
+      data: { slug: "integration-broker", name: "Integration Broker" }
+    });
+    const ownerConnection = await prisma.brokerConnection.create({
+      data: {
+        userId: owner.id,
+        institutionId: institution.id,
+        method: ConnectionMethod.CSV,
+        displayName: "Owner CSV",
+        externalId: "owner-csv"
+      }
+    });
+    const otherConnection = await prisma.brokerConnection.create({
+      data: {
+        userId: other.id,
+        institutionId: institution.id,
+        method: ConnectionMethod.CSV,
+        displayName: "Other CSV",
+        externalId: "other-csv"
+      }
+    });
+
+    await expect(
+      storeRawPayload({
+        prisma,
+        userId: other.id,
+        connectionId: ownerConnection.id,
+        kind: RawPayloadKind.CSV_TEXT,
+        provider: "trading212",
+        content: fixture
+      })
+    ).rejects.toMatchObject({ status: 404 });
+
+    const raw = await storeRawPayload({
+      prisma,
+      userId: other.id,
+      connectionId: otherConnection.id,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: "trading212",
+      sourceRef: "connected.csv",
+      content: fixture
+    });
+    const params = {
+      prisma,
+      userId: other.id,
+      connectionId: ownerConnection.id,
+      filename: "connected.csv",
+      rawPayloadId: raw.id,
+      provider: "trading212",
+      source: TransactionSource.CSV,
+      transactions: transactions()
+    };
+    await expect(createImportPreview(params)).rejects.toMatchObject({ status: 404 });
+    await expect(
+      createImportPreview({ ...params, connectionId: null })
+    ).rejects.toMatchObject({ status: 400 });
+    const valid = await createImportPreview({ ...params, connectionId: otherConnection.id });
+    expect(valid.connectionId).toBe(otherConnection.id);
+    expect(valid.rawPayloadId).toBe(raw.id);
+    expect(await prisma.importBatch.count()).toBe(1);
+  });
+});

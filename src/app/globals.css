@@ -1,0 +1,608 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Colour tokens are emitted as CSS custom properties on :root by tailwind.config.ts
+ * (from src/lib/ui/tokens.ts): var(--paper), var(--pine), var(--cat-1), …
+ * Component classes below implement the analytics design's shared chrome
+ * (docs/analytics/design/DESIGN_SPEC.md "Visual language" and mock/overview.html).
+ */
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family:
+      Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 14px;
+    line-height: 1.48;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  summary {
+    font: inherit;
+  }
+
+  button,
+  select,
+  summary,
+  a {
+    touch-action: manipulation;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  summary:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 3px;
+  }
+  /* On the pine chart surface the teal ring is too faint (about 2.2:1): use mint there, and
+     teal again inside white popovers opened from it (UX review item 11). */
+  .on-pine a:focus-visible,
+  .on-pine button:focus-visible,
+  .on-pine summary:focus-visible,
+  .on-pine select:focus-visible,
+  .on-pine input:focus-visible,
+  .on-pine [tabindex]:focus-visible {
+    outline-color: var(--mint);
+  }
+  .on-pine .popover a:focus-visible,
+  .on-pine .popover button:focus-visible,
+  .on-pine .popover summary:focus-visible,
+  .on-pine .popover select:focus-visible,
+  .on-pine .popover input:focus-visible,
+  .on-pine .popover[tabindex]:focus-visible,
+  .on-pine .popover [tabindex]:focus-visible {
+    outline-color: var(--teal);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      scroll-behavior: auto !important;
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  /* Existing utility, kept for the older pages. */
+  .focus-ring {
+    @apply focus:outline-none focus:ring-2 focus:ring-teal focus:ring-offset-2;
+  }
+
+  /* Centred shell: max 1536px, 48–68px gutters desktop, 22px tablet, 15px phone. */
+  .page-shell {
+    max-width: 1536px;
+    margin-inline: auto;
+    padding-inline: clamp(18px, 4vw, 68px);
+  }
+  @media (min-width: 1550px) {
+    .page-shell {
+      padding-inline: 48px;
+    }
+  }
+  @media (max-width: 899px) {
+    .page-shell {
+      padding-inline: 22px;
+    }
+  }
+  @media (max-width: 640px) {
+    .page-shell {
+      padding-inline: 15px;
+    }
+  }
+
+  /* Panels. */
+  .panel {
+    min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    padding: 21px 24px;
+  }
+  .panel-flush {
+    min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .panel-pine {
+    min-width: 0;
+    border: 1px solid var(--pine);
+    border-radius: 12px;
+    background: var(--pine);
+    color: var(--pine-ink);
+    padding: 26px 28px;
+  }
+  .panel-wash {
+    background: var(--wash);
+    border-color: var(--wash-line);
+  }
+  @media (max-width: 1100px) {
+    .panel {
+      padding: 19px;
+    }
+    .panel-pine {
+      padding: 21px;
+    }
+  }
+  @media (max-width: 640px) {
+    .panel {
+      padding: 16px;
+    }
+    .panel-pine {
+      padding: 16px;
+    }
+  }
+
+  /* Type helpers that need more than a font-size utility. */
+  .text-sub {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .text-meta {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .on-pine .text-sub,
+  .on-pine .text-meta {
+    color: var(--pine-muted);
+  }
+
+  /* Controls. */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
+    padding: 6px 10px;
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 560;
+    color: var(--ink);
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--rail);
+  }
+  .btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .btn-solid {
+    background: var(--pine);
+    border-color: var(--pine);
+    color: #fff;
+  }
+  .btn-solid:hover:not(:disabled) {
+    background: #1b4d44;
+  }
+  .select {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background-color: var(--panel);
+    padding: 6px 32px 6px 12px;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--ink);
+    max-width: 100%;
+  }
+  .select:hover {
+    background-color: var(--rail);
+  }
+  .field {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+  @media (max-width: 640px) {
+    .btn,
+    .select,
+    .field {
+      min-height: 40px;
+    }
+  }
+
+  /* Segmented control (period pills, chart modes, status tabs). */
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--seg-bed);
+  }
+  .seg-item {
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--seg-ink);
+    padding: 3px 9px;
+    font-size: 12px;
+    line-height: 20px;
+    font-weight: 600;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .seg-item:hover {
+    color: var(--ink);
+  }
+  .seg-item[aria-pressed="true"],
+  .seg-item[aria-current="true"],
+  .seg-item[data-active="true"] {
+    background: var(--panel);
+    box-shadow: 0 1px 3px #17202a16;
+    color: var(--ink);
+    font-weight: 700;
+  }
+  .on-pine .seg {
+    background: var(--pine-seg);
+  }
+  .on-pine .seg-item {
+    color: var(--actual-fill);
+  }
+  .on-pine .seg-item[aria-pressed="true"],
+  .on-pine .seg-item[data-active="true"] {
+    background: var(--pine-seg-active);
+    color: var(--pine);
+  }
+  @media (max-width: 640px) {
+    .seg-item {
+      min-height: 30px;
+    }
+  }
+  /* Touch: 44px targets for mode buttons, selects, fields and buttons (UX review item 11). */
+  @media (pointer: coarse) {
+    .seg-item,
+    .btn,
+    .select,
+    .field {
+      min-height: 44px;
+    }
+  }
+
+  /* Inspector dialogs (UX review item 5): a popover kept inside the viewport on desktop
+     (the component shifts it), a bottom sheet with 15px side margins on phones. Both scroll
+     vertically when the evidence is long. */
+  .popover.inspector-panel {
+    width: min(320px, calc(100vw - 32px));
+    max-height: min(70vh, 520px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .inspector-backdrop {
+    display: none;
+  }
+  .inspector-close {
+    position: relative;
+    flex: none;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .inspector-close::before {
+    content: "";
+    position: absolute;
+    inset: -10px -4px;
+  }
+  .inspector-close:hover {
+    color: var(--ink);
+    background: var(--rail);
+  }
+  @media (max-width: 640px) {
+    .popover.inspector-panel {
+      position: fixed;
+      z-index: 60;
+      left: 15px;
+      right: 15px;
+      top: auto;
+      bottom: 15px;
+      width: auto;
+      min-width: 0;
+      max-height: 72vh;
+      transform: none !important;
+      padding: 14px 15px 16px;
+      box-shadow: 0 -4px 30px #17202a33;
+    }
+    .inspector-backdrop {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 59;
+      background: #17202a33;
+    }
+  }
+
+  /* Popover surface (account scope, custom dates, Ledger menu, inspectors). */
+  .popover {
+    position: absolute;
+    z-index: 30;
+    top: calc(100% + 6px);
+    min-width: 228px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    box-shadow: 0 7px 24px #17202a18;
+    padding: 12px;
+    color: var(--ink);
+    font-size: 13px;
+  }
+
+  /* Links. */
+  .link-action {
+    color: var(--gain-ink);
+    font-size: 13px;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .link-action:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .row-link {
+    color: var(--pine);
+    text-decoration: underline;
+    text-decoration-color: var(--link-underline);
+    text-underline-offset: 3px;
+  }
+  .row-link:hover {
+    text-decoration-color: var(--pine);
+  }
+  .text-action {
+    border: 0;
+    background: none;
+    padding: 0;
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  /* Ruled data tables. Identity left, comparable figures right. */
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .data-table th,
+  .data-table td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--table-rule);
+  }
+  .data-table th:first-child,
+  .data-table td:first-child {
+    text-align: left;
+  }
+  .data-table thead th {
+    background: var(--table-head);
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: 0.014em;
+    font-weight: 630;
+  }
+  .data-table tbody th {
+    font-weight: 580;
+  }
+  .data-table td small,
+  .data-table th small {
+    display: block;
+    color: var(--muted);
+    font-weight: 450;
+    font-size: 12px;
+  }
+  .data-table .is-left {
+    text-align: left;
+  }
+  .data-table tbody tr.is-hoverable:hover {
+    background: var(--row-hover);
+  }
+  .data-table.is-flush th:first-child,
+  .data-table.is-flush td:first-child {
+    padding-left: 20px;
+  }
+  .data-table.is-flush th:last-child,
+  .data-table.is-flush td:last-child {
+    padding-right: 20px;
+  }
+  .data-table.has-sticky-head thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  /* A capped table keeps its total in view at the bottom of the scroller. */
+  .data-table.is-capped tfoot th,
+  .data-table.is-capped tfoot td {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    background: var(--panel);
+    box-shadow: inset 0 1px 0 var(--table-rule);
+  }
+  @media (max-width: 640px) {
+    .data-table.pin-first th:first-child,
+    .data-table.pin-first td:first-child {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: var(--panel);
+      max-width: 152px;
+      white-space: normal;
+      padding-left: 12px;
+    }
+    .data-table.pin-first thead th:first-child {
+      background: var(--table-head);
+      z-index: 3;
+    }
+    /* The Holdings register on phones (UX review item 2): the pinned identity (128px), a
+       left-aligned wrapping account (106px) and the third column (IRR in the Returns set,
+       100px) fit a 390px screen before the local scroller takes over. */
+    .data-table.phone-register th:nth-child(1):not([colspan]),
+    .data-table.phone-register td:nth-child(1) {
+      width: 128px;
+      min-width: 128px;
+      max-width: 128px;
+      padding-left: 12px;
+      padding-right: 6px;
+    }
+    .data-table.phone-register th:nth-child(2),
+    .data-table.phone-register td:nth-child(2) {
+      width: 106px;
+      min-width: 106px;
+      max-width: 106px;
+      padding-left: 6px;
+      padding-right: 6px;
+      text-align: left;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .data-table.phone-register th:nth-child(3),
+    .data-table.phone-register td:nth-child(3) {
+      width: 100px;
+      min-width: 100px;
+      max-width: 100px;
+      padding-left: 6px;
+      padding-right: 10px;
+    }
+    /* Diversification breakdown on phones (review item 13): tight cell padding and a wrapping
+       name so the exact pounds fit. */
+    .data-table.breakdown-table th,
+    .data-table.breakdown-table td {
+      padding-left: 5px;
+      padding-right: 5px;
+    }
+    .data-table.breakdown-table th:first-child,
+    .data-table.breakdown-table td:first-child {
+      padding-left: 10px;
+      max-width: 140px;
+    }
+    .data-table.breakdown-table th:last-child,
+    .data-table.breakdown-table td:last-child {
+      padding-right: 10px;
+    }
+    .data-table.phone-register thead th:nth-child(-n + 3) button {
+      white-space: normal;
+      text-align: inherit;
+    }
+  }
+
+  /* Locally scrolling region for tables and wide figures. */
+  .scroll-region {
+    overflow: auto;
+    max-width: 100%;
+    scrollbar-width: thin;
+  }
+  .scroll-region:focus-visible {
+    outline-offset: -2px;
+  }
+
+  /* Plain divided lists (movers, allocation list). */
+  .ruled-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .ruled-list > li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-top: 1px solid var(--list-rule);
+    padding: 8px 0;
+  }
+  .ruled-list > li:last-child {
+    padding-bottom: 0;
+  }
+
+  /* "View figures" and other inline disclosures. */
+  .disclosure > summary {
+    display: inline-block;
+    list-style: none;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--muted);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .disclosure > summary::-webkit-details-marker {
+    display: none;
+  }
+  .on-pine .disclosure > summary {
+    color: var(--pine-muted);
+  }
+
+  /* Swatches and legend keys. */
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    flex: none;
+  }
+  .line-key {
+    display: inline-block;
+    width: 18px;
+    height: 0;
+    border-top: 2px solid currentColor;
+    flex: none;
+  }
+  .line-key.is-dashed {
+    border-top-style: dashed;
+  }
+
+  /* Diagonal hatch for estimated or unavailable areas. */
+  .hatch-estimated {
+    background-image: repeating-linear-gradient(
+      135deg,
+      transparent 0 3px,
+      color-mix(in srgb, var(--estimated) 45%, transparent) 3px 4.5px
+    );
+  }
+
+  /* Skeleton baselines for loading states. */
+  .skeleton-line {
+    display: block;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--rail);
+  }
+  .on-pine .skeleton-line {
+    background: var(--pine-grid);
+  }
+}
+
+@layer utilities {
+  .forced-colors-outline {
+    forced-color-adjust: auto;
+  }
+  @media (forced-colors: active) {
+    .swatch,
+    .seg-item[aria-pressed="true"],
+    .seg-item[data-active="true"] {
+      border: 1px solid CanvasText;
+    }
+  }
+}

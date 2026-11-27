@@ -1,0 +1,255 @@
+import { Buffer } from "node:buffer";
+import {
+  RawPayloadKind,
+  ReplayStatus,
+  TransactionSource,
+  type PrismaClient,
+} from "@prisma/client";
+import { z } from "zod";
+import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
+import { storeRawPayload } from "@/lib/raw-payloads";
+
+export const MAX_MANUAL_SNAPSHOT_BYTES = 1_000_000;
+export const MAX_MANUAL_SNAPSHOT_FUTURE_MS = 5 * 60 * 1_000;
+
+function exactDecimal(label: string) {
+  return z
+    .string({ required_error: `${label} is required` })
+    .transform((value) => value.trim())
+    .superRefine((value, context) => {
+      if (!/^[+-]?\d+(?:\.\d+)?$/.test(value)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${label} must be an exact decimal string`,
+        });
+        return;
+      }
+
+      const unsigned = value.replace(/^[+-]/, "");
+      const [integer, fraction = ""] = unsigned.split(".");
+      const integerDigits = integer.replace(/^0+/, "").length;
+      if (Math.max(integerDigits, 1) > 24 || fraction.length > 12) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${label} exceeds numeric(36,12) precision`,
+        });
+      }
+    });
+}
+
+const currency = z
+  .string()
+  .transform((value) => value.trim().toUpperCase())
+  .refine((value) => /^[A-Z]{3}$/.test(value), {
+    message: "Currency must be a three-letter code",
+  });
+
+const manualSnapshotSchema = z
+  .object({
+    asOf: z
+      .string()
+      .datetime({ offset: true })
+      .transform((value) => new Date(value)),
+    positions: z
+      .array(
+        z
+          .object({
+            instrumentId: z.string().trim().min(1).max(191),
+            quantity: exactDecimal("Position quantity"),
+            marketValue: exactDecimal("Position market value").nullable().optional(),
+            currency: currency.nullable().optional(),
+          })
+          .strict()
+          .superRefine((position, context) => {
+            if (position.marketValue !== undefined && position.marketValue !== null) {
+              if (!position.currency) {
+                context.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  path: ["currency"],
+                  message: "Position currency is required with market value",
+                });
+              }
+            }
+          }),
+      )
+      .max(1_000)
+      .optional(),
+    cashBalances: z
+      .array(
+        z
+          .object({
+            currency,
+            balance: exactDecimal("Cash balance"),
+          })
+          .strict(),
+      )
+      .max(100)
+      .optional(),
+  })
+  .strict()
+  .superRefine((snapshot, context) => {
+    if (snapshot.positions === undefined && snapshot.cashBalances === undefined) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "At least one snapshot domain is required",
+      });
+    }
+
+    const instrumentIds = new Set<string>();
+    for (const [index, position] of (snapshot.positions ?? []).entries()) {
+      if (instrumentIds.has(position.instrumentId)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["positions", index, "instrumentId"],
+          message: "Each instrument can appear only once",
+        });
+      }
+      instrumentIds.add(position.instrumentId);
+    }
+
+    const currencies = new Set<string>();
+    for (const [index, cash] of (snapshot.cashBalances ?? []).entries()) {
+      if (currencies.has(cash.currency)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["cashBalances", index, "currency"],
+          message: "Each cash currency can appear only once",
+        });
+      }
+      currencies.add(cash.currency);
+    }
+  });
+
+function statusError(message: string, status: number) {
+  return Object.assign(new Error(message), { status });
+}
+
+function parseDocument(content: string) {
+  let json: unknown;
+  try {
+    json = JSON.parse(content);
+  } catch {
+    throw statusError("Request body must be valid JSON", 400);
+  }
+
+  const parsed = manualSnapshotSchema.safeParse(json);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const path = issue.path.length ? `${issue.path.join(".")}: ` : "";
+    throw statusError(`${path}${issue.message}`, 400);
+  }
+  return parsed.data;
+}
+
+function boundedErrorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : "Manual snapshot ingestion failed").slice(
+    0,
+    500,
+  );
+}
+
+export async function ingestManualSnapshot(params: {
+  prisma: PrismaClient;
+  userId: string;
+  accountId: string;
+  content: string;
+}) {
+  const { prisma, userId, accountId, content } = params;
+  if (Buffer.byteLength(content, "utf8") > MAX_MANUAL_SNAPSHOT_BYTES) {
+    throw statusError("Manual snapshot body is too large", 413);
+  }
+
+  const account = await prisma.account.findFirst({
+    where: { id: accountId, userId },
+    select: { id: true, connectionId: true },
+  });
+  if (!account) throw statusError("Account not found", 404);
+
+  const raw = await storeRawPayload({
+    prisma,
+    userId,
+    connectionId: account.connectionId,
+    kind: RawPayloadKind.MANUAL_JSON,
+    provider: "manual",
+    sourceRef: `manual-snapshot:${account.id}.json`,
+    content,
+    metadata: {
+      accountId: account.id,
+      contentType: "application/json",
+      size: Buffer.byteLength(content, "utf8"),
+    },
+  });
+
+  try {
+    const document = parseDocument(content);
+    if (document.asOf.getTime() > Date.now() + MAX_MANUAL_SNAPSHOT_FUTURE_MS) {
+      throw statusError(
+        "Snapshot date cannot be more than five minutes in the future",
+        400,
+      );
+    }
+    const instrumentIds = [
+      ...new Set((document.positions ?? []).map((position) => position.instrumentId)),
+    ];
+    if (instrumentIds.length) {
+      const visibleInstrumentCount = await prisma.instrument.count({
+        where: {
+          id: { in: instrumentIds },
+          OR: [
+            { transactions: { some: { userId } } },
+            {
+              positionSnapshots: {
+                some: { snapshotSet: { userId } },
+              },
+            },
+          ],
+        },
+      });
+      if (visibleInstrumentCount !== instrumentIds.length) {
+        throw statusError("Instrument not found", 404);
+      }
+    }
+
+    const stored = await storeBrokerSnapshots({
+      prisma,
+      userId,
+      rawPayloadId: raw.id,
+      provider: "manual",
+      source: TransactionSource.MANUAL,
+      accountId: account.id,
+      asOf: document.asOf,
+      positionsComplete: document.positions !== undefined,
+      cashComplete: document.cashBalances !== undefined,
+      positions: (document.positions ?? []).map((position) => ({
+        instrumentId: position.instrumentId,
+        quantity: position.quantity,
+        marketValue: position.marketValue,
+        currency: position.currency,
+      })),
+      cashBalances: (document.cashBalances ?? []).map((cash) => ({
+        currency: cash.currency,
+        balance: cash.balance,
+      })),
+    });
+
+    return {
+      rawPayloadId: raw.id,
+      accountId: account.id,
+      asOf: document.asOf,
+      snapshotSetId: stored.snapshotSet.id,
+      positionsComplete: stored.snapshotSet.positionsComplete,
+      cashComplete: stored.snapshotSet.cashComplete,
+      positionSnapshotIds: stored.positions.map((position) => position.id),
+      cashSnapshotIds: stored.cashBalances.map((cash) => cash.id),
+    };
+  } catch (error) {
+    await prisma.rawPayload.updateMany({
+      where: { id: raw.id, userId, replayStatus: ReplayStatus.PENDING },
+      data: {
+        replayStatus: ReplayStatus.FAILED,
+        errorMessage: boundedErrorMessage(error),
+      },
+    });
+    throw error;
+  }
+}

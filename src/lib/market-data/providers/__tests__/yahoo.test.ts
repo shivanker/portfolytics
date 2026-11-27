@@ -1,0 +1,180 @@
+import { describe, expect, it } from "vitest";
+import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
+import { createYahooProvider, yahooChartUrl } from "@/lib/market-data/providers/yahoo";
+import { fakeFetch, fixture, virtualClock } from "../../__tests__/fixture-helpers";
+
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+const NO_WAIT: HttpPolicy = { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 };
+
+function provider(responses: Parameters<typeof fakeFetch>[0], now = new Date("2026-11-21T12:00:00Z"), policy = NO_WAIT) {
+  const fetch = fakeFetch(responses);
+  const clock = virtualClock();
+  const yahoo = createYahooProvider({
+    baseUrl: "https://query1.finance.yahoo.com",
+    userAgent: UA,
+    fetchImpl: fetch.impl,
+    limiter: new RateLimiter(0, clock),
+    policy,
+    clock,
+    now: () => now
+  });
+  return { yahoo, calls: fetch.calls, clock };
+}
+
+describe("Yahoo chart adapter", () => {
+  it("requests the chart API with the browser headers and no cookies", async () => {
+    const { yahoo, calls } = provider([{ status: 200, body: fixture("yahoo/NVDA-2024-06.json") }]);
+    await yahoo.fetchDaily("NVDA", { from: "2024-05-31", to: "2024-06-14" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(yahooChartUrl("https://query1.finance.yahoo.com", "NVDA", { from: "2024-05-31", to: "2024-06-14" }));
+    expect(calls[0].url).toBe(
+      "https://query1.finance.yahoo.com/v8/finance/chart/NVDA?period1=1717027200&period2=1718496000&interval=1d&events=split&includeAdjustedClose=false"
+    );
+    const headers = calls[0].init?.headers as Record<string, string>;
+    expect(headers["User-Agent"]).toBe(UA);
+    expect(headers.Accept).toBe("application/json");
+    expect(headers["Accept-Language"]).toBe("en-GB,en;q=0.9");
+    expect(Object.keys(headers).map((key) => key.toLowerCase())).not.toContain("cookie");
+  });
+
+  it("encodes symbols in the path", () => {
+    expect(yahooChartUrl("https://h/", "^GSPC", { from: "2024-01-02", to: "2024-01-03" })).toContain("/v8/finance/chart/%5EGSPC?");
+  });
+
+  it("parses exact decimals, exchange-zone session dates, and split events", async () => {
+    const { yahoo } = provider([{ status: 200, body: fixture("yahoo/NVDA-2024-06.json") }]);
+    const result = await yahoo.fetchDaily("NVDA", { from: "2024-05-31", to: "2024-06-14" });
+    expect(result.kind).toBe("ok");
+    if (result.kind !== "ok") return;
+    expect(result.meta).toMatchObject({ currencyRaw: "USD", exchangeName: "NMS", exchangeTimezone: "America/New_York", instrumentType: "EQUITY", firstTradeDate: "1999-01-22" });
+    expect(result.bars.map((bar) => bar.date)).toEqual([
+      "2024-05-31", "2024-06-03", "2024-06-04", "2024-06-05", "2024-06-06", "2024-06-07",
+      "2024-06-10", "2024-06-11", "2024-06-12", "2024-06-13", "2024-06-14"
+    ]);
+    // Float32 noise stripped: 120.99800109863281 → 120.998, 115.0 → 115.
+    expect(result.bars[4]).toEqual({ date: "2024-06-06", adjustedClose: "120.998", adjustedLow: "118.32", adjustedHigh: "125.587" });
+    expect(result.bars[1].adjustedClose).toBe("115");
+    expect(result.bars[0].adjustedClose).toBe("109.633");
+    expect(result.splits).toEqual([{ exDate: "2024-06-10", numerator: "10", denominator: "1" }]);
+  });
+
+  it("dates London and Paris sessions in their own zones and normalises nothing itself", async () => {
+    const { yahoo } = provider([
+      { status: 200, body: fixture("yahoo/IITU.L-GBp.json") },
+      { status: 200, body: fixture("yahoo/MGT.PA-EUR.json") },
+      { status: 200, body: fixture("yahoo/USD-quoted-LSE.json") }
+    ]);
+    const iitu = await yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    const mgt = await yahoo.fetchDaily("MGT.PA", { from: "2026-11-02", to: "2026-11-21" });
+    const xdwh = await yahoo.fetchDaily("XDWH.L", { from: "2026-11-02", to: "2026-11-21" });
+    if (iitu.kind !== "ok" || mgt.kind !== "ok" || xdwh.kind !== "ok") throw new Error("expected ok");
+    expect(iitu.meta.currencyRaw).toBe("GBp");
+    expect(iitu.bars[0].date).toBe("2026-11-02");
+    expect(iitu.bars.at(-2)).toMatchObject({ date: "2026-11-19", adjustedClose: "3517" });
+    expect(mgt.meta).toMatchObject({ currencyRaw: "EUR", exchangeTimezone: "Europe/Paris" });
+    expect(mgt.bars.at(-2)).toMatchObject({ date: "2026-11-19", adjustedClose: "105.51" });
+    expect(xdwh.meta.currencyRaw).toBe("USD");
+    expect(xdwh.bars.at(-2)?.adjustedClose).toBe("65.32");
+    // Each response's 2026-11-20 close is null; the settled session takes the quote price.
+    expect(iitu.bars.at(-1)).toMatchObject({ date: "2026-11-20", adjustedClose: "3273" });
+    expect(mgt.bars.at(-1)).toMatchObject({ date: "2026-11-20", adjustedClose: "100.52" });
+    expect(xdwh.bars.at(-1)).toMatchObject({ date: "2026-11-20", adjustedClose: "65.56" });
+  });
+
+  it("fills a settled session's null close from the quote price and skips other null closes", async () => {
+    // The London session of 2026-11-20 ended at 16:30; its daily close is still null in the
+    // response, while the quote carries the session's last regular price (3273 at 16:35).
+    const settled = provider([
+      { status: 200, body: fixture("yahoo/IITU.L-GBp.json") },
+      { status: 200, body: fixture("yahoo/EXAS-null-currency.json") }
+    ]);
+    const iitu = await settled.yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    const exas = await settled.yahoo.fetchDaily("EXAS", { from: "2026-11-01", to: "2026-11-21" });
+    if (iitu.kind !== "ok" || exas.kind !== "ok") throw new Error("expected ok");
+    expect(iitu.skipped).toMatchObject({ nullCloses: 0, filledFromQuote: "2026-11-20" });
+    expect(iitu.bars.at(-1)).toMatchObject({ date: "2026-11-20", adjustedClose: "3273" });
+
+    // Inside the settle window the bar stays out, as any other null close does.
+    const early = provider([{ status: 200, body: fixture("yahoo/IITU.L-GBp.json") }], new Date("2026-11-20T16:40:00Z"));
+    const unsettled = await early.yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    if (unsettled.kind !== "ok") throw new Error("expected ok");
+    expect(unsettled.skipped).toMatchObject({ nullCloses: 1, filledFromQuote: null });
+    expect(unsettled.bars.map((bar) => bar.date)).not.toContain("2026-11-20");
+
+    // A range that ends before the session never receives the quote price.
+    const older = provider([{ status: 200, body: fixture("yahoo/IITU.L-GBp.json") }]);
+    const clipped = await older.yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-19" });
+    if (clipped.kind !== "ok") throw new Error("expected ok");
+    expect(clipped.bars.at(-1)?.date).toBe("2026-11-19");
+    expect(clipped.skipped?.filledFromQuote).toBeNull();
+
+    // A listing that stopped trading has no quote for the session: nothing is filled.
+    expect(exas.skipped?.filledFromQuote).toBeNull();
+    expect(exas.meta.currencyRaw).toBeNull();
+    // Every bar from 2026-11-10 is null in this response (the listing stopped trading).
+    expect(exas.skipped?.nullCloses).toBe(9);
+    expect(exas.bars).toEqual([]);
+  });
+
+  it("drops the current session's bar until 20 minutes after the close", async () => {
+    // The session runs 08:00–16:30 London on 2026-11-20.
+    const during = provider([{ status: 200, body: fixture("yahoo/intraday-current-session.json") }], new Date("2026-11-20T15:00:00Z"));
+    const early = await during.yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    if (early.kind !== "ok") throw new Error("expected ok");
+    expect(early.bars.at(-1)?.date).toBe("2026-11-19");
+    expect(early.skipped?.currentSession).toBe("2026-11-20");
+
+    const justAfter = provider([{ status: 200, body: fixture("yahoo/intraday-current-session.json") }], new Date("2026-11-20T16:45:00Z"));
+    const stillEarly = await justAfter.yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    if (stillEarly.kind !== "ok") throw new Error("expected ok");
+    expect(stillEarly.bars.at(-1)?.date).toBe("2026-11-19");
+
+    const settled = provider([{ status: 200, body: fixture("yahoo/intraday-current-session.json") }], new Date("2026-11-20T16:51:00Z"));
+    const late = await settled.yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    if (late.kind !== "ok") throw new Error("expected ok");
+    expect(late.bars.at(-1)).toMatchObject({ date: "2026-11-20", adjustedClose: "3273" });
+    expect(late.skipped?.currentSession).toBeNull();
+  });
+
+  it("keeps only bars inside the requested range", async () => {
+    const { yahoo } = provider([{ status: 200, body: fixture("yahoo/NVDA-2024-06.json") }]);
+    const result = await yahoo.fetchDaily("NVDA", { from: "2024-06-05", to: "2024-06-07" });
+    if (result.kind !== "ok") throw new Error("expected ok");
+    expect(result.bars.map((bar) => bar.date)).toEqual(["2024-06-05", "2024-06-06", "2024-06-07"]);
+    expect(result.skipped?.outsideRange).toBe(8);
+  });
+
+  it("maps 404 and a 'Not Found' body to not_found", async () => {
+    const { yahoo } = provider([
+      { status: 404, body: fixture("yahoo/not-found.json") },
+      { status: 200, body: fixture("yahoo/not-found.json") }
+    ]);
+    expect((await yahoo.fetchDaily("PSTH", { from: "2021-01-01", to: "2026-11-21" })).kind).toBe("not_found");
+    expect((await yahoo.fetchDaily("PSTH", { from: "2021-01-01", to: "2026-11-21" })).kind).toBe("not_found");
+  });
+
+  it("maps a 400 'Data doesn't exist' window to not_found", async () => {
+    const body = JSON.stringify({ chart: { result: null, error: { code: "Bad Request", description: "Data doesn't exist for startDate = 1, endDate = 2" } } });
+    const { yahoo } = provider([{ status: 400, body }]);
+    expect((await yahoo.fetchDaily("OLD", { from: "2021-01-01", to: "2021-02-01" })).kind).toBe("not_found");
+  });
+
+  it("maps 429 to a rate-limited error", async () => {
+    const { yahoo } = provider([{ status: 429, body: fixture("yahoo/429.txt") }]);
+    const result = await yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+    expect(result).toMatchObject({ kind: "error", rateLimited: true, retryable: true });
+  });
+
+  it("maps 5xx and network failures to retryable errors", async () => {
+    const { yahoo } = provider([{ status: 503, body: "unavailable" }, new TypeError("fetch failed")]);
+    expect(await yahoo.fetchDaily("X", { from: "2026-11-02", to: "2026-11-21" })).toMatchObject({ kind: "error", retryable: true, rateLimited: false });
+    const network = await yahoo.fetchDaily("X", { from: "2026-11-02", to: "2026-11-21" });
+    expect(network).toMatchObject({ kind: "error", retryable: true });
+    if (network.kind === "error") expect(network.raw?.status).toBeNull();
+  });
+
+  it("maps malformed JSON to a non-retryable error", async () => {
+    const { yahoo } = provider([{ status: 200, body: '{"chart": {"result": [' }]);
+    expect(await yahoo.fetchDaily("X", { from: "2026-11-02", to: "2026-11-21" })).toMatchObject({ kind: "error", retryable: false, rateLimited: false });
+  });
+});

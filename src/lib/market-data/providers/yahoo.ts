@@ -1,0 +1,277 @@
+/**
+ * Yahoo Finance chart adapter (TECH_PLAN 2.2). Daily split-adjusted closes and split events
+ * for one listing. No cookies, crumb, or auth; the request carries the ticker, two unix
+ * timestamps, fixed flags, and a desktop browser User-Agent (Yahoo answers 429 otherwise).
+ */
+import { parse as parseLossless } from "lossless-json";
+import { addDays, isLocalDate, toDbDate, toLocalDate } from "@/lib/analytics/dates";
+import type { LocalDate } from "@/lib/analytics/types";
+import { D, type Decimal } from "@/lib/decimal";
+import { httpExchange, type Clock, type HttpPolicy, type RateLimiter, DEFAULT_HTTP_POLICY } from "@/lib/market-data/http";
+import type { DailyBar, DailyBarsMeta, DailyBarsResult, DailyPriceProvider, ProviderSplit, RawExchange } from "@/lib/market-data/providers/types";
+
+/** A bar for the exchange's current session is kept only this long after the session ends. */
+export const SESSION_SETTLE_MS = 20 * 60 * 1_000;
+
+export type YahooProviderOptions = {
+  baseUrl: string;
+  userAgent: string;
+  fetchImpl: typeof fetch;
+  limiter: RateLimiter;
+  policy?: HttpPolicy;
+  clock?: Clock;
+  /** Wall clock for the current-session rule; defaults to the clock's now. */
+  now?: () => Date;
+};
+
+type Json = Record<string, unknown>;
+
+function asObject(value: unknown): Json | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** lossless-json is called with a number parser that keeps the literal text. */
+function asNumberText(value: unknown): string | null {
+  return typeof value === "string" && /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value) ? value : null;
+}
+
+function chartError(body: string | null): { code: string | null; description: string | null } | null {
+  if (!body) return null;
+  try {
+    const parsed = asObject(JSON.parse(body));
+    const error = asObject(asObject(parsed?.chart)?.error);
+    if (!error) return null;
+    return { code: asString(error.code), description: asString(error.description) };
+  } catch {
+    return null;
+  }
+}
+
+function unixToLocalDate(text: string | null, timeZone: string): LocalDate | null {
+  if (text === null) return null;
+  const seconds = Number(text);
+  if (!Number.isFinite(seconds)) return null;
+  return toLocalDate(new Date(seconds * 1_000), timeZone);
+}
+
+function validTimeZone(zone: string | null): string | null {
+  if (!zone) return null;
+  try {
+    toLocalDate(new Date(0), zone);
+    return zone;
+  } catch {
+    return null;
+  }
+}
+
+/** Yahoo's closes are float32 values printed as float64; 7 significant digits recover the quote. */
+export const FLOAT32_SIGNIFICANT_DIGITS = 7;
+
+/**
+ * Strips float32 noise from a close literal: 120.99800109863281 → 120.998. Rounds to 7
+ * significant digits, and never keeps more than `max(priceHint + 4, 6)` decimal places.
+ */
+export function cleanClose(close: Decimal, places: number): string {
+  return close.toSignificantDigits(FLOAT32_SIGNIFICANT_DIGITS).toDecimalPlaces(places).toFixed();
+}
+
+/**
+ * Parses a 2xx chart body. Exported for tests; `now` decides whether the current session's
+ * bar has settled.
+ */
+export function parseYahooChart(
+  body: string,
+  requestedSymbol: string,
+  range: { from: LocalDate; to: LocalDate },
+  now: Date,
+  raw: RawExchange
+): DailyBarsResult {
+  let parsed: unknown;
+  try {
+    parsed = parseLossless(body, undefined, (value: string) => value);
+  } catch (error) {
+    return { kind: "error", retryable: false, rateLimited: false, message: `Malformed JSON: ${(error as Error).message}`, raw };
+  }
+  const chart = asObject(asObject(parsed)?.chart);
+  const error = asObject(chart?.error);
+  if (error && asString(error.code) === "Not Found") return { kind: "not_found", raw };
+  const results = chart?.result;
+  const result = Array.isArray(results) ? asObject(results[0]) : null;
+  const meta = asObject(result?.meta);
+  if (!result || !meta) {
+    const detail = error ? `${asString(error.code) ?? "error"}: ${asString(error.description) ?? ""}` : "no chart result";
+    return { kind: "error", retryable: false, rateLimited: false, message: `Unexpected chart body (${detail})`, raw };
+  }
+
+  const reportedZone = asString(meta.exchangeTimezoneName);
+  const timeZone = validTimeZone(reportedZone) ?? "UTC";
+  const priceHint = Number(asNumberText(meta.priceHint) ?? "2");
+  const places = Math.max((Number.isInteger(priceHint) ? priceHint : 2) + 4, 6);
+  const regular = asObject(asObject(meta.currentTradingPeriod)?.regular);
+  const endText = asNumberText(regular?.end);
+  const regularSessionEnd = endText === null ? null : new Date(Number(endText) * 1_000);
+
+  const parsedMeta: DailyBarsMeta = {
+    currencyRaw: asString(meta.currency),
+    exchangeName: asString(meta.exchangeName),
+    exchangeTimezone: validTimeZone(reportedZone),
+    instrumentType: asString(meta.instrumentType),
+    firstTradeDate: unixToLocalDate(asNumberText(meta.firstTradeDate), timeZone),
+    regularSessionEnd
+  };
+
+  const timestamps = Array.isArray(result.timestamp) ? result.timestamp : [];
+  const quote = Array.isArray(asObject(result.indicators)?.quote) ? asObject((asObject(result.indicators)!.quote as unknown[])[0]) : null;
+  const closes = Array.isArray(quote?.close) ? (quote!.close as unknown[]) : [];
+  const lows = Array.isArray(quote?.low) && (quote!.low as unknown[]).length === closes.length ? (quote!.low as unknown[]) : null;
+  const highs = Array.isArray(quote?.high) && (quote!.high as unknown[]).length === closes.length ? (quote!.high as unknown[]) : null;
+  if (timestamps.length > 0 && closes.length !== timestamps.length) {
+    return { kind: "error", retryable: false, rateLimited: false, message: "Chart close and timestamp arrays differ in length", raw };
+  }
+
+  let nullCloses = 0;
+  let outsideRange = 0;
+  const byDate = new Map<LocalDate, DailyBar>();
+  // The newest bar when its close is null: Yahoo publishes a session's close some hours late.
+  let pendingClose: { date: LocalDate; index: number } | null = null;
+  timestamps.forEach((stamp, index) => {
+    const closeText = asNumberText(closes[index]);
+    if (closeText === null) {
+      nullCloses += 1;
+      const nullDate = index === timestamps.length - 1 ? unixToLocalDate(asNumberText(stamp), timeZone) : null;
+      if (nullDate) pendingClose = { date: nullDate, index };
+      return;
+    }
+    const date = unixToLocalDate(asNumberText(stamp), timeZone);
+    if (!date) return;
+    if (date < range.from || date > range.to) {
+      outsideRange += 1;
+      return;
+    }
+    const close = D(closeText);
+    if (!close.isFinite() || close.lte(0)) {
+      nullCloses += 1;
+      return;
+    }
+    // A repeated date (the live bar after the session bar) keeps the last value.
+    const bar: DailyBar = { date, adjustedClose: cleanClose(close, places) };
+    const lowText = lows ? asNumberText(lows[index]) : null;
+    const highText = highs ? asNumberText(highs[index]) : null;
+    if (lowText !== null && highText !== null && D(lowText).gt(0) && D(highText).gte(D(lowText))) {
+      bar.adjustedLow = cleanClose(D(lowText), places);
+      bar.adjustedHigh = cleanClose(D(highText), places);
+    }
+    byDate.set(date, bar);
+  });
+
+  let currentSession: LocalDate | null = null;
+  let filledFromQuote: LocalDate | null = null;
+  if (regularSessionEnd && now.getTime() < regularSessionEnd.getTime() + SESSION_SETTLE_MS) {
+    const sessionDate = toLocalDate(regularSessionEnd, timeZone);
+    if (byDate.delete(sessionDate)) currentSession = sessionDate;
+  } else if (regularSessionEnd && pendingClose) {
+    // The latest regular session has ended and settled, but its daily close is still null.
+    // The quote's regular-market price is then that session's last regular price, which is
+    // what Yahoo later publishes as the close. Without it the previous close would carry
+    // for hours, and across a split the carried price would be in the wrong share units.
+    const pending: { date: LocalDate; index: number } = pendingClose;
+    const sessionDate = toLocalDate(regularSessionEnd, timeZone);
+    const quotePrice = asNumberText(meta.regularMarketPrice);
+    const quoteDate = unixToLocalDate(asNumberText(meta.regularMarketTime), timeZone);
+    if (
+      pending.date === sessionDate &&
+      quoteDate === sessionDate &&
+      quotePrice !== null &&
+      !byDate.has(sessionDate) &&
+      sessionDate >= range.from &&
+      sessionDate <= range.to
+    ) {
+      const close = D(quotePrice);
+      if (close.isFinite() && close.gt(0)) {
+        const bar: DailyBar = { date: sessionDate, adjustedClose: cleanClose(close, places) };
+        const lowText = lows ? asNumberText(lows[pending.index]) : null;
+        const highText = highs ? asNumberText(highs[pending.index]) : null;
+        if (lowText !== null && highText !== null && D(lowText).gt(0) && D(highText).gte(D(lowText))) {
+          bar.adjustedLow = cleanClose(D(lowText), places);
+          bar.adjustedHigh = cleanClose(D(highText), places);
+        }
+        byDate.set(sessionDate, bar);
+        filledFromQuote = sessionDate;
+        nullCloses -= 1;
+      }
+    }
+  }
+
+  const splits: ProviderSplit[] = [];
+  const splitEvents = asObject(asObject(result.events)?.splits);
+  for (const event of Object.values(splitEvents ?? {})) {
+    const split = asObject(event);
+    const exDate = unixToLocalDate(asNumberText(split?.date), timeZone);
+    const numerator = asNumberText(split?.numerator);
+    const denominator = asNumberText(split?.denominator);
+    if (!exDate || !isLocalDate(exDate) || numerator === null || denominator === null) continue;
+    if (D(numerator).lte(0) || D(denominator).lte(0)) continue;
+    splits.push({ exDate, numerator: D(numerator).toFixed(), denominator: D(denominator).toFixed() });
+  }
+  splits.sort((a, b) => a.exDate.localeCompare(b.exDate));
+
+  const bars = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return {
+    kind: "ok",
+    symbol: asString(meta.symbol) ?? requestedSymbol,
+    meta: parsedMeta,
+    bars,
+    splits,
+    raw,
+    skipped: { nullCloses, currentSession, outsideRange, filledFromQuote }
+  };
+}
+
+export function yahooChartUrl(baseUrl: string, symbol: string, range: { from: LocalDate; to: LocalDate }): string {
+  // One day of margin each side: session timestamps are exchange-local opens, filtered after parsing.
+  const period1 = Math.floor(toDbDate(addDays(range.from, -1)).getTime() / 1_000);
+  const period2 = Math.floor(toDbDate(addDays(range.to, 2)).getTime() / 1_000);
+  const base = baseUrl.replace(/\/+$/, "");
+  return `${base}/v8/finance/chart/${encodeURIComponent(symbol)}?period1=${period1}&period2=${period2}&interval=1d&events=split&includeAdjustedClose=false`;
+}
+
+export function createYahooProvider(options: YahooProviderOptions): DailyPriceProvider {
+  const policy = options.policy ?? DEFAULT_HTTP_POLICY;
+  const now = options.now ?? (() => new Date(options.clock?.now() ?? Date.now()));
+  return {
+    id: "yahoo",
+    async fetchDaily(symbol, range) {
+      const url = yahooChartUrl(options.baseUrl, symbol, range);
+      const raw = await httpExchange(
+        { fetchImpl: options.fetchImpl, limiter: options.limiter, policy, clock: options.clock },
+        url,
+        {
+          method: "GET",
+          headers: {
+            "User-Agent": options.userAgent,
+            Accept: "application/json",
+            "Accept-Language": "en-GB,en;q=0.9"
+          }
+        }
+      );
+      if (raw.status === null) {
+        return { kind: "error", retryable: true, rateLimited: false, message: `Network error: ${raw.networkError ?? "unknown"}`, raw };
+      }
+      if (raw.status === 429) return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429 Too Many Requests", raw };
+      const apiError = chartError(raw.body);
+      if (raw.status === 404 || apiError?.code === "Not Found") return { kind: "not_found", raw };
+      // A known symbol with nothing in the requested window (delisted before it) answers 400.
+      if (raw.status === 400 && apiError?.description?.startsWith("Data doesn't exist")) return { kind: "not_found", raw };
+      if (raw.status >= 500) return { kind: "error", retryable: true, rateLimited: false, message: `HTTP ${raw.status}`, raw };
+      if (raw.status < 200 || raw.status >= 300) {
+        const detail = apiError ? ` ${apiError.code ?? ""}: ${apiError.description ?? ""}` : "";
+        return { kind: "error", retryable: false, rateLimited: false, message: `HTTP ${raw.status}${detail}`, raw };
+      }
+      return parseYahooChart(raw.body ?? "", symbol, range, now(), raw);
+    }
+  };
+}

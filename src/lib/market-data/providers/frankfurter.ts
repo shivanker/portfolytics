@@ -1,0 +1,81 @@
+/**
+ * Frankfurter adapter (TECH_PLAN 2.2): ECB reference rates, EUR based, business days only.
+ * The request carries a date range and ISO currency codes. Frankfurter silently omits a
+ * currency the ECB does not publish, so those are reported as `missingQuotes`.
+ */
+import { parse as parseLossless } from "lossless-json";
+import { isLocalDate } from "@/lib/analytics/dates";
+import type { LocalDate } from "@/lib/analytics/types";
+import { D } from "@/lib/decimal";
+import { DEFAULT_HTTP_POLICY, httpExchange, type Clock, type HttpPolicy, type RateLimiter } from "@/lib/market-data/http";
+import type { FxProvider, FxResult, RawExchange } from "@/lib/market-data/providers/types";
+
+export type FrankfurterProviderOptions = {
+  baseUrl: string;
+  fetchImpl: typeof fetch;
+  limiter: RateLimiter;
+  policy?: HttpPolicy;
+  clock?: Clock;
+};
+
+export function frankfurterUrl(baseUrl: string, range: { from: LocalDate; to: LocalDate }, quotes: string[]): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  return `${base}/v1/${range.from}..${range.to}?base=EUR&symbols=${quotes.join(",")}`;
+}
+
+export function parseFrankfurterRange(body: string, requested: string[], raw: RawExchange): FxResult {
+  let parsed: unknown;
+  try {
+    parsed = parseLossless(body, undefined, (value: string) => value);
+  } catch (error) {
+    return { kind: "error", retryable: false, message: `Malformed JSON: ${(error as Error).message}`, raw };
+  }
+  const root = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  if (!root || root.base !== "EUR" || root.rates === null || typeof root.rates !== "object") {
+    return { kind: "error", retryable: false, message: "Unexpected Frankfurter body", raw };
+  }
+  const rates: Array<{ date: LocalDate; quote: string; rate: string }> = [];
+  const seen = new Set<string>();
+  for (const [date, perQuote] of Object.entries(root.rates as Record<string, unknown>)) {
+    if (!isLocalDate(date) || perQuote === null || typeof perQuote !== "object") continue;
+    for (const [quote, value] of Object.entries(perQuote as Record<string, unknown>)) {
+      if (typeof value !== "string" || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) continue;
+      const rate = D(value);
+      if (!rate.isFinite() || rate.lte(0)) continue;
+      rates.push({ date, quote: quote.toUpperCase(), rate: rate.toFixed() });
+      seen.add(quote.toUpperCase());
+    }
+  }
+  rates.sort((a, b) => a.date.localeCompare(b.date) || a.quote.localeCompare(b.quote));
+  return { kind: "ok", base: "EUR", rates, raw, missingQuotes: requested.filter((quote) => !seen.has(quote)) };
+}
+
+export function createFrankfurterProvider(options: FrankfurterProviderOptions): FxProvider {
+  const policy = options.policy ?? DEFAULT_HTTP_POLICY;
+  return {
+    id: "frankfurter",
+    async fetchRange(range, quotes) {
+      const requested = [...new Set(quotes.map((quote) => quote.trim().toUpperCase()).filter((quote) => quote && quote !== "EUR"))].sort();
+      if (requested.length === 0) {
+        return {
+          kind: "ok",
+          base: "EUR",
+          rates: [],
+          missingQuotes: [],
+          raw: { url: "", status: null, body: null, startedAt: new Date(options.clock?.now() ?? Date.now()), durationMs: 0, attempts: 0 }
+        };
+      }
+      const url = frankfurterUrl(options.baseUrl, range, requested);
+      const raw = await httpExchange(
+        { fetchImpl: options.fetchImpl, limiter: options.limiter, policy, clock: options.clock },
+        url,
+        { method: "GET", headers: { Accept: "application/json" } }
+      );
+      if (raw.status === null) return { kind: "error", retryable: true, message: `Network error: ${raw.networkError ?? "unknown"}`, raw };
+      if (raw.status === 429) return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429 Too Many Requests", raw };
+      if (raw.status >= 500) return { kind: "error", retryable: true, message: `HTTP ${raw.status}`, raw };
+      if (raw.status < 200 || raw.status >= 300) return { kind: "error", retryable: false, message: `HTTP ${raw.status}`, raw };
+      return parseFrankfurterRange(raw.body ?? "", requested, raw);
+    }
+  };
+}

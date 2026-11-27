@@ -1,0 +1,237 @@
+/**
+ * Manual market links (TECH_PLAN 2.4 candidate 5, 2.8, 7.4). Instruments and links are global,
+ * so only an ADMIN may set them. A manual symbol is fetched and cross-checked like any
+ * candidate; a failing check is refused unless forced, and the result is recorded either way.
+ */
+import { MarketLinkStatus, Prisma, UserRole, type PrismaClient, type User } from "@prisma/client";
+import type { ProviderHints } from "@/lib/analytics/types";
+import { RateLimitedAbort } from "@/lib/market-data/http";
+import { heldInstrumentIds, loadInstrumentFacts } from "@/lib/market-data/ledger-facts";
+import type { MarketDataProviders } from "@/lib/market-data/providers/types";
+import {
+  createResolutionContext,
+  evaluateCandidate,
+  storeAcceptedListing,
+  type CandidateRecord,
+  type PriceCheck
+} from "@/lib/market-data/resolution";
+import { TRANSACTION_OPTIONS } from "@/lib/market-data/store";
+
+/** Carries an HTTP status for the API route (`jsonError` reads `status`). */
+export class MarketLinkError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly priceCheck: PriceCheck | null = null,
+    readonly candidate: CandidateRecord | null = null
+  ) {
+    super(message);
+    this.name = "MarketLinkError";
+  }
+}
+
+export const YAHOO_SYMBOL_PATTERN = /^[A-Za-z0-9^=][A-Za-z0-9.\-=^]{0,31}$/;
+
+export type ManualLinkInput = { symbol: string; force?: boolean } | { noMarketData: true };
+
+export type ManualLinkResult = {
+  status: MarketLinkStatus;
+  priceCheck: PriceCheck | null;
+  symbol: string | null;
+  candidate: CandidateRecord | null;
+  forced: boolean;
+};
+
+export async function setManualMarketLink(p: {
+  prisma: PrismaClient;
+  /** Needed only for a symbol; `{ noMarketData: true }` makes no request. */
+  providers?: MarketDataProviders;
+  actor: Pick<User, "id" | "role">;
+  instrumentId: string;
+  input: ManualLinkInput;
+  note?: string;
+  now?: Date;
+}): Promise<ManualLinkResult> {
+  const { prisma } = p;
+  const now = p.now ?? new Date();
+  if (p.actor.role !== UserRole.ADMIN) throw new MarketLinkError("Only an admin can change market links", 403);
+  const instrument = await prisma.instrument.findUnique({ where: { id: p.instrumentId }, select: { id: true } });
+  if (!instrument) throw new MarketLinkError("Instrument not found", 404);
+  const existing = await prisma.instrumentMarketLink.findUnique({ where: { instrumentId: instrument.id } });
+  const note = p.note?.trim() ? p.note.trim().slice(0, 500) : existing?.note ?? null;
+
+  if ("noMarketData" in p.input) {
+    const data = {
+      marketSymbolId: null,
+      status: MarketLinkStatus.NO_MARKET_DATA,
+      method: "manual",
+      priceCheck: Prisma.DbNull,
+      manualByUserId: p.actor.id,
+      note,
+      checkedAt: now,
+      nextAttemptAt: null
+    };
+    await prisma.instrumentMarketLink.upsert({
+      where: { instrumentId: instrument.id },
+      update: data,
+      create: { instrumentId: instrument.id, candidates: [], ...data }
+    });
+    return { status: MarketLinkStatus.NO_MARKET_DATA, priceCheck: null, symbol: null, candidate: null, forced: false };
+  }
+
+  const symbol = p.input.symbol.trim();
+  if (!YAHOO_SYMBOL_PATTERN.test(symbol)) throw new MarketLinkError("Not a valid provider symbol", 400);
+  if (!p.providers) throw new MarketLinkError("Market data is not available", 503);
+  const facts = (await loadInstrumentFacts(prisma, { instrumentIds: [instrument.id], held: await heldInstrumentIds(prisma) })).get(instrument.id);
+  if (!facts) throw new MarketLinkError("The instrument has no transactions to price", 422);
+
+  const ctx = createResolutionContext({ prisma, providers: p.providers, now });
+  let evaluation;
+  try {
+    evaluation = await evaluateCandidate(ctx, facts, symbol, "manual");
+  } catch (error) {
+    if (error instanceof RateLimitedAbort) throw new MarketLinkError("The price provider is rate limiting; try again later", 503);
+    throw error;
+  }
+
+  const force = p.input.force === true;
+  let accepted: {
+    result: Extract<typeof evaluation, { accepted: true }>["result"];
+    processed: Extract<typeof evaluation, { accepted: true }>["processed"];
+    range: { from: string; to: string };
+    fetchId: string | null;
+    quoteCurrency: string;
+    currencyInferred: boolean;
+  };
+  if (evaluation.accepted) {
+    accepted = evaluation;
+  } else if (evaluation.failure === "not_found") {
+    throw new MarketLinkError(`The provider has no data for ${symbol}`, 422, null, evaluation.record);
+  } else if (evaluation.failure === "transient" || evaluation.failure === "error") {
+    throw new MarketLinkError(`Fetching ${symbol} failed: ${evaluation.record.detail ?? "unknown error"}`, 502, null, evaluation.record);
+  } else if (!force || !evaluation.fetched || !evaluation.fetched.quoteCurrency) {
+    const reason = evaluation.failure === "price_check" ? "its prices disagree with the ledger's trade prices" : evaluation.record.detail ?? "it failed validation";
+    const hint = evaluation.fetched?.quoteCurrency ? " (pass force to link anyway)" : "";
+    throw new MarketLinkError(`Refusing to link ${symbol}: ${reason}${hint}`, 422, evaluation.priceCheck, evaluation.record);
+  } else {
+    accepted = { ...evaluation.fetched, quoteCurrency: evaluation.fetched.quoteCurrency };
+  }
+
+  const candidate = evaluation.record;
+  const priceCheck = evaluation.accepted ? evaluation.priceCheck : evaluation.priceCheck;
+  const hints: ProviderHints = {
+    ...((existing?.providerHints ?? {}) as ProviderHints),
+    ...(accepted.result.meta.instrumentType ? { yahooInstrumentType: accepted.result.meta.instrumentType } : {})
+  };
+  const previousCandidates = Array.isArray(existing?.candidates) ? (existing!.candidates as unknown as CandidateRecord[]) : [];
+  await prisma.$transaction(async (tx) => {
+    const stored = await storeAcceptedListing(tx, { symbol, ...accepted, now });
+    const data = {
+      marketSymbolId: stored.marketSymbolId,
+      status: MarketLinkStatus.MANUAL,
+      method: "manual",
+      candidates: [...previousCandidates.filter((entry) => entry.method !== "manual"), candidate] as unknown as Prisma.InputJsonValue,
+      priceCheck: (priceCheck ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
+      providerHints: hints as Prisma.InputJsonValue,
+      manualByUserId: p.actor.id,
+      note,
+      checkedAt: now,
+      nextAttemptAt: null
+    };
+    await tx.instrumentMarketLink.upsert({ where: { instrumentId: instrument.id }, update: data, create: { instrumentId: instrument.id, ...data } });
+  }, TRANSACTION_OPTIONS);
+  return {
+    status: MarketLinkStatus.MANUAL,
+    priceCheck,
+    symbol: accepted.result.symbol || symbol,
+    candidate,
+    forced: !evaluation.accepted
+  };
+}
+
+export type MarketLinkRow = {
+  instrumentId: string;
+  name: string;
+  symbol: string | null;
+  exchange: string | null;
+  currency: string | null;
+  link: {
+    status: MarketLinkStatus;
+    method: string | null;
+    note: string | null;
+    checkedAt: string;
+    nextAttemptAt: string | null;
+    manual: boolean;
+    priceCheck: unknown;
+    candidates: unknown;
+    providerHints: unknown;
+  } | null;
+  listing: {
+    symbol: string;
+    quoteCurrency: string | null;
+    currencyInferred: boolean;
+    exchangeName: string | null;
+    status: string;
+    historyFrom: string | null;
+    historyTo: string | null;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+  } | null;
+};
+
+/** Link and listing status for every instrument that appears in a transaction. No user data. */
+export async function listMarketLinks(prisma: PrismaClient): Promise<MarketLinkRow[]> {
+  const ids = (await prisma.transaction.findMany({ where: { instrumentId: { not: null } }, select: { instrumentId: true }, distinct: ["instrumentId"] }))
+    .map((row) => row.instrumentId)
+    .filter((id): id is string => !!id);
+  const instruments = await prisma.instrument.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true,
+      name: true,
+      symbol: true,
+      exchange: true,
+      currency: true,
+      marketLink: { include: { marketSymbol: true } }
+    },
+    orderBy: [{ symbol: "asc" }, { name: "asc" }]
+  });
+  const day = (value: Date | null | undefined) => (value ? value.toISOString().slice(0, 10) : null);
+  return instruments.map((instrument) => {
+    const link = instrument.marketLink;
+    const listing = link?.marketSymbol ?? null;
+    return {
+      instrumentId: instrument.id,
+      name: instrument.name,
+      symbol: instrument.symbol,
+      exchange: instrument.exchange,
+      currency: instrument.currency,
+      link: link
+        ? {
+            status: link.status,
+            method: link.method,
+            note: link.note,
+            checkedAt: link.checkedAt.toISOString(),
+            nextAttemptAt: link.nextAttemptAt?.toISOString() ?? null,
+            manual: link.manualByUserId !== null,
+            priceCheck: link.priceCheck,
+            candidates: link.candidates,
+            providerHints: link.providerHints
+          }
+        : null,
+      listing: listing
+        ? {
+            symbol: listing.symbol,
+            quoteCurrency: listing.quoteCurrency,
+            currencyInferred: listing.currencyInferred,
+            exchangeName: listing.exchangeName,
+            status: listing.status,
+            historyFrom: day(listing.historyFrom),
+            historyTo: day(listing.historyTo),
+            lastSuccessAt: listing.lastSuccessAt?.toISOString() ?? null,
+            lastError: listing.lastError
+          }
+        : null
+    };
+  });
+}

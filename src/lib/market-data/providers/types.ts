@@ -1,0 +1,96 @@
+/**
+ * Market-data provider seam (docs/analytics/TECH_PLAN.md section 2.1). Adapters take an
+ * injected `fetch` and rate limiter; only `createDefaultMarketDataProviders` binds the real
+ * network. Requests carry tickers, identifiers, and date ranges only.
+ */
+import type { LocalDate } from "@/lib/analytics/types";
+
+/** One outbound HTTP exchange, kept for the `MarketDataFetch` audit row. */
+export type RawExchange = {
+  url: string;
+  status: number | null;
+  body: string | null;
+  startedAt: Date;
+  durationMs: number;
+  /** Attempts made for this logical request (retries and 429 back-offs included). */
+  attempts?: number;
+  /** Transport failure (timeout, DNS, reset) when `status` is null. */
+  networkError?: string;
+};
+
+export type DailyBarsMeta = {
+  currencyRaw: string | null; // "GBp", "USD", null
+  exchangeName: string | null;
+  exchangeTimezone: string | null; // IANA
+  instrumentType: string | null;
+  firstTradeDate: LocalDate | null;
+  regularSessionEnd: Date | null; // meta.currentTradingPeriod.regular.end
+};
+
+export type DailyBar = {
+  date: LocalDate;
+  adjustedClose: string; // exact decimal literal, split-adjusted
+  /** The session's split-adjusted low and high, when reported. Used only by the cross-check, never stored. */
+  adjustedLow?: string;
+  adjustedHigh?: string;
+};
+export type ProviderSplit = { exDate: LocalDate; numerator: string; denominator: string };
+
+export type DailyBarsResult =
+  | {
+      kind: "ok";
+      symbol: string;
+      meta: DailyBarsMeta;
+      bars: DailyBar[];
+      splits: ProviderSplit[];
+      raw: RawExchange;
+      /** Bars the adapter dropped (null close, current session), for the fetch report. */
+      skipped?: {
+        nullCloses: number;
+        currentSession: LocalDate | null;
+        outsideRange: number;
+        /** The settled latest session whose null close was taken from the quote's regular-market price. */
+        filledFromQuote?: LocalDate | null;
+      };
+    }
+  | { kind: "not_found"; raw: RawExchange }
+  | { kind: "error"; retryable: boolean; rateLimited: boolean; message: string; raw: RawExchange | null };
+
+export interface DailyPriceProvider {
+  readonly id: "yahoo";
+  fetchDaily(symbol: string, range: { from: LocalDate; to: LocalDate }): Promise<DailyBarsResult>;
+}
+
+export type FxResult =
+  | {
+      kind: "ok";
+      base: "EUR";
+      rates: Array<{ date: LocalDate; quote: string; rate: string }>;
+      raw: RawExchange;
+      /** Requested quotes that appear on no date (Frankfurter omits unpublished currencies). */
+      missingQuotes?: string[];
+    }
+  | { kind: "error"; retryable: boolean; rateLimited?: boolean; message: string; raw: RawExchange | null };
+
+export interface FxProvider {
+  readonly id: "frankfurter";
+  fetchRange(range: { from: LocalDate; to: LocalDate }, quotes: string[]): Promise<FxResult>;
+}
+
+export type FigiListing = {
+  ticker: string;
+  exchCode: string;
+  name: string | null;
+  securityType: string | null;
+  marketSector: string | null;
+};
+
+export type FigiJob = { idType: "ID_BB_GLOBAL" | "ID_ISIN"; idValue: string };
+
+export interface IdentifierProvider {
+  readonly id: "openfigi";
+  /** At most 10 ids per call without an API key; the adapter batches. */
+  map(jobs: FigiJob[]): Promise<{ results: Array<FigiListing[] | null>; raw: RawExchange[]; rateLimited?: boolean; error?: string }>;
+}
+
+export type MarketDataProviders = { prices: DailyPriceProvider; fx: FxProvider; ids: IdentifierProvider };

@@ -1,0 +1,206 @@
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+import type { CoveragePosition, PriceSource, TrustSummary, ValuationIssueKind } from "@/lib/analytics/types";
+import { SnapTradeSyncPanel } from "@/components/SnapTradeSyncPanel";
+import { UpdateNowButton } from "@/components/analytics/shared/UpdateNow";
+import { accountEvidenceText, accountSyncText, evidenceSummary, issueExamples, type EvidenceItem } from "@/components/analytics/shared/evidence";
+import { formatGbp, formatInstant, formatLocalDate, plural } from "@/lib/ui/format";
+
+export const PRICE_SOURCE_LABELS: Record<PriceSource, string> = {
+  MARKET: "Market close",
+  MARKET_STALE: "Stale market close",
+  BROKER_SNAPSHOT: "Broker snapshot",
+  TRADE_INTERPOLATED: "Interpolated between trades",
+  TRADE_CARRIED: "Last trade price",
+  UNPRICED: "No usable price"
+};
+
+const ISSUE_LABELS: Record<ValuationIssueKind, string> = {
+  UNRESOLVED_SYMBOL: "No market listing found",
+  PRICE_CHECK_FAILED: "Price check failed",
+  UNPRICED_POSITION: "Holding valued without a market price",
+  STALE_MARKET_PRICE: "Stale market price",
+  FX_MISSING: "Missing exchange rate",
+  FX_STALE: "Stale exchange rate",
+  SPLIT_MISSING_IN_LEDGER: "Split missing from the ledger",
+  SPLIT_MISSING_IN_MARKET_DATA: "Split missing from market data",
+  IN_KIND_TRANSFER: "In-kind transfer valued at market",
+  NEGATIVE_QUANTITY: "Negative quantity in the ledger",
+  UNKNOWN_TRANSACTION: "Unrecognised transaction",
+  VALUE_JUMP: "Unusual change in value",
+  SHADOW_CLAMPED: "Benchmark withdrawal limited to its value"
+};
+
+const TONE_CLASS: Record<EvidenceItem["tone"], string> = { gain: "text-gain-ink", loss: "text-loss-ink font-[600]", warn: "text-estimated", neutral: "" };
+
+function PositionList({ positions, label }: { positions: readonly CoveragePosition[]; label: string }) {
+  if (!positions.length) return null;
+  return (
+    <div className="mt-2">
+      <p className="font-[600] text-ink">{label}</p>
+      <ul className="m-0 mt-1 list-none p-0">
+        {positions.map((p) => (
+          <li key={`${p.accountId}:${p.instrumentId}`} className="flex flex-wrap justify-between gap-x-4 border-t border-list-rule py-1">
+            <span>
+              {p.name}
+              {p.symbol ? <span className="text-muted"> {p.symbol}</span> : null}
+            </span>
+            <span className="text-muted">
+              {PRICE_SOURCE_LABELS[p.priceSource]}
+              {p.priceDate ? ` · ${formatLocalDate(p.priceDate)}` : ""} · {p.priceSource === "UNPRICED" ? "value unknown" : formatGbp(p.value, { decimals: 2 })}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * Valuation evidence (DESIGN_SPEC "Valuation evidence"): a compact strip with the price
+ * coverage labelled with the closing date it describes ("Prices at <date> · 99.5%
+ * market-priced"), the valuation state when it matters, reconciliation and sync state; the
+ * latest build, sync and broker-evidence dates are labelled separately (UX review item 3).
+ * Expands to coverage values,
+ * estimated and unpriced positions, per-account sync and broker evidence, the SnapTrade
+ * sync panel, and links to Reconciliation and Settings.
+ */
+export function EvidenceStrip({ trust, snapTrade = false, className = "" }: { trust: TrustSummary; snapTrade?: boolean; className?: string }) {
+  const [open, setOpen] = useState(false);
+  const items = evidenceSummary(trust);
+  const c = trust.coverage;
+  const v = trust.valuation;
+
+  return (
+    <details
+      className={`group my-3 rounded-panel border border-line bg-evidence-bed px-4 py-2.5 text-legend text-muted max-sm:px-[11px] max-sm:py-[9px] ${className}`}
+      onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}
+    >
+      <summary className="flex min-h-[24px] cursor-pointer list-none flex-wrap items-center gap-x-[18px] gap-y-1 marker:hidden max-sm:gap-x-3 max-sm:text-[11px] [&::-webkit-details-marker]:hidden">
+        <span className="font-[650] text-ink">
+          <span aria-hidden="true" className="mr-1.5 inline-block text-[10px] text-teal transition-transform group-open:rotate-90">
+            ▶
+          </span>
+          <span>Valuation evidence</span>
+        </span>
+        {items.map((item) => (
+          <span key={item.key} className={TONE_CLASS[item.tone]}>
+            {item.icon ? <span aria-hidden="true">{item.icon} </span> : null}
+            {item.text}
+          </span>
+        ))}
+      </summary>
+
+      <div className="mt-2 grid gap-3 text-compact text-ink">
+        <div>
+          <p className="font-[600]">{c.asOf ? `Prices at ${formatLocalDate(c.asOf)}, the closing date of this view` : "Prices"}</p>
+          <p>
+            Market prices {formatGbp(c.marketValue, { decimals: 2 })} · Estimated {formatGbp(c.estimatedValue, { decimals: 2 })} · Cash{" "}
+            {formatGbp(c.cashValue, { decimals: 2 })}.
+          </p>
+          <p className="text-muted">
+            The market-priced share covers invested holdings in this scope on {c.asOf ? formatLocalDate(c.asOf) : "this date"}, valued from market
+            prices and available exchange rates. The rest uses estimates. Cash is shown separately.
+          </p>
+          {c.unpricedCount > 0 ? (
+            <p className="font-[600] text-loss-ink">{plural(c.unpricedCount, "holding has", "holdings have")} no usable price. Their weights are unknown.</p>
+          ) : null}
+          {c.missingFxCurrencies.length ? (
+            <p className="font-[600] text-loss-ink">Missing exchange rates: {c.missingFxCurrencies.join(", ")}. Holdings in these currencies have no value on this date.</p>
+          ) : null}
+          <PositionList positions={c.unpriced} label="Without a usable price" />
+          <PositionList positions={c.estimated} label="Valued from estimates" />
+        </div>
+
+        <dl className="m-0 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-0.5 text-muted max-sm:grid-cols-1" aria-label="Operational dates">
+          <dt className="font-[600] text-ink">Latest valuation</dt>
+          <dd className="m-0 max-sm:mb-1">
+            {v.builtAt ? <>Built {formatInstant(v.builtAt)}</> : "Not built yet"}
+            {v.valuationDate ? <>, valued to {formatLocalDate(v.valuationDate)}</> : null}
+            {v.latestPriceDate ? <>, market prices to {formatLocalDate(v.latestPriceDate)}</> : null}
+          </dd>
+          <dt className="font-[600] text-ink">Last successful sync</dt>
+          <dd className="m-0 max-sm:mb-1">{trust.sync.lastSyncedAt ? formatInstant(trust.sync.lastSyncedAt) : "None"}</dd>
+          <dt className="font-[600] text-ink">Latest sync attempt</dt>
+          <dd className="m-0 max-sm:mb-1">{trust.sync.latestAttemptAt ? formatInstant(trust.sync.latestAttemptAt) : "None"}</dd>
+          <dt className="font-[600] text-ink">Broker evidence</dt>
+          <dd className="m-0">{trust.reconciliation.asOf ? `Latest reconciliation ${formatInstant(trust.reconciliation.asOf)}; by account below` : "By account below"}</dd>
+        </dl>
+        {/* Only when the valuation is missing, out of date or failed; nothing while current. */}
+        {open ? <UpdateNowButton valuation={v} /> : null}
+
+        {trust.issues.length ? (
+          <ul className="m-0 list-none p-0">
+            {trust.issues.map((issue) => (
+              <li key={issue.kind} className="border-t border-list-rule py-1">
+                <span className={issue.severity === "error" ? "font-[600] text-loss-ink" : issue.severity === "warn" ? "text-estimated" : ""}>
+                  {ISSUE_LABELS[issue.kind] ?? issue.kind}
+                </span>{" "}
+                <span className="text-muted">· {issue.count}</span>
+                <ul className="m-0 mt-0.5 list-none p-0 text-muted" aria-label={`Examples: ${ISSUE_LABELS[issue.kind] ?? issue.kind}`}>
+                  {issueExamples(issue).map((text, i) => (
+                    <li key={i}>{text}</li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
+        {trust.accounts.length ? (
+          <div className="scroll-region rounded-md border border-line bg-panel" role="region" tabIndex={0} aria-label="Sync and broker evidence by account">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Account</th>
+                  <th scope="col" className="is-left">
+                    Sync
+                  </th>
+                  <th scope="col">Last successful sync</th>
+                  <th scope="col">Latest attempt</th>
+                  <th scope="col" className="is-left">
+                    Provider
+                  </th>
+                  <th scope="col" className="is-left">
+                    Broker evidence
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {trust.accounts.map((account) => (
+                  <tr key={account.accountId}>
+                    <th scope="row">
+                      {account.name}
+                      <small>
+                        {account.broker.name}
+                        {account.archived ? " · closed" : ""}
+                      </small>
+                    </th>
+                    <td className="is-left">{accountSyncText(account)}</td>
+                    <td>{account.isManual ? "—" : formatInstant(account.lastSyncedAt)}</td>
+                    <td>{account.isManual ? "—" : formatInstant(account.latestAttemptAt)}</td>
+                    <td className="is-left">{account.isManual ? "—" : account.providerHistoryPending ? "Initial history pending" : "Ready"}</td>
+                    <td className="is-left">{accountEvidenceText(account)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+
+        {snapTrade && open ? <SnapTradeSyncPanel /> : null}
+
+        <p className="flex flex-wrap gap-4">
+          <Link href="/reconciliation" className="link-action">
+            Reconciliation ↗
+          </Link>
+          <Link href="/settings" className="link-action">
+            Settings ↗
+          </Link>
+        </p>
+      </div>
+    </details>
+  );
+}

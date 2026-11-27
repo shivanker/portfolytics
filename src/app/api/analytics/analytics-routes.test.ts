@@ -1,0 +1,149 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  requireApiUser: vi.fn(),
+  getValuationStatus: vi.fn(),
+  queueValuationRecompute: vi.fn(),
+  prisma: {
+    transaction: { findFirst: vi.fn() },
+    positionDay: { findFirst: vi.fn() },
+    userInstrumentClassification: { findUnique: vi.fn(), deleteMany: vi.fn(), upsert: vi.fn(), delete: vi.fn() },
+    instrument: { findUniqueOrThrow: vi.fn() },
+    benchmark: { findMany: vi.fn() },
+    userAnalyticsSettings: { findUnique: vi.fn(), upsert: vi.fn() },
+    $transaction: vi.fn()
+  }
+}));
+
+vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser }));
+vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
+vi.mock("@/lib/analytics/services", () => ({ getValuationStatus: mocks.getValuationStatus }));
+vi.mock("@/lib/analytics/services/recompute", () => ({ queueValuationRecompute: mocks.queueValuationRecompute }));
+
+import { DELETE, PUT } from "@/app/api/analytics/classifications/[instrumentId]/route";
+import { POST } from "@/app/api/analytics/recompute/route";
+import { GET as getSettings, PUT as putSettings } from "@/app/api/analytics/settings/route";
+import { GET as getStatus } from "@/app/api/analytics/status/route";
+
+const unauthorized = () => Object.assign(new Error("Unauthorized"), { status: 401 });
+const params = (instrumentId: string) => ({ params: Promise.resolve({ instrumentId }) });
+
+function jsonRequest(body: unknown, contentType = "application/json") {
+  return new Request("http://localhost/api/analytics/x", { method: "PUT", headers: { "Content-Type": contentType }, body: typeof body === "string" ? body : JSON.stringify(body) });
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.requireApiUser.mockResolvedValue({ id: "user-1" });
+  mocks.prisma.$transaction.mockImplementation(async (fn: (tx: typeof mocks.prisma) => unknown) => fn(mocks.prisma));
+  mocks.prisma.benchmark.findMany.mockResolvedValue([
+    { id: "bm_ftse_all_world", code: "FTSE_ALL_WORLD", name: "FTSE All-World (VWRP)", marketSymbolId: "mkt", isDefault: true, sortOrder: 0, marketSymbol: { symbol: "VWRP.L", historyFrom: null } }
+  ]);
+});
+
+describe("analytics routes: authentication", () => {
+  it("every route answers 401 without a session and touches nothing", async () => {
+    mocks.requireApiUser.mockRejectedValue(unauthorized());
+    const responses = await Promise.all([
+      getStatus(),
+      POST(),
+      PUT(jsonRequest({ sector: "ENERGY" }), params("ins-1")),
+      DELETE(new Request("http://localhost", { method: "DELETE" }), params("ins-1")),
+      getSettings(),
+      putSettings(jsonRequest({ timeZone: "Europe/London" }))
+    ]);
+    expect(responses.map((r) => r.status)).toEqual([401, 401, 401, 401, 401, 401]);
+    expect(mocks.getValuationStatus).not.toHaveBeenCalled();
+    expect(mocks.queueValuationRecompute).not.toHaveBeenCalled();
+    expect(mocks.prisma.transaction.findFirst).not.toHaveBeenCalled();
+    expect(mocks.prisma.userAnalyticsSettings.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET /api/analytics/status", () => {
+  it("returns the session user's valuation state uncached", async () => {
+    mocks.getValuationStatus.mockResolvedValue({ state: "CURRENT", runId: "run-1", builtAt: null, valuationDate: "2026-11-20", latestPriceDate: null });
+    const response = await getStatus();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(mocks.getValuationStatus).toHaveBeenCalledWith("user-1");
+    expect(await response.json()).toMatchObject({ state: "CURRENT", runId: "run-1" });
+  });
+});
+
+describe("POST /api/analytics/recompute", () => {
+  it("queues for the session user and returns 202 with the job id", async () => {
+    mocks.queueValuationRecompute.mockResolvedValue("valuation-user-1-manual-29000000");
+    const response = await POST();
+    expect(response.status).toBe(202);
+    expect(mocks.queueValuationRecompute).toHaveBeenCalledWith("user-1");
+    expect(await response.json()).toEqual({ jobId: "valuation-user-1-manual-29000000" });
+  });
+
+  it("does not leak queue failures", async () => {
+    mocks.queueValuationRecompute.mockRejectedValue(Object.assign(new Error("redis://secret@internal"), { status: 503 }));
+    const response = await POST();
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("secret");
+  });
+});
+
+describe("/api/analytics/classifications/[instrumentId]", () => {
+  it("answers 404 for an instrument the user never held (another tenant's id)", async () => {
+    mocks.prisma.transaction.findFirst.mockResolvedValue(null);
+    mocks.prisma.positionDay.findFirst.mockResolvedValue(null);
+    const put = await PUT(jsonRequest({ sector: "ENERGY" }), params("foreign-instrument"));
+    expect(put.status).toBe(404);
+    const del = await DELETE(new Request("http://localhost", { method: "DELETE" }), params("foreign-instrument"));
+    expect(del.status).toBe(404);
+    expect(mocks.prisma.transaction.findFirst).toHaveBeenCalledWith({ where: { userId: "user-1", instrumentId: "foreign-instrument" }, select: { id: true } });
+    expect(mocks.prisma.userInstrumentClassification.upsert).not.toHaveBeenCalled();
+    expect(mocks.prisma.userInstrumentClassification.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("validates the body against the taxonomy before writing", async () => {
+    expect((await PUT(jsonRequest({ sector: "SPACE_TOURISM" }), params("ins-1"))).status).toBe(400);
+    expect((await PUT(jsonRequest("{not json"), params("ins-1"))).status).toBe(400);
+    expect((await PUT(jsonRequest({ sector: "ENERGY" }, "text/plain"), params("ins-1"))).status).toBe(415);
+    expect((await PUT(jsonRequest({ sector: "ENERGY", userId: "user-2" }), params("ins-1"))).status).toBe(400);
+    expect(mocks.prisma.userInstrumentClassification.upsert).not.toHaveBeenCalled();
+  });
+
+  it("upserts the session user's override for a visible instrument and refuses a stale version", async () => {
+    mocks.prisma.transaction.findFirst.mockResolvedValue({ id: "tx-1" });
+    mocks.prisma.userInstrumentClassification.findUnique.mockResolvedValue(null);
+    mocks.prisma.instrument.findUniqueOrThrow.mockResolvedValue({ id: "ins-1", name: "Example plc", symbol: "EXM.L", isin: null, figi: null, exchange: null, currency: "GBP", marketLink: null });
+    const response = await PUT(jsonRequest({ sector: "energy", region: null }), params("ins-1"));
+    expect(response.status).toBe(200);
+    expect(mocks.prisma.userInstrumentClassification.upsert).toHaveBeenCalledWith({
+      where: { userId_instrumentId: { userId: "user-1", instrumentId: "ins-1" } },
+      create: { userId: "user-1", instrumentId: "ins-1", assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null },
+      update: { assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null }
+    });
+    mocks.prisma.userInstrumentClassification.findUnique.mockResolvedValue({ updatedAt: new Date("2026-11-02T19:21:40.000Z"), assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null });
+    const stale = await PUT(jsonRequest({ sector: "UTILITIES", expectedUpdatedAt: "2026-11-01T00:00:00.000Z" }), params("ins-1"));
+    expect(stale.status).toBe(409);
+  });
+});
+
+describe("/api/analytics/settings", () => {
+  it("rejects an unknown time zone, benchmark, or threshold", async () => {
+    expect((await putSettings(jsonRequest({ timeZone: "Mars/Olympus" }))).status).toBe(400);
+    expect((await putSettings(jsonRequest({ concentrationThreshold: 1.5 }))).status).toBe(400);
+    expect((await putSettings(jsonRequest({ defaultBenchmark: "NIKKEI" }))).status).toBe(400);
+    expect((await putSettings(jsonRequest({}))).status).toBe(400);
+    expect(mocks.prisma.userAnalyticsSettings.upsert).not.toHaveBeenCalled();
+  });
+
+  it("upserts the session user's settings", async () => {
+    mocks.prisma.userAnalyticsSettings.findUnique.mockResolvedValue({ userId: "user-1", timeZone: "America/New_York", defaultBenchmarkId: "bm_ftse_all_world", concentrationThreshold: { toString: () => "0.150000" } });
+    const response = await putSettings(jsonRequest({ timeZone: "America/New_York", concentrationThreshold: 0.15, defaultBenchmark: "FTSE_ALL_WORLD" }));
+    expect(response.status).toBe(200);
+    expect(mocks.prisma.userAnalyticsSettings.upsert).toHaveBeenCalledWith({
+      where: { userId: "user-1" },
+      create: { userId: "user-1", defaultBenchmarkId: "bm_ftse_all_world", concentrationThreshold: "0.150000", timeZone: "America/New_York" },
+      update: { defaultBenchmarkId: "bm_ftse_all_world", concentrationThreshold: "0.150000", timeZone: "America/New_York" }
+    });
+    expect(await response.json()).toEqual({ defaultBenchmarkCode: "FTSE_ALL_WORLD", concentrationThreshold: 0.15, timeZone: "America/New_York" });
+  });
+});

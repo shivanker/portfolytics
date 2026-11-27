@@ -1,0 +1,13 @@
+node_modules
+.npm-cache
+.next
+coverage
+.git
+.env
+backups
+exports
+npm-debug.log*
+.wp-screens
+*.log
+.env.*
+!.env.example

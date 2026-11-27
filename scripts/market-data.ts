@@ -1,0 +1,304 @@
+/**
+ * Market-data operations (docs/analytics/TECH_PLAN.md section 2.8).
+ *
+ *   npx tsx scripts/market-data.ts status [--all]
+ *   npx tsx scripts/market-data.ts resolve [--dry-run] [--all] [--instrument <id|symbol>]...
+ *   npx tsx scripts/market-data.ts refresh [--full] [--symbol <yahooSymbol>]... [--no-resolve]
+ *   npx tsx scripts/market-data.ts link <instrumentId|symbol> <yahooSymbol> [--note <text>] [--force] [--as <adminEmail>]
+ *   npx tsx scripts/market-data.ts no-market-data <instrumentId|symbol>... [--note <text>] [--as <adminEmail>]
+ *   npx tsx scripts/market-data.ts no-market-data --unresolved-closed [--dry-run] [--note <text>] [--as <adminEmail>]
+ *   npx tsx scripts/market-data.ts prune
+ *
+ * Network commands (resolve, refresh, link) need MARKET_DATA_ENABLED=true. Requests carry
+ * tickers, identifiers, and date ranges only. Output never includes quantities, amounts, or
+ * trade prices. `refresh` runs inline and does not enqueue valuation jobs; the 15-minute
+ * valuation tick picks up changed listings through the inputs hash.
+ */
+import { MarketLinkStatus, UserRole } from "@prisma/client";
+import { env } from "@/lib/env";
+import { heldInstrumentIds } from "@/lib/market-data/ledger-facts";
+import { listMarketLinks, MarketLinkError, setManualMarketLink } from "@/lib/market-data/links";
+import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
+import { pruneMarketDataFetches } from "@/lib/market-data/prune";
+import { refreshMarketData } from "@/lib/market-data/refresh";
+import { describePriceCheck, resolveInstrumentLinks, type LinkResolutionResult, type PriceCheck } from "@/lib/market-data/resolution";
+import { prisma } from "@/lib/prisma";
+import { summarizeRefresh } from "@/worker/jobs/market-data";
+
+type Args = { positional: string[]; flags: Set<string>; values: Map<string, string[]> };
+
+const VALUE_FLAGS = new Set(["note", "as", "instrument", "symbol"]);
+
+function parseArgs(argv: string[]): Args {
+  const args: Args = { positional: [], flags: new Set(), values: new Map() };
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token.startsWith("--")) {
+      const name = token.slice(2);
+      if (VALUE_FLAGS.has(name)) {
+        const value = argv[index + 1];
+        if (value === undefined) throw new Error(`--${name} needs a value`);
+        args.values.set(name, [...(args.values.get(name) ?? []), value]);
+        index += 1;
+      } else {
+        args.flags.add(name);
+      }
+    } else {
+      args.positional.push(token);
+    }
+  }
+  return args;
+}
+
+function providers() {
+  return createDefaultMarketDataProviders(env);
+}
+
+function table(rows: string[][]): string {
+  const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => (row[column] ?? "").length)));
+  return rows.map((row) => row.map((cell, column) => (cell ?? "").padEnd(widths[column])).join("  ").trimEnd()).join("\n");
+}
+
+async function findInstrumentIds(reference: string): Promise<string[]> {
+  const byId = await prisma.instrument.findUnique({ where: { id: reference }, select: { id: true } });
+  if (byId) return [byId.id];
+  const bySymbol = await prisma.instrument.findMany({
+    where: { symbol: { equals: reference, mode: "insensitive" } },
+    select: { id: true, name: true, symbol: true, exchange: true }
+  });
+  if (bySymbol.length === 0) throw new Error(`No instrument with id or symbol ${reference}`);
+  return bySymbol.map((row) => row.id);
+}
+
+async function oneInstrument(reference: string): Promise<string> {
+  const ids = await findInstrumentIds(reference);
+  if (ids.length > 1) throw new Error(`${reference} matches ${ids.length} instruments (${ids.join(", ")}); pass the instrument id`);
+  return ids[0];
+}
+
+async function adminActor(email: string | undefined) {
+  const user = email
+    ? await prisma.user.findUnique({ where: { email }, select: { id: true, role: true, email: true } })
+    : await prisma.user.findFirst({ where: { role: UserRole.ADMIN }, orderBy: { createdAt: "asc" }, select: { id: true, role: true, email: true } });
+  if (!user) throw new Error(email ? `No user with email ${email}` : "No ADMIN user exists; pass --as <adminEmail>");
+  if (user.role !== UserRole.ADMIN) throw new Error(`${user.email} is not an ADMIN`);
+  return user;
+}
+
+function checkText(check: PriceCheck | null | undefined): string {
+  return check ? describePriceCheck(check) : "-";
+}
+
+function printResolution(results: LinkResolutionResult[]) {
+  const rows = [["SYMBOL", "HELD", "STATUS", "LISTING", "METHOD", "CCY", "CROSS-CHECK", "CANDIDATES TRIED"]];
+  for (const result of results) {
+    rows.push([
+      result.ledgerSymbol ?? result.name,
+      result.held ? "open" : "closed",
+      result.status,
+      result.symbol ?? "-",
+      result.method ?? "-",
+      result.quoteCurrency ? `${result.quoteCurrency}${result.currencyInferred ? "*" : ""}` : "-",
+      checkText(result.priceCheck),
+      result.candidates.map((candidate) => `${candidate.symbol}:${candidate.outcome}`).join(" ") || "(none)"
+    ]);
+  }
+  console.log(table(rows));
+  const failed = results.filter((result) => result.status !== MarketLinkStatus.RESOLVED && result.status !== MarketLinkStatus.RESOLVED_UNVERIFIED);
+  if (failed.length) {
+    console.log("\nNot resolved:");
+    for (const result of failed) {
+      console.log(`  ${result.ledgerSymbol ?? result.name} [${result.held ? "open" : "closed"}] ${result.status}`);
+      for (const candidate of result.candidates) console.log(`    ${candidate.method} ${candidate.symbol}: ${candidate.outcome}${candidate.detail ? ` (${candidate.detail})` : ""}`);
+    }
+  }
+}
+
+async function commandStatus(args: Args) {
+  const rows = await listMarketLinks(prisma);
+  const held = await heldInstrumentIds(prisma);
+  const header = ["SYMBOL", "HELD", "LINK", "METHOD", "LISTING", "CCY", "LISTING STATUS", "HISTORY", "LAST ERROR / CHECK"];
+  const out = [header];
+  for (const row of rows) {
+    if (!args.flags.has("all") && row.link?.status === MarketLinkStatus.NO_MARKET_DATA && !held.has(row.instrumentId)) continue;
+    const check = (row.link?.priceCheck ?? null) as PriceCheck | null;
+    out.push([
+      row.symbol ?? row.name,
+      held.has(row.instrumentId) ? "open" : "closed",
+      row.link?.status ?? "NONE",
+      row.link?.method ?? "-",
+      row.listing?.symbol ?? "-",
+      row.listing?.quoteCurrency ? `${row.listing.quoteCurrency}${row.listing.currencyInferred ? "*" : ""}` : "-",
+      row.listing?.status ?? "-",
+      row.listing?.historyFrom ? `${row.listing.historyFrom}..${row.listing.historyTo}` : "-",
+      row.listing?.lastError ?? (check ? checkText(check) : row.link?.note ?? "")
+    ]);
+  }
+  console.log(table(out));
+
+  const listings = await prisma.marketSymbol.findMany({
+    include: { benchmarks: { select: { code: true } }, _count: { select: { prices: true, splits: true } } },
+    orderBy: { symbol: "asc" }
+  });
+  const benchmarks = listings.filter((listing) => listing.benchmarks.length > 0);
+  console.log("\nBenchmarks:");
+  console.log(
+    table([
+      ["CODE", "LISTING", "CCY", "STATUS", "HISTORY", "CLOSES"],
+      ...benchmarks.map((listing) => [
+        listing.benchmarks.map((benchmark) => benchmark.code).join(","),
+        listing.symbol,
+        listing.quoteCurrency ?? "-",
+        listing.status,
+        listing.historyFrom ? `${listing.historyFrom.toISOString().slice(0, 10)}..${listing.historyTo?.toISOString().slice(0, 10)}` : "-",
+        String(listing._count.prices)
+      ])
+    ])
+  );
+
+  const counts = rows.reduce<Record<string, number>>((acc, row) => {
+    const key = row.link?.status ?? "NONE";
+    acc[key] = (acc[key] ?? 0) + 1;
+    return acc;
+  }, {});
+  const [prices, splits, fetches, fxRows, fxQuotes] = await Promise.all([
+    prisma.marketPrice.count(),
+    prisma.marketSplit.count(),
+    prisma.marketDataFetch.count(),
+    prisma.fxRate.count(),
+    prisma.fxRate.groupBy({ by: ["quote"], _min: { date: true }, _max: { date: true }, _count: true })
+  ]);
+  console.log(`\nInstruments: ${rows.length}; links: ${Object.entries(counts).map(([key, value]) => `${key}=${value}`).join(", ")}`);
+  console.log(`Listings: ${listings.length}; closes: ${prices}; splits: ${splits}; fetch rows: ${fetches}`);
+  console.log(
+    `FX rows: ${fxRows}; ${fxQuotes
+      .map((row) => `${row.quote} ${row._min.date?.toISOString().slice(0, 10)}..${row._max.date?.toISOString().slice(0, 10)} (${row._count})`)
+      .join(", ")}`
+  );
+  const openIssues = rows.filter(
+    (row) => held.has(row.instrumentId) && row.link?.status !== MarketLinkStatus.RESOLVED && row.link?.status !== MarketLinkStatus.MANUAL
+  );
+  if (openIssues.length) console.log(`Open holdings without a verified link: ${openIssues.map((row) => `${row.symbol ?? row.name} (${row.link?.status ?? "NONE"})`).join(", ")}`);
+}
+
+async function commandResolve(args: Args) {
+  const references = args.values.get("instrument") ?? [];
+  const instrumentIds = references.length ? (await Promise.all(references.map(findInstrumentIds))).flat() : undefined;
+  const dryRun = args.flags.has("dry-run");
+  const started = Date.now();
+  const report = await resolveInstrumentLinks({ prisma, providers: providers(), now: new Date(), dryRun, instrumentIds, all: args.flags.has("all") });
+  printResolution(report.results);
+  console.log(
+    `\n${dryRun ? "DRY RUN (nothing written): " : ""}considered ${report.considered}; resolved ${report.resolved}; unverified ${report.unverified}; ` +
+      `price check failed ${report.priceCheckFailed}; unresolved ${report.unresolved}; requests yahoo ${report.requests.yahoo}, ` +
+      `openfigi ${report.requests.openfigi}, frankfurter ${report.requests.frankfurter}; ${((Date.now() - started) / 1000).toFixed(1)} s`
+  );
+  if (report.figiUnavailable) console.log(`OpenFIGI problems: ${report.figiUnavailable}`);
+  if (report.rateLimited) console.log("RATE LIMITED: stopped early; the remaining instruments are still due");
+}
+
+async function commandRefresh(args: Args) {
+  const started = Date.now();
+  const report = await refreshMarketData({
+    prisma,
+    providers: providers(),
+    now: new Date(),
+    full: args.flags.has("full"),
+    symbols: args.values.get("symbol"),
+    resolve: !args.flags.has("no-resolve")
+  });
+  console.log(summarizeRefresh(report));
+  if (report.fx) {
+    console.log(
+      `FX: ${report.fx.currencies.join(",")} ${report.fx.range ? `${report.fx.range.from}..${report.fx.range.to}` : "(nothing needed)"}` +
+        `${report.fx.full ? " full" : ""}; rows ${report.fx.rowsWritten}${report.fx.missing.length ? `; not published by ECB: ${report.fx.missing.join(",")}` : ""}`
+    );
+  }
+  console.log(`Users whose valuations are affected: ${report.affectedUserIds.length}; ${((Date.now() - started) / 1000).toFixed(1)} s`);
+}
+
+async function commandLink(args: Args) {
+  const [reference, symbol] = args.positional;
+  if (!reference || !symbol) throw new Error("Usage: link <instrumentId|symbol> <yahooSymbol> [--note <text>] [--force]");
+  const instrumentId = await oneInstrument(reference);
+  const actor = await adminActor(args.values.get("as")?.[0]);
+  try {
+    const result = await setManualMarketLink({
+      prisma,
+      providers: providers(),
+      actor,
+      instrumentId,
+      input: { symbol, force: args.flags.has("force") },
+      note: args.values.get("note")?.[0]
+    });
+    console.log(`${reference} → ${result.symbol}: ${result.status}${result.forced ? " (forced)" : ""}; cross-check: ${checkText(result.priceCheck)}`);
+  } catch (error) {
+    if (error instanceof MarketLinkError) {
+      console.error(`Refused (${error.status}): ${error.message}`);
+      if (error.priceCheck) console.error(`Cross-check: ${checkText(error.priceCheck)}`);
+      process.exitCode = 1;
+      return;
+    }
+    throw error;
+  }
+}
+
+async function commandNoMarketData(args: Args) {
+  const actor = await adminActor(args.values.get("as")?.[0]);
+  const note = args.values.get("note")?.[0];
+  let instrumentIds: string[];
+  if (args.flags.has("unresolved-closed")) {
+    const held = await heldInstrumentIds(prisma);
+    const links = await prisma.instrumentMarketLink.findMany({
+      where: { status: { in: [MarketLinkStatus.UNRESOLVED, MarketLinkStatus.PRICE_CHECK_FAILED] } },
+      include: { instrument: { select: { symbol: true, name: true } } }
+    });
+    const closed = links.filter((link) => !held.has(link.instrumentId));
+    console.log(`${closed.length} unresolved links on closed positions: ${closed.map((link) => link.instrument.symbol ?? link.instrument.name).join(", ")}`);
+    const skippedOpen = links.length - closed.length;
+    if (skippedOpen) console.log(`${skippedOpen} unresolved link(s) on open positions left alone`);
+    if (args.flags.has("dry-run")) return;
+    instrumentIds = closed.map((link) => link.instrumentId);
+  } else {
+    if (args.positional.length === 0) throw new Error("Usage: no-market-data <instrumentId|symbol>... | --unresolved-closed");
+    instrumentIds = await Promise.all(args.positional.map(oneInstrument));
+  }
+  for (const instrumentId of instrumentIds) {
+    await setManualMarketLink({ prisma, actor, instrumentId, input: { noMarketData: true }, note });
+  }
+  console.log(`Marked ${instrumentIds.length} instrument(s) NO_MARKET_DATA`);
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  const args = parseArgs(rest);
+  switch (command) {
+    case "status":
+      return commandStatus(args);
+    case "resolve":
+      return commandResolve(args);
+    case "refresh":
+      return commandRefresh(args);
+    case "link":
+      return commandLink(args);
+    case "no-market-data":
+      return commandNoMarketData(args);
+    case "prune": {
+      const { cleared } = await pruneMarketDataFetches(prisma, new Date());
+      console.log(`Cleared ${cleared} retained response bodies`);
+      return;
+    }
+    default:
+      console.error("Usage: market-data.ts status | resolve | refresh | link | no-market-data | prune (see the header comment)");
+      process.exitCode = 2;
+  }
+}
+
+main()
+  .catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    await prisma.$disconnect();
+  });

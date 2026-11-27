@@ -1,0 +1,781 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  USER
+}
+
+enum SnapTradeAuthMode {
+  COMMERCIAL
+  PERSONAL
+}
+
+enum AccountType {
+  ISA
+  GIA
+  PENSION
+  EQUITY_COMP
+  OTHER
+}
+
+enum ConnectionMethod {
+  SNAPTRADE
+  CSV
+  MANUAL
+}
+
+enum ConnectionStatus {
+  NEEDS_SETUP
+  ACTIVE
+  STALE
+  BROKEN
+  DISABLED
+}
+
+enum RawPayloadKind {
+  API_JSON
+  CSV_TEXT
+  MANUAL_JSON
+}
+
+enum ReplayStatus {
+  PENDING
+  PARSED
+  FAILED
+  SUPERSEDED
+}
+
+enum ImportBatchStatus {
+  STAGED
+  COMMITTED
+  ROLLED_BACK
+  FAILED
+}
+
+enum SyncRunStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  PARTIAL
+}
+
+enum TransactionType {
+  BUY
+  SELL
+  DEPOSIT
+  WITHDRAWAL
+  TRANSFER_IN
+  TRANSFER_OUT
+  DIVIDEND
+  INTEREST
+  FEE
+  TAX
+  FX
+  SPLIT
+  VEST
+  ADJUSTMENT
+  UNKNOWN
+}
+
+enum TransactionSource {
+  SNAPTRADE
+  CSV
+  MANUAL
+}
+
+enum ImportRowDisposition {
+  NEW
+  DUPLICATE
+  CONFLICT
+  INVALID
+}
+
+enum ReconciliationStatus {
+  MATCHED
+  MISMATCHED
+  STALE
+}
+
+enum ReconciliationItemKind {
+  POSITION
+  CASH
+}
+
+model User {
+  id                        String                         @id @default(cuid())
+  email                     String                         @unique
+  passwordHash              String
+  role                      UserRole                       @default(USER)
+  baseCurrency              String                         @default("GBP")
+  snapTradeAuthMode         SnapTradeAuthMode              @default(COMMERCIAL)
+  snapTradeClientIdEnc      String?
+  snapTradeConsumerKeyEnc   String?
+  snapTradeUserId           String?
+  snapTradeUserSecretEnc    String?
+  createdAt                 DateTime                       @default(now())
+  updatedAt                 DateTime                       @updatedAt
+  accounts                  Account[]
+  brokerConnections         BrokerConnection[]
+  rawPayloads               RawPayload[]
+  importBatches             ImportBatch[]
+  transactions              Transaction[]
+  brokerSnapshotSets        BrokerSnapshotSet[]
+  syncRuns                  SyncRun[]
+  reconciliationRuns        ReconciliationRun[]
+  instrumentClassifications UserInstrumentClassification[]
+  analyticsSettings         UserAnalyticsSettings?
+  valuationRuns             ValuationRun[]
+  valuationState            ValuationState?
+}
+
+model Institution {
+  id          String             @id @default(cuid())
+  slug        String             @unique
+  name        String
+  country     String?
+  createdAt   DateTime           @default(now())
+  connections BrokerConnection[]
+  accounts    Account[]
+}
+
+model BrokerConnection {
+  id                  String           @id @default(cuid())
+  userId              String
+  institutionId       String
+  method              ConnectionMethod
+  status              ConnectionStatus @default(NEEDS_SETUP)
+  displayName         String
+  externalId          String?
+  encryptedConfig     String?
+  lastSyncedAt        DateTime?
+  consecutiveFailures Int              @default(0)
+  credentialsExpireAt DateTime?
+  syncCursor          Json?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  user                User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  institution         Institution      @relation(fields: [institutionId], references: [id])
+  accounts            Account[]
+  rawPayloads         RawPayload[]
+  importBatches       ImportBatch[]
+  syncRuns            SyncRun[]
+
+  @@unique([userId, institutionId, method, externalId])
+  @@index([userId, status])
+}
+
+model Account {
+  id                  String               @id @default(cuid())
+  userId              String
+  institutionId       String
+  connectionId        String?
+  name                String
+  accountType         AccountType          @default(OTHER)
+  currency            String?
+  durableKey          String
+  externalId          String?
+  brokerAccountRef    String?
+  isActive            Boolean              @default(true)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  institution         Institution          @relation(fields: [institutionId], references: [id])
+  connection          BrokerConnection?    @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  transactions        Transaction[]
+  brokerSnapshotSets  BrokerSnapshotSet[]
+  reconciliationItems ReconciliationItem[]
+  portfolioDays       PortfolioDay[]
+  positionDays        PositionDay[]
+
+  @@unique([userId, durableKey])
+  @@unique([id, userId])
+  @@index([userId, institutionId])
+}
+
+model Instrument {
+  id                      String                         @id @default(cuid())
+  name                    String
+  symbol                  String?
+  isin                    String?
+  cusip                   String?
+  figi                    String?
+  exchange                String?
+  currency                String?
+  assetType               String?
+  createdAt               DateTime                       @default(now())
+  updatedAt               DateTime                       @updatedAt
+  aliases                 InstrumentAlias[]
+  transactions            Transaction[]
+  positionSnapshots       PositionSnapshot[]
+  reconciliationItems     ReconciliationItem[]
+  marketLink              InstrumentMarketLink?
+  classificationOverrides UserInstrumentClassification[]
+  positionDays            PositionDay[]
+  valuationIssues         ValuationIssue[]
+
+  @@index([symbol, exchange])
+  @@index([isin])
+  @@index([figi])
+}
+
+model InstrumentAlias {
+  id           String     @id @default(cuid())
+  instrumentId String
+  source       String
+  aliasType    String
+  aliasValue   String
+  createdAt    DateTime   @default(now())
+  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+
+  @@unique([source, aliasType, aliasValue])
+  @@index([instrumentId])
+}
+
+model RawPayload {
+  id                 String              @id @default(cuid())
+  userId             String
+  connectionId       String?
+  syncRunId          String?
+  kind               RawPayloadKind
+  provider           String
+  sourceRef          String?
+  sha256             String
+  content            String
+  metadata           Json?
+  replayStatus       ReplayStatus        @default(PENDING)
+  errorMessage       String?
+  createdAt          DateTime            @default(now())
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connection         BrokerConnection?   @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  importBatch        ImportBatch?
+  syncRun            SyncRun?            @relation(fields: [syncRunId], references: [id], onDelete: SetNull)
+  transactions       Transaction[]
+  brokerSnapshotSets BrokerSnapshotSet[]
+
+  @@index([userId, provider, createdAt])
+  @@index([userId, sha256])
+}
+
+model ImportBatch {
+  id             String            @id @default(cuid())
+  userId         String
+  connectionId   String?
+  rawPayloadId   String            @unique
+  status         ImportBatchStatus @default(STAGED)
+  source         TransactionSource
+  filename       String?
+  rowCount       Int               @default(0)
+  insertedCount  Int               @default(0)
+  skippedCount   Int               @default(0)
+  duplicateCount Int               @default(0)
+  conflictCount  Int               @default(0)
+  errorCount     Int               @default(0)
+  committedAt    DateTime?
+  rolledBackAt   DateTime?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connection     BrokerConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  rawPayload     RawPayload        @relation(fields: [rawPayloadId], references: [id], onDelete: NoAction)
+  rows           ImportRow[]
+  transactions   Transaction[]
+
+  @@index([userId, status, createdAt])
+}
+
+model ImportRow {
+  id            String               @id @default(cuid())
+  importBatchId String
+  rowNumber     Int
+  disposition   ImportRowDisposition
+  canonical     Json
+  errors        Json?
+  dedupKey      String?
+  transactionId String?
+  createdAt     DateTime             @default(now())
+  importBatch   ImportBatch          @relation(fields: [importBatchId], references: [id], onDelete: Cascade)
+  transaction   Transaction?         @relation(fields: [transactionId], references: [id], onDelete: SetNull)
+
+  @@unique([importBatchId, rowNumber])
+  @@index([importBatchId, disposition])
+}
+
+model SyncRun {
+  id                 String            @id @default(cuid())
+  userId             String
+  connectionId       String?
+  status             SyncRunStatus     @default(RUNNING)
+  startedAt          DateTime          @default(now())
+  finishedAt         DateTime?
+  durationMs         Int?
+  cursorBefore       Json?
+  cursorAfter        Json?
+  providerRequestIds Json?
+  insertedCount      Int               @default(0)
+  skippedCount       Int               @default(0)
+  duplicateCount     Int               @default(0)
+  conflictCount      Int               @default(0)
+  errorCount         Int               @default(0)
+  errorMessage       String?
+  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connection         BrokerConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  rawPayloads        RawPayload[]
+
+  @@index([userId, status, startedAt])
+}
+
+model Transaction {
+  id            String            @id @default(cuid())
+  userId        String
+  accountId     String
+  instrumentId  String?
+  importBatchId String?
+  rawPayloadId  String?
+  source        TransactionSource
+  type          TransactionType
+  tradeDate     DateTime
+  settleDate    DateTime?
+  currency      String
+  quantity      Decimal?          @db.Decimal(36, 12)
+  price         Decimal?          @db.Decimal(36, 12)
+  amount        Decimal           @db.Decimal(36, 12)
+  fees          Decimal           @default(0) @db.Decimal(36, 12)
+  taxes         Decimal           @default(0) @db.Decimal(36, 12)
+  fxRate        Decimal?          @db.Decimal(36, 12)
+  externalId    String?
+  dedupKey      String
+  description   String?
+  metadata      Json?
+  lastSeenAt    DateTime          @default(now())
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account       Account           @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  instrument    Instrument?       @relation(fields: [instrumentId], references: [id], onDelete: SetNull)
+  importBatch   ImportBatch?      @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+  rawPayload    RawPayload?       @relation(fields: [rawPayloadId], references: [id], onDelete: SetNull)
+  importRows    ImportRow[]
+
+  @@unique([userId, accountId, dedupKey])
+  @@index([userId, tradeDate])
+  @@index([accountId, tradeDate])
+}
+
+model BrokerSnapshotSet {
+  id                  String                @id @default(cuid())
+  userId              String
+  accountId           String
+  rawPayloadId        String?
+  source              TransactionSource
+  asOf                DateTime
+  positionsComplete   Boolean
+  cashComplete        Boolean
+  createdAt           DateTime              @default(now())
+  user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account             Account               @relation(fields: [accountId, userId], references: [id, userId], onDelete: Cascade)
+  rawPayload          RawPayload?           @relation(fields: [rawPayloadId], references: [id], onDelete: SetNull)
+  positions           PositionSnapshot[]
+  cashBalances        CashBalanceSnapshot[]
+  reconciliationItems ReconciliationItem[]
+
+  @@unique([rawPayloadId, accountId, source, asOf])
+  @@index([userId, positionsComplete, accountId, asOf])
+  @@index([userId, cashComplete, accountId, asOf])
+}
+
+model PositionSnapshot {
+  id            String            @id @default(cuid())
+  snapshotSetId String
+  instrumentId  String
+  quantity      Decimal           @db.Decimal(36, 12)
+  marketValue   Decimal?          @db.Decimal(36, 12)
+  currency      String?
+  createdAt     DateTime          @default(now())
+  snapshotSet   BrokerSnapshotSet @relation(fields: [snapshotSetId], references: [id], onDelete: Cascade)
+  instrument    Instrument        @relation(fields: [instrumentId], references: [id], onDelete: Restrict)
+
+  @@unique([snapshotSetId, instrumentId])
+}
+
+model CashBalanceSnapshot {
+  id            String            @id @default(cuid())
+  snapshotSetId String
+  currency      String
+  balance       Decimal           @db.Decimal(36, 12)
+  createdAt     DateTime          @default(now())
+  snapshotSet   BrokerSnapshotSet @relation(fields: [snapshotSetId], references: [id], onDelete: Cascade)
+
+  @@unique([snapshotSetId, currency])
+}
+
+model ReconciliationRun {
+  id        String               @id @default(cuid())
+  userId    String
+  status    ReconciliationStatus @default(MATCHED)
+  asOf      DateTime             @default(now())
+  tolerance Json
+  createdAt DateTime             @default(now())
+  user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items     ReconciliationItem[]
+
+  @@index([userId, asOf])
+}
+
+model ReconciliationItem {
+  id                  String                 @id @default(cuid())
+  reconciliationRunId String
+  brokerSnapshotSetId String?
+  accountId           String
+  instrumentId        String?
+  kind                ReconciliationItemKind
+  currency            String?
+  ledgerQuantity      Decimal?               @db.Decimal(36, 12)
+  brokerQuantity      Decimal?               @db.Decimal(36, 12)
+  ledgerAmount        Decimal?               @db.Decimal(36, 12)
+  brokerAmount        Decimal?               @db.Decimal(36, 12)
+  deltaQuantity       Decimal?               @db.Decimal(36, 12)
+  deltaAmount         Decimal?               @db.Decimal(36, 12)
+  status              ReconciliationStatus
+  createdAt           DateTime               @default(now())
+  reconciliationRun   ReconciliationRun      @relation(fields: [reconciliationRunId], references: [id], onDelete: Cascade)
+  brokerSnapshotSet   BrokerSnapshotSet?     @relation(fields: [brokerSnapshotSetId], references: [id], onDelete: SetNull)
+  account             Account                @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  instrument          Instrument?            @relation(fields: [instrumentId], references: [id], onDelete: SetNull)
+
+  @@index([reconciliationRunId, status])
+  @@index([brokerSnapshotSetId])
+  @@index([accountId])
+}
+
+// ---------------------------------------------------------------------------
+// Analytics v1 (docs/analytics/TECH_PLAN.md section 1). Additive only.
+// ---------------------------------------------------------------------------
+
+// Shared reference data (no userId). Instruments are global, so market data attached to
+// them is global too; nothing here reveals any user's quantities, values, or accounts.
+
+enum MarketSymbolStatus {
+  ACTIVE // last fetch returned data
+  NOT_FOUND // provider says no such symbol (delisted/renamed)
+  FAILING // repeated transport/parse errors; retried with backoff
+  DISABLED // admin turned it off
+}
+
+/// One priced listing at one provider (e.g. yahoo:IITU.L). Owns closes and splits.
+model MarketSymbol {
+  id                  String                 @id @default(cuid())
+  provider            String // "yahoo"
+  symbol              String // provider symbol, exact case
+  quoteCurrency       String? // normalised: ISO code, "GBX" for pence
+  providerCurrencyRaw String? // as reported: "GBp", "GBP", "USD", null
+  currencyInferred    Boolean                @default(false) // true when provider gave null
+  exchangeName        String? // meta.exchangeName ("LSE", "NMS")
+  exchangeTimezone    String? // meta.exchangeTimezoneName ("Europe/London")
+  instrumentType      String? // meta.instrumentType ("EQUITY", "ETF", "MUTUALFUND")
+  status              MarketSymbolStatus     @default(ACTIVE)
+  historyFrom         DateTime?              @db.Date
+  historyTo           DateTime?              @db.Date
+  lastFetchedAt       DateTime?
+  lastSuccessAt       DateTime?
+  lastFullFetchAt     DateTime?
+  consecutiveFailures Int                    @default(0)
+  nextAttemptAt       DateTime? // backoff for NOT_FOUND/FAILING
+  lastError           String?
+  /// Bumped whenever stored closes or splits change. A valuation inputs-hash input.
+  lastChangedAt       DateTime               @default(now())
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+  prices              MarketPrice[]
+  splits              MarketSplit[]
+  links               InstrumentMarketLink[]
+  benchmarks          Benchmark[]
+  fetches             MarketDataFetch[]
+
+  @@unique([provider, symbol])
+  @@index([status, nextAttemptAt])
+}
+
+/// Un-adjusted daily close (raw tape) in the listing's quote currency units.
+model MarketPrice {
+  marketSymbolId String
+  date           DateTime         @db.Date // exchange-local session date
+  close          Decimal          @db.Decimal(24, 10)
+  fetchId        String?
+  fetchedAt      DateTime
+  marketSymbol   MarketSymbol     @relation(fields: [marketSymbolId], references: [id], onDelete: Cascade)
+  fetch          MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
+
+  @@id([marketSymbolId, date])
+}
+
+/// Provider-reported split (ex-date). numerator:denominator, e.g. 10:1, or 1:10 reverse.
+model MarketSplit {
+  marketSymbolId String
+  exDate         DateTime         @db.Date
+  numerator      Decimal          @db.Decimal(24, 10)
+  denominator    Decimal          @db.Decimal(24, 10)
+  firstSeenAt    DateTime         @default(now())
+  fetchId        String?
+  marketSymbol   MarketSymbol     @relation(fields: [marketSymbolId], references: [id], onDelete: Cascade)
+  fetch          MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
+
+  @@id([marketSymbolId, exDate])
+}
+
+/// ECB reference rates as Frankfurter serves them: units of `quote` per 1 `base`.
+/// Stored with base EUR (ECB native, no cross-rate rounding); crosses derived at read time.
+model FxRate {
+  source    String // "frankfurter-ecb"
+  base      String // "EUR"
+  quote     String // "GBP", "USD", "CHF", ...
+  date      DateTime         @db.Date // ECB business day
+  rate      Decimal          @db.Decimal(24, 10)
+  fetchId   String?
+  fetchedAt DateTime
+  fetch     MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
+
+  @@id([source, base, quote, date])
+  @@index([quote, date])
+}
+
+enum MarketLinkStatus {
+  RESOLVED // passed fetch + currency + price cross-check
+  RESOLVED_UNVERIFIED // fetched, but no ledger trade prices to cross-check against
+  MANUAL // set by an admin; cross-check result still recorded
+  NO_MARKET_DATA // explicit decision: use fallback pricing, stop trying
+  UNRESOLVED // every candidate failed; retried weekly
+  PRICE_CHECK_FAILED // a candidate fetched but its prices disagree with ledger trades
+}
+
+/// How an instrument is priced. One row per instrument that appears in any transaction.
+model InstrumentMarketLink {
+  instrumentId   String           @id
+  marketSymbolId String?
+  status         MarketLinkStatus
+  method         String? // "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "manual"
+  candidates     Json // [{symbol, method, outcome, detail}] in the order tried
+  priceCheck     Json? // {anchors, withinBand, medianRatio, maxDeviation, currencyPath}
+  providerHints  Json? // {yahooInstrumentType, figiSecurityType, figiMarketSector, figiExchCode, figiName}
+  manualByUserId String? // admin who set a MANUAL / NO_MARKET_DATA link
+  note           String?
+  checkedAt      DateTime
+  nextAttemptAt  DateTime? // for UNRESOLVED
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  instrument     Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+  marketSymbol   MarketSymbol?    @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
+
+  @@index([status, nextAttemptAt])
+  @@index([marketSymbolId])
+}
+
+model Benchmark {
+  id             String       @id
+  code           String       @unique // "FTSE_ALL_WORLD"
+  name           String
+  marketSymbolId String
+  isDefault      Boolean      @default(false)
+  sortOrder      Int          @default(0)
+  createdAt      DateTime     @default(now())
+  marketSymbol   MarketSymbol @relation(fields: [marketSymbolId], references: [id], onDelete: Restrict)
+}
+
+enum MarketDataFetchOutcome {
+  OK
+  NOT_FOUND
+  RATE_LIMITED
+  HTTP_ERROR
+  NETWORK_ERROR
+  PARSE_ERROR
+}
+
+/// Audit of every outbound market-data request, with the response retained gzipped.
+model MarketDataFetch {
+  id             String                 @id @default(cuid())
+  provider       String // "yahoo" | "frankfurter" | "openfigi"
+  marketSymbolId String?
+  requestKey     String // "IITU.L 2020-07-01..2026-11-20" / "EUR->GBP,USD,CHF 2026-11-01..2026-11-20" / "figi x10"
+  url            String // no secrets; OpenFIGI key travels in a header and is never stored
+  isFullHistory  Boolean                @default(false)
+  httpStatus     Int?
+  outcome        MarketDataFetchOutcome
+  startedAt      DateTime
+  durationMs     Int
+  responseSha256 String?
+  responseGzip   Bytes? // pruned after 90 days except the latest full fetch per symbol
+  responseBytes  Int?
+  rowsWritten    Int                    @default(0)
+  report         Json? // dropped bars (glitch filter), overlap mismatches, etc.
+  errorMessage   String?
+  marketSymbol   MarketSymbol?          @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
+  prices         MarketPrice[]
+  splits         MarketSplit[]
+  fxRates        FxRate[]
+
+  @@index([provider, startedAt])
+  @@index([marketSymbolId, startedAt])
+}
+
+// User-scoped configuration.
+
+/// Per-field override; null means "inherit". Only for instruments visible to the user.
+model UserInstrumentClassification {
+  userId       String
+  instrumentId String
+  assetClass   String?
+  vehicle      String?
+  sector       String?
+  region       String?
+  country      String? // ISO 3166-1 alpha-2, optional finer grain
+  updatedAt    DateTime   @updatedAt
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+
+  @@id([userId, instrumentId])
+}
+
+model UserAnalyticsSettings {
+  userId                 String   @id
+  timeZone               String   @default("Europe/London") // assigns tradeDate instants to calendar days
+  defaultBenchmarkId     String?
+  concentrationThreshold Decimal  @default(0.10) @db.Decimal(9, 6)
+  updatedAt              DateTime @updatedAt
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// User-scoped derived valuation cache: disposable, rebuildable from the ledger plus
+// reference data, never evidence or truth, and never read back into the ledger.
+
+enum ValuationRunStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+enum PriceSource {
+  MARKET // provider close, <= 5 calendar days old on this date
+  MARKET_STALE // provider close carried more than 5 days (suspension, data gap)
+  BROKER_SNAPSHOT // marketValue / quantity from a broker position snapshot
+  TRADE_INTERPOLATED // log-linear between two ledger trade prices
+  TRADE_CARRIED // last ledger trade price carried forward (open, no market data)
+  UNPRICED // no price at all; value counted as zero and flagged
+}
+
+/// migration.sql adds, by hand (Prisma cannot model partial indexes):
+/// CREATE UNIQUE INDEX "ValuationRun_one_running_per_user" ON "ValuationRun"("userId") WHERE "status" = 'RUNNING';
+model ValuationRun {
+  id              String             @id @default(cuid())
+  userId          String
+  status          ValuationRunStatus @default(RUNNING)
+  inputsHash      String
+  engineVersion   Int
+  baseCurrency    String
+  timeZone        String
+  fromDate        DateTime?          @db.Date
+  toDate          DateTime?          @db.Date // valuation date (today in the user's zone)
+  latestPriceDate DateTime?          @db.Date // newest MARKET close used for an open position
+  startedAt       DateTime           @default(now())
+  finishedAt      DateTime?
+  durationMs      Int?
+  stats           Json? // row counts, coverage by source, issue counts
+  errorMessage    String?
+  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  portfolioDays   PortfolioDay[]
+  positionDays    PositionDay[]
+  issues          ValuationIssue[]
+  activeFor       ValuationState?
+
+  @@index([userId, status, startedAt])
+}
+
+/// Pointer to the run that readers use. Swapped atomically after a successful build.
+model ValuationState {
+  userId      String        @id
+  activeRunId String?       @unique
+  updatedAt   DateTime      @updatedAt
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeRun   ValuationRun? @relation(fields: [activeRunId], references: [id], onDelete: SetNull)
+}
+
+/// One row per account per calendar day from the account's first transaction to toDate.
+/// All money in the run's base currency. Signs: positive = into the portfolio / gain.
+model PortfolioDay {
+  runId             String
+  accountId         String
+  date              DateTime     @db.Date
+  userId            String
+  holdingsValue     Decimal      @db.Decimal(36, 12)
+  cashValue         Decimal      @db.Decimal(36, 12)
+  totalValue        Decimal      @db.Decimal(36, 12)
+  deposits          Decimal      @db.Decimal(36, 12) // >= 0
+  withdrawals       Decimal      @db.Decimal(36, 12) // >= 0
+  externalFlow      Decimal      @db.Decimal(36, 12) // deposits - withdrawals (+ in-kind in - in-kind out)
+  dividends         Decimal      @db.Decimal(36, 12)
+  interest          Decimal      @db.Decimal(36, 12)
+  fees              Decimal      @db.Decimal(36, 12) // >= 0: FEE/TAX rows + fees/taxes inside BUY/SELL
+  fxEffect          Decimal      @db.Decimal(36, 12)
+  realisedGain      Decimal      @db.Decimal(36, 12)
+  costBasis         Decimal      @db.Decimal(36, 12) // base-currency average cost of open positions at close
+  marketPricedValue Decimal      @db.Decimal(36, 12) // part of holdingsValue with PriceSource MARKET
+  unpricedPositions Int          @default(0)
+  run               ValuationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  account           Account      @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@id([runId, accountId, date])
+  @@index([userId, runId, date])
+}
+
+/// One row per account x instrument per calendar day while quantity != 0, plus any day with
+/// activity for that position (a trade, a dividend paid after closing, a split).
+model PositionDay {
+  runId         String
+  accountId     String
+  instrumentId  String
+  date          DateTime     @db.Date
+  userId        String
+  quantity      Decimal      @db.Decimal(36, 12)
+  price         Decimal?     @db.Decimal(24, 10) // raw, in priceCurrency units
+  priceCurrency String? // "USD", "GBX", ...
+  priceDate     DateTime?    @db.Date // session date of the close used
+  priceSource   PriceSource
+  fxRate        Decimal?     @db.Decimal(24, 10) // base per 1 major unit of priceCurrency
+  value         Decimal      @db.Decimal(36, 12) // base currency
+  tradeCash     Decimal      @db.Decimal(36, 12) // sells - buys, settled, base currency
+  income        Decimal      @db.Decimal(36, 12) // dividends on this instrument, base
+  fees          Decimal      @db.Decimal(36, 12) // fees/taxes inside this day's trades, base
+  fxEffect      Decimal      @db.Decimal(36, 12)
+  realisedGain  Decimal      @db.Decimal(36, 12)
+  costBasis     Decimal      @db.Decimal(36, 12) // base-currency average-cost pool at close
+  inKindFlow    Decimal      @db.Decimal(36, 12) // market value of TRANSFER_IN/VEST(+)/TRANSFER_OUT(-)
+  run           ValuationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  account       Account      @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  instrument    Instrument   @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+
+  @@id([runId, accountId, instrumentId, date])
+  @@index([runId, date])
+  @@index([runId, instrumentId, date])
+}
+
+model ValuationIssue {
+  id           String       @id @default(cuid())
+  runId        String
+  userId       String
+  kind         String // see ValuationIssueKind in src/lib/analytics/types.ts
+  severity     String // "info" | "warn" | "error"
+  accountId    String?
+  instrumentId String?
+  date         DateTime?    @db.Date
+  detail       Json
+  run          ValuationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  instrument   Instrument?  @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+
+  @@index([runId, kind])
+}

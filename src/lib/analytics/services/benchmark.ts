@@ -1,0 +1,136 @@
+/**
+ * Benchmark comparison for a window: the shadow portfolio (TECH_PLAN 5.7, BUILD_NOTES ruling
+ * 19) and the proxy's own price return. Closes come from the valuation seam's
+ * `loadBaseCurrencySeries` (base currency, calendar-filled) and are cached per run and code.
+ */
+import { addDays, daysBetween, fromDbDate } from "@/lib/analytics/dates";
+import { statRatio, toStatFloat } from "@/lib/analytics/math/boundary";
+import { annualise, unavailableReturn, windowMwr } from "@/lib/analytics/math/returns";
+import { shadowCashFlows, shadowPortfolio, type ShadowResult } from "@/lib/analytics/math/shadow";
+import { dataCache, memo } from "@/lib/analytics/services/cache";
+import { valueAt, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
+import type { AnalyticsContext } from "@/lib/analytics/services/query";
+import { scopeMwr } from "@/lib/analytics/services/series-returns";
+import { pennies } from "@/lib/analytics/services/shared";
+import type { BenchmarkCoverage, LocalDate, ReturnFigure } from "@/lib/analytics/types";
+import { D, Decimal } from "@/lib/decimal";
+
+export type BenchmarkCloses = {
+  closes: Array<{ date: LocalDate; close: Decimal }>;
+  reason: null | "NO_HISTORY" | "MISSING_FX";
+  firstQuoteDate: LocalDate | null;
+  closeOn: (date: LocalDate) => Decimal | null;
+};
+
+function lookup(closes: Array<{ date: LocalDate; close: Decimal }>): (date: LocalDate) => Decimal | null {
+  return (date) => {
+    let lo = 0;
+    let hi = closes.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (closes[mid].date <= date) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found >= 0 ? closes[found].close : null;
+  };
+}
+
+/** The selected benchmark's base-currency closes from 10 days before the user's inception. */
+export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkCloses | null> {
+  const benchmark = ctx.benchmark;
+  if (!benchmark) return Promise.resolve(null);
+  const userInception = ctx.accounts.map((a) => a.firstActivity).filter((d): d is LocalDate => d !== null).sort()[0] ?? ctx.valuationDate;
+  const from = addDays(userInception, -10);
+  return memo(dataCache, ["benchmark", ctx.run?.id ?? "none", benchmark.code, ctx.baseCurrency, from, ctx.valuationDate].join("|"), async () => {
+    const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate);
+    const closes = raw
+      .map((r) => ({ date: r.date, close: D(r.close.toString()) }))
+      .filter((r) => r.close.gt(0))
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    let reason: BenchmarkCloses["reason"] = null;
+    let firstQuoteDate: LocalDate | null = closes[0]?.date ?? null;
+    if (closes.length === 0) {
+      const anyPrice = await ctx.prisma.marketPrice.findFirst({ where: { marketSymbolId: benchmark.marketSymbolId }, orderBy: { date: "asc" }, select: { date: true } });
+      reason = anyPrice ? "MISSING_FX" : "NO_HISTORY";
+      firstQuoteDate = anyPrice ? fromDbDate(anyPrice.date) : null;
+    }
+    return { closes, reason, firstQuoteDate: benchmark.historyFrom && firstQuoteDate && benchmark.historyFrom < firstQuoteDate ? benchmark.historyFrom : firstQuoteDate, closeOn: lookup(closes) };
+  });
+}
+
+export type BenchmarkComparison = {
+  coverage: BenchmarkCoverage;
+  shadow: ShadowResult | null;
+  shadowIrr: ReturnFigure;
+  /** The portfolio's IRR on the shadow's window (equals the period IRR at full coverage). */
+  matchedIrr: ReturnFigure | null;
+  /** Net external flows on the shadow's window, from penny-rounded gross legs (so it equals
+   *  the headline's `netFlows` at full coverage). null when unavailable. */
+  matchedNetFlows: Decimal | null;
+  /** matchedIrr − shadowIrr, when both are defined on the same basis. */
+  irrGap: number | null;
+  openingSeed: Decimal;
+};
+
+export function compareWithBenchmark(series: ScopeSeries, bench: BenchmarkCloses, start: LocalDate, end: LocalDate, portfolioIrr: ReturnFigure): BenchmarkComparison {
+  const opening = valueAt(series, addDays(start, -1));
+  const unavailable = (reason: BenchmarkCoverage["reason"]): BenchmarkComparison => ({
+    coverage: { status: "UNAVAILABLE", reason, firstQuoteDate: bench.firstQuoteDate, coverageStart: null, clampedWithdrawals: 0 },
+    shadow: null,
+    shadowIrr: unavailableReturn("MWR", "NO_BENCHMARK", { start, end, days: daysBetween(start, end) + 1 }),
+    matchedIrr: null,
+    matchedNetFlows: null,
+    irrGap: null,
+    openingSeed: opening
+  });
+  if (bench.closes.length === 0) return unavailable(bench.reason ?? "NO_HISTORY");
+  const flows: Array<{ date: LocalDate; amount: Decimal }> = [];
+  for (const i of series.flowDays) {
+    const date = series.dates[i];
+    if (date >= start && date <= end) flows.push({ date, amount: series.flow[i] });
+  }
+  const shadow = shadowPortfolio({ flows, benchmark: bench.closes, openingValue: opening, start, end, valueAt: (d) => valueAt(series, d) });
+  if (!shadow) return unavailable("STARTS_AFTER_PERIOD_START");
+  const full = shadow.coverageStart === start;
+  const window = { start: shadow.coverageStart, end, days: daysBetween(shadow.coverageStart, end) + 1 };
+  const shadowIrr = windowMwr(shadowCashFlows(shadow, end), window);
+  const matchedIrr = full ? portfolioIrr : scopeMwr(series, shadow.coverageStart, end);
+  const matchedNetFlows = pennies(windowSum(series, "grossIn", shadow.coverageStart, end)).minus(pennies(windowSum(series, "grossOut", shadow.coverageStart, end)));
+  const irrGap = matchedIrr.value !== null && shadowIrr.value !== null && matchedIrr.annualised === shadowIrr.annualised ? matchedIrr.value - shadowIrr.value : null;
+  return {
+    coverage: {
+      status: full ? "FULL" : "PARTIAL",
+      reason: full ? null : "STARTS_AFTER_PERIOD_START",
+      firstQuoteDate: bench.firstQuoteDate,
+      coverageStart: shadow.coverageStart,
+      clampedWithdrawals: shadow.clampedWithdrawals
+    },
+    shadow,
+    shadowIrr,
+    matchedIrr,
+    matchedNetFlows,
+    irrGap,
+    openingSeed: shadow.openingSeed
+  };
+}
+
+/** The proxy's own price return over [start, end] (TWR basis), or NO_BENCHMARK. */
+export function benchmarkPriceReturn(bench: BenchmarkCloses | null, start: LocalDate, end: LocalDate): ReturnFigure | null {
+  if (!bench) return null;
+  const window = { start, end, days: daysBetween(start, end) + 1 };
+  const open = bench.closeOn(addDays(start, -1));
+  const close = bench.closeOn(end);
+  if (!open || !close) return unavailableReturn("TWR", "NO_BENCHMARK", window);
+  const cumulative = (statRatio(close, open) ?? 1) - 1;
+  return { value: annualise(cumulative, window.days), annualised: window.days >= 365, basis: "TWR", status: "OK", window, estimated: false };
+}
+
+/** Benchmark level relative to the opening close (1.0 at start − 1), or null outside coverage. */
+export function benchmarkIndexAt(bench: BenchmarkCloses | null, base: Decimal | null, date: LocalDate): number | null {
+  if (!bench || !base || base.isZero()) return null;
+  const close = bench.closeOn(date);
+  return close ? toStatFloat(close.div(base)) : null;
+}

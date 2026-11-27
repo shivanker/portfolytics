@@ -1,0 +1,151 @@
+# Agent Orientation
+
+Portfolytics is a statement-upload portfolio tracker with per-user encryption at rest,
+hosted on Vercel with Neon Postgres. Read these before making non-trivial changes:
+
+1. `docs/PLAN.md`: the current build plan, work packages, and their state.
+2. `docs/PRIVACY_MODEL.md`: what is encrypted, what stays plaintext, and the rules that
+   keep it that way. These rules bind every change.
+3. `docs/ARCHITECTURE.md`: ledger, ingestion, market data, valuation, and analytics.
+4. `prisma/schema.prisma`.
+
+For UI work also read `docs/analytics/design/DESIGN_SPEC.md` and
+`src/components/analytics/README.md` (UI primitives and page rules).
+
+Code comments cite `TECH_PLAN`, `BUILD_NOTES`, and `WP1` to `WP3` section numbers. Those are
+design records of the private predecessor and are not in this repository. Treat the comment
+text and `docs/ARCHITECTURE.md` as the authority; do not go looking for the files.
+
+## Agent Memory Policy
+
+Do not keep project context in agent-private memory, scratch files outside the repo, or other
+side channels. Record anything worth remembering in this file or under `docs/` so it stays
+version-controlled and visible to the humans and other agents working here. `CLAUDE.md` is a
+symlink to this file.
+
+## No Personal Data In This Repository
+
+This repository may become public. It must never contain real financial data or anything
+that identifies a real person or their accounts.
+
+- Fixtures, tests, examples, docs, and commit messages use synthetic data only: invented
+  account numbers, amounts, dates, and names.
+- Do not paste rows from a real statement or export, real balances, real account numbers,
+  email addresses, host names, or deployment URLs.
+- Real broker files used for manual testing live in the git-ignored `exports/` directory and
+  are never committed, quoted, or summarised with their figures.
+
+## Important Invariants
+
+Ledger:
+
+- Ledger-derived holdings are the product truth.
+- Broker-reported holdings and cash are reconciliation evidence only.
+- Never silently overwrite economic transaction fields.
+- Store raw payloads before normalized ledger writes.
+- Keep imports replayable and auditable. Manual corrections are import batches, not hidden
+  edits.
+- Use Postgres `numeric` / Prisma Decimal / Decimal.js; never JS floating point for money or
+  quantities. Rates, weights, and chart coordinates may be floats. The one Decimal-to-float
+  conversion is `toStatFloat` in `src/lib/analytics/math/boundary.ts`.
+- Analytics never write ledger rows. The valuation cache is derived and disposable; never
+  treat it as evidence.
+- Stored market closes are un-adjusted (the price that traded). Do not store or mix in
+  split-adjusted prices.
+- Avoid adding Python unless a specific future connector or analytics job clearly needs it.
+
+Privacy (details and rationale in `docs/PRIVACY_MODEL.md`):
+
+- Keep all private data scoped by `user_id`, and read or write private tables only through
+  `src/lib/vault/`.
+- A decrypted value or a key never reaches a log line, an error message sent to logs, a URL,
+  a cache shared between requests, module-level state, or an outbound request.
+- Every schema field is classified in the vault manifest as shared, metadata, or private.
+  A new field is private unless there is a recorded reason for it not to be.
+- Market prices and FX are shared reference data. Only tickers, FIGI or ISIN identifiers,
+  currency codes, and date ranges leave the host; nothing user-identifying does.
+- No per-user broker or aggregator API keys (no "bring your own key"). A future live
+  connection uses platform credentials; see `docs/PRIVACY_MODEL.md` "Future live connections".
+
+## Acquisitions Without A Cash Record
+
+When shares arrive with no cash paid for them, or an account's source has no cash position at
+all, record a `DEPOSIT` of the purchase value followed immediately by a `BUY` for the same
+amount, both on the date the shares arrived. Value the purchase at that day's market price so
+returns (IRR) are measured correctly; use a price the source supplies only when it is that
+day's market price, and say which was used in the row's evidence.
+
+- Applies to in-kind transfers in, share-award vests, and every purchase in a source with no
+  cash rows.
+- Do not use `TRANSFER_IN` or `VEST` rows with a zero amount for these; they would carry no
+  cost.
+- Sales mirror it: in an account whose source has no cash position, record the `SELL`
+  followed immediately by a `WITHDRAWAL` of the proceeds on the same date.
+- Dividends in such an account are currently withdrawn as they are paid, so the account never
+  holds cash. This is a provisional extension of the sale rule; reinvested dividends are not
+  modelled yet.
+
+## Version Control Discipline
+
+- Work directly on `main` unless a task brief gives you a branch or worktree.
+- Prefer rebasing and fast-forward integration; do not create merge commits when rebasing is
+  available.
+- Commit each coherent, green checkpoint. Keep implementation, regression tests, and
+  documentation in separate commits when that preserves a useful review or revert boundary.
+- Do not accumulate unrelated work into a final catch-all commit.
+- Commit messages describe the change to the product. They never mention a real account,
+  balance, or person.
+
+## Useful Commands
+
+```bash
+npm ci
+npm run prisma:generate
+npm run typecheck
+npm test
+npm run lint
+npm run build
+```
+
+How to start the local databases and run the Postgres integration suite is in `README.md`.
+
+## Code Map
+
+- `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit.
+- `src/lib/ledger/stepper.ts`: the one ledger stepper; holdings and valuation both run on it.
+- `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash.
+- `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
+- `src/lib/ledger/reconciliation.ts`, `snapshots.ts`, `manual-snapshots.ts`: broker evidence
+  and its comparison with the ledger.
+- `src/lib/import/`: file parsers (generic and Trading 212 CSV, Interactive Brokers activity
+  statements, Snowball Analytics exports, manual correction batches).
+- `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
+  cross-check, un-adjustment, storage, refresh, FX, and pruning.
+- `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
+  day-loop engine (`computeValuation` is a pure function of its inputs).
+- `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,
+  holding returns, concentration. Pure functions.
+- `src/lib/analytics/classification/`: taxonomy, curated seed, per-field resolution.
+- `src/lib/analytics/services/`: the only entry point pages use to read analytics.
+- `src/lib/analytics/fixtures/demo.ts`: synthetic demo DTOs for development and component
+  tests.
+- `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)
+  and API routes. `src/components/analytics/` holds the shell, shared primitives, and
+  per-page components.
+- `scripts/`: operations CLIs.
+
+Keep this map current when a work package moves or adds modules.
+
+## Verification Expectations
+
+For code changes, run at least:
+
+```bash
+npm run typecheck
+npm test
+npm run lint
+```
+
+For anything touching the database, the vault, or imports, also run the Postgres integration
+suite. For build or deployment changes, also run `npm run build`. Do not run
+`npm audit fix --force` without reviewing dependency impact.

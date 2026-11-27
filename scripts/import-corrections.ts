@@ -1,0 +1,133 @@
+/**
+ * Apply a ledger correction file through the import engine.
+ *
+ *   npx tsx scripts/import-corrections.ts --user <email> --file <path> [--commit]
+ *
+ * Without --commit this is a read-only check: it validates the file and reports how each
+ * row would be classified. With --commit it stores the file as a raw occurrence, stages a
+ * batch, and commits it only if every row is new. Undo with the batch's rollback.
+ *
+ * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { RawPayloadKind, TransactionSource } from "@prisma/client";
+import { CORRECTION_PROVIDER, parseCorrectionFile } from "@/lib/import/corrections";
+import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { prisma } from "@/lib/prisma";
+import { storeRawPayload } from "@/lib/raw-payloads";
+
+function arg(name: string): string | undefined {
+  const index = process.argv.indexOf(`--${name}`);
+  return index === -1 ? undefined : process.argv[index + 1];
+}
+
+function tally(values: string[]): string {
+  const counts = new Map<string, number>();
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return [...counts.entries()].map(([key, count]) => `${key}=${count}`).join(" ");
+}
+
+async function main() {
+  const email = arg("user");
+  const filePath = arg("file");
+  const commit = process.argv.includes("--commit");
+  if (!email || !filePath) {
+    throw new Error("Usage: import-corrections.ts --user <email> --file <path> [--commit]");
+  }
+
+  const content = fs.readFileSync(filePath, "utf8");
+  const { file, transactions } = parseCorrectionFile(content);
+
+  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+  if (!user) throw new Error(`No user with email ${email}`);
+
+  // A correction repairs an existing account; a typo in the key must not create a new one.
+  const durableKey = `${file.account.institutionSlug}:${file.account.durableKey}`;
+  const account = await prisma.account.findUnique({
+    where: { userId_durableKey: { userId: user.id, durableKey } },
+    select: { id: true, name: true, currency: true }
+  });
+  if (!account) throw new Error(`Account ${durableKey} does not exist for this user`);
+  if (account.name !== file.account.name || account.currency !== file.account.currency) {
+    throw new Error(
+      `Account name/currency in the file (${file.account.name}, ${file.account.currency}) must equal ` +
+        `the stored account (${account.name}, ${account.currency}); committing would overwrite them`
+    );
+  }
+
+  const problems: string[] = [];
+  const dispositions: string[] = [];
+  for (const tx of transactions) {
+    const classified = await classifyCanonicalTransaction(prisma, user.id, tx);
+    dispositions.push(classified.disposition);
+    if (classified.disposition !== "NEW") {
+      problems.push(`${tx.externalId}: classified ${classified.disposition}`);
+    }
+    if (tx.instrument) {
+      // Corrections attach to instruments the ledger already knows; never mint a twin.
+      const lookup = await findInstrumentByIdentity(prisma, tx.instrument);
+      if (lookup.status !== "RESOLVED") {
+        problems.push(`${tx.externalId}: instrument ${tx.instrument.symbol} is ${lookup.status}`);
+      } else if (lookup.aliasesToAttach.length) {
+        problems.push(
+          `${tx.externalId}: instrument ${tx.instrument.symbol} would gain aliases ` +
+            JSON.stringify(lookup.aliasesToAttach)
+        );
+      }
+    }
+  }
+
+  console.log(`Correction: ${file.title}`);
+  console.log(`Account:    ${durableKey}`);
+  console.log(`Rows:       ${transactions.length} (${tally(transactions.map((tx) => tx.type))})`);
+  console.log(`Classified: ${tally(dispositions)}`);
+  if (problems.length) {
+    console.log(`Problems (${problems.length}):`);
+    for (const problem of problems.slice(0, 20)) console.log(`  - ${problem}`);
+    throw new Error("Refusing to commit while rows are not cleanly new");
+  }
+  if (!commit) {
+    console.log("Check only. Re-run with --commit to apply.");
+    return;
+  }
+
+  const filename = path.basename(filePath);
+  const raw = await storeRawPayload({
+    prisma,
+    userId: user.id,
+    kind: RawPayloadKind.MANUAL_JSON,
+    provider: CORRECTION_PROVIDER,
+    sourceRef: filename,
+    content,
+    metadata: { filename, title: file.title, reason: file.reason }
+  });
+  const preview = await createImportPreview({
+    prisma,
+    userId: user.id,
+    filename,
+    rawPayloadId: raw.id,
+    provider: CORRECTION_PROVIDER,
+    source: TransactionSource.MANUAL,
+    transactions
+  });
+  if (preview.rows.some((row) => row.disposition !== "NEW")) {
+    throw new Error(`Batch ${preview.id} staged but not committed: some rows are no longer new`);
+  }
+  const committed = await commitImportBatch(prisma, user.id, preview.id);
+  console.log(
+    `Committed batch ${committed.id}: inserted=${committed.insertedCount} ` +
+      `duplicate=${committed.duplicateCount} conflict=${committed.conflictCount} error=${committed.errorCount}`
+  );
+  if (committed.insertedCount !== transactions.length) {
+    throw new Error("Committed row count differs from the file; inspect the batch");
+  }
+}
+
+main()
+  .catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  })
+  .finally(() => prisma.$disconnect());

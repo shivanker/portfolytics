@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vitest";
+import { RateLimiter } from "@/lib/market-data/http";
+import { createFrankfurterProvider } from "@/lib/market-data/providers/frankfurter";
+import { fakeFetch, fixture, virtualClock } from "../../__tests__/fixture-helpers";
+
+function provider(responses: Parameters<typeof fakeFetch>[0]) {
+  const fetch = fakeFetch(responses);
+  const clock = virtualClock();
+  const fx = createFrankfurterProvider({
+    baseUrl: "https://api.frankfurter.dev",
+    fetchImpl: fetch.impl,
+    limiter: new RateLimiter(0, clock),
+    policy: { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 },
+    clock
+  });
+  return { fx, calls: fetch.calls };
+}
+
+describe("Frankfurter adapter", () => {
+  it("requests one EUR-based range with sorted ISO codes", async () => {
+    const { fx, calls } = provider([{ status: 200, body: fixture("frankfurter/range.json") }]);
+    await fx.fetchRange({ from: "2024-06-03", to: "2024-06-14" }, ["usd", "GBP", "CHF", "EUR"]);
+    expect(calls[0].url).toBe("https://api.frankfurter.dev/v1/2024-06-03..2024-06-14?base=EUR&symbols=CHF,GBP,USD");
+  });
+
+  it("parses exact rates on ECB business days only", async () => {
+    const { fx } = provider([{ status: 200, body: fixture("frankfurter/range.json") }]);
+    const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-14" }, ["GBP", "USD", "CHF"]);
+    if (result.kind !== "ok") throw new Error("expected ok");
+    const dates = [...new Set(result.rates.map((row) => row.date))];
+    expect(dates).toEqual(["2024-06-03", "2024-06-04", "2024-06-05", "2024-06-06", "2024-06-07", "2024-06-10", "2024-06-11", "2024-06-12", "2024-06-13", "2024-06-14"]);
+    expect(result.rates.filter((row) => row.date === "2024-06-03")).toEqual([
+      { date: "2024-06-03", quote: "CHF", rate: "0.9772" },
+      { date: "2024-06-03", quote: "GBP", rate: "0.85175" },
+      { date: "2024-06-03", quote: "USD", rate: "1.0842" }
+    ]);
+    expect(result.missingQuotes).toEqual([]);
+  });
+
+  it("reports currencies the ECB does not publish", async () => {
+    const { fx } = provider([{ status: 200, body: fixture("frankfurter/range-unsupported-currency.json") }]);
+    const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "ARS"]);
+    expect(result).toMatchObject({ kind: "ok", missingQuotes: ["ARS"] });
+  });
+
+  it("makes no request when only EUR is asked for", async () => {
+    const { fx, calls } = provider([]);
+    expect(await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["EUR"])).toMatchObject({ kind: "ok", rates: [] });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("maps HTTP failures", async () => {
+    const { fx } = provider([{ status: 502, body: "" }, { status: 404, body: "{}" }, { status: 200, body: "nope" }]);
+    expect(await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP"])).toMatchObject({ kind: "error", retryable: true });
+    expect(await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP"])).toMatchObject({ kind: "error", retryable: false });
+    expect(await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP"])).toMatchObject({ kind: "error", retryable: false });
+  });
+});

@@ -1,0 +1,171 @@
+x-portfolytics-env: &portfolytics-env
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  AUTH_SECRET: ${AUTH_SECRET:-development-auth-secret-change-me-please}
+  SECRETS_ENCRYPTION_KEY: ${SECRETS_ENCRYPTION_KEY:-development-encryption-secret-change-me}
+  DATABASE_URL: ${DATABASE_URL:-postgresql://portfolytics:portfolytics@postgres:5432/portfolytics?schema=public}
+  DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-postgresql://portfolytics:portfolytics@postgres:5432/portfolytics?schema=public}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  BOOTSTRAP_EMAIL: ${BOOTSTRAP_EMAIL:-admin@example.com}
+  BOOTSTRAP_PASSWORD: ${BOOTSTRAP_PASSWORD:-change-me-before-use}
+  BOOTSTRAP_BASE_CURRENCY: ${BOOTSTRAP_BASE_CURRENCY:-GBP}
+  # Operator switch for linking a new broker under supervision; see docs/DEPLOYMENT.md.
+  SNAPTRADE_HOLD_NEW_ACCOUNTS: ${SNAPTRADE_HOLD_NEW_ACCOUNTS:-false}
+  MARKET_DATA_ENABLED: ${MARKET_DATA_ENABLED:-true}
+  # Stops the Prisma CLI's update check, the only other outbound call these services make.
+  CHECKPOINT_DISABLE: "1"
+  YAHOO_CHART_BASE_URL: ${YAHOO_CHART_BASE_URL:-https://query1.finance.yahoo.com}
+  YAHOO_USER_AGENT: "${YAHOO_USER_AGENT:-Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36}"
+  FRANKFURTER_BASE_URL: ${FRANKFURTER_BASE_URL:-https://api.frankfurter.dev}
+  OPENFIGI_BASE_URL: ${OPENFIGI_BASE_URL:-https://api.openfigi.com}
+  OPENFIGI_API_KEY: ${OPENFIGI_API_KEY:-}
+  MARKET_DATA_MIN_INTERVAL_MS: ${MARKET_DATA_MIN_INTERVAL_MS:-1500}
+
+services:
+  migrate:
+    build:
+      context: .
+      target: deps
+    command: npx prisma migrate deploy
+    environment:
+      <<: *portfolytics-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  seed:
+    build:
+      context: .
+      target: deps
+    command: npm run db:seed
+    environment:
+      <<: *portfolytics-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    profiles:
+      - tools
+
+  integration-test:
+    build:
+      context: .
+      target: deps
+    command: sh -c "npx prisma migrate deploy && npm run test:integration"
+    environment:
+      CHECKPOINT_DISABLE: "1"
+      DATABASE_URL: postgresql://portfolytics:portfolytics@postgres-test:5432/portfolytics_test?schema=public
+      DIRECT_DATABASE_URL: postgresql://portfolytics:portfolytics@postgres-test:5432/portfolytics_test?schema=public
+      TEST_DATABASE_URL: postgresql://portfolytics:portfolytics@postgres-test:5432/portfolytics_test?schema=public
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    profiles:
+      - test
+
+  app:
+    build:
+      context: .
+      target: runner
+    command: node server.js
+    restart: unless-stopped
+    environment:
+      <<: *portfolytics-env
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build:
+      context: .
+      target: deps
+    command: npm run worker
+    restart: unless-stopped
+    environment:
+      <<: *portfolytics-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  scheduler:
+    build:
+      context: .
+      target: deps
+    command: npm run scheduler
+    restart: unless-stopped
+    environment:
+      <<: *portfolytics-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: portfolytics
+      POSTGRES_USER: portfolytics
+      POSTGRES_PASSWORD: portfolytics
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U portfolytics -d portfolytics"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  postgres-test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: portfolytics_test
+      POSTGRES_USER: portfolytics
+      POSTGRES_PASSWORD: portfolytics
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U portfolytics -d portfolytics_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+    profiles:
+      - test
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save 60 1 --loglevel warning
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - "6379:6379"
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+
+volumes:
+  postgres-data:
+  redis-data:

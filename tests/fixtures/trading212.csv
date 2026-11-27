@@ -1,0 +1,4 @@
+Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID
+Market buy,2024-01-02T10:00:00Z,IE00BK5BQT80,VWRP,Vanguard FTSE All-World UCITS ETF,10,90,GBP,900,GBP,t212-1
+Deposit,2024-01-01T09:00:00Z,,,,,,GBP,1000,GBP,t212-0
+Market sell,2024-02-02T10:00:00Z,IE00BK5BQT80,VWRP,Vanguard FTSE All-World UCITS ETF,2,95,GBP,190,GBP,t212-2
