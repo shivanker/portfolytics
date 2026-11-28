@@ -129,12 +129,15 @@ model User {
   valuationSnapshot         ValuationSnapshot?
 }
 
+/// The broker catalogue: rows come only from the seeded catalogue (src/lib/ledger/institutions.ts),
+/// never from an import, so no user-supplied name lands here.
 model Institution {
   id        String   @id @default(cuid())
   slug      String   @unique
   name      String
   country   String?
-  createdAt DateTime @default(now())
+  /// Day-granular (see Instrument.createdAt).
+  createdAt DateTime @default(dbgenerated("CURRENT_DATE")) @db.Date
 }
 
 /// A user's broker account. Plaintext: ids, the active flag, timestamps, and the
@@ -169,9 +172,9 @@ model Instrument {
   currency   String?
   assetType  String?
   /// Day-granular, as on every catalogue row: a shared row's creation time could be matched
-  /// with one user's import (docs/PRIVACY_MODEL.md "Known residual leaks").
+  /// with one user's import (docs/PRIVACY_MODEL.md "Known residual leaks"). The row has no
+  /// update time for the same reason.
   createdAt  DateTime              @default(dbgenerated("CURRENT_DATE")) @db.Date
-  updatedAt  DateTime              @updatedAt
   aliases    InstrumentAlias[]
   marketLink InstrumentMarketLink?
 
@@ -467,14 +470,17 @@ model InstrumentMarketLink {
   providerHints    Json? // {yahooInstrumentType, figiSecurityType, figiMarketSector, figiExchCode, figiName}
   manualByUserId   String? // admin who set a MANUAL / NO_MARKET_DATA link
   note             String?
-  checkedAt        DateTime
-  nextAttemptAt    DateTime? // for UNRESOLVED
+  /// Day-granular: the day the link was last resolved or set (a resolution runs in one user's
+  /// request, so an exact time could be matched with that user's import).
+  checkedAt        DateTime         @db.Date
+  /// When an UNRESOLVED or PRICE_CHECK_FAILED link is retried: a day, rounded up, for the same
+  /// reason as `checkedAt`.
+  nextAttemptAt    DateTime?        @db.Date
   /// How far back prices are needed: 1 January of the earliest trade year any user imported.
   /// Lowered by import commits and resolution; the refresh plans from it (never raised).
   neededFrom       DateTime?        @db.Date
   /// Day-granular (see Instrument.createdAt).
   createdAt        DateTime         @default(dbgenerated("CURRENT_DATE")) @db.Date
-  updatedAt        DateTime         @updatedAt
   instrument       Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
   marketSymbol     MarketSymbol?    @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
 

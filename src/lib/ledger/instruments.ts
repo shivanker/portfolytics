@@ -1,4 +1,5 @@
 import type { Instrument, Prisma, PrismaClient } from "@prisma/client";
+import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 
 type DbClient = PrismaClient | Prisma.TransactionClient;
@@ -70,8 +71,15 @@ function uniqueAliases(aliases: InstrumentAliasInput[]) {
   return [...new Map(aliases.map((alias) => [aliasKey(alias), alias])).values()];
 }
 
+/**
+ * The aliases an identity may look up or attach. A broker-scoped alias (its source a broker's
+ * slug) is kept only for a catalogue institution: aliases are shared rows, and a broker the user
+ * named themselves must not reach one (review finding 2). The canonical aliases stay.
+ */
 export function instrumentAliases(identity: InstrumentIdentity): InstrumentAliasInput[] {
-  return uniqueAliases([...directStrongAliases(identity), ...weakAliases(identity)]);
+  return uniqueAliases([...directStrongAliases(identity), ...weakAliases(identity)]).filter(
+    (alias) => alias.source === "canonical" || isCatalogueInstitution(alias.source)
+  );
 }
 
 function strongScalarWhere(strongAliases: InstrumentAliasInput[]): Prisma.InstrumentWhereInput[] {

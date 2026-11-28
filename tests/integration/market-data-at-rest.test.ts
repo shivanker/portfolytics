@@ -212,6 +212,10 @@ describe("shared market data after resolution with real bars", () => {
       detail: "listing has closes 2021-12-02..2022-01-31"
     });
     expect(byId.get(ids.manual)).toMatchObject({ status: MarketLinkStatus.MANUAL, priceCheckPassed: true });
+    // Review finding 2: no exact time a resolution in one user's request could set.
+    for (const table of ["InstrumentMarketLink", "Instrument", "InstrumentAlias", "Institution"]) {
+      for (const row of shared.get(table) ?? []) expect(row, table).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    }
     // Each link's dates: its need (1 January of the first trade year) and the day it was checked.
     for (const link of links) {
       expect(fromDbDate(link.neededFrom!)).toBe("2022-01-01");

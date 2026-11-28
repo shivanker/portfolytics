@@ -10,8 +10,8 @@ type MarketDataVersionRow = { links: string; listings: string; fx: string };
  * A version of all shared market data, from cheap aggregates in one round trip. It changes
  * whenever anything a valuation reads from shared data changes, for any instrument:
  *
- * - market links: count and newest `updatedAt` (a status, listing, or retry change bumps it;
- *   a link removed with its instrument changes the count);
+ * - market links: a digest of every link's instrument, status, and listing (what a valuation
+ *   reads from a link; the links carry no update time, which an import could have set);
  * - listings: for each listing, its quote currency, `lastChangedAt`, newest stored close date,
  *   and split count (the last two are index probes that also catch rows written without a
  *   `lastChangedAt` bump);
@@ -22,7 +22,9 @@ type MarketDataVersionRow = { links: string; listings: string; fx: string };
 export async function marketDataVersion(prisma: PrismaClient | Prisma.TransactionClient): Promise<string> {
   const rows = await prisma.$queryRaw<MarketDataVersionRow[]>(Prisma.sql`
     SELECT
-      (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("updatedAt"))::text, '')
+      (SELECT count(*)::text || ':' || md5(coalesce(string_agg(
+                "instrumentId" || ':' || "status"::text || ':' || coalesce("marketSymbolId", ''),
+                ',' ORDER BY "instrumentId"), ''))
          FROM "InstrumentMarketLink") AS links,
       (SELECT md5(coalesce(string_agg(
                 s.id || ':' || coalesce(s."quoteCurrency", '') || ':' || extract(epoch FROM s."lastChangedAt")::text || ':' ||

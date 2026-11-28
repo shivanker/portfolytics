@@ -381,7 +381,8 @@ describe("market-data refresh", () => {
     await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: dead.id } });
     expect(link).toMatchObject({ status: MarketLinkStatus.UNRESOLVED, marketSymbolId: null });
-    expect(link.nextAttemptAt?.getTime()).toBe(NOW_1.getTime() + 7 * 86_400_000);
+    // A day, rounded up (review finding 2): NOW_1 is 2024-01-10T23:00Z.
+    expect(link.nextAttemptAt?.toISOString()).toBe("2024-01-18T00:00:00.000Z");
     expect(link.candidates).toEqual([{ symbol: "DEADQ", method: "ledger_symbol", outcome: "not_found", detail: "provider has no data for this symbol" }]);
 
     // The retry runs in the user's own request (the cron resolves nothing).
@@ -480,7 +481,8 @@ describe("symbol resolution", () => {
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } });
     expect(link).toMatchObject({ status: MarketLinkStatus.PRICE_CHECK_FAILED, marketSymbolId: null });
     expect(link.priceCheckPassed).toBe(false);
-    expect(link.nextAttemptAt?.getTime()).toBe(NOW_1.getTime() + 7 * 86_400_000);
+    // A day, rounded up (review finding 2): NOW_1 is 2024-01-10T23:00Z.
+    expect(link.nextAttemptAt?.toISOString()).toBe("2024-01-18T00:00:00.000Z");
   });
 
   it("infers a null provider currency from the ledger and marks it", async () => {

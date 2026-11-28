@@ -1,24 +1,16 @@
 /**
- * Seeds shared reference data (institutions). It does not create users: every user needs the
- * key ceremony, so the first one comes from `npx tsx scripts/bootstrap-user.ts`.
+ * Seeds shared reference data: the institution catalogue (`INSTITUTION_CATALOGUE`), the only
+ * source of `Institution` rows (a migration inserts the same rows; this also refreshes names).
+ * It does not create users: every user needs the key ceremony, so the first one comes from
+ * `npx tsx scripts/bootstrap-user.ts`.
  */
 import { PrismaClient } from "@prisma/client";
+import { INSTITUTION_CATALOGUE } from "../src/lib/ledger/institutions";
 
 const prisma = new PrismaClient();
 
-const institutions = [
-  ["trading212", "Trading 212", "GB"],
-  ["ibkr", "Interactive Brokers", "US"],
-  ["schwab", "Charles Schwab", "US"],
-  ["fidelity_netbenefits", "Fidelity NetBenefits", "US"],
-  ["hargreaves_lansdown", "Hargreaves Lansdown", "GB"],
-  ["aviva_mymoney", "Aviva MyMoney", "GB"],
-  ["legal_and_general", "Legal & General", "GB"],
-  ["manual", "Manual", null]
-] as const;
-
 async function main() {
-  for (const [slug, name, country] of institutions) {
+  for (const [slug, name, country] of INSTITUTION_CATALOGUE) {
     await prisma.institution.upsert({
       where: { slug },
       update: { name, country },

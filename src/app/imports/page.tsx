@@ -4,7 +4,7 @@ import { ImportForm } from "@/components/ImportForm";
 import { Nav } from "@/components/Nav";
 import { RollbackImportButton } from "@/components/RollbackImportButton";
 import { compareNames } from "@/lib/ledger/accounts";
-import { institutionNames } from "@/lib/ledger/institutions";
+import { institutionName, institutionNames } from "@/lib/ledger/institutions";
 import { prisma } from "@/lib/prisma";
 import { requirePageSession } from "@/lib/security/auth";
 import { listAccounts } from "@/lib/vault/repos/accounts";
@@ -36,7 +36,7 @@ export default async function ImportsPage() {
       id: account.id,
       name: account.name,
       institutionSlug: account.institutionSlug,
-      institution: names.get(account.institutionSlug) ?? account.institutionSlug,
+      institution: institutionName(names, account.institutionSlug),
       currency: account.currency
     }));
 

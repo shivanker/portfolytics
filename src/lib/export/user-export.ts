@@ -27,7 +27,7 @@
  */
 import type { PrismaClient } from "@prisma/client";
 import { accountView } from "@/lib/ledger/accounts";
-import { institutionNames } from "@/lib/ledger/institutions";
+import { institutionName, institutionNames } from "@/lib/ledger/institutions";
 import type { VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
 import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
@@ -81,7 +81,7 @@ export async function buildUserExport(prisma: PrismaClient, vault: VaultContext)
     exportedAt: new Date().toISOString(),
     user,
     settings: settings ? { ...settings, concentrationThreshold: settings.concentrationThreshold.toString() } : null,
-    accounts: accounts.map((account) => ({ ...accountView(account), institution: { slug: account.institutionSlug, name: names.get(account.institutionSlug) ?? account.institutionSlug } })),
+    accounts: accounts.map((account) => ({ ...accountView(account), institution: { slug: account.institutionSlug, name: institutionName(names, account.institutionSlug) } })),
     transactions: ledger.map(withoutOwner),
     rawPayloads: rawPayloads.map(withoutOwner),
     importBatches: importBatches.map(withoutOwner),

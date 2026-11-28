@@ -14,7 +14,7 @@
  */
 import { Decimal } from "@/lib/decimal";
 import { Prisma, type AccountType, type PrismaClient, type ReconciliationStatus, type TransactionSource, type TransactionType } from "@prisma/client";
-import { institutionNames } from "@/lib/ledger/institutions";
+import { institutionName, institutionNames } from "@/lib/ledger/institutions";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountAggregates, accountExists, listAccounts } from "@/lib/vault/repos/accounts";
 import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broker-evidence";
@@ -63,7 +63,7 @@ export async function loadAccounts(db: Db, vault: VaultContext): Promise<LoadedA
     currency: account.currency,
     isActive: account.isActive,
     createdAt: account.createdAt,
-    institution: { slug: account.institutionSlug, name: names.get(account.institutionSlug) ?? account.institutionSlug }
+    institution: { slug: account.institutionSlug, name: institutionName(names, account.institutionSlug) }
   }));
 }
 

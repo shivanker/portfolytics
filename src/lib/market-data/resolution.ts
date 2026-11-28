@@ -61,6 +61,16 @@ export const CROSS_CHECK_MIN_IN_BAND = 0.7;
 export const CROSS_CHECK_CLOSE_CARRY_DAYS = 4;
 export const RETRY_UNRESOLVED_DAYS = 7;
 export const RETRY_AFTER_TRANSIENT_DAYS = 1;
+
+/**
+ * The day a link is retried: `days` after `now`, rounded up to the next UTC midnight. Stored as
+ * a date (the link is shared, and a resolution runs in one user's request, so an exact time
+ * could be matched with that user's import).
+ */
+export function retryDay(now: Date, days: number): Date {
+  const at = now.getTime() + days * 86_400_000;
+  return new Date(Math.ceil(at / 86_400_000) * 86_400_000);
+}
 /** Margin around the ledger date range when deciding whether a listing covers it. */
 const LEDGER_RANGE_MARGIN_DAYS = 3;
 
@@ -779,7 +789,7 @@ export async function resolveInstrumentLinks(p: {
           priceCheckPassed: result.priceCheck?.passed ?? null,
           providerHints: hints as Prisma.InputJsonValue,
           checkedAt: now,
-          nextAttemptAt: accepted ? null : new Date(now.getTime() + retryDays * 86_400_000),
+          nextAttemptAt: accepted ? null : retryDay(now, retryDays),
           neededFrom: entry.neededFrom
         };
         await tx.instrumentMarketLink.upsert({

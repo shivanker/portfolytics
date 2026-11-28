@@ -13,9 +13,10 @@
  *   statement upload and commit path); the reconciliation results' deltas; the classification override's
  *   fields; and the valuation figures. Each derived canary is first found by decrypting through
  *   its repository (a positive control showing it exists), then searched for in the dump.
- * - Instrument canaries (name, ticker, ISIN, and the catalogue id) and the institution slug
- *   appear only in the shared catalogue tables (`sharedModels()`), and are found there (a
- *   positive control showing the dump can see a value). The valuation issues name the
+ * - Instrument canaries (name, ticker, ISIN, and the catalogue id) appear only in the shared
+ *   catalogue tables (`sharedModels()`), and are found there (a positive control showing the
+ *   dump can see a value). The institution slug the user gave appears in no table at all, and
+ *   no catalogue row carries a time finer than a day. The valuation issues name the
  *   instrument, so this also covers issue text.
  * - Every private table holds rows, so none is checked vacuously.
  *
@@ -36,6 +37,7 @@ import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { decodeAllRows } from "@/lib/valuation/snapshot";
 import { readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
+import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import { sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
 import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
 import { listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
@@ -224,7 +226,7 @@ describe("at rest", () => {
   it("dumps every table, and every private table holds this user's rows", () => {
     const privateTables = Object.entries(VAULT_MANIFEST).filter(([, entry]) => entry.kind === "private").map(([model]) => model);
     expect(privateTables.length).toBeGreaterThanOrEqual(11);
-    for (const table of [...privateTables, "Instrument", "InstrumentAlias", "Institution"]) {
+    for (const table of [...privateTables, "Instrument", "InstrumentAlias"]) {
       expect(dump.get(table)?.length, table).toBeGreaterThan(0);
     }
   });
@@ -250,10 +252,18 @@ describe("at rest", () => {
     expect(issueText.includes(INSTRUMENT.name) || issueText.includes(INSTRUMENT.ticker)).toBe(true);
   });
 
-  it("the institution slug appears only in the shared catalogue (the broker, and alias sources)", () => {
-    const shared = new Set(sharedModels());
-    const found = tablesContaining(dump, INSTITUTION);
-    expect(found).toContain("Institution");
-    expect(found.filter((table) => !shared.has(table))).toEqual([]);
+  // Review finding 2: an import created a shared Institution row (and broker-scoped alias rows)
+  // from the slug the user gave. The slug now lives only in the sealed account payload.
+  it("the institution the user named appears in no table: an import creates no institution or alias row from it", () => {
+    expect(tablesContaining(dump, INSTITUTION)).toEqual([]);
+    expect((dump.get("Institution") ?? []).every((row) => isCatalogueInstitution((JSON.parse(row) as { slug: string }).slug))).toBe(true);
+  });
+
+  it("no catalogue row an import created or touched carries a time finer than a day", () => {
+    for (const table of ["Institution", "Instrument", "InstrumentAlias", "InstrumentMarketLink"]) {
+      for (const row of dump.get(table) ?? []) expect(row, table).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    }
+    expect(dump.get("Instrument")?.length).toBeGreaterThan(0);
+    expect(dump.get("InstrumentAlias")?.length).toBeGreaterThan(0);
   });
 });

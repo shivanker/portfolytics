@@ -251,7 +251,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   // Shared reference data (no user id)
   // ---------------------------------------------------------------------------------------
   Institution: sharedModel("broker catalogue", ["id", "slug", "name", "country", "createdAt"]),
-  Instrument: sharedModel("instrument catalogue (day-granular creation dates)", ["id", "name", "symbol", "isin", "cusip", "figi", "exchange", "currency", "assetType", "createdAt", "updatedAt"]),
+  Instrument: sharedModel("instrument catalogue (day-granular creation dates)", ["id", "name", "symbol", "isin", "cusip", "figi", "exchange", "currency", "assetType", "createdAt"]),
   InstrumentAlias: sharedModel("instrument catalogue aliases", ["id", "instrumentId", "source", "aliasType", "aliasValue", "createdAt"]),
   MarketSymbol: sharedModel("provider listings", [
     "id", "provider", "symbol", "quoteCurrency", "providerCurrencyRaw", "currencyInferred", "exchangeName", "exchangeTimezone", "instrumentType", "status",
@@ -263,7 +263,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   FxRate: sharedModel("ECB reference rates", ["source", "base", "quote", "date", "rate", "fetchId", "fetchedAt"]),
   InstrumentMarketLink: sharedModel("how an instrument is priced; needs rounded to 1 January", [
     "instrumentId", "marketSymbolId", "status", "method", "candidates", "priceCheckPassed", "providerHints", "manualByUserId", "note", "checkedAt", "nextAttemptAt",
-    "neededFrom", "createdAt", "updatedAt"
+    "neededFrom", "createdAt"
   ]),
   FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", ["currency", "neededFrom"]),
   Benchmark: sharedModel("benchmark catalogue", ["id", "code", "name", "marketSymbolId", "isDefault", "sortOrder", "createdAt"]),

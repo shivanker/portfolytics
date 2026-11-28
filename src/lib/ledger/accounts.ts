@@ -1,5 +1,4 @@
 import type { Prisma } from "@prisma/client";
-import { ensureInstitution } from "@/lib/ledger/institutions";
 import type { CanonicalAccount } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
 import { getAccounts, upsertImportedAccount, type VaultAccount } from "@/lib/vault/repos/accounts";
@@ -13,13 +12,13 @@ export function ledgerAccountKey(account: Pick<CanonicalAccount, "institutionSlu
 /**
  * The user's ledger account for an imported account: created on first sight, otherwise its
  * descriptive fields are updated (never re-keyed; a source without a wrapper type keeps the
- * stored one). The institution is added to the shared catalogue if new.
+ * stored one). Nothing is added to the shared institution catalogue: a broker outside it
+ * exists only as the slug sealed in the account's payload (src/lib/ledger/institutions.ts).
  */
 export async function resolveAccount(tx: Prisma.TransactionClient, vault: VaultContext, account: CanonicalAccount): Promise<VaultAccount> {
-  const institution = await ensureInstitution(tx, account.institutionSlug);
   return upsertImportedAccount(tx, vault, {
-    institutionSlug: institution.slug,
-    durableKey: ledgerAccountKey({ institutionSlug: institution.slug, durableKey: account.durableKey }),
+    institutionSlug: account.institutionSlug,
+    durableKey: ledgerAccountKey({ institutionSlug: account.institutionSlug, durableKey: account.durableKey }),
     name: account.name,
     accountType: account.accountType,
     currency: account.currency,
