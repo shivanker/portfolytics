@@ -27,6 +27,9 @@ import { createReconciliationRun, latestReconciliationRun, listReconciliationRun
 import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, listLedger, TRANSACTION_PAYLOAD } from "@/lib/vault/repos/transactions";
 import { openColumn, VaultIntegrityError } from "@/lib/vault/rows";
+import { rebuildValuation } from "@/lib/valuation/persist";
+import { openSnapshot, readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
+import { SNAPSHOT_META_PAYLOAD } from "@/lib/vault/repos/valuation-snapshots";
 import { seedSnapshotSet } from "./helpers/evidence-seed";
 import { seedAccount } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
@@ -326,5 +329,51 @@ describe("classification overrides", () => {
     await expectIntegrity(listClassifications(prisma, alice.vault), "instrumentIndex");
     await prisma.userInstrumentClassification.update({ where: { id: r1.id }, data: { instrumentIndex: r1.instrumentIndex, payload: r2.payload } });
     await expectCrypto(getClassification(prisma, alice.vault, one.id));
+  });
+});
+
+describe("valuation snapshots", () => {
+  async function built(user: User, durableKey: string) {
+    await importFor(user, durableKey);
+    const result = await rebuildValuation(prisma, user.vault, { force: true, now: new Date("2024-01-10T12:00:00.000Z") });
+    expect(result.status).toBe("BUILT");
+    return result.runId!;
+  }
+
+  it("another user cannot open a snapshot, and the same ledger gives unrelated fingerprints", async () => {
+    const aliceBuild = await built(alice, "same-key");
+    await built(bob, "same-key");
+    const stored = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: alice.id }, select: { meta: true } });
+    expect(() => openColumn(bob.vault, SNAPSHOT_META_PAYLOAD, { table: "ValuationSnapshot", column: "meta", rowId: aliceBuild }, stored.meta!)).toThrow(VaultCryptoError);
+    const [a, b] = await Promise.all([alice, bob].map((user) => prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: user.id }, select: { inputsHash: true } })));
+    expect(a.inputsHash).not.toBe(b.inputsHash);
+    expect(a.inputsHash).not.toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("a blob or date range moved to another build, column, or user fails to open", async () => {
+    const first = await built(alice, "alice-isa");
+    const firstRow = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: alice.id } });
+    const second = await built(alice, "alice-isa");
+    expect(second).not.toBe(first);
+    // The previous build's sealed columns presented as the current build's.
+    await prisma.valuationSnapshot.update({ where: { userId: alice.id }, data: { positionDays: firstRow.positionDays } });
+    await expectCrypto(readSnapshotBlobs(prisma, alice.vault, second));
+    const view = await openSnapshot(prisma, alice.vault, second);
+    expect(() => view.positions()).toThrow(VaultCryptoError);
+    await prisma.valuationSnapshot.update({ where: { userId: alice.id }, data: { positionDays: firstRow.accountDays } });
+    await expectCrypto(readSnapshotBlobs(prisma, alice.vault, second));
+    await prisma.valuationSnapshot.update({ where: { userId: alice.id }, data: { meta: firstRow.meta } });
+    await expectCrypto(readSnapshotState(prisma, alice.vault));
+    // Another user's whole row content under their own user id.
+    await built(bob, "bob-isa");
+    const bobRow = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: bob.id } });
+    await prisma.valuationSnapshot.update({ where: { userId: alice.id }, data: { buildId: bobRow.buildId, meta: bobRow.meta, summary: bobRow.summary, accountDays: bobRow.accountDays, positionDays: bobRow.positionDays } });
+    await expectCrypto(readSnapshotState(prisma, alice.vault));
+  });
+
+  it("a changed engine version is detected through the sealed copy", async () => {
+    await built(alice, "alice-isa");
+    await prisma.valuationSnapshot.update({ where: { userId: alice.id }, data: { engineVersion: 999 } });
+    await expect(readSnapshotState(prisma, alice.vault)).rejects.toMatchObject({ field: "engineVersion" });
   });
 });

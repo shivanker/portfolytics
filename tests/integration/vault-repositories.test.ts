@@ -21,6 +21,8 @@ import { deleteClassification, getClassification, listClassifications, saveClass
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
+import { fingerprintIndex } from "@/lib/vault/indexes";
+import { claimBuildLease, readSnapshotBlobs, readSnapshotState, storeBuild } from "@/lib/valuation/snapshot-store";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -323,6 +325,41 @@ describe("classification overrides round-trip exactly", () => {
     expect(await deleteClassification(prisma, vault, first)).toBe(true);
     expect(await getClassification(prisma, vault, first)).toBeNull();
     expect(await deleteClassification(prisma, vault, first)).toBe(false);
+  });
+});
+
+describe("valuation snapshots round-trip exactly", () => {
+  it("random blob bytes and date ranges come back byte for byte, bound to their build", async () => {
+    const r = rng(51);
+    for (let i = 0; i < 5; i += 1) {
+      const buildId = `round-trip-build-${i}`;
+      const blob = (n: number) => Buffer.from(Array.from({ length: n }, () => int(r, 256)));
+      const write = {
+        buildId,
+        engineVersion: 1 + int(r, 5),
+        inputsHash: fingerprintIndex(vault, digits(r, 64)),
+        baseCurrency: pick(r, ["GBP", "USD"]),
+        timeZone: pick(r, ["Europe/London", "America/New_York", "Asia/Kolkata"]),
+        fromDate: r() < 0.3 ? null : new Date(Date.UTC(2000 + int(r, 20), int(r, 12), 1 + int(r, 28))),
+        toDate: new Date(Date.UTC(2025, int(r, 12), 1 + int(r, 28))),
+        latestPriceDate: r() < 0.3 ? null : new Date(Date.UTC(2024, int(r, 12), 1 + int(r, 28))),
+        buildStartedAt: instant(r),
+        builtAt: instant(r),
+        durationMs: int(r, 10_000),
+        computeMs: int(r, 10_000),
+        blobs: { summary: blob(int(r, 500)), accountDays: blob(int(r, 5_000)), positionDays: blob(4 + int(r, 50_000)) }
+      };
+      expect(await claimBuildLease(prisma, vault.userId, buildId)).toBe(true);
+      expect(await storeBuild(prisma, vault, write)).toBe(true);
+      const { snapshot } = await readSnapshotState(prisma, vault);
+      expect(snapshot).toMatchObject({ id: buildId, userId: vault.userId, engineVersion: write.engineVersion, inputsHash: write.inputsHash, baseCurrency: write.baseCurrency, timeZone: write.timeZone, durationMs: write.durationMs, computeMs: write.computeMs });
+      expect(snapshot!.fromDate).toBe(write.fromDate ? write.fromDate.toISOString().slice(0, 10) : null);
+      expect(snapshot!.toDate).toBe(write.toDate.toISOString().slice(0, 10));
+      expect(snapshot!.latestPriceDate).toBe(write.latestPriceDate ? write.latestPriceDate.toISOString().slice(0, 10) : null);
+      const blobs = (await readSnapshotBlobs(prisma, vault, buildId))!;
+      for (const name of ["summary", "accountDays", "positionDays"] as const) expect(blobs[name].equals(write.blobs[name])).toBe(true);
+      expect(await readSnapshotBlobs(prisma, vault, "another-build")).toBeNull();
+    }
   });
 });
 
