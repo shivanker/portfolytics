@@ -98,6 +98,20 @@ manifest; the default for a new field is private.
 - The same value encrypts to different bytes every time. Equality on encrypted values is
   never used; blind indexes are.
 
+## Integrity
+
+Authenticated encryption protects each payload: a changed or transplanted ciphertext fails
+to open. Plaintext metadata columns are not protected that way, so the ledger must not
+depend on them alone.
+
+- A payload carries its own copy of every plaintext column that has economic meaning (for a
+  transaction: account, type, trade date, source). The vault compares the copies on every
+  read and fails loudly on a mismatch. The plaintext column is an index of the record; the
+  payload is the record.
+- Not detected: someone with write access to the database deleting rows or restoring an
+  older version of a row. Uploaded files are kept, so a ledger can be rebuilt and compared,
+  but nothing alerts on such a change today.
+
 ## Blind indexes
 
 A blind index is `HMAC-SHA256(index key, domain label, value)`, stored in its own column.

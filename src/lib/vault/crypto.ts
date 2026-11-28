@@ -3,7 +3,8 @@
  * `docs/PRIVACY_MODEL.md`. Pure functions over `Buffer`, built only from Node's `crypto`
  * (scrypt, HKDF-SHA256, AES-256-GCM, HMAC-SHA256, X25519) and `zlib` (raw deflate).
  *
- * Nothing in this file talks to the database, the session, or the logger. WP3 wires it in.
+ * Nothing in this file talks to the database, the session, or the logger; sign-in and the
+ * vault repositories wire it in.
  *
  * ## Misuse resistance
  *

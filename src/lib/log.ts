@@ -35,8 +35,8 @@
  * errors with messages; `Buffer`s only as their length, never their bytes) when either:
  *
  *   - `NODE_ENV` is not "production" (development and tests), or
- *   - the request's context says this user turned debug on (`context.debug === true`; WP3
- *     sets it from the user's time-boxed `debugUntil`).
+ *   - the request's context says this user turned debug on (`context.debug === true`;
+ *     sign-in sets it from the user's time-boxed `debugUntil`).
  *
  * There is no global switch. This module reads no environment variable other than
  * `NODE_ENV`, so `DEBUG`, `LOG_LEVEL`, and similar have no effect, and Next.js inlines

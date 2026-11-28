@@ -28,7 +28,8 @@ migrating data from the predecessor.
 | Debug logging | Per user, user-initiated, time-boxed in production. No global switch. |
 | Background work | Daily cron for shared market data only. Everything per-user runs in-request. |
 | Valuation cache | One encrypted snapshot per user, rebuilt in-request, read in memory. |
-| History | Fresh migrations (no deployed database exists). Squash to one `init` migration before the first deploy. |
+| Order of work | Refactor to in-memory analytics first (WP3), encrypt second (WP5), so each step is checked against unchanged tests. |
+| History | No deployed database exists. Packages add migrations; WP7 squashes them to one `init` before the first deploy. |
 
 ## Principles every package preserves
 
@@ -62,15 +63,22 @@ an unlocked script, never by an operator alone.
 |---|---|---|
 | WP0 | Repository bootstrap, scrubbed import, plan | done |
 | WP1 | Strip to a statement-only core without a worker | done |
-| WP2 | Vault crypto library and logger | not started |
-| WP3 | Encrypted schema, vault repositories, auth and session | not started |
-| WP4 | Valuation snapshot, in-memory analytics, shared market-data needs | not started |
-| WP5 | Statement formats and upload flow | not started |
-| WP6 | Vercel and Neon deployment | not started |
-| WP7 | Security review and hardening | not started |
+| WP2 | Vault crypto library and logger | done |
+| WP3 | In-memory analytics, valuation snapshot, shared market-data needs | not started |
+| WP4 | Sign-up, sign-in, sessions, and the key ceremony | not started |
+| WP5 | Encrypted schema, vault repositories, guardrail tests | not started |
+| WP6 | Statement formats and upload flow | not started |
+| WP7 | Vercel and Neon deployment | not started |
+| WP8 | Security review and hardening | not started |
 
-Order: WP1 and WP2 in parallel (WP2 in a worktree, new files only), then WP3, then WP4 and
-WP5, then WP6, with WP7 reviewing WP2 to WP4 before the first deploy.
+Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
+parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
+WP2, WP4, and WP5 before the first deploy.
+
+**Why analytics move off SQL before anything is encrypted.** WP3 is a behaviour-preserving
+refactor: the valuation and analytics tests keep their expected figures, so they prove the
+in-memory readers equal the SQL ones while the data is still inspectable. WP5 then changes
+only how rows are stored. Doing both at once would leave no fixed point to compare against.
 
 ## Rules for every package
 
@@ -155,158 +163,81 @@ The Cron Route" is the reference. Notes for later packages:
 - The commit and rollback routes rebuild in-request and answer `afterCommit` /
   `afterRollback`; the ledger-changing scripts rebuild after `--commit`. Other inputs to the
   fingerprint (a market-data refresh, a new day, a manual snapshot, settings) leave the
-  valuation stale until Update now, as WP4 intends. The not-built state offers "Build
+  valuation stale until Update now, as WP3 intends. The not-built state offers "Build
   valuation" instead of promising a background build.
 - `TrustSummary` lost its `sync` block and the per-account connection fields; the evidence
   strip shows coverage, valuation state, and reconciliation.
 - New code logs nothing: the cron route, the post-import follow-up, and the recompute route
-  report statuses and counts in their responses. WP3 should add `log.event` calls there.
+  report statuses and counts in their responses. WP5 adds `log.event` calls there.
 - The dev server binds 127.0.0.1:3101 and the default development database is port 5442.
 
 ## WP2: vault crypto library and logger
 
-New files only, no wiring. Runs in parallel with WP1 in a worktree.
+**Outcome (done 2026-11-28).** `src/lib/vault/crypto.ts`, `src/lib/vault/codec.ts`, and
+`src/lib/log.ts`, with 118 unit tests. The file headers are the reference for every format;
+`docs/ARCHITECTURE.md` "Vault" summarises them. What later packages need to know:
 
-**`src/lib/vault/crypto.ts`** (pure functions over `Buffer`, Node `crypto` only):
+- Keys are branded `Buffer` types (`DataKey`, `PayloadKey`, `IndexKey`, and so on), so a key
+  used for the wrong purpose does not compile. `asDataKey(bytes)` re-brands the data key read
+  back from the session cookie.
+- `derivePasswordKeys(password, salt, params?)` returns `{ params, authVerifierHash,
+  wrappingKey }`; store the parameters and the hash. `kdfParamsBelowDefaults(params)` says
+  when a user's stored parameters are weaker than the default, as the cue to re-wrap at
+  sign-in. `authVerifierMatches` compares in constant time.
+- `wrapKey` / `unwrapKey` take `{ purpose, userId }`, with purposes `data-key:password`,
+  `data-key:recovery`, and `user-private-key`.
+- `seal(payloadKey, bytes, payloadAad({ table, column, rowId, userId }), { compress })` and
+  `open(...)`. `open` caps inflated size at 64 MiB unless told otherwise.
+- `blindIndex(indexKey, domain, value)` with domains `instrument`, `import-identity`,
+  `account-identity`, and `content-identity`. Values are hashed as given: canonicalise first.
+- `sealToPublicKey` and `openWithPrivateKey` take a `{ purpose: "inbox", userId }` binding (an
+  addition to the original signature, so every ciphertext format is bound the same way).
+- `definePayloadCodec(name, zodSchema)` gives `{ encode, decode }` that round-trips Decimal,
+  Date, bigint, and nested data exactly and validates on both sides. `zFiniteDecimal` is the
+  schema for money and quantities. decimal.js does not keep trailing zeros, so a value's
+  display scale is not preserved; its value is.
+- `log.event|warn|error(name, fields)`: field types are restricted by key (`*Id`, `*Count`,
+  `*Ms`, `*Bytes`, `*Error` via `safeError`, otherwise a boolean or a string literal).
+  `log.debug(context, name, detail)` writes only outside production or when
+  `context.debug` is true. Outside production it is unrestricted, so the log canary test must
+  run the logger in production mode.
+- ESLint warns on `console.*` in `src/` outside the logger. WP5 migrates the remaining call
+  sites and makes it an error.
 
-- `derivePasswordKeys(password, salt, params)`: scrypt to 64 bytes, split into auth verifier
-  and wrapping key. Default parameters N=2^17, r=8, p=1 (set `maxmem`); parameters are
-  returned and stored so they can be raised later. Constant-time verifier comparison.
-- `generateDataKey()`, `wrapKey` / `unwrapKey` (AES-256-GCM, with AAD naming the purpose and
-  user id).
-- `generateRecoveryCode()` (at least 160 bits, grouped base32 for typing, tolerant parsing)
-  and `recoveryKey(code, salt)` (HKDF).
-- `deriveVaultKeys(dataKey)`: HKDF-SHA256 to a payload key, an index key, and a private-key
-  wrapping key, each with its own label.
-- `seal(payloadKey, plaintext, aad, { compress })` / `open(...)`: the envelope in
-  `docs/PRIVACY_MODEL.md`. `aad` is built by one helper from `{ table, column, rowId,
-  userId }`. Compression is deflate; `open` enforces a maximum inflated size.
-- `blindIndex(indexKey, domain, value)`: HMAC-SHA256, 16 bytes, base64url. Domains are a
-  closed union.
-- `generateUserKeyPair()`, `sealToPublicKey(publicKey, plaintext)`,
-  `openWithPrivateKey(privateKey, sealed)`: X25519 + HKDF + AES-256-GCM.
-- Key material is `Buffer` only; no function returns or logs a key as a string, and no
-  error message includes input bytes.
+## WP3: in-memory analytics, valuation snapshot, shared market-data needs
 
-**`src/lib/vault/codec.ts`**: JSON codec for payloads that round-trips `Decimal` (as a
-tagged string), `Date`, `null`, and nested objects exactly, with a zod schema hook per
-payload type.
-
-**`src/lib/log.ts`**: `log.event(name, fields)` where `fields` is restricted by type to
-strings from closed sets, ids, numbers, booleans, and a `safeError(error)` projection (class
-name, `code`, first stack frame location; never `message`). `log.debug(context, name,
-detail)` emits only when the context says debug is enabled for that user or
-`NODE_ENV !== "production"`. A production process ignores any global debug environment
-variable. One sink (stdout JSON lines), replaceable in tests.
-
-**ESLint**: `no-console` as an error under `src/` except `src/lib/log.ts`; allowed in
-`scripts/`. Existing `console.*` call sites in `src/` are not migrated here (WP1 is editing
-those files); the rule ships as a warning with a count in the report and WP3 flips it to an
-error after migrating.
-
-**Tests**: known-answer and round-trip tests for every function; tamper tests (bit flip in
-nonce, ciphertext, tag, and AAD each fail); wrong-key failures; AAD mismatch across row,
-table, column, and user; blind-index stability and cross-user difference; compression bomb
-rejected; recovery-code parsing; scrypt parameters honoured; logger refuses to serialise an
-`Error`, redacts by construction, and ignores a global debug flag in production.
-
-**Acceptance**: all new tests green; no change to existing files other than the ESLint
-config; no new dependency.
-
-## WP3: encrypted schema, vault repositories, auth and session
-
-The largest package. Split into two agent runs if needed: 3a (auth, session, accounts, raw
-payloads, imports, transactions, ledger reads) then 3b (snapshots, reconciliation,
-classification, export, scripts).
-
-**Auth and session** (`src/lib/security/auth.ts`, `src/app/api/auth/*`, sign-up, settings)
-
-- `User` gains: KDF salt and parameters, auth verifier hash, data key wrapped under the
-  password and under the recovery key, recovery salt, public key, wrapped private key,
-  session epoch, `debugUntil`. `passwordHash` and bcrypt go.
-- Sign-up creates all keys and shows the recovery code once. Sign-up is gated by an
-  environment setting (closed, invite code, or open); the bootstrap script performs the same
-  ceremony and prints the recovery code.
-- Sign-in, sign-out, sign-out-everywhere, password change, and recovery as in the privacy
-  model. Failed sign-ins back off per account; an unknown email costs the same time as a
-  wrong password.
-- The session cookie carries the data key (JWE). `requireVault()` returns the request-scoped
-  vault context `{ userId, role, keys, debug }` and replaces `requireUser()` wherever private
-  data is touched. Mutating routes check `Origin`.
-
-**Schema** (see the privacy model's three classes)
-
-| Model | Plaintext | Encrypted payload |
-|---|---|---|
-| `Account` | id, userId, isActive, timestamps, identity index (unique per user) | institution slug, name, type, currency, durable key, external ids |
-| `RawPayload` | id, userId, kind, replay status, size, createdAt, content index | content (compressed, own column); provider, source reference, file name, metadata, error |
-| `ImportBatch` | id, userId, rawPayloadId, status, source, counts, timestamps | file name |
-| `ImportRow` | id, batch id, row number, disposition, transaction link | canonical row, errors |
-| `Transaction` | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps, import-identity index (unique per user and account), instrument index | instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle date, external id, description, metadata |
-| `BrokerSnapshotSet` | id, userId, accountId, rawPayloadId, source, asOf, completeness flags, createdAt | positions and cash balances (the separate position and cash tables go) |
-| `ReconciliationRun` | id, userId, status, asOf, createdAt | tolerance and all items (the item table goes); keep the newest 20 runs per user |
-| `UserInstrumentClassification` | id, userId, instrument index, updatedAt | instrument id and the override fields |
-| `UserAnalyticsSettings` | all fields (preferences are metadata) | none |
-
-- Foreign keys from private rows to `Instrument` and `Institution` are dropped (the id lives
-  in the payload).
-- Row ids are generated in code before insert, because the AAD includes them.
-
-**Vault** (`src/lib/vault/`)
-
-- `manifest.ts`: the classification of every model and field.
-- `context.ts`: building the context from a session or, for scripts, from a password prompt.
-- `repos/*.ts`: one module per private model with typed, decrypted reads and encrypting
-  writes that accept a Prisma client or transaction. Callers never see ciphertext.
-- Lint (`no-restricted-syntax`) forbids Prisma access to private models outside
-  `src/lib/vault/` and tests.
-
-**Convert**
-
-- `src/lib/ledger/` (ingestion, dedup with the keyed import-identity index, accounts,
-  instruments' private side, holdings, snapshots, manual snapshots, reconciliation,
-  transaction filter), `src/lib/raw-payloads.ts`, `src/lib/export/user-export.ts`, the
-  import, transaction, reconciliation, account, and settings routes and pages.
-- The serializable commit keeps its guarantees: reclassification inside the transaction,
-  unique-constraint idempotency on the import-identity index, conflicts preserved for review.
-- Scripts that touch user data take `--user <email>` and unlock by password prompt or
-  `PORTFOLYTICS_PASSWORD`.
-- Migrate remaining `console.*` in `src/` to `log`, and make the lint rule an error.
-
-**Tests**
-
-- The manifest test and the at-rest canary test from the privacy model.
-- The existing Postgres suites for ingestion, snapshots, manual snapshots, reconciliation,
-  and transactions pass through the vault with a test key.
-- Auth: sign-up, sign-in, wrong password, password change keeps data readable, recovery
-  restores access, an old cookie fails after an epoch bump, a tampered cookie fails, one
-  user's key cannot open another user's rows.
-
-**Acceptance**: analytics may be temporarily served from a rebuilt-on-demand path or marked
-unavailable where they depend on WP4; everything else works end to end with encrypted
-storage, and all checks are green.
-
-## WP4: valuation snapshot, in-memory analytics, shared market-data needs
+A behaviour-preserving refactor with plaintext storage. No figure on any page, in any test,
+or from `scripts/valuation.ts` may change. Existing expected values are the proof; do not
+edit one. A test that asserted on a table that no longer exists is rewritten to assert the
+same facts on the snapshot.
 
 **Valuation cache**
 
 - Replace `ValuationRun`, `ValuationState`, `PortfolioDay`, `PositionDay`, and
   `ValuationIssue` with one `ValuationSnapshot` row per user: engine version, inputs
-  fingerprint (as a keyed hash), build time and duration, and compressed encrypted blobs for
-  the summary and issues, the account-day series, and the position-days.
-- `computeValuation(inputs)` stays the pure engine. `src/lib/valuation/inputs.ts` loads the
-  ledger through the vault. The fingerprint is computed from cheap plaintext aggregates
-  (counts and newest `updatedAt` of the user's rows), preferences, the valuation date, the
-  engine version, and a global market-data version.
-- Rebuild is in-request: after an import commit, on `POST /api/analytics/recompute`, and
-  from `scripts/valuation.ts`. A page renders the existing snapshot and lets the Update-now
-  control refresh a stale one; a missing snapshot is built before rendering.
+  fingerprint, build time and duration, date range, and three compressed blobs encoded with
+  `definePayloadCodec`: the summary (stats and issues), the account-day series, and the
+  position-days. Blobs are not encrypted yet; WP5 seals the same bytes.
+- `computeValuation(inputs)` stays the pure engine and keeps every per-position-day field,
+  including the price source, so coverage and estimate labelling are unchanged.
+- `src/lib/valuation/inputs.ts` and the analytics services read the user's ledger through
+  one loader module (accounts, transactions, broker snapshot sets, classification
+  overrides), so that WP5 changes only that module's source.
+- The fingerprint is computed from cheap aggregates that will stay plaintext in WP5 (counts
+  and newest `updatedAt` of the user's rows), preferences, the valuation date, the engine
+  version, and a global market-data version. It must change whenever the old fingerprint
+  would have.
+- Rebuild stays in-request behind `rebuildAfterLedgerChange` and `recomputeValuation`
+  (WP1). Building twice from the same inputs gives byte-identical decoded content. A failed
+  build leaves the previous snapshot in place. `verify` and `explain` in
+  `scripts/valuation.ts` keep working and `verify` still proves the daily identity, the
+  match with ledger holdings, and that the stored snapshot equals a fresh computation.
 
 **Analytics services**
 
-- Rewrite the loaders in `src/lib/analytics/services/load.ts`, `holding-detail.ts`, and the
-  other raw SQL readers as in-memory functions over the decoded snapshot and the vault's
-  ledger rows. The service contracts in `src/lib/analytics/types.ts` do not change, so the
+- Rewrite the raw SQL readers in `src/lib/analytics/services/` (`load.ts`,
+  `holding-detail.ts`, and the others) as in-memory functions over the decoded snapshot and
+  the loader's ledger rows. The contracts in `src/lib/analytics/types.ts` do not change, so
   pages and components do not change.
 - Decode lazily. Position-days are stored grouped by position so a page that needs a few
   dates or one instrument does not parse every Decimal. Target: server time for each
@@ -319,22 +250,130 @@ storage, and all checks are green.
 
 - `InstrumentMarketLink` gains `neededFrom` (a date rounded down to 1 January). An import
   commit lowers it for the instruments it touched. The refresh plans from `neededFrom` and
-  listing staleness only; it no longer reads any user's transactions. Benchmarks and FX
-  cover from the earliest `neededFrom`.
-- Symbol resolution's trade-price cross-check takes the importing user's trades as an
-  argument and runs in that user's request. The cron never resolves; it only refreshes.
+  listing staleness only. Benchmarks and FX cover from the earliest `neededFrom`.
+- No market-data code reads `Transaction` or any other private table. Symbol resolution's
+  trade-price cross-check takes the importing user's trades as an argument and runs in that
+  user's request; the cron only refreshes. A test proves the cron path touches no private
+  table.
 - A signed-in, budgeted `POST /api/market-data/prepare` lets the client drive resolution and
   backfill for a newly imported portfolio in short calls with progress, then triggers the
   rebuild. Valuation uses trade-price estimates until closes arrive, as it does today.
 - Catalogue rows (`Instrument`, `InstrumentAlias`, `InstrumentMarketLink`) store
   day-granular creation dates.
 
-**Tests**: the log canary test from the privacy model, now that every route exists; the
-valuation and analytics suites pass on the snapshot; `verify` in `scripts/valuation.ts`
-still proves the daily identity and the match with ledger holdings; a test proves the cron
-route touches no private table.
+**Acceptance**: every valuation and analytics test passes with its original expected values;
+the latency target holds; no raw SQL or Prisma query outside the loader module reads a
+private table from valuation, analytics, or market-data code; all checks green.
 
-## WP5: statement formats and upload flow
+## WP4: sign-up, sign-in, sessions, and the key ceremony
+
+Runs in parallel with WP3 in a worktree. Touches authentication only: no private table is
+encrypted yet and existing data access keeps using the user id.
+
+- `User` gains: KDF salt and parameters, auth verifier hash, the data key wrapped under the
+  password and under the recovery key, recovery salt, public key, wrapped private key,
+  session epoch, `debugUntil`, and sign-in throttling fields. `passwordHash` and `bcryptjs`
+  go. This is a new migration, not an edit of `init`.
+- Sign-up creates every key and shows the recovery code once, with a confirmation step.
+  Sign-up is gated by an environment setting: closed (default), invite code, or open. A
+  bootstrap script performs the same ceremony for the first user and prints the recovery
+  code; `prisma/seed.ts` no longer creates users.
+- Sign-in derives the keys, checks the verifier, unwraps the data key, and re-wraps under
+  stronger parameters when `kdfParamsBelowDefaults` says so. An unknown email costs the same
+  time as a wrong password (derive against a dummy salt). Failed sign-ins back off per
+  account.
+- The session cookie is a JWE (`dir`, `A256GCM`, key derived from `AUTH_SECRET` with HKDF)
+  carrying the user id, role, session epoch, and data key; `HttpOnly`, `Secure` in
+  production, `SameSite=Lax`, seven days. `requireVault()` (pages) and `requireApiVault()`
+  (routes) verify it against the user row and return the request-scoped context
+  `{ userId, role, keys, debug }`. They replace `requireUser()` and `requireApiUser()`
+  everywhere. The context is passed explicitly and never stored in module state.
+- Sign-out, sign-out-everywhere (epoch bump), password change (re-wrap, epoch bump), and
+  recovery (recovery code plus new password, new recovery code issued).
+- Settings gains: change password, sign out everywhere, and the time-boxed debug switch.
+- Mutating routes check `Origin`. Auth routes log through `log.event` with ids and outcomes
+  only.
+- `src/lib/vault/context.ts` also builds a context for scripts from `--user <email>` and a
+  password prompt or `PORTFOLYTICS_PASSWORD`.
+
+**Tests**: sign-up, sign-in, wrong password, unknown email timing path, throttling, password
+change keeps the data key, recovery restores it and rotates the code, an old cookie fails
+after an epoch bump, a tampered or foreign cookie fails, closed sign-up refuses, the debug
+window expires.
+
+**Acceptance**: every page and route authenticates through the vault context; all existing
+suites pass unchanged apart from their sign-in helper; all checks green.
+
+## WP5: encrypted schema, vault repositories, guardrail tests
+
+Storage changes; behaviour does not. Split into two runs if needed: 5a (accounts, raw
+payloads, imports, transactions, and everything that reads the ledger) then 5b (broker
+evidence, reconciliation, classification, the valuation snapshot, export, scripts, and the
+guardrail tests).
+
+**Schema** (see the privacy model's three classes)
+
+| Model | Plaintext | Encrypted payload |
+|---|---|---|
+| `Account` | id, userId, isActive, timestamps, identity index (unique per user) | institution slug, name, type, currency, durable key, external ids |
+| `RawPayload` | id, userId, kind, replay status, size, createdAt, content index | content (compressed, own column); provider, source reference, file name, metadata, error |
+| `ImportBatch` | id, userId, rawPayloadId, status, source, counts, timestamps | file name |
+| `ImportRow` | id, batch id, row number, disposition, transaction link | canonical row, errors |
+| `Transaction` | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps, import-identity index (unique per user and account), instrument index | instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle date, external id, description, metadata |
+| `BrokerSnapshotSet` | id, userId, accountId, rawPayloadId, source, asOf, completeness flags, createdAt | positions and cash balances (the separate position and cash tables go) |
+| `ReconciliationRun` | id, userId, status, asOf, createdAt | tolerance and all items, each still naming the evidence set it used (the item table goes); keep the newest 20 runs per user |
+| `UserInstrumentClassification` | id, userId, instrument index, updatedAt | instrument id and the override fields |
+| `ValuationSnapshot` | userId, engine version, build time and duration | fingerprint (stored as a keyed hash), date range, and the three blobs, sealed with compression |
+| `UserAnalyticsSettings` | all fields (preferences are metadata) | none |
+
+- Foreign keys from private rows to `Instrument` and `Institution` are dropped (the id lives
+  in the payload).
+- Row ids are generated in code before insert, because the AAD includes them.
+- **Authenticated copies.** A payload also carries the plaintext columns that have economic
+  meaning (for a transaction: account id, type, trade date, source; for a snapshot set:
+  account id, as-of, completeness flags). The repository compares them on every read and
+  fails loudly on a mismatch, so a changed plaintext column cannot silently change the
+  ledger. See the privacy model's "Integrity".
+
+**Vault** (`src/lib/vault/`)
+
+- `manifest.ts`: the classification of every model and field.
+- `repos/*.ts`: one module per private model with typed, decrypted reads and encrypting
+  writes that accept a Prisma client or transaction. Callers never see ciphertext. Every
+  value round-trips exactly; a property-style test per repository proves it.
+- Lint (`no-restricted-syntax`) forbids Prisma access to private models outside
+  `src/lib/vault/` and tests.
+
+**Convert**
+
+- WP3's ledger loader, `src/lib/ledger/` (ingestion, dedup with the keyed import-identity
+  index, accounts, holdings, snapshots, manual snapshots, reconciliation, transaction
+  filter), `src/lib/raw-payloads.ts`, `src/lib/export/user-export.ts`, the valuation
+  snapshot store, and the import, transaction, reconciliation, account, and settings routes
+  and pages.
+- The serializable commit keeps its guarantees: the raw payload is stored before any
+  normalized write, reclassification happens inside the transaction, the unique constraint
+  on the import-identity index makes a re-import add nothing, and economic differences stay
+  as reviewable conflicts. Rollback and replay from the stored raw payload keep working.
+- Scripts that touch user data unlock through `src/lib/vault/context.ts`.
+- Migrate remaining `console.*` in `src/` to `log`, add `log.event` calls to the cron route,
+  the post-import follow-up, and the recompute route, and make the lint rule an error.
+- Private pages and routes are dynamic and send `Cache-Control: private, no-store`.
+
+**Tests**
+
+- The field manifest test, the at-rest canary test, and the log canary test from the privacy
+  model (the logger in production mode).
+- The existing Postgres suites for ingestion, snapshots, manual snapshots, reconciliation,
+  transactions, valuation, and analytics pass through the vault with a test key and their
+  original expected values.
+- One user's key cannot open another user's rows; a ciphertext moved to another row, column,
+  or user fails; a tampered plaintext column is detected through its authenticated copy.
+
+**Acceptance**: everything works end to end with encrypted storage, the guardrail tests are
+in the default suites, and all checks are green.
+
+## WP6: statement formats and upload flow
 
 - A format registry in `src/lib/import/formats/`: `detect(content, fileName)` and
   `parse(content, options)` returning canonical accounts and transactions, held-out rows with
@@ -349,12 +388,13 @@ route touches no private table.
   vault.
 - The Imports page explains what each broker's export is and where to get it.
 
-## WP6: Vercel and Neon
+## WP7: Vercel and Neon
 
 - Prisma with Neon's pooled connection for the app and the direct connection for
   migrations; `prisma migrate deploy` in the build.
-- `vercel.json`: function region next to the database, `maxDuration` per route, one daily
-  cron for `/api/cron/market-data`.
+- `vercel.json`: function region next to the database; `maxDuration` above 45 s for the cron
+  route and comfortably above "commit plus 10 s plus rebuild" for the import commit route;
+  one daily cron for `/api/cron/market-data`.
 - Environment: `DATABASE_URL`, `DIRECT_DATABASE_URL`, `AUTH_SECRET`, `CRON_SECRET`, the
   market-data settings, the sign-up mode. Preview deployments never point at the production
   database.
@@ -364,12 +404,13 @@ route touches no private table.
 - Deployment itself (creating the Vercel project and the Neon database, domains) waits for
   the owner's go-ahead.
 
-## WP7: security review and hardening
+## WP8: security review and hardening
 
-An independent review of WP2 to WP4 before the first deploy: key handling, the envelope and
-AAD, session and cookie handling, recovery, throttling, every place plaintext could persist
-or leak (logs, errors, caches, URLs, responses, module state), and whether the guardrail
-tests would actually catch a regression. Findings are fixed or recorded here with a reason.
+An independent review of WP2, WP4, and WP5 before the first deploy: key handling, the
+envelope and AAD, session and cookie handling, recovery, throttling, every place plaintext
+could persist or leak (logs, errors, caches, URLs, responses, module state), and whether the
+guardrail tests would actually catch a regression. Findings are fixed or recorded here with
+a reason.
 
 ## Open questions for the owner
 

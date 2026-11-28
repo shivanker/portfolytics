@@ -12,9 +12,10 @@ hosted on Vercel with Neon Postgres. Read these before making non-trivial change
 For UI work also read `docs/analytics/design/DESIGN_SPEC.md` and
 `src/components/analytics/README.md` (UI primitives and page rules).
 
-Code comments cite `TECH_PLAN`, `BUILD_NOTES`, and `WP1` to `WP3` section numbers. Those are
-design records of the private predecessor and are not in this repository. Treat the comment
-text and `docs/ARCHITECTURE.md` as the authority; do not go looking for the files.
+Older code comments cite `TECH_PLAN`, `BUILD_NOTES`, and work packages `WP0` to `WP5`. Those
+are design records and packages of the private predecessor, not the packages in
+`docs/PLAN.md`, and the files are not in this repository. Treat the comment text and
+`docs/ARCHITECTURE.md` as the authority; do not go looking for the files.
 
 ## Agent Memory Policy
 
@@ -74,6 +75,11 @@ Privacy (details and rationale in `docs/PRIVACY_MODEL.md`):
   `src/lib/vault/`.
 - A decrypted value or a key never reaches a log line, an error message sent to logs, a URL,
   a cache shared between requests, module-level state, or an outbound request.
+- Encrypt a private value with
+  `seal(keys.payloadKey, codec.encode(value), payloadAad({ table, column, rowId, userId }))`.
+  Never build additional authenticated data by hand and never reuse a row id.
+- Log a caught error as `safeError(error)`. Never pass the error or its message to a log
+  call.
 - Every schema field is classified in the vault manifest as shared, metadata, or private.
   A new field is private unless there is a recorded reason for it not to be.
 - Market prices and FX are shared reference data. Only tickers, FIGI or ISIN identifiers,
@@ -146,6 +152,13 @@ only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pa
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
   `rebuildValuation`; `jobs.ts` has `rebuildAfterLedgerChange`, which the import commit and
   rollback routes and the ledger-changing scripts call.
+- `src/lib/vault/crypto.ts`: the key hierarchy and ciphertext formats (scrypt, HKDF,
+  AES-256-GCM envelopes bound by `payloadAad`, blind indexes, X25519 sealed boxes). Formats
+  are pinned by regression vectors; changing one breaks stored data.
+- `src/lib/vault/codec.ts`: the lossless payload codec; one
+  `definePayloadCodec(name, zodSchema)` per private payload type.
+- `src/lib/log.ts`: the only logger in `src/`. Fields are restricted by key name; errors are
+  logged as `safeError(e)`.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,
   holding returns, concentration. Pure functions.
 - `src/lib/analytics/classification/`: taxonomy, curated seed, per-field resolution.

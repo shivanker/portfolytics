@@ -2,9 +2,9 @@
 
 > **Encryption is not built yet.** Statement and activity upload is the only data source, and
 > nothing runs in the background except a market-data cron. Per-user encryption at rest
-> (`docs/PRIVACY_MODEL.md`) arrives in WP3 and the per-user valuation snapshot in WP4
-> (`docs/PLAN.md`); until then private tables are plaintext and valuations use the tables
-> described under "Valuation Cache".
+> (`docs/PRIVACY_MODEL.md`) and the per-user valuation snapshot are still to come; `docs/PLAN.md`
+> has the order. Until then private tables are plaintext and valuations use the tables
+> described under "Valuation Cache". The cryptography they will use is in place: see "Vault".
 
 ## Core Principle
 
@@ -110,6 +110,37 @@ All private records are scoped by `user_id`, and every route and service interse
 is asked for with the signed-in user's own rows. There are no per-user broker or aggregator
 API keys; a future live connection uses platform credentials (`docs/PRIVACY_MODEL.md` "Future
 live connections").
+
+## Vault
+
+`src/lib/vault/crypto.ts` holds every key and ciphertext format behind
+`docs/PRIVACY_MODEL.md`; its header comment is the byte-level reference, and regression
+vectors in its tests pin each format, because changing one breaks stored data.
+
+- **Key flow.** Password, through scrypt (N=2^17, r=8, p=1, parameters stored per user), to a
+  64-byte master that is split into an auth verifier (only its SHA-256 is stored) and a
+  wrapping key. The wrapping key unwraps the 32-byte random data key. HKDF-SHA256 turns the
+  data key into a payload key, an index key, and a key that wraps the user's X25519 private
+  key. A recovery code (160 random bits) goes through HKDF to a second key that wraps the
+  same data key.
+- **Envelope.** One header byte (format and a compression flag), a random 96-bit nonce, the
+  AES-256-GCM ciphertext, and the tag. The additional authenticated data is the header plus
+  length-prefixed fields: for a payload, the table, column, row id, and user id. A
+  ciphertext therefore cannot be opened under another row, column, or user, and a wrapped
+  key or sealed box can never be opened as a payload.
+- **Blind index.** HMAC-SHA256 over a domain and a value under the index key, truncated to
+  16 bytes. Stable for one user, unrelated across users and domains.
+- **Sealed box.** Ephemeral X25519, HKDF, AES-256-GCM, bound to a purpose and user id.
+  Reserved for depositing data for a signed-out user.
+- **Codec.** `src/lib/vault/codec.ts` encodes payloads as tagged JSON that round-trips
+  Decimal, Date, bigint, and nested data exactly, validated by a zod schema on encode and
+  decode. `open` refuses to inflate a compressed payload beyond 64 MiB by default.
+
+`src/lib/log.ts` is the only logger in `src/`. A line carries an event name and fields whose
+types are restricted by key, so a value or an error message cannot be logged by accident;
+`safeError` keeps an error's class, code, and stack location only. `log.debug` writes
+unrestricted detail outside production, and in production only for a user who switched
+debugging on.
 
 ## Inline Jobs And The Cron Route
 
