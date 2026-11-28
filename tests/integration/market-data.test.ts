@@ -25,7 +25,9 @@ import { refreshMarketData } from "@/lib/market-data/refresh";
 import { resolveInstrumentLinks } from "@/lib/market-data/resolution";
 import { backfillNewInstruments, BUDGET_RESERVE_MS, prepareMarketData, runScheduledMarketData } from "@/lib/market-data/jobs";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -162,15 +164,14 @@ async function resetDatabase() {
 }
 
 async function createContext(email = "market-data@example.test", role: UserRole = UserRole.USER) {
-  const user = await prisma.user.create({ data: { email, ...TEST_USER_KEYS, role } });
+  const created = await createVaultUser(prisma, { email, role });
+  const user = Object.assign(created.user, { vault: created.vault });
   const institution = await prisma.institution.upsert({
     where: { slug: "market-data-test" },
     update: {},
     create: { slug: "market-data-test", name: "Market Data Test" }
   });
-  const account = await prisma.account.create({
-    data: { userId: user.id, institutionId: institution.id, name: "Test account", currency: "GBP", durableKey: `market-data-test:${email}` }
-  });
+  const account = await seedAccount(prisma, user.vault, { institutionSlug: institution.slug, name: "Test account", currency: "GBP", durableKey: `market-data-test:${email}` });
   return { user, account };
 }
 
@@ -188,29 +189,26 @@ async function recordNeeds(row: { instrumentId: string | null; tradeDate: Date; 
 }
 
 /** The user's instrument facts, as the user's own request loads them. */
-function factsOf(context: { user: { id: string } }) {
-  return loadUserInstrumentFacts(prisma, context.user.id);
+function factsOf(context: { user: { vault: VaultContext } }) {
+  return loadUserInstrumentFacts(prisma, context.user.vault);
 }
 
 let tradeCounter = 0;
-async function trade(context: { user: { id: string }; account: { id: string } }, instrumentId: string, date: LocalDate, side: "BUY" | "SELL", quantity: string, price: string, currency = "USD") {
+async function trade(context: { user: { vault: VaultContext }; account: { id: string } }, instrumentId: string, date: LocalDate, side: "BUY" | "SELL", quantity: string, price: string, currency = "USD") {
   tradeCounter += 1;
   const signed = side === "BUY" ? D(quantity) : D(quantity).neg();
   await recordNeeds({ instrumentId, tradeDate: new Date(`${date}T15:00:00Z`), currency });
-  await prisma.transaction.create({
-    data: {
-      userId: context.user.id,
-      accountId: context.account.id,
-      instrumentId,
-      source: TransactionSource.MANUAL,
-      type: side === "BUY" ? TransactionType.BUY : TransactionType.SELL,
-      tradeDate: new Date(`${date}T15:00:00Z`),
-      currency,
-      quantity: signed.toFixed(),
-      price,
-      amount: signed.mul(price).neg().toFixed(),
-      dedupKey: `trade-${tradeCounter}`
-    }
+  await seedTransaction(prisma, context.user.vault, {
+    accountId: context.account.id,
+    instrumentId,
+    source: TransactionSource.MANUAL,
+    type: side === "BUY" ? TransactionType.BUY : TransactionType.SELL,
+    tradeDate: new Date(`${date}T15:00:00Z`),
+    currency,
+    quantity: signed.toFixed(),
+    price,
+    amount: signed.mul(price).neg().toFixed(),
+    dedupKey: `trade-${tradeCounter}`
   });
 }
 
@@ -589,9 +587,7 @@ describe("FX", () => {
     // A new currency triggers one full-range fill; an unpublished one is recorded and not chased.
     const chf = await prisma.instrument.create({ data: { name: "CHF test", symbol: "CHFT", currency: "CHF" } });
     await recordNeeds({ instrumentId: chf.id, tradeDate: new Date("2024-01-05T12:00:00Z"), currency: "ARS" });
-    await prisma.transaction.create({
-      data: { userId: context.user.id, accountId: context.account.id, instrumentId: chf.id, source: TransactionSource.MANUAL, type: TransactionType.DIVIDEND, tradeDate: new Date("2024-01-05T12:00:00Z"), currency: "ARS", amount: "1", dedupKey: "ars-1" }
-    });
+    await seedTransaction(prisma, context.user.vault, { accountId: context.account.id, instrumentId: chf.id, source: TransactionSource.MANUAL, type: TransactionType.DIVIDEND, tradeDate: new Date("2024-01-05T12:00:00Z"), currency: "ARS", amount: "1", dedupKey: "ars-1" });
     const withNew = await refreshFx(prisma, fx, new Date("2024-01-16T13:00:00Z"));
     expect(withNew).toMatchObject({ full: true, missing: ["ARS"], currencies: ["ARS", "GBP", "USD"] });
     const afterMissing = await refreshFx(prisma, fx, new Date("2024-01-16T14:00:00Z"));

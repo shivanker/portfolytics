@@ -9,7 +9,9 @@ import {
   ingestManualSnapshot,
   MAX_MANUAL_SNAPSHOT_BYTES,
 } from "@/lib/ledger/manual-snapshots";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -33,29 +35,25 @@ async function resetDatabase() {
 }
 
 async function createContext(email: string) {
-  const user = await prisma.user.create({
-    data: { email, ...TEST_USER_KEYS },
-  });
+  const created = await createVaultUser(prisma, { email });
+  const user = Object.assign(created.user, { vault: created.vault });
   const institution = await prisma.institution.upsert({
     where: { slug: "manual-snapshot-test" },
     update: {},
     create: { slug: "manual-snapshot-test", name: "Manual Snapshot Test" },
   });
-  const account = await prisma.account.create({
-    data: {
-      userId: user.id,
-      institutionId: institution.id,
-      name: "Test ISA",
-      accountType: AccountType.ISA,
-      currency: "GBP",
-      durableKey: `${institution.slug}:${email}`,
-    },
+  const account = await seedAccount(prisma, user.vault, {
+    institutionSlug: institution.slug,
+    name: "Test ISA",
+    accountType: AccountType.ISA,
+    currency: "GBP",
+    durableKey: `${institution.slug}:${email}`,
   });
   return { user, institution, account };
 }
 
 async function createVisibleInstrument(params: {
-  userId: string;
+  vault: VaultContext;
   accountId: string;
   symbol?: string;
 }) {
@@ -67,19 +65,16 @@ async function createVisibleInstrument(params: {
       currency: "GBP",
     },
   });
-  await prisma.transaction.create({
-    data: {
-      userId: params.userId,
-      accountId: params.accountId,
-      instrumentId: instrument.id,
-      source: TransactionSource.MANUAL,
-      type: TransactionType.ADJUSTMENT,
-      tradeDate: new Date("2026-08-01T00:00:00.000Z"),
-      currency: "GBP",
-      quantity: "0",
-      amount: "0",
-      dedupKey: `instrument-access:${instrument.id}`,
-    },
+  await seedTransaction(prisma, params.vault, {
+    accountId: params.accountId,
+    instrumentId: instrument.id,
+    source: TransactionSource.MANUAL,
+    type: TransactionType.ADJUSTMENT,
+    tradeDate: new Date("2026-08-01T00:00:00.000Z"),
+    currency: "GBP",
+    quantity: "0",
+    amount: "0",
+    dedupKey: `instrument-access:${instrument.id}`,
   });
   return instrument;
 }
@@ -109,7 +104,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       "manual-snapshot@example.com",
     );
     const instrument = await createVisibleInstrument({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
     });
     const content = `${JSON.stringify(
@@ -131,7 +126,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
 
     const result = await ingestManualSnapshot({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       content,
     });
@@ -182,7 +177,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: user.id,
+        vault: user.vault,
         accountId: account.id,
         content,
       }),
@@ -210,7 +205,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: other.user.id,
+        vault: other.user.vault,
         accountId: owner.account.id,
         content,
       }),
@@ -218,7 +213,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: other.user.id,
+        vault: other.user.vault,
         accountId: "missing-account",
         content,
       }),
@@ -244,7 +239,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: user.id,
+        vault: user.vault,
         accountId: account.id,
         content: hiddenContent,
       }),
@@ -252,7 +247,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: user.id,
+        vault: user.vault,
         accountId: account.id,
         content: numberContent,
       }),
@@ -270,7 +265,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
   it("retains repeated reports as separate auditable occurrences", async () => {
     const { user, account } = await createContext("manual-duplicate@example.com");
     const instrument = await createVisibleInstrument({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
     });
     const content = JSON.stringify({
@@ -280,7 +275,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     });
     const params = {
       prisma,
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       content,
     };
@@ -304,7 +299,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
 
     const positionOnly = await ingestManualSnapshot({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       content: JSON.stringify({
         asOf: "2026-08-13T12:00:00.000Z",
@@ -313,7 +308,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     });
     const cashOnly = await ingestManualSnapshot({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       content: JSON.stringify({
         asOf: "2026-08-13T13:00:00.000Z",
@@ -322,7 +317,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     });
     const bothEmpty = await ingestManualSnapshot({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       content: JSON.stringify({
         asOf: "2026-08-13T14:00:00.000Z",
@@ -354,7 +349,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
   it("rejects omitted domains, duplicate normalized keys, and unknown fields", async () => {
     const { user, account } = await createContext("manual-schema@example.com");
     const instrument = await createVisibleInstrument({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
     });
     const invalidDocuments = [
@@ -384,7 +379,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       await expect(
         ingestManualSnapshot({
           prisma,
-          userId: user.id,
+          vault: user.vault,
           accountId: account.id,
           content: JSON.stringify(document),
         }),
@@ -403,7 +398,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     const owner = await createContext("manual-instrument-owner@example.com");
     const other = await createContext("manual-instrument-other@example.com");
     const instrument = await createVisibleInstrument({
-      userId: owner.user.id,
+      vault: owner.user.vault,
       accountId: owner.account.id,
       symbol: "OTHER",
     });
@@ -411,7 +406,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: other.user.id,
+        vault: other.user.vault,
         accountId: other.account.id,
         content: JSON.stringify({
           asOf: "2026-08-13T12:00:00.000Z",
@@ -432,7 +427,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: user.id,
+        vault: user.vault,
         accountId: account.id,
         content,
       }),
@@ -452,7 +447,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     await expect(
       ingestManualSnapshot({
         prisma,
-        userId: user.id,
+        vault: user.vault,
         accountId: account.id,
         content: "x".repeat(MAX_MANUAL_SNAPSHOT_BYTES + 1),
       }),

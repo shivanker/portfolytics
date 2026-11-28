@@ -27,11 +27,15 @@ if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicat
 const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
 if (databaseName !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
 
-const session = vi.hoisted(() => ({ userId: "" }));
+const session = vi.hoisted(() => ({ userId: "", vaults: new Map<string, unknown>() }));
 vi.mock("@/lib/security/auth", () => ({
   requireApiUser: async () => {
     if (!session.userId) throw Object.assign(new Error("Unauthorized"), { status: 401 });
     return { id: session.userId };
+  },
+  requireApiVault: async () => {
+    if (!session.userId) throw Object.assign(new Error("Unauthorized"), { status: 401 });
+    return session.vaults.get(session.userId);
   }
 }));
 vi.mock("@/lib/prisma", async () => {
@@ -48,7 +52,9 @@ import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings,
 import { PERIOD_KEYS, type AnalyticsQueryInput, type OverviewData } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
 import { prisma } from "@/lib/prisma";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const VWRP = "mkt_yahoo_VWRP_L";
 /** FTSE 100's proxy, injected with history that starts inside the seeded window (2025-02-10). */
@@ -57,6 +63,15 @@ const END = "2025-03-31";
 
 type Ids = { userA: string; userB: string; userC: string; t: string; g: string; bAcc: string; cAcc: string; alph: string; beta: string; gamma: string; bOnly: string };
 let ids: Ids;
+/** Each seeded user's vault context, keyed as in `ids`. */
+let vaults: Record<"userA" | "userB" | "userC", VaultContext>;
+
+/** A synthetic user with real keys, registered with the mocked session. */
+async function vaultUser(email: string) {
+  const { user, vault } = await createVaultUser(prisma, { email });
+  session.vaults.set(user.id, vault);
+  return Object.assign(user, { vault });
+}
 
 const benchClose = (d: string) => (d <= "2025-01-31" ? "100" : d <= "2025-02-28" ? "110" : "121");
 
@@ -89,16 +104,17 @@ function cashG(d: string) {
 
 async function seed(): Promise<Ids> {
   const [userA, userB, userC] = await Promise.all(
-    ["analytics-a@example.test", "analytics-b@example.test", "analytics-c@example.test"].map((email) => prisma.user.create({ data: { email, ...TEST_USER_KEYS } }))
+    ["analytics-a@example.test", "analytics-b@example.test", "analytics-c@example.test"].map((email) => vaultUser(email))
   );
+  vaults = { userA: userA.vault, userB: userB.vault, userC: userC.vault };
   const alphaBroker = await prisma.institution.create({ data: { slug: "alpha-broker", name: "Alpha Broker" } });
   const betaBroker = await prisma.institution.create({ data: { slug: "beta-broker", name: "Beta Broker" } });
-  const account = (userId: string, institutionId: string, name: string, accountType: AccountType) =>
-    prisma.account.create({ data: { userId, institutionId, name, accountType, currency: "GBP", durableKey: `${userId}:${name}` } });
-  const t = await account(userA.id, alphaBroker.id, "Alpha ISA", AccountType.ISA);
-  const g = await account(userA.id, betaBroker.id, "Beta GIA", AccountType.GIA);
-  const bAcc = await account(userB.id, alphaBroker.id, "B's ISA", AccountType.ISA);
-  const cAcc = await account(userC.id, alphaBroker.id, "C's ISA", AccountType.ISA);
+  const account = (user: { id: string; vault: VaultContext }, institutionSlug: string, name: string, accountType: AccountType) =>
+    seedAccount(prisma, user.vault, { institutionSlug, name, accountType, currency: "GBP", durableKey: `${user.id}:${name}` });
+  const t = await account(userA, alphaBroker.slug, "Alpha ISA", AccountType.ISA);
+  const g = await account(userA, betaBroker.slug, "Beta GIA", AccountType.GIA);
+  const bAcc = await account(userB, alphaBroker.slug, "B's ISA", AccountType.ISA);
+  const cAcc = await account(userC, alphaBroker.slug, "C's ISA", AccountType.ISA);
   const instrument = (name: string, symbol: string) => prisma.instrument.create({ data: { name, symbol, currency: "GBP" } });
   const alph = await instrument("Alpha Holdings plc", "ALPH.L");
   const beta = await instrument("Beta Industries plc", "BETA.L");
@@ -106,7 +122,7 @@ async function seed(): Promise<Ids> {
   const bOnly = await instrument("Only B Holds This plc", "BONL.L");
 
   // Ledger.
-  await insertTransactions(prisma, userA.id, [
+  await insertTransactions(prisma, userA.vault, [
     { accountId: t.id, type: "DEPOSIT", date: "2025-01-01", amount: "1000" },
     { accountId: t.id, type: "BUY", date: "2025-01-01", amount: "-500", instrumentId: alph.id, quantity: "10", price: "50" },
     { accountId: t.id, type: "BUY", date: "2025-01-10", amount: "-100", instrumentId: gamma.id, quantity: "20", price: "5" },
@@ -119,12 +135,12 @@ async function seed(): Promise<Ids> {
     { accountId: g.id, type: "WITHDRAWAL", date: "2025-03-15", amount: "-500" },
     { accountId: g.id, type: "INTEREST", date: "2025-03-31", amount: "1" }
   ]);
-  await insertTransactions(prisma, userB.id, [
+  await insertTransactions(prisma, userB.vault, [
     { accountId: bAcc.id, type: "DEPOSIT", date: "2025-01-01", amount: "5000" },
     { accountId: bAcc.id, type: "BUY", date: "2025-01-01", amount: "-2500", instrumentId: alph.id, quantity: "50", price: "50" },
     { accountId: bAcc.id, type: "BUY", date: "2025-01-01", amount: "-100", instrumentId: bOnly.id, quantity: "10", price: "10" }
   ]);
-  await insertTransactions(prisma, userC.id, [{ accountId: cAcc.id, type: "DEPOSIT", date: "2025-01-01", amount: "100" }]);
+  await insertTransactions(prisma, userC.vault, [{ accountId: cAcc.id, type: "DEPOSIT", date: "2025-01-01", amount: "100" }]);
 
   // User A's run.
   const run = await createRun(prisma, userA.id, { fromDate: "2025-01-01", toDate: END, latestPriceDate: END });
@@ -248,7 +264,7 @@ afterAll(async () => {
 
 describe("getOverview on the seeded run", () => {
   it("headline, waterfall identity, benchmark, and movers", async () => {
-    const o = await getOverview(ids.userA, {});
+    const o = await getOverview(vaults.userA, {});
     expect(o.query.run).toMatchObject({ valuationDate: END, latestPriceDate: END });
     expect(o.query.period).toMatchObject({ key: "ALL", start: "2025-01-01", end: END, days: 90, annualised: false });
     expect(o.headline).toMatchObject({
@@ -313,17 +329,17 @@ describe("getOverview on the seeded run", () => {
     for (const [from, to] of [["2025-01-01", "2025-01-31"], ["2025-02-01", "2025-02-28"], ["2025-03-01", "2025-03-31"], ["2025-03-15", "2025-03-15"]]) queries.push({ period: "CUSTOM", from, to });
     for (const q of queries) {
       for (const accounts of [undefined, { accountIds: [ids.t] }, { accountIds: [ids.g] }] as AnalyticsQueryInput["accounts"][]) {
-        const o = await getOverview(ids.userA, { ...q, accounts });
+        const o = await getOverview(vaults.userA, { ...q, accounts });
         expectIdentity(o);
         expect(D(o.headline.periodGain).toFixed(2)).toBe(D(o.headline.value).minus(o.headline.opening).minus(o.headline.netFlows).toFixed(2));
       }
     }
-    const march = await getOverview(ids.userA, { period: "CUSTOM", from: "2025-03-01", to: END });
+    const march = await getOverview(vaults.userA, { period: "CUSTOM", from: "2025-03-01", to: END });
     expect(march.waterfall).toMatchObject({ opening: "3040.00", netDeposits: "-500.00", income: "1.00", fees: "3.00", closing: "2488.00", marketGain: "-50.00" });
   });
 
   it("a period starting mid-history seeds the shadow and growth reference with the opening value", async () => {
-    const o = await getOverview(ids.userA, { period: "CUSTOM", from: "2025-02-01", to: END });
+    const o = await getOverview(vaults.userA, { period: "CUSTOM", from: "2025-02-01", to: END });
     expect(o.headline.opening).toBe("980.00");
     // Shadow: 980 buys 9.8 units at 100 (01-31); +2000 at 110; −500 at 121; × 121 at the end.
     expect(o.headline.benchmark?.shadowValue).toBe(D(980).div(100).plus(D(2000).div(110)).minus(D(500).div(121)).mul(121).toFixed(2));
@@ -333,49 +349,49 @@ describe("getOverview on the seeded run", () => {
 
 describe("scope", () => {
   it("scopes by account id, wrapper, and broker", async () => {
-    const t = await getOverview(ids.userA, { accounts: { accountIds: [ids.t] } });
+    const t = await getOverview(vaults.userA, { accounts: { accountIds: [ids.t] } });
     expect(t.query).toMatchObject({ accountIds: [ids.t], scopeLabel: "Alpha ISA", scope: { kind: "accounts", empty: false } });
     expect(t.headline).toMatchObject({ value: "1087.00", netInvested: "1000.00", gainAllTime: "87.00" });
     expect(t.headline.irr.value).toBeCloseTo(0.087, 10);
-    const gia = await getOverview(ids.userA, { accounts: { wrapper: "GIA" } });
+    const gia = await getOverview(vaults.userA, { accounts: { wrapper: "GIA" } });
     expect(gia.query).toMatchObject({ accountIds: [ids.g], scope: { kind: "wrapper", value: "GIA" } });
     expect(gia.headline.value).toBe("1401.00");
     expect(Math.abs((gia.headline.irr.value ?? 0) + 0.053245116891742987)).toBeLessThan(1e-9);
     expect(gia.headline.irr.window).toEqual({ start: "2025-02-01", end: END, days: 59 });
-    const broker = await getOverview(ids.userA, { accounts: { broker: "alpha-broker" } });
+    const broker = await getOverview(vaults.userA, { accounts: { broker: "alpha-broker" } });
     expect(broker.query.accountIds).toEqual([ids.t]);
     expect(broker.query.scopeLabel).toBe("Alpha Broker");
   });
 
   it("drops a foreign account id; an explicit selection of only foreign ids is the empty scope", async () => {
-    const mixed = await getOverview(ids.userA, { accounts: { accountIds: [ids.t, ids.bAcc] } });
+    const mixed = await getOverview(vaults.userA, { accounts: { accountIds: [ids.t, ids.bAcc] } });
     expect(mixed.query.accountIds).toEqual([ids.t]);
     expect(mixed.headline.value).toBe("1087.00");
-    const foreign = await getOverview(ids.userA, { accounts: { accountIds: [ids.bAcc] } });
+    const foreign = await getOverview(vaults.userA, { accounts: { accountIds: [ids.bAcc] } });
     expect(foreign.query).toMatchObject({ accountIds: [], scope: { empty: true } });
     expect(foreign.headline.value).toBe("0.00");
     expect(foreign.growth.points).toEqual([]);
     expect(foreign.trust.accounts).toEqual([]);
-    const perf = await getPerformance(ids.userA, { accounts: { accountIds: [ids.bAcc] } });
+    const perf = await getPerformance(vaults.userA, { accounts: { accountIds: [ids.bAcc] } });
     expect(perf.periodTable).toEqual([]);
-    const holdings = await getHoldings(ids.userA, { accounts: { accountIds: [ids.bAcc] }, status: "ALL" });
+    const holdings = await getHoldings(vaults.userA, { accounts: { accountIds: [ids.bAcc] }, status: "ALL" });
     expect(holdings.rows).toEqual([]);
-    const trust = await getTrustSummary(ids.userA, [ids.bAcc]);
+    const trust = await getTrustSummary(vaults.userA, [ids.bAcc]);
     expect(trust.accounts).toEqual([]);
   });
 
   it("reads only the user's own run", async () => {
-    const b = await getOverview(ids.userB, {});
+    const b = await getOverview(vaults.userB, {});
     expect(b.headline.value).toBe(String(50 * 60 + 2500) + ".00");
     expect(b.query.accountIds).toEqual([ids.bAcc]);
-    const a = await getHoldings(ids.userA, { status: "ALL" });
+    const a = await getHoldings(vaults.userA, { status: "ALL" });
     expect(a.rows.some((r) => r.instrumentId === ids.bOnly)).toBe(false);
   });
 });
 
 describe("getPerformance", () => {
   it("period table months sum to their year, with recomputed IRR and TWR", async () => {
-    const p = await getPerformance(ids.userA, {});
+    const p = await getPerformance(vaults.userA, {});
     expect(p.periodTable).toHaveLength(1);
     const year = p.periodTable[0];
     expect(year).toMatchObject({ label: "2025 to date", start: "2025-01-01", end: END, partial: true, opening: "0.00", deposits: "3000.00", withdrawals: "500.00", flowCount: 3, gain: "-12.00", income: "11.00", fees: "3.00", closing: "2488.00" });
@@ -395,7 +411,7 @@ describe("getPerformance", () => {
   });
 
   it("monthly, calendar years, rolling IRR, drawdown, contributions, attribution, and accounts", async () => {
-    const p = await getPerformance(ids.userA, {});
+    const p = await getPerformance(vaults.userA, {});
     expect(p.monthly.map((m) => [m.month, m.opening, m.closing, m.netFlows, m.partial])).toEqual([
       [1, "0.00", "980.00", "1000.00", false],
       [2, "980.00", "3040.00", "2000.00", false],
@@ -441,7 +457,7 @@ describe("getPerformance", () => {
 
 describe("getDiversification", () => {
   it("breakdowns, concentration, treemap, and allocation over time", async () => {
-    const d = await getDiversification(ids.userA, { dimension: "account", overTimeDimension: "account" });
+    const d = await getDiversification(vaults.userA, { dimension: "account", overTimeDimension: "account" });
     expect(d).toMatchObject({ asOf: END, total: "2488.00", securitiesValue: "1200.00", cashValue: "1288.00", dimension: "account" });
     expect(d.breakdowns.account.map((s) => [s.bucket, s.value, s.holdings])).toEqual([
       [ids.g, "1401.00", 1],
@@ -449,7 +465,7 @@ describe("getDiversification", () => {
     ]);
     expect(d.breakdowns.account[1].periodReturn?.value).toBeCloseTo(0.087, 10);
     expect(d.breakdowns.holding.find((s) => s.bucket === ids.alph)?.periodReturn?.value).toBeCloseTo(
-      (await getPerformance(ids.userA, {})).holdings.find((h) => h.instrumentId === ids.alph)!.irr.value!,
+      (await getPerformance(vaults.userA, {})).holdings.find((h) => h.instrumentId === ids.alph)!.irr.value!,
       12
     );
     for (const dim of Object.keys(d.breakdowns) as Array<keyof typeof d.breakdowns>) {
@@ -486,10 +502,10 @@ describe("getDiversification", () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ resolved: { sector: { value: "ENERGY", source: "user" }, region: { value: "UK", source: "user" } } });
 
-    const a = await getDiversification(ids.userA, {});
+    const a = await getDiversification(vaults.userA, {});
     expect(a.classifications.find((c) => c.instrumentId === ids.alph)).toMatchObject({ resolved: { sector: { value: "ENERGY", source: "user" } }, override: { sector: "ENERGY", region: "UK" } });
     expect(a.breakdowns.sector.find((s) => s.bucket === "ENERGY")?.members.map((m) => m.instrumentId)).toEqual([ids.alph]);
-    const b = await getDiversification(ids.userB, {});
+    const b = await getDiversification(vaults.userB, {});
     const bRow = b.classifications.find((c) => c.instrumentId === ids.alph)!;
     expect(bRow.override).toBeNull();
     expect(bRow.resolved.sector.source).not.toBe("user");
@@ -507,7 +523,7 @@ describe("getDiversification", () => {
 
 describe("getHoldings and getHoldingDetail", () => {
   it("open, closed, and summary rows", async () => {
-    const open = await getHoldings(ids.userA, {});
+    const open = await getHoldings(vaults.userA, {});
     expect(open.rows.map((r) => [r.instrumentId, r.accountId, r.quantity, r.value, r.costBasis, r.unrealised, r.realised, r.income, r.totalReturn])).toEqual([
       [ids.beta, ids.g, "100", "900.00", "1000.00", "-100.00", "0.00", "0.00", "-100.00"],
       [ids.alph, ids.t, "5", "300.00", "250.00", "50.00", "49.00", "10.00", "109.00"]
@@ -519,20 +535,20 @@ describe("getHoldings and getHoldingDetail", () => {
       [ids.t, "GBP", "787.00", "787.00", false],
       [ids.g, "GBP", "501.00", "501.00", false]
     ]);
-    const closed = await getHoldings(ids.userA, { status: "CLOSED" });
+    const closed = await getHoldings(vaults.userA, { status: "CLOSED" });
     expect(closed.rows.map((r) => [r.instrumentId, r.isOpen, r.quantity, r.value, r.weight, r.realised, r.lastDisposed, r.price])).toEqual([[ids.gamma, false, "0", "0.00", 0, "-20.00", "2025-01-25", "4"]]);
-    const febOnly = await getHoldings(ids.userA, { status: "ALL", period: "CUSTOM", from: "2025-02-01", to: "2025-02-28" });
+    const febOnly = await getHoldings(vaults.userA, { status: "ALL", period: "CUSTOM", from: "2025-02-01", to: "2025-02-28" });
     expect(febOnly.rows.find((r) => r.instrumentId === ids.gamma)?.periodTotalReturn).toBeNull();
   });
 
   it("returns null for an instrument the user never held, or never held in the given account", async () => {
-    expect(await getHoldingDetail(ids.userA, { instrumentId: ids.bOnly })).toBeNull();
-    expect(await getHoldingDetail(ids.userA, { instrumentId: ids.gamma, accountId: ids.g })).toBeNull();
-    expect(await getHoldingDetail(ids.userA, { instrumentId: ids.alph, accountId: ids.bAcc })).toBeNull();
+    expect(await getHoldingDetail(vaults.userA, { instrumentId: ids.bOnly })).toBeNull();
+    expect(await getHoldingDetail(vaults.userA, { instrumentId: ids.gamma, accountId: ids.g })).toBeNull();
+    expect(await getHoldingDetail(vaults.userA, { instrumentId: ids.alph, accountId: ids.bAcc })).toBeNull();
   });
 
   it("detail figures, trades, and IRR flows", async () => {
-    const detail = (await getHoldingDetail(ids.userA, { instrumentId: ids.alph }))!;
+    const detail = (await getHoldingDetail(vaults.userA, { instrumentId: ids.alph }))!;
     expect(detail.accountFilter).toBeNull();
     expect(detail.accounts).toEqual([{ id: ids.t, name: "Alpha ISA", wrapper: "ISA", isOpen: true }]);
     expect(detail.summary).toMatchObject({ status: "OPEN", quantity: "5", value: "300.00", costBasis: "250.00", realised: "49.00", income: "10.00", unrealised: "50.00", periodContribution: "109.00", capitalDeployed: "500.00", proceeds: "299.00", firstDate: "2025-01-01", lastDate: null });
@@ -551,7 +567,7 @@ describe("getHoldings and getHoldingDetail", () => {
     expect(detail.positionSeries.at(-1)).toMatchObject({ date: END, quantity: 5, value: 300, costBasis: 250 });
     expect(detail.priceSeries.length).toBeGreaterThan(80);
     expect(detail.priceSeries.at(-1)).toMatchObject({ date: END, price: 60, splitFactor: 1 });
-    const gamma = (await getHoldingDetail(ids.userA, { instrumentId: ids.gamma, accountId: ids.t }))!;
+    const gamma = (await getHoldingDetail(vaults.userA, { instrumentId: ids.gamma, accountId: ids.t }))!;
     expect(gamma.summary).toMatchObject({ status: "CLOSED", lastDate: "2025-01-25", realised: "-20.00" });
     expect(gamma.issues.map((i) => i.kind)).toEqual(["UNRESOLVED_SYMBOL"]);
     expect(gamma.positionSeries.at(-1)).toMatchObject({ date: "2025-01-25", quantity: 0, value: 0 });
@@ -560,7 +576,7 @@ describe("getHoldings and getHoldingDetail", () => {
 
 describe("trust, filters, and states", () => {
   it("trust summary: coverage, issues, accounts", async () => {
-    const trust = await getTrustSummary(ids.userA);
+    const trust = await getTrustSummary(vaults.userA);
     expect(trust.valuation).toMatchObject({ state: "CURRENT", valuationDate: END });
     expect(trust.coverage).toMatchObject({ asOf: END, marketShare: 1, securitiesValue: "1200.00", marketValue: "1200.00", estimatedValue: "0.00", cashValue: "1288.00", unpricedCount: 0, complete: true });
     expect(trust.issues.map((i) => [i.kind, i.severity, i.count])).toEqual([
@@ -572,12 +588,12 @@ describe("trust, filters, and states", () => {
       [ids.t, "NONE"],
       [ids.g, "NONE"]
     ]);
-    const scoped = await getTrustSummary(ids.userA, [ids.t]);
+    const scoped = await getTrustSummary(vaults.userA, [ids.t]);
     expect(scoped.issues.map((i) => i.kind)).toEqual(["UNRESOLVED_SYMBOL"]);
   });
 
   it("filters list the user's accounts, benchmarks, and settings", async () => {
-    const f = await getAnalyticsFilters(ids.userA);
+    const f = await getAnalyticsFilters(vaults.userA);
     expect(f.accounts.map((a) => [a.id, a.firstActivity])).toEqual([
       [ids.t, "2025-01-01"],
       [ids.g, "2025-02-01"]
@@ -587,21 +603,21 @@ describe("trust, filters, and states", () => {
   });
 
   it("the not-built state when there is no active run", async () => {
-    const o = await getOverview(ids.userC, {});
+    const o = await getOverview(vaults.userC, {});
     expect(o.query.run).toBeNull();
     expect(o.query.accountIds).toEqual([ids.cAcc]);
     expect(o.headline.value).toBe("0.00");
     expect(o.growth.points).toEqual([]);
     expect(o.trust.valuation.state).toBe("NOT_BUILT");
-    expect((await getPerformance(ids.userC, {})).monthly).toEqual([]);
-    expect((await getHoldings(ids.userC, {})).rows).toEqual([]);
-    expect((await getDiversification(ids.userC, {})).treemap).toEqual([]);
+    expect((await getPerformance(vaults.userC, {})).monthly).toEqual([]);
+    expect((await getHoldings(vaults.userC, {})).rows).toEqual([]);
+    expect((await getDiversification(vaults.userC, {})).treemap).toEqual([]);
   });
 
   it("an unavailable benchmark keeps the comparison present with a reason", async () => {
-    const o = await getOverview(ids.userA, { benchmark: "SP500" });
+    const o = await getOverview(vaults.userA, { benchmark: "SP500" });
     expect(o.headline.benchmark).toMatchObject({ code: "SP500", coverage: { status: "UNAVAILABLE", reason: "NO_HISTORY" }, shadowValue: null, aheadBy: null, irr: { status: "NO_BENCHMARK", value: null }, irrGap: null });
-    const p = await getPerformance(ids.userA, { benchmark: "SP500" });
+    const p = await getPerformance(vaults.userA, { benchmark: "SP500" });
     expect(p.benchmarkDuel).toMatchObject({ code: "SP500", shadowFinal: null, coverage: { status: "UNAVAILABLE" } });
     expect(p.calendarYears[0].benchmarkReturn?.status).toBe("NO_BENCHMARK");
   });
@@ -611,11 +627,11 @@ describe("coverage at the closing date being analysed (review item 3)", () => {
   it("a historical close with an unpriced holding is incomplete even though the latest close is fully priced", async () => {
     // User E: one GBP account; 10 EPS bought on 2025-01-01 has no usable price until 02-15,
     // then closes at 60. Cash 500 throughout. Synthetic.
-    const user = await prisma.user.create({ data: { email: "analytics-e@example.test", ...TEST_USER_KEYS } });
+    const user = await vaultUser("analytics-e@example.test");
     const broker = await prisma.institution.create({ data: { slug: "epsilon-broker", name: "Epsilon Broker" } });
-    const account = await prisma.account.create({ data: { userId: user.id, institutionId: broker.id, name: "Epsilon ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:e` } });
+    const account = await seedAccount(prisma, user.vault, { institutionSlug: broker.slug, name: "Epsilon ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:e` });
     const eps = await prisma.instrument.create({ data: { name: "Epsilon plc", symbol: "EPS.L", currency: "GBP" } });
-    await insertTransactions(prisma, user.id, [
+    await insertTransactions(prisma, user.vault, [
       { accountId: account.id, type: "DEPOSIT", date: "2025-01-01", amount: "1000" },
       { accountId: account.id, type: "BUY", date: "2025-01-01", amount: "-500", instrumentId: eps.id, quantity: "10", price: "50" }
     ]);
@@ -652,32 +668,32 @@ describe("coverage at the closing date being analysed (review item 3)", () => {
       }))
     );
 
-    const historical = await getTrustSummary(user.id, [account.id], { asOf: "2025-01-31" });
+    const historical = await getTrustSummary(user.vault, [account.id], { asOf: "2025-01-31" });
     expect(historical.coverage).toMatchObject({ asOf: "2025-01-31", unpricedCount: 1, complete: false, marketShare: null, cashValue: "500.00" });
     expect(historical.coverage.unpriced.map((p) => p.instrumentId)).toEqual([eps.id]);
     // Operational dates stay those of the latest build.
     expect(historical.valuation).toMatchObject({ valuationDate: END, latestPriceDate: END });
 
-    const latest = await getTrustSummary(user.id, [account.id]);
+    const latest = await getTrustSummary(user.vault, [account.id]);
     expect(latest.coverage).toMatchObject({ asOf: END, unpricedCount: 0, complete: true, marketShare: 1 });
     // A date past the valuation date is clamped to it.
-    expect((await getTrustSummary(user.id, [account.id], { asOf: "2026-01-01" })).coverage.asOf).toBe(END);
+    expect((await getTrustSummary(user.vault, [account.id], { asOf: "2026-01-01" })).coverage.asOf).toBe(END);
 
     // Diversification's as-of date is its period end, and coverage on that date decides completeness.
     const january = { period: "CUSTOM" as const, from: "2025-01-01", to: "2025-01-31" };
-    const diversification = await getDiversification(user.id, january);
+    const diversification = await getDiversification(user.vault, january);
     expect(diversification.asOf).toBe("2025-01-31");
     expect(diversification.overTime.points.at(-1)).toMatchObject({ date: "2025-01-31", complete: false });
-    const pageTrust = await getTrustSummary(user.id, diversification.query.accountIds, { asOf: diversification.asOf });
+    const pageTrust = await getTrustSummary(user.vault, diversification.query.accountIds, { asOf: diversification.asOf });
     expect(pageTrust.coverage).toMatchObject({ asOf: diversification.asOf, complete: false });
     // Overview computes the same coverage for the same scope and close.
-    expect((await getOverview(user.id, january)).trust.coverage).toEqual(pageTrust.coverage);
+    expect((await getOverview(user.vault, january)).trust.coverage).toEqual(pageTrust.coverage);
   });
 });
 
 describe("benchmark history that starts inside the window", () => {
   it("compares the portfolio and the shadow on the same later window, under the full-period hero", async () => {
-    const o = await getOverview(ids.userA, { benchmark: "FTSE100" });
+    const o = await getOverview(vaults.userA, { benchmark: "FTSE100" });
     const b = o.headline.benchmark!;
     expect(b.coverage).toMatchObject({ status: "PARTIAL", reason: "STARTS_AFTER_PERIOD_START", firstQuoteDate: "2025-02-10", coverageStart: "2025-02-11" });
     // Seeded at the portfolio's value on 02-10: T = 10 × 55 + 480 cash; G = 100 × 10 + 1000 cash.
@@ -693,7 +709,7 @@ describe("benchmark history that starts inside the window", () => {
     expect(Math.abs(b.matchedIrr!.value! - o.headline.irr.value!)).toBeGreaterThan(1e-4);
     expect(b.irrGap).toBeCloseTo(b.matchedIrr!.value! - b.irr.value!, 12);
 
-    const p = await getPerformance(ids.userA, { benchmark: "FTSE100" });
+    const p = await getPerformance(vaults.userA, { benchmark: "FTSE100" });
     const duel = p.benchmarkDuel!;
     expect(duel.coverage).toEqual(b.coverage);
     expect(duel.actualIrr).toEqual(o.headline.irr);
@@ -703,7 +719,7 @@ describe("benchmark history that starts inside the window", () => {
   });
 
   it("at full coverage the matched figures are the period's", async () => {
-    const o = await getOverview(ids.userA, {});
+    const o = await getOverview(vaults.userA, {});
     expect(o.headline.benchmark?.matchedIrr).toEqual(o.headline.irr);
     expect(o.headline.benchmark?.matchedNetFlows).toBe(o.headline.netFlows);
   });
@@ -712,11 +728,11 @@ describe("benchmark history that starts inside the window", () => {
 describe("display identities with fractional pennies", () => {
   it("every documented identity holds exactly on the rounded strings", async () => {
     // User D: amounts with sub-penny parts, so each part rounds separately.
-    const user = await prisma.user.create({ data: { email: "analytics-d@example.test", ...TEST_USER_KEYS } });
+    const user = await vaultUser("analytics-d@example.test");
     const institution = await prisma.institution.findUniqueOrThrow({ where: { slug: "alpha-broker" } });
-    const account = await prisma.account.create({ data: { userId: user.id, institutionId: institution.id, name: "D's ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:d` } });
+    const account = await seedAccount(prisma, user.vault, { institutionSlug: institution.slug, name: "D's ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:d` });
     const frac = await prisma.instrument.create({ data: { name: "Fraction Holdings plc", symbol: "FRAC.L", currency: "GBP" } });
-    await insertTransactions(prisma, user.id, [
+    await insertTransactions(prisma, user.vault, [
       { accountId: account.id, type: "DEPOSIT", date: "2025-01-01", amount: "1000.005" },
       { accountId: account.id, type: "BUY", date: "2025-01-01", amount: "-500.001", instrumentId: frac.id, quantity: "3", price: "166.667" }
     ]);
@@ -750,7 +766,7 @@ describe("display identities with fractional pennies", () => {
 
     const queries: AnalyticsQueryInput[] = [{}, { period: "1M" }, { period: "CUSTOM", from: "2025-02-01", to: "2025-02-28" }, { period: "CUSTOM", from: "2025-01-17", to: "2025-03-09" }];
     for (const q of queries) {
-      const o = await getOverview(user.id, q);
+      const o = await getOverview(user.vault, q);
       const h = o.headline;
       expect(waterfallResidual({ opening: D(o.waterfall.opening), netDeposits: D(o.waterfall.netDeposits), marketGain: D(o.waterfall.marketGain), fxEffect: D(o.waterfall.fxEffect), income: D(o.waterfall.income), fees: D(o.waterfall.fees), closing: D(o.waterfall.closing) }).isZero()).toBe(true);
       expect(D(h.value).minus(h.opening).minus(h.netFlows).eq(h.periodGain)).toBe(true);
@@ -759,7 +775,7 @@ describe("display identities with fractional pennies", () => {
       expect(D(h.value).minus(h.netInvested).eq(h.gainAllTime)).toBe(true);
       expect(D(h.securitiesValue).plus(h.cashValue).eq(h.value)).toBe(true);
       expect(o.waterfall.netDeposits).toBe(h.netFlows);
-      const p = await getPerformance(user.id, q);
+      const p = await getPerformance(user.vault, q);
       for (const year of p.periodTable) {
         for (const key of ["deposits", "withdrawals", "income", "fees", "gain"] as const) {
           expect(year.children!.reduce((s, m) => s.plus(m[key]), D(0)).eq(year[key])).toBe(true);
@@ -777,7 +793,7 @@ describe("display identities with fractional pennies", () => {
       for (const y of p.contributions.yearly) {
         expect(p.contributions.monthly.filter((m) => m.period.startsWith(y.period)).reduce((s, m) => s.plus(m.deposits), D(0)).eq(y.deposits)).toBe(true);
       }
-      const holdings = await getHoldings(user.id, { ...q, status: "ALL" });
+      const holdings = await getHoldings(user.vault, { ...q, status: "ALL" });
       for (const r of holdings.rows) {
         expect(D(r.value).minus(r.costBasis).eq(r.unrealised)).toBe(true);
         expect(D(r.realised).plus(r.unrealised).plus(r.income).eq(r.totalReturn)).toBe(true);

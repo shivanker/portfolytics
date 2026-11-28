@@ -6,6 +6,8 @@
  * a foreign or unknown id matches nothing and reveals no name.
  */
 import type { Prisma, PrismaClient } from "@prisma/client";
+import type { VaultContext } from "@/lib/vault/context";
+import { getAccount, getAccounts } from "@/lib/vault/repos/accounts";
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -44,12 +46,13 @@ export type ResolvedTransactionFilter = {
  * Labels for the filter chip, read only from the user's own data: an instrument is named only
  * when the user has a transaction in it, an account only when the user owns it.
  */
-export async function resolveTransactionFilter(prisma: Pick<PrismaClient, "transaction" | "account">, userId: string, filter: TransactionFilterInput): Promise<ResolvedTransactionFilter> {
+export async function resolveTransactionFilter(prisma: PrismaClient, vault: VaultContext, filter: TransactionFilterInput): Promise<ResolvedTransactionFilter> {
+  const userId = vault.userId;
   const [instrumentRow, accountRow] = await Promise.all([
     filter.instrumentId
       ? prisma.transaction.findFirst({ where: { userId, instrumentId: filter.instrumentId }, select: { instrument: { select: { name: true, symbol: true } } } })
       : Promise.resolve(null),
-    filter.accountId ? prisma.account.findFirst({ where: { id: filter.accountId, userId }, select: { name: true } }) : Promise.resolve(null)
+    filter.accountId ? getAccount(prisma, vault, filter.accountId) : Promise.resolve(null)
   ]);
   const instrumentName = instrumentRow?.instrument ? `${instrumentRow.instrument.name}${instrumentRow.instrument.symbol ? ` (${instrumentRow.instrument.symbol})` : ""}` : null;
   return {
@@ -83,9 +86,9 @@ export function parseLedgerEvent(params: Record<string, ParamValue>): string | n
 /** Rows the Transactions page lists: the newest first, at most this many. */
 export const TRANSACTIONS_PAGE_LIMIT = 500;
 
-const ROW_INCLUDE = { account: { select: { name: true } }, instrument: { select: { name: true, symbol: true } } } as const;
+const ROW_INCLUDE = { instrument: { select: { name: true, symbol: true } } } as const;
 
-type LedgerRow = Prisma.TransactionGetPayload<{ include: typeof ROW_INCLUDE }>;
+type LedgerRow = Prisma.TransactionGetPayload<{ include: typeof ROW_INCLUDE }> & { account: { name: string } };
 
 export type TransactionsView = {
   filter: ResolvedTransactionFilter;
@@ -100,13 +103,14 @@ export type TransactionsView = {
 
 /** Everything the Transactions page shows, scoped to `userId`. */
 export async function loadTransactionsView(
-  prisma: Pick<PrismaClient, "transaction" | "account">,
-  userId: string,
+  prisma: PrismaClient,
+  vault: VaultContext,
   filter: TransactionFilterInput,
   eventId: string | null = null
 ): Promise<TransactionsView> {
-  const [resolved, transactions, event] = await Promise.all([
-    resolveTransactionFilter(prisma, userId, filter),
+  const userId = vault.userId;
+  const [resolved, rows, eventRow] = await Promise.all([
+    resolveTransactionFilter(prisma, vault, filter),
     prisma.transaction.findMany({
       where: transactionWhere(userId, filter),
       include: ROW_INCLUDE,
@@ -115,6 +119,10 @@ export async function loadTransactionsView(
     }),
     eventId ? prisma.transaction.findFirst({ where: { id: eventId, userId }, include: ROW_INCLUDE }) : Promise.resolve(null)
   ]);
+  const accounts = new Map((await getAccounts(prisma, vault, [...rows, ...(eventRow ? [eventRow] : [])].map((row) => row.accountId))).map((account) => [account.id, account]));
+  const withAccount = <T extends { accountId: string }>(row: T) => ({ ...row, account: { name: accounts.get(row.accountId)?.name ?? "" } });
+  const transactions = rows.map(withAccount);
+  const event = eventRow ? withAccount(eventRow) : null;
   return {
     filter: resolved,
     transactions,

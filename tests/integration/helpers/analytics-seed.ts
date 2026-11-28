@@ -13,7 +13,9 @@ import type { PortfolioDayRow, PositionDayRow } from "@/lib/valuation/engine";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
 import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
 import { bytes } from "@/lib/valuation/snapshot-store";
-import { TEST_USER_KEYS } from "./test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount, seedTransactions, type TransactionSeed } from "./ledger-seed";
+import { createVaultUser } from "./vault-user";
 
 export type DayValues = Partial<{
   holdingsValue: string;
@@ -232,22 +234,24 @@ export type TxSpec = {
   fees?: string;
 };
 
-export async function insertTransactions(prisma: PrismaClient, userId: string, txs: TxSpec[]) {
-  const data = txs.map((t, i) => ({
-    userId,
-    accountId: t.accountId,
-    instrumentId: t.instrumentId ?? null,
-    source: TransactionSource.MANUAL,
-    type: t.type,
-    tradeDate: new Date(`${t.date}T12:00:00.000Z`),
-    currency: t.currency ?? "GBP",
-    quantity: t.quantity ?? null,
-    price: t.price ?? null,
-    amount: t.amount,
-    fees: t.fees ?? "0",
-    dedupKey: `seed-${t.accountId}-${i}`
-  }));
-  for (let i = 0; i < data.length; i += 5000) await prisma.transaction.createMany({ data: data.slice(i, i + 5000) });
+export async function insertTransactions(prisma: PrismaClient, vault: VaultContext, txs: TxSpec[]) {
+  await seedTransactions(
+    prisma,
+    vault,
+    txs.map((t, i) => ({
+      accountId: t.accountId,
+      instrumentId: t.instrumentId ?? null,
+      source: TransactionSource.MANUAL,
+      type: t.type,
+      tradeDate: new Date(`${t.date}T12:00:00.000Z`),
+      currency: t.currency ?? "GBP",
+      quantity: t.quantity ?? null,
+      price: t.price ?? null,
+      amount: t.amount,
+      fees: t.fees ?? "0",
+      dedupKey: `seed-${t.accountId}-${i}`
+    }))
+  );
 }
 
 const LATENCY_START = "2019-01-01";
@@ -267,7 +271,7 @@ const priceP = (i: number, t: number) => 10000 + Math.round(3000 * Math.sin(t / 
  * every row is exactly consistent.
  */
 export async function seedLatencyPortfolio(prisma: PrismaClient) {
-  const user = await prisma.user.create({ data: { email: "analytics-latency@example.test", ...TEST_USER_KEYS } });
+  const { user, vault } = await createVaultUser(prisma, { email: "analytics-latency@example.test" });
   const institution = await prisma.institution.create({ data: { slug: "latency-broker", name: "Latency Broker" } });
   const instruments = await Promise.all(
     Array.from({ length: INSTRUMENTS }, (_, i) => prisma.instrument.create({ data: { name: `Latency Instrument ${i}`, symbol: `LAT${i}.L`, currency: "GBP" } }))
@@ -277,20 +281,17 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
   const days = dayList(LATENCY_START, LATENCY_END);
   const portfolioRows: Array<{ accountId: string; date: Date; unpricedPositions: number } & Record<"holdingsValue" | "cashValue" | "totalValue" | "deposits" | "withdrawals" | "externalFlow" | "dividends" | "interest" | "fees" | "fxEffect" | "realisedGain" | "costBasis" | "marketPricedValue", string> & { runId: string; userId: string }> = [];
   const positionRows: Array<{ runId: string; userId: string; accountId: string; instrumentId: string; date: Date; price: string | null; priceCurrency: string | null; priceDate: Date | null; priceSource: PriceSource; fxRate: string | null } & Record<"quantity" | "value" | "tradeCash" | "income" | "fees" | "fxEffect" | "realisedGain" | "costBasis" | "inKindFlow", string>> = [];
-  const txRows: Prisma.TransactionCreateManyInput[] = [];
+  const txRows: TransactionSeed[] = [];
   for (let k = 0; k < ACCOUNTS; k++) {
-    const account = await prisma.account.create({
-      data: { userId: user.id, institutionId: institution.id, name: `Latency ${k}`, accountType: k % 2 ? AccountType.GIA : AccountType.ISA, currency: "GBP", durableKey: `latency-${k}` }
-    });
+    const account = await seedAccount(prisma, vault, { institutionSlug: institution.slug, name: `Latency ${k}`, accountType: k % 2 ? AccountType.GIA : AccountType.ISA, currency: "GBP", durableKey: `latency-${k}` });
     if (k === 0) sampleAccount = account.id;
     const accountStart = 30 * k;
     let cash = 0;
     const qty = new Array(POSITIONS).fill(0);
     const cost = new Array(POSITIONS).fill(0);
     let tx = 0;
-    const addTx = (date: string, type: Prisma.TransactionCreateManyInput["type"], amountP: number, instrumentId?: string, quantity?: number) =>
+    const addTx = (date: string, type: TransactionSeed["type"], amountP: number, instrumentId?: string, quantity?: number) =>
       txRows.push({
-        userId: user.id,
         accountId: account.id,
         instrumentId: instrumentId ?? null,
         source: "MANUAL",
@@ -416,7 +417,7 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
     realisedGain: s(r.realisedGain), costBasis: s(r.costBasis), inKindFlow: s(r.inKindFlow)
   }));
   await writeSnapshot(prisma, run.id);
-  for (let i = 0; i < txRows.length; i += 5000) await prisma.transaction.createMany({ data: txRows.slice(i, i + 5000) });
-  return { userId: user.id, sampleAccount, sampleInstrument: instruments[0].id, portfolioDays: portfolioRows.length, positionDays: positionRows.length, transactions: txRows.length };
+  await seedTransactions(prisma, vault, txRows);
+  return { userId: user.id, vault, sampleAccount, sampleInstrument: instruments[0].id, portfolioDays: portfolioRows.length, positionDays: positionRows.length, transactions: txRows.length };
 }
 

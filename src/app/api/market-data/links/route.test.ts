@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   prisma: { marker: "mock-prisma" }
 }));
 
-vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser }));
+vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser, requireApiVault: async () => ({ userId: "vault-user" }) }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("@/lib/ledger/instrument-facts", () => ({ loadUserInstrumentFacts: async () => new Map() }));
 vi.mock("@/lib/market-data/providers", () => ({ createDefaultMarketDataProviders: mocks.createDefaultMarketDataProviders }));

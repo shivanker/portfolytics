@@ -2,7 +2,7 @@ import Link from "next/link";
 import { Nav } from "@/components/Nav";
 import { loadTransactionsView, parseLedgerEvent, parseTransactionFilter, TRANSACTIONS_PAGE_LIMIT } from "@/lib/ledger/transaction-filter";
 import { prisma } from "@/lib/prisma";
-import { requireUser } from "@/lib/security/auth";
+import { requireUser, requireVault } from "@/lib/security/auth";
 import { formatDate, formatMoney } from "@/lib/ui/format";
 
 export const dynamic = "force-dynamic";
@@ -16,10 +16,11 @@ const SOURCE_LABELS: Record<string, string> = { CSV: "CSV import", MANUAL: "Manu
  * are scoped to the signed-in user.
  */
 export default async function TransactionsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const vault = await requireVault();
   const user = await requireUser();
   const params = await searchParams;
   const input = parseTransactionFilter(params);
-  const { filter, transactions, event, eventListed, eventMissing } = await loadTransactionsView(prisma, user.id, input, parseLedgerEvent(params));
+  const { filter, transactions, event, eventListed, eventMissing } = await loadTransactionsView(prisma, vault, input, parseLedgerEvent(params));
 
   return (
     <>

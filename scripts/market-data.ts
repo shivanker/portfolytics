@@ -16,7 +16,8 @@
  *
  * Shared data needs no user. Anything that needs a user's ledger (resolution's trade-price
  * cross-check, which instruments are held) names that user with --user and reads only that
- * user's rows (WP5 unlocks them with the user's password): `resolve` and `refresh --user`
+ * user's rows, unlocked with that user's password (PORTFOLYTICS_PASSWORD or a prompt) or, with
+ * `--recovery-code`, their recovery code: `resolve` and `refresh --user`
  * resolve that user's instruments, `status --user` marks that user's open positions, and
  * `link` cross-checks against the acting admin's own trades.
  */
@@ -30,6 +31,7 @@ import { summarizeRefresh } from "@/lib/market-data/jobs";
 import { refreshMarketData } from "@/lib/market-data/refresh";
 import { describePriceCheck, resolveInstrumentLinks, type LinkResolutionResult, type PriceCheck } from "@/lib/market-data/resolution";
 import { prisma } from "@/lib/prisma";
+import { unlockScriptVault } from "@/lib/vault/context";
 
 type Args = { positional: string[]; flags: Set<string>; values: Map<string, string[]> };
 
@@ -63,9 +65,13 @@ async function userFacts(args: Args, required: boolean) {
     if (required) throw new Error("This command reads one user's ledger: pass --user <email>");
     return null;
   }
-  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
-  if (!user) throw new Error(`No user with email ${email}`);
-  return loadUserInstrumentFacts(prisma, user.id);
+  return loadUserInstrumentFacts(prisma, await unlockAs(email, args));
+}
+
+/** Unlocks one user's vault for a command that reads that user's ledger. */
+async function unlockAs(email: string, args: Args) {
+  const argv = ["--user", email, ...(args.flags.has("recovery-code") ? ["--recovery-code"] : [])];
+  return (await unlockScriptVault({ prisma, argv })).context;
 }
 
 function providers() {
@@ -251,7 +257,7 @@ async function commandLink(args: Args) {
       input: { symbol, force: args.flags.has("force") },
       note: args.values.get("note")?.[0],
       // The cross-check uses the acting admin's own trades in the instrument, if any.
-      facts: (await loadUserInstrumentFacts(prisma, actor.id)).get(instrumentId)
+      facts: (await loadUserInstrumentFacts(prisma, await unlockAs(actor.email, args))).get(instrumentId)
     });
     console.log(`${reference} → ${result.symbol}: ${result.status}${result.forced ? " (forced)" : ""}; cross-check: ${checkText(result.priceCheck)}`);
   } catch (error) {

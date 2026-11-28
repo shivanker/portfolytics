@@ -17,11 +17,11 @@ export default async function PerformancePage({ searchParams }: { searchParams: 
 
   let loaded: [Awaited<ReturnType<typeof getAnalyticsFilters>>, Awaited<ReturnType<typeof getPerformance>>];
   try {
-    loaded = await Promise.all([getAnalyticsFilters(ctx.user.id), getPerformance(ctx.user.id, ctx.input)]);
+    loaded = await Promise.all([getAnalyticsFilters(ctx.vault), getPerformance(ctx.vault, ctx.input)]);
   } catch (error) {
     if (error instanceof AnalyticsNotImplementedError) {
       // Valuations are not available on this deployment yet: show the ledger-only holdings.
-      const ledger = await loadLedgerHoldings(ctx.user.id);
+      const ledger = await loadLedgerHoldings(ctx.vault);
       return (
         <FallbackShell user={ctx.identity} title="Performance">
           <NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={null} unavailable />
@@ -42,7 +42,7 @@ export default async function PerformancePage({ searchParams }: { searchParams: 
   let trust: TrustSummary | null = null;
   let trustError: string | null = null;
   try {
-    trust = await getTrustSummary(ctx.user.id, query.accountIds, { asOf: query.period.end });
+    trust = await getTrustSummary(ctx.vault, query.accountIds, { asOf: query.period.end });
   } catch (error) {
     if (!(error instanceof AnalyticsNotImplementedError)) console.error("Performance trust summary failed", error);
     trustError = "Valuation evidence could not be loaded.";
@@ -64,7 +64,7 @@ export default async function PerformancePage({ searchParams }: { searchParams: 
 
   const state = performancePageState(query);
   if (state === "notBuilt") {
-    const ledger = await loadLedgerHoldings(ctx.user.id);
+    const ledger = await loadLedgerHoldings(ctx.vault);
     return shell(<NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={trust?.valuation ?? null} />, false);
   }
   if (state === "emptyScope") return shell(<EmptyScopeState allAccountsHref={allAccountsHref("/performance", ctx.params)} />);

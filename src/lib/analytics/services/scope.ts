@@ -12,6 +12,7 @@ import { toLocalDate } from "@/lib/analytics/dates";
 import { hasInstrumentTransactions, loadAccounts, loadFirstTradeDates, ownsAccount } from "@/lib/ledger/loader";
 import { snapshotHasInstrument } from "@/lib/valuation/snapshot-store";
 import type { AccountScopeInput, LocalDate, ResolvedQuery } from "@/lib/analytics/types";
+import type { VaultContext } from "@/lib/vault/context";
 
 export type AccountInfo = {
   id: string;
@@ -42,8 +43,8 @@ export type RawAccounts = {
 };
 
 /** The user's accounts and each one's first transaction instant (one round trip each, in parallel). */
-export async function loadRawAccounts(prisma: PrismaClient, userId: string): Promise<RawAccounts> {
-  const [accounts, firstInstants] = await Promise.all([loadAccounts(prisma, userId), loadFirstTradeDates(prisma, userId)]);
+export async function loadRawAccounts(prisma: PrismaClient, vault: VaultContext): Promise<RawAccounts> {
+  const [accounts, firstInstants] = await Promise.all([loadAccounts(prisma, vault), loadFirstTradeDates(prisma, vault)]);
   return { accounts, firstInstants };
 }
 
@@ -64,8 +65,8 @@ export function toAccountInfos(raw: RawAccounts, timeZone: string): AccountInfo[
   });
 }
 
-export async function loadUserAccounts(prisma: PrismaClient, userId: string, timeZone: string): Promise<AccountInfo[]> {
-  return toAccountInfos(await loadRawAccounts(prisma, userId), timeZone);
+export async function loadUserAccounts(prisma: PrismaClient, vault: VaultContext, timeZone: string): Promise<AccountInfo[]> {
+  return toAccountInfos(await loadRawAccounts(prisma, vault), timeZone);
 }
 
 export function resolveScope(
@@ -99,17 +100,17 @@ export function resolveScope(
 }
 
 /** Throws 404 unless the account belongs to the user. */
-export async function assertOwnAccount(prisma: PrismaClient, userId: string, accountId: string): Promise<void> {
-  if (!(await ownsAccount(prisma, userId, accountId))) throw notFound("Account not found");
+export async function assertOwnAccount(prisma: PrismaClient, vault: VaultContext, accountId: string): Promise<void> {
+  if (!(await ownsAccount(prisma, vault, accountId))) throw notFound("Account not found");
 }
 
 /** An instrument is visible to a user who has transactions or valuation rows for it. */
-export async function isInstrumentVisible(prisma: PrismaClient, userId: string, instrumentId: string): Promise<boolean> {
+export async function isInstrumentVisible(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<boolean> {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(instrumentId)) return false;
-  if (await hasInstrumentTransactions(prisma, userId, instrumentId)) return true;
-  return snapshotHasInstrument(prisma, userId, instrumentId);
+  if (await hasInstrumentTransactions(prisma, vault, instrumentId)) return true;
+  return snapshotHasInstrument(prisma, vault.userId, instrumentId);
 }
 
-export async function assertVisibleInstrument(prisma: PrismaClient, userId: string, instrumentId: string): Promise<void> {
-  if (!(await isInstrumentVisible(prisma, userId, instrumentId))) throw notFound("Instrument not found");
+export async function assertVisibleInstrument(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<void> {
+  if (!(await isInstrumentVisible(prisma, vault, instrumentId))) throw notFound("Instrument not found");
 }

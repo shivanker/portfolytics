@@ -1,7 +1,9 @@
 import type { PrismaClient } from "@prisma/client";
 import { ReconciliationItemKind, ReconciliationStatus } from "@prisma/client";
 import { D, Decimal, isEffectivelyZero } from "@/lib/decimal";
+import { withAccounts } from "@/lib/ledger/accounts";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
+import type { VaultContext } from "@/lib/vault/context";
 
 const tolerance = {
   quantity: "0.000001",
@@ -23,8 +25,9 @@ type ReconciliationDraft = {
   status: ReconciliationStatus;
 };
 
-export async function runReconciliation(prisma: PrismaClient, userId: string) {
-  const ledger = await getLedgerHoldings(prisma, userId);
+export async function runReconciliation(prisma: PrismaClient, vault: VaultContext) {
+  const userId = vault.userId;
+  const ledger = await getLedgerHoldings(prisma, vault);
   const latestPositionSets = await prisma.brokerSnapshotSet.findMany({
     where: { userId, positionsComplete: true },
     orderBy: [
@@ -168,7 +171,7 @@ export async function runReconciliation(prisma: PrismaClient, userId: string) {
       ? ReconciliationStatus.STALE
       : ReconciliationStatus.MATCHED;
 
-  return prisma.reconciliationRun.create({
+  const run = await prisma.reconciliationRun.create({
     data: {
       userId,
       status,
@@ -190,13 +193,7 @@ export async function runReconciliation(prisma: PrismaClient, userId: string) {
         }))
       }
     },
-    include: {
-      items: {
-        include: {
-          account: true,
-          instrument: true
-        }
-      }
-    }
+    include: { items: { include: { instrument: true } } }
   });
+  return { ...run, items: await withAccounts(prisma, vault, run.items) };
 }

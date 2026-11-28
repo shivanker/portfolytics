@@ -4,7 +4,7 @@ import { parseTransactionsCsv } from "@/lib/import/csv";
 import { createImportPreview } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { storeRawPayload } from "@/lib/raw-payloads";
-import { requireApiUser } from "@/lib/security/auth";
+import { requireApiUser, requireApiVault } from "@/lib/security/auth";
 
 function accountType(value: FormDataEntryValue | null): AccountType | undefined {
   const raw = String(value ?? "").toUpperCase();
@@ -13,6 +13,7 @@ function accountType(value: FormDataEntryValue | null): AccountType | undefined 
 
 export async function POST(request: Request) {
   try {
+    const vault = await requireApiVault();
     const user = await requireApiUser();
     const form = await request.formData();
     const file = form.get("file");
@@ -29,7 +30,7 @@ export async function POST(request: Request) {
 
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: institutionSlug,
       sourceRef: file.name,
@@ -47,7 +48,7 @@ export async function POST(request: Request) {
 
     const batch = await createImportPreview({
       prisma,
-      userId: user.id,
+      vault,
       filename: file.name,
       rawPayloadId: raw.id,
       provider: institutionSlug,

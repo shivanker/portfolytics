@@ -27,11 +27,13 @@ import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/d
 import { readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { getHoldingDetail, getHoldings, getOverview, getPerformance } from "@/lib/analytics/services";
 import { prisma } from "@/lib/prisma";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const START = "2024-12-01";
 const END = "2025-03-31";
-let ids: { user: string; account: string; etfx: string; stal: string; rtrp: string };
+let ids: { user: VaultContext; userId: string; account: string; etfx: string; stal: string; rtrp: string };
 
 async function resetDatabase() {
   await prisma.user.deleteMany();
@@ -43,14 +45,14 @@ const etfxStale = (d: string) => d >= "2024-12-25" && d <= "2025-01-02";
 const stalStale = (d: string) => d >= "2025-03-15";
 
 async function seed() {
-  const user = await prisma.user.create({ data: { email: "ledger-defects@example.test", ...TEST_USER_KEYS } });
+  const { user, vault } = await createVaultUser(prisma, { email: "ledger-defects@example.test" });
   const broker = await prisma.institution.create({ data: { slug: "delta-broker", name: "Delta Broker" } });
-  const account = await prisma.account.create({ data: { userId: user.id, institutionId: broker.id, name: "Delta ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:delta` } });
+  const account = await seedAccount(prisma, vault, { institutionSlug: broker.slug, name: "Delta ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:delta` });
   const instrument = (name: string, symbol: string) => prisma.instrument.create({ data: { name, symbol, currency: "GBP" } });
   const etfx = await instrument("Example World Equity UCITS ETF", "ETFX.L");
   const stal = await instrument("Stale Listing plc", "STAL.L");
   const rtrp = await instrument("Round Trip Inc.", "RTRP");
-  await insertTransactions(prisma, user.id, [
+  await insertTransactions(prisma, vault, [
     { accountId: account.id, type: "DEPOSIT", date: START, amount: "2000" },
     { accountId: account.id, type: "BUY", date: START, amount: "-1000", instrumentId: etfx.id, quantity: "100", price: "10" },
     { accountId: account.id, type: "BUY", date: START, amount: "-100", instrumentId: stal.id, quantity: "50", price: "2" },
@@ -109,7 +111,7 @@ async function seed() {
       };
     })
   );
-  return { user: user.id, account: account.id, etfx: etfx.id, stal: stal.id, rtrp: rtrp.id };
+  return { user: vault, userId: user.id, account: account.id, etfx: etfx.id, stal: stal.id, rtrp: rtrp.id };
 }
 
 beforeAll(async () => {

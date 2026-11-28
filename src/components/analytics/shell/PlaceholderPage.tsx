@@ -1,4 +1,5 @@
 import Link from "next/link";
+import type { VaultContext } from "@/lib/vault/context";
 import type { ResolvedQuery, TrustSummary } from "@/lib/analytics/types";
 import type { SearchParamsRecord } from "@/lib/analytics/search-params";
 import { AnalyticsNotImplementedError, getAnalyticsFilters, getTrustSummary } from "@/lib/analytics/services";
@@ -22,13 +23,13 @@ export async function PlaceholderPage({
   description: string;
   searchParams: Promise<SearchParamsRecord>;
   /** Reads the resolved query for this page from its service. */
-  loadQuery: (userId: string, input: Awaited<ReturnType<typeof loadAnalyticsContext>>["input"]) => Promise<ResolvedQuery>;
+  loadQuery: (vault: VaultContext, input: Awaited<ReturnType<typeof loadAnalyticsContext>>["input"]) => Promise<ResolvedQuery>;
 }) {
   const ctx = await loadAnalyticsContext(searchParams);
   let filters, query: ResolvedQuery, trust: TrustSummary;
   try {
-    [filters, query] = await Promise.all([getAnalyticsFilters(ctx.user.id), loadQuery(ctx.user.id, ctx.input)]);
-    trust = await getTrustSummary(ctx.user.id, query.accountIds, { asOf: query.period.end });
+    [filters, query] = await Promise.all([getAnalyticsFilters(ctx.vault), loadQuery(ctx.vault, ctx.input)]);
+    trust = await getTrustSummary(ctx.vault, query.accountIds, { asOf: query.period.end });
   } catch (error) {
     if (!(error instanceof AnalyticsNotImplementedError)) throw error;
     return (

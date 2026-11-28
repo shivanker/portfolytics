@@ -185,14 +185,14 @@ export async function valuationIssues(ctx: AnalyticsContext, opts: { instrumentI
 }
 
 function latestReconciliation(ctx: AnalyticsContext) {
-  return memo(ctx, `reconciliation|${ctx.userId}`, () => loadLatestReconciliation(ctx.prisma, ctx.userId));
+  return memo(ctx, `reconciliation|${ctx.userId}`, () => loadLatestReconciliation(ctx.prisma, ctx.vault));
 }
 
 async function accountRows(ctx: AnalyticsContext): Promise<TrustAccountRow[]> {
   const accounts = ctx.scopeAccounts;
   if (accounts.length === 0) return [];
   const ids = accounts.map((a) => a.id);
-  const [latestRun, evidenceBy] = await Promise.all([latestReconciliation(ctx), loadLatestEvidence(ctx.prisma, ctx.userId, ids)]);
+  const [latestRun, evidenceBy] = await Promise.all([latestReconciliation(ctx), loadLatestEvidence(ctx.prisma, ctx.vault, ids)]);
   return accounts.map((a) => {
     const items = latestRun?.items.filter((i) => i.accountId === a.id) ?? [];
     let reconciliation: ReconciliationState = "NONE";

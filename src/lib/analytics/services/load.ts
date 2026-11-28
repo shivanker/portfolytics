@@ -852,7 +852,7 @@ export function loadLedger(ctx: AnalyticsContext): Promise<LedgerRow[]> {
   return memo(ctx, scopeKey(ctx, "ledger"), async () => {
     if (ctx.query.accountIds.length === 0) return [];
     const scope = new Set(ctx.query.accountIds);
-    const rows = (await memo(ctx, `transactions|${ctx.userId}`, () => requestTransactions(ctx.prisma, ctx.userId))).filter((t) => scope.has(t.accountId));
+    const rows = (await memo(ctx, `transactions|${ctx.userId}`, () => requestTransactions(ctx.prisma, ctx.vault))).filter((t) => scope.has(t.accountId));
     const instrumentIds = [...new Set(rows.map((r) => r.instrumentId).filter((id): id is string => id !== null))];
     // The instrument catalogue is shared reference data.
     const instruments = new Map(

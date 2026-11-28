@@ -8,6 +8,7 @@
  * route (`src/lib/analytics/services/recompute.ts`), and `scripts/valuation.ts` (directly).
  */
 import type { PrismaClient } from "@prisma/client";
+import type { VaultContext } from "@/lib/vault/context";
 import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { backfillNewInstruments, summarizeRun, type MarketDataJobDeps, type MarketDataRunSummary } from "@/lib/market-data/jobs";
 import { rebuildValuation, type RebuildStatus } from "@/lib/valuation/persist";
@@ -27,7 +28,7 @@ export type LedgerChangeOutcome = {
  */
 export async function rebuildAfterLedgerChange(
   prisma: PrismaClient,
-  userId: string,
+  vault: VaultContext,
   options: { backfill: boolean; now?: () => Date; providers?: MarketDataJobDeps["providers"]; clock?: () => number; backfillBudgetMs?: number }
 ): Promise<LedgerChangeOutcome> {
   let marketData: LedgerChangeOutcome["marketData"] = null;
@@ -35,7 +36,7 @@ export async function rebuildAfterLedgerChange(
     try {
       // The user's instrument facts, read in this request through the ledger loader: the
       // resolution cross-check uses this user's trades only.
-      const facts = await loadUserInstrumentFacts(prisma, userId);
+      const facts = await loadUserInstrumentFacts(prisma, vault);
       const result = await backfillNewInstruments(
         { prisma, providers: options.providers, now: options.now, clock: options.clock },
         facts,
@@ -49,7 +50,7 @@ export async function rebuildAfterLedgerChange(
 
   let valuation: LedgerChangeOutcome["valuation"];
   try {
-    const result = await rebuildValuation(prisma, userId, { now: options.now?.() });
+    const result = await rebuildValuation(prisma, vault, { now: options.now?.() });
     valuation = result.runId ? { status: result.status, runId: result.runId } : { status: result.status };
   } catch {
     // rebuildValuation has already recorded the failure; the trust strip shows it.

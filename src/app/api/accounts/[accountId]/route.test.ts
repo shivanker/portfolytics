@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  requireApiUser: vi.fn(),
-  updateMany: vi.fn(),
+  vault: { userId: "user-1" },
+  requireApiVault: vi.fn(),
+  setAccountType: vi.fn(),
   transaction: { update: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn(), create: vi.fn() }
 }));
 
-vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser }));
-vi.mock("@/lib/prisma", () => ({ prisma: { account: { updateMany: mocks.updateMany }, transaction: mocks.transaction } }));
+vi.mock("@/lib/security/auth", () => ({ requireApiVault: mocks.requireApiVault }));
+vi.mock("@/lib/prisma", () => ({ prisma: { transaction: mocks.transaction } }));
+// The wrapper label lives in the account's encrypted payload; the repository re-seals it.
+vi.mock("@/lib/vault/repos/accounts", () => ({ setAccountType: mocks.setAccountType }));
 
 import { PATCH } from "@/app/api/accounts/[accountId]/route";
 
@@ -23,17 +26,17 @@ const ctx = (accountId = "account-1") => ({ params: Promise.resolve({ accountId 
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireApiUser.mockResolvedValue({ id: "user-1" });
-  mocks.updateMany.mockResolvedValue({ count: 1 });
+  mocks.requireApiVault.mockResolvedValue(mocks.vault);
+  mocks.setAccountType.mockResolvedValue(true);
 });
 
 describe("PATCH /api/accounts/[accountId]", () => {
   it("authenticates before reading the body", async () => {
-    mocks.requireApiUser.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
+    mocks.requireApiVault.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
     const response = await PATCH(request("not json", "text/plain"), ctx());
     expect(response.status).toBe(401);
     await expect(response.json()).resolves.toEqual({ error: "Unauthorized" });
-    expect(mocks.updateMany).not.toHaveBeenCalled();
+    expect(mocks.setAccountType).not.toHaveBeenCalled();
   });
 
   it("updates only the wrapper of the signed-in user's own account", async () => {
@@ -41,16 +44,16 @@ describe("PATCH /api/accounts/[accountId]", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     await expect(response.json()).resolves.toEqual({ account: { id: "account-1", accountType: "ISA" } });
-    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
-    expect(mocks.updateMany).toHaveBeenCalledWith({ where: { id: "account-1", userId: "user-1" }, data: { accountType: "ISA" } });
+    expect(mocks.setAccountType).toHaveBeenCalledTimes(1);
+    expect(mocks.setAccountType).toHaveBeenCalledWith(expect.anything(), mocks.vault, "account-1", "ISA");
   });
 
   it("returns 404 for an account that is not the user's (or does not exist)", async () => {
-    mocks.updateMany.mockResolvedValue({ count: 0 });
+    mocks.setAccountType.mockResolvedValue(false);
     const response = await PATCH(request(JSON.stringify({ accountType: "GIA" })), ctx("someone-elses"));
     expect(response.status).toBe(404);
     await expect(response.json()).resolves.toEqual({ error: "Account not found" });
-    expect(mocks.updateMany).toHaveBeenCalledWith({ where: { id: "someone-elses", userId: "user-1" }, data: { accountType: "GIA" } });
+    expect(mocks.setAccountType).toHaveBeenCalledWith(expect.anything(), mocks.vault, "someone-elses", "GIA");
   });
 
   it.each([
@@ -64,7 +67,7 @@ describe("PATCH /api/accounts/[accountId]", () => {
     const response = await PATCH(request(body), ctx());
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toEqual({ error: 'Body must be { "accountType": one of ISA, GIA, PENSION, EQUITY_COMP, OTHER }' });
-    expect(mocks.updateMany).not.toHaveBeenCalled();
+    expect(mocks.setAccountType).not.toHaveBeenCalled();
   });
 
   it("rejects invalid JSON, non-JSON media types and oversized bodies", async () => {
@@ -75,7 +78,7 @@ describe("PATCH /api/accounts/[accountId]", () => {
     expect(media.status).toBe(415);
     const big = await PATCH(request(JSON.stringify({ accountType: "ISA", pad: "x".repeat(5000) })), ctx());
     expect(big.status).toBe(413);
-    expect(mocks.updateMany).not.toHaveBeenCalled();
+    expect(mocks.setAccountType).not.toHaveBeenCalled();
   });
 
   it("accepts every wrapper and never touches ledger rows", async () => {
@@ -87,7 +90,7 @@ describe("PATCH /api/accounts/[accountId]", () => {
   });
 
   it("hides unexpected failures behind a generic message", async () => {
-    mocks.updateMany.mockRejectedValue(new Error("connection reset by peer at 10.0.0.5"));
+    mocks.setAccountType.mockRejectedValue(new Error("connection reset by peer at 10.0.0.5"));
     const response = await PATCH(request(JSON.stringify({ accountType: "ISA" })), ctx());
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({ error: "Could not update the account. Please try again." });

@@ -8,11 +8,12 @@ import { cache } from "react";
 import type { PrismaClient } from "@prisma/client";
 import { loadAccounts, loadClassificationOverrides, loadTransactions } from "@/lib/ledger/loader";
 import { openSnapshot } from "@/lib/valuation/snapshot-store";
+import type { VaultContext } from "@/lib/vault/context";
 
 export const requestSnapshot = cache((prisma: PrismaClient, userId: string, buildId: string) => openSnapshot(prisma, userId, buildId));
-export const requestTransactions = cache((prisma: PrismaClient, userId: string) => loadTransactions(prisma, userId));
-export const requestAccounts = cache((prisma: PrismaClient, userId: string) => loadAccounts(prisma, userId));
-export const requestClassifications = cache((prisma: PrismaClient, userId: string) => loadClassificationOverrides(prisma, userId));
+export const requestTransactions = cache((prisma: PrismaClient, vault: VaultContext) => loadTransactions(prisma, vault));
+export const requestAccounts = cache((prisma: PrismaClient, vault: VaultContext) => loadAccounts(prisma, vault));
+export const requestClassifications = cache((prisma: PrismaClient, vault: VaultContext) => loadClassificationOverrides(prisma, vault));
 
 /**
  * The memo map for one user's service calls in one server request (`memo.ts`), so the

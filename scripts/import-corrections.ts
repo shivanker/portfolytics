@@ -7,7 +7,8 @@
  * row would be classified. With --commit it stores the file as a raw occurrence, stages a
  * batch, and commits it only if every row is new. Undo with the batch's rollback.
  *
- * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost.
+ * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
+ * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -16,6 +17,8 @@ import { CORRECTION_PROVIDER, parseCorrectionFile } from "@/lib/import/correctio
 import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { prisma } from "@/lib/prisma";
+import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
+import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
@@ -35,21 +38,17 @@ async function main() {
   const filePath = arg("file");
   const commit = process.argv.includes("--commit");
   if (!email || !filePath) {
-    throw new Error("Usage: import-corrections.ts --user <email> --file <path> [--commit]");
+    throw new Error(`Usage: import-corrections.ts --user <email> --file <path> [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
   }
 
   const content = fs.readFileSync(filePath, "utf8");
   const { file, transactions } = parseCorrectionFile(content);
 
-  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
-  if (!user) throw new Error(`No user with email ${email}`);
+  const { context: vault, user } = await unlockScriptVault({ prisma });
 
   // A correction repairs an existing account; a typo in the key must not create a new one.
   const durableKey = `${file.account.institutionSlug}:${file.account.durableKey}`;
-  const account = await prisma.account.findUnique({
-    where: { userId_durableKey: { userId: user.id, durableKey } },
-    select: { id: true, name: true, currency: true }
-  });
+  const account = await findAccountByKey(prisma, vault, durableKey);
   if (!account) throw new Error(`Account ${durableKey} does not exist for this user`);
   if (account.name !== file.account.name || account.currency !== file.account.currency) {
     throw new Error(
@@ -61,7 +60,7 @@ async function main() {
   const problems: string[] = [];
   const dispositions: string[] = [];
   for (const tx of transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, user.id, tx);
+    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
     dispositions.push(classified.disposition);
     if (classified.disposition !== "NEW") {
       problems.push(`${tx.externalId}: classified ${classified.disposition}`);
@@ -97,7 +96,7 @@ async function main() {
   const filename = path.basename(filePath);
   const raw = await storeRawPayload({
     prisma,
-    userId: user.id,
+    vault,
     kind: RawPayloadKind.MANUAL_JSON,
     provider: CORRECTION_PROVIDER,
     sourceRef: filename,
@@ -106,7 +105,7 @@ async function main() {
   });
   const preview = await createImportPreview({
     prisma,
-    userId: user.id,
+    vault,
     filename,
     rawPayloadId: raw.id,
     provider: CORRECTION_PROVIDER,
@@ -116,7 +115,7 @@ async function main() {
   if (preview.rows.some((row) => row.disposition !== "NEW")) {
     throw new Error(`Batch ${preview.id} staged but not committed: some rows are no longer new`);
   }
-  const committed = await commitImportBatch(prisma, user.id, preview.id);
+  const committed = await commitImportBatch(prisma, vault, preview.id);
   console.log(
     `Committed batch ${committed.id}: inserted=${committed.insertedCount} ` +
       `duplicate=${committed.duplicateCount} conflict=${committed.conflictCount} error=${committed.errorCount}`
@@ -124,7 +123,7 @@ async function main() {
   if (committed.insertedCount !== transactions.length) {
     throw new Error("Committed row count differs from the file; inspect the batch");
   }
-  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 

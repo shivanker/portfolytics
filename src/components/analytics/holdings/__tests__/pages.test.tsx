@@ -39,6 +39,7 @@ vi.mock("@/components/analytics/shell/server-context", async () => {
       const params = new URLSearchParams(await record);
       return {
         user: { id: "user-1" },
+        vault: "vault-of-user-1",
         identity: { email: "dev@example.test", baseCurrency: "GBP" },
         params,
         input: parseAnalyticsSearchParams(Object.fromEntries(params)),
@@ -106,7 +107,7 @@ describe("Holdings route", () => {
   it("asks the service for the status tab in the URL", async () => {
     services.getHoldings.mockImplementation(async (_u: string, q: { status: HoldingsData["status"] }) => demoHoldingsFor(q.status));
     render(await HoldingsPage({ searchParams: Promise.resolve({ status: "closed", period: "1Y" }) }));
-    expect(services.getHoldings).toHaveBeenCalledWith("user-1", expect.objectContaining({ status: "CLOSED", period: "1Y" }));
+    expect(services.getHoldings).toHaveBeenCalledWith("vault-of-user-1", expect.objectContaining({ status: "CLOSED", period: "1Y" }));
     expect(screen.getByText(`Register CLOSED with ${demoHoldingsFor("CLOSED").rows.length} rows`)).toBeInTheDocument();
   });
 
@@ -147,7 +148,7 @@ describe("Holding detail route", () => {
 
   it("narrows to the row's account and offers the instrument's other accounts", async () => {
     render(await detailPage("demo-ins-vuag", { account: "demo-acc-ibkr-gia" }));
-    expect(services.getHoldingDetail).toHaveBeenCalledWith("user-1", expect.objectContaining({ instrumentId: "demo-ins-vuag", accountId: "demo-acc-ibkr-gia" }));
+    expect(services.getHoldingDetail).toHaveBeenCalledWith("vault-of-user-1", expect.objectContaining({ instrumentId: "demo-ins-vuag", accountId: "demo-acc-ibkr-gia" }));
     expect(screen.getByText("Detail demo-ins-vuag filter demo-acc-ibkr-gia outside none")).toBeInTheDocument();
     expect(screen.getByText("Filter over 2 accounts, selected demo-acc-ibkr-gia")).toBeInTheDocument();
     expect(screen.getByTestId("subtitle")).toHaveTextContent("17 Aug 2020 – 20 Nov 2026 · VUAG · IBKR GIA");
@@ -161,6 +162,6 @@ describe("Holding detail route", () => {
 
   it("decodes the instrument id from the path", async () => {
     await expect(detailPage("demo%2Dins%2Dnvda")).resolves.toBeTruthy();
-    expect(services.getHoldingDetail).toHaveBeenCalledWith("user-1", expect.objectContaining({ instrumentId: "demo-ins-nvda" }));
+    expect(services.getHoldingDetail).toHaveBeenCalledWith("vault-of-user-1", expect.objectContaining({ instrumentId: "demo-ins-nvda" }));
   });
 });

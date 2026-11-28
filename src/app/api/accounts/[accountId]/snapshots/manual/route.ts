@@ -5,20 +5,20 @@ import {
   MAX_MANUAL_SNAPSHOT_BYTES,
 } from "@/lib/ledger/manual-snapshots";
 import { prisma } from "@/lib/prisma";
-import { requireApiUser } from "@/lib/security/auth";
+import { requireApiVault } from "@/lib/security/auth";
 
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ accountId: string }> },
 ) {
   try {
-    const user = await requireApiUser();
+    const vault = await requireApiVault();
     requireJsonContentType(request);
     const content = await readTextBody(request, MAX_MANUAL_SNAPSHOT_BYTES);
     const { accountId } = await params;
     const result = await ingestManualSnapshot({
       prisma,
-      userId: user.id,
+      vault,
       accountId,
       content,
     });

@@ -19,6 +19,7 @@ import { loadRawAccounts, resolveScope, toAccountInfos, type AccountInfo } from 
 import { DEFAULT_PERIOD, type AnalyticsQueryInput, type LocalDate, type ResolvedPeriod, type ResolvedQuery } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import type { SnapshotMeta } from "@/lib/valuation/snapshot-store";
+import type { VaultContext } from "@/lib/vault/context";
 
 export const DEFAULT_TIME_ZONE = "Europe/London";
 export const DEFAULT_CONCENTRATION_THRESHOLD = 0.1;
@@ -42,6 +43,8 @@ export type AnalyticsSettingsResolved = {
 export type AnalyticsContext = {
   deps: AnalyticsDeps;
   prisma: PrismaClient;
+  /** The signed-in user's vault context; every read of the user's rows goes through it. */
+  vault: VaultContext;
   userId: string;
   baseCurrency: string;
   /** The zone ledger instants are assigned to days in: the stored build's, else the setting. */
@@ -113,20 +116,21 @@ export function resolveQueryPeriod(input: AnalyticsQueryInput, today: LocalDate,
  * The reads every service call starts with, once per user and server request (a page calls
  * two or three services). Outside a React server render each call reads afresh.
  */
-const requestContextReads = cache((prisma: PrismaClient, userId: string, getState: AnalyticsDeps["getValuationState"]) =>
+const requestContextReads = cache((prisma: PrismaClient, vault: VaultContext, getState: AnalyticsDeps["getValuationState"]) =>
   Promise.all([
-    prisma.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } }),
+    prisma.user.findUnique({ where: { id: vault.userId }, select: { baseCurrency: true } }),
     loadBenchmarks(prisma),
-    getState(prisma, userId),
-    prisma.userAnalyticsSettings.findUnique({ where: { userId } }),
-    loadRawAccounts(prisma, userId)
+    getState(prisma, vault.userId),
+    prisma.userAnalyticsSettings.findUnique({ where: { userId: vault.userId } }),
+    loadRawAccounts(prisma, vault)
   ])
 );
 
-export async function resolveAnalyticsContext(userId: string, input: AnalyticsQueryInput, deps: AnalyticsDeps = analyticsDeps()): Promise<AnalyticsContext> {
+export async function resolveAnalyticsContext(vault: VaultContext, input: AnalyticsQueryInput, deps: AnalyticsDeps = analyticsDeps()): Promise<AnalyticsContext> {
   const prisma = deps.prisma;
+  const userId = vault.userId;
   // Every independent read in one round trip.
-  const [user, benchmarks, state, settingsRow, rawAccounts] = await requestContextReads(prisma, userId, deps.getValuationState);
+  const [user, benchmarks, state, settingsRow, rawAccounts] = await requestContextReads(prisma, vault, deps.getValuationState);
   if (!user) throw Object.assign(new Error("Unauthorized"), { status: 401 });
   const settings = settingsFrom(settingsRow, benchmarks);
   const run = state.snapshot && state.snapshot.userId === userId ? state.snapshot : null;
@@ -162,6 +166,7 @@ export async function resolveAnalyticsContext(userId: string, input: AnalyticsQu
   return {
     deps,
     prisma,
+    vault,
     userId,
     baseCurrency,
     timeZone,

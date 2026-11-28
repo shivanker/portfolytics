@@ -15,11 +15,11 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
 
   let loaded: [Awaited<ReturnType<typeof getAnalyticsFilters>>, Awaited<ReturnType<typeof getOverview>>];
   try {
-    loaded = await Promise.all([getAnalyticsFilters(ctx.user.id), getOverview(ctx.user.id, ctx.input)]);
+    loaded = await Promise.all([getAnalyticsFilters(ctx.vault), getOverview(ctx.vault, ctx.input)]);
   } catch (error) {
     if (error instanceof AnalyticsNotImplementedError) {
       // Valuations are not available on this deployment yet: keep today's ledger home.
-      const ledger = await loadLedgerHoldings(ctx.user.id);
+      const ledger = await loadLedgerHoldings(ctx.vault);
       return (
         <FallbackShell user={ctx.identity} title="Overview">
           <NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={null} unavailable />
@@ -51,7 +51,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
   );
 
   if (query.run === null) {
-    const ledger = await loadLedgerHoldings(ctx.user.id);
+    const ledger = await loadLedgerHoldings(ctx.vault);
     return shell(<NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={overview.trust.valuation} />, false);
   }
   if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref("/", ctx.params)} />);

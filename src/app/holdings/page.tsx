@@ -19,11 +19,11 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
   let filters: AnalyticsFilters;
   let data: HoldingsData;
   try {
-    [filters, data] = await Promise.all([getAnalyticsFilters(ctx.user.id), getHoldings(ctx.user.id, { ...ctx.input, status })]);
+    [filters, data] = await Promise.all([getAnalyticsFilters(ctx.vault), getHoldings(ctx.vault, { ...ctx.input, status })]);
   } catch (error) {
     if (error instanceof AnalyticsNotImplementedError) {
       // Valuations are not available on this deployment yet: keep the ledger-only positions.
-      const ledger = await loadLedgerHoldings(ctx.user.id);
+      const ledger = await loadLedgerHoldings(ctx.vault);
       return (
         <FallbackShell user={ctx.identity} title="Holdings">
           <NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={null} unavailable />
@@ -41,7 +41,7 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
   // The evidence strip is its own section: a failure there never blanks the register.
   let trust: TrustSummary | null = null;
   try {
-    trust = await getTrustSummary(ctx.user.id, data.query.accountIds, { asOf: data.query.period.end });
+    trust = await getTrustSummary(ctx.vault, data.query.accountIds, { asOf: data.query.period.end });
   } catch (error) {
     console.error("Holdings evidence failed to load", error);
   }
@@ -62,7 +62,7 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
   );
 
   if (query.run === null) {
-    const ledger = await loadLedgerHoldings(ctx.user.id);
+    const ledger = await loadLedgerHoldings(ctx.vault);
     return shell(<NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={trust?.valuation ?? null} />, false);
   }
   if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref("/holdings", ctx.params)} />);

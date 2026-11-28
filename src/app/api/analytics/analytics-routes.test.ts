@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  vault: { id: "user-1", userId: "user-1" },
   requireApiUser: vi.fn(),
   getValuationStatus: vi.fn(),
   recomputeValuation: vi.fn(),
@@ -15,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   }
 }));
 
-vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser }));
+vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser, requireApiVault: mocks.requireApiUser }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("@/lib/analytics/services", () => ({ getValuationStatus: mocks.getValuationStatus }));
 vi.mock("@/lib/analytics/services/recompute", () => ({ recomputeValuation: mocks.recomputeValuation }));
@@ -35,7 +36,7 @@ function jsonRequest(body: unknown, contentType = "application/json") {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.requireApiUser.mockResolvedValue({ id: "user-1" });
+  mocks.requireApiUser.mockResolvedValue(mocks.vault);
   mocks.prisma.$transaction.mockImplementation(async (fn: (tx: typeof mocks.prisma) => unknown) => fn(mocks.prisma));
   mocks.prisma.benchmark.findMany.mockResolvedValue([
     { id: "bm_ftse_all_world", code: "FTSE_ALL_WORLD", name: "FTSE All-World (VWRP)", marketSymbolId: "mkt", isDefault: true, sortOrder: 0, marketSymbol: { symbol: "VWRP.L", historyFrom: null } }
@@ -67,7 +68,7 @@ describe("GET /api/analytics/status", () => {
     const response = await getStatus();
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(mocks.getValuationStatus).toHaveBeenCalledWith("user-1");
+    expect(mocks.getValuationStatus).toHaveBeenCalledWith(mocks.vault);
     expect(await response.json()).toMatchObject({ state: "CURRENT", runId: "run-1" });
   });
 });
@@ -79,7 +80,7 @@ describe("POST /api/analytics/recompute", () => {
     const response = await POST();
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), "user-1");
+    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), mocks.vault);
     expect(await response.json()).toEqual(answer);
   });
 

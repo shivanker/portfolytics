@@ -8,7 +8,9 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeRawPayload } from "@/lib/raw-payloads";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -32,23 +34,19 @@ async function resetDatabase() {
 }
 
 async function createContext(email: string) {
-  const user = await prisma.user.create({
-    data: { email, ...TEST_USER_KEYS },
-  });
+  const created = await createVaultUser(prisma, { email });
+  const user = Object.assign(created.user, { vault: created.vault });
   const institution = await prisma.institution.upsert({
     where: { slug: "reconciliation-test" },
     update: {},
     create: { slug: "reconciliation-test", name: "Reconciliation Test" },
   });
-  const account = await prisma.account.create({
-    data: {
-      userId: user.id,
-      institutionId: institution.id,
-      name: "Reconciliation account",
-      accountType: AccountType.ISA,
-      currency: "GBP",
-      durableKey: `${institution.slug}:${email}`,
-    },
+  const account = await seedAccount(prisma, user.vault, {
+    institutionSlug: institution.slug,
+    name: "Reconciliation account",
+    accountType: AccountType.ISA,
+    currency: "GBP",
+    durableKey: `${institution.slug}:${email}`,
   });
   return { user, account };
 }
@@ -60,45 +58,39 @@ async function createInstrument(symbol: string) {
 }
 
 async function addLedgerPosition(params: {
-  userId: string;
+  vault: VaultContext;
   accountId: string;
   instrumentId: string;
   quantity: string;
   key: string;
 }) {
-  await prisma.transaction.create({
-    data: {
-      userId: params.userId,
-      accountId: params.accountId,
-      instrumentId: params.instrumentId,
-      source: TransactionSource.MANUAL,
-      type: TransactionType.ADJUSTMENT,
-      tradeDate: new Date("2026-08-01T00:00:00.000Z"),
-      currency: "GBP",
-      quantity: params.quantity,
-      amount: "0",
-      dedupKey: params.key,
-    },
+  await seedTransaction(prisma, params.vault, {
+    accountId: params.accountId,
+    instrumentId: params.instrumentId,
+    source: TransactionSource.MANUAL,
+    type: TransactionType.ADJUSTMENT,
+    tradeDate: new Date("2026-08-01T00:00:00.000Z"),
+    currency: "GBP",
+    quantity: params.quantity,
+    amount: "0",
+    dedupKey: params.key,
   });
 }
 
 async function addLedgerCash(params: {
-  userId: string;
+  vault: VaultContext;
   accountId: string;
   currency: string;
   amount: string;
 }) {
-  await prisma.transaction.create({
-    data: {
-      userId: params.userId,
-      accountId: params.accountId,
-      source: TransactionSource.MANUAL,
-      type: TransactionType.DEPOSIT,
-      tradeDate: new Date("2026-08-01T00:00:00.000Z"),
-      currency: params.currency,
-      amount: params.amount,
-      dedupKey: `cash:${params.currency}`,
-    },
+  await seedTransaction(prisma, params.vault, {
+    accountId: params.accountId,
+    source: TransactionSource.MANUAL,
+    type: TransactionType.DEPOSIT,
+    tradeDate: new Date("2026-08-01T00:00:00.000Z"),
+    currency: params.currency,
+    amount: params.amount,
+    dedupKey: `cash:${params.currency}`,
   });
 }
 
@@ -126,14 +118,14 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const { user, account } = await createContext("no-evidence@example.com");
     const instrument = await createInstrument("NONE");
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       instrumentId: instrument.id,
       quantity: "4",
       key: "no-evidence-position",
     });
     await addLedgerCash({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       currency: "GBP",
       amount: "25",
@@ -153,7 +145,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       },
     });
 
-    const run = await runReconciliation(prisma, user.id);
+    const run = await runReconciliation(prisma, user.vault);
 
     expect(run.status).toBe("STALE");
     expect(run.items).toHaveLength(2);
@@ -182,14 +174,14 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const first = await createInstrument("FIRST");
     const exited = await createInstrument("EXITED");
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       instrumentId: first.id,
       quantity: "10",
       key: "first-position",
     });
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       instrumentId: exited.id,
       quantity: "5",
@@ -223,7 +215,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       },
     });
 
-    const run = await runReconciliation(prisma, user.id);
+    const run = await runReconciliation(prisma, user.vault);
     const omitted = run.items.find((item) => item.instrumentId === exited.id);
 
     expect(omitted?.status).toBe("MISMATCHED");
@@ -237,20 +229,20 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const { user, account } = await createContext("independent@example.com");
     const instrument = await createInstrument("INDEPENDENT");
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       instrumentId: instrument.id,
       quantity: "10",
       key: "independent-position",
     });
     await addLedgerCash({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       currency: "GBP",
       amount: "100",
     });
     await addLedgerCash({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       currency: "USD",
       amount: "50",
@@ -296,7 +288,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       },
     });
 
-    const run = await runReconciliation(prisma, user.id);
+    const run = await runReconciliation(prisma, user.vault);
 
     const position = run.items.find((item) => item.instrumentId === instrument.id);
     expect(position?.brokerQuantity?.toString()).toBe("9");
@@ -321,21 +313,21 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const { user, account } = await createContext("empty-set@example.com");
     const instrument = await createInstrument("EMPTY");
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       instrumentId: instrument.id,
       quantity: "2",
       key: "empty-set-position",
     });
     await addLedgerCash({
-      userId: user.id,
+      vault: user.vault,
       accountId: account.id,
       currency: "GBP",
       amount: "7",
     });
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
@@ -353,7 +345,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     });
     await prisma.rawPayload.delete({ where: { id: raw.id } });
 
-    const run = await runReconciliation(prisma, user.id);
+    const run = await runReconciliation(prisma, user.vault);
 
     await expect(
       prisma.brokerSnapshotSet.findUniqueOrThrow({ where: { id: set.id } }),
@@ -377,7 +369,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const other = await createContext("tie-other@example.com");
     const instrument = await createInstrument("TIE");
     await addLedgerPosition({
-      userId: first.user.id,
+      vault: first.user.vault,
       accountId: first.account.id,
       instrumentId: instrument.id,
       quantity: "3",
@@ -422,7 +414,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       },
     });
 
-    const run = await runReconciliation(prisma, first.user.id);
+    const run = await runReconciliation(prisma, first.user.vault);
 
     expect(run.items).toHaveLength(1);
     expect(run.items[0].brokerQuantity?.toString()).toBe("3");
@@ -435,27 +427,24 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const { user, account: firstAccount } = await createContext(
       "multi-account@example.com",
     );
-    const secondAccount = await prisma.account.create({
-      data: {
-        userId: user.id,
-        institutionId: firstAccount.institutionId,
-        name: "Second reconciliation account",
-        accountType: AccountType.GIA,
-        currency: "GBP",
-        durableKey: "reconciliation-test:multi-account-second",
-      },
+    const secondAccount = await seedAccount(prisma, user.vault, {
+      institutionSlug: firstAccount.institutionSlug,
+      name: "Second reconciliation account",
+      accountType: AccountType.GIA,
+      currency: "GBP",
+      durableKey: "reconciliation-test:multi-account-second",
     });
     const firstInstrument = await createInstrument("MULTI1");
     const secondInstrument = await createInstrument("MULTI2");
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: firstAccount.id,
       instrumentId: firstInstrument.id,
       quantity: "1",
       key: "multi-first",
     });
     await addLedgerPosition({
-      userId: user.id,
+      vault: user.vault,
       accountId: secondAccount.id,
       instrumentId: secondInstrument.id,
       quantity: "2",
@@ -488,7 +477,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       },
     });
 
-    const run = await runReconciliation(prisma, user.id);
+    const run = await runReconciliation(prisma, user.vault);
 
     expect(run.items).toHaveLength(2);
     expect(

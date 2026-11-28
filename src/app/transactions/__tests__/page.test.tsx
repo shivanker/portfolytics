@@ -3,17 +3,48 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+// The view's queries read encrypted rows through the vault, so this page test stubs the view
+// at the module boundary with what the plaintext queries used to return and checks what the
+// page asks for and renders. The scoping of the queries themselves is covered against
+// Postgres in tests/integration/transaction-filter.test.ts and transactions-event.test.ts.
 const db = vi.hoisted(() => ({
   findMany: vi.fn(),
   txFindFirst: vi.fn(),
-  accountFindFirst: vi.fn()
+  accountFindFirst: vi.fn(),
+  vault: { userId: "user-1" }
 }));
 
-vi.mock("@/lib/security/auth", () => ({ requireUser: async () => ({ id: "user-1", email: "dev@example.test", baseCurrency: "GBP" }) }));
-vi.mock("@/components/Nav", () => ({ Nav: () => <nav>nav</nav> }));
-vi.mock("@/lib/prisma", () => ({
-  prisma: { transaction: { findMany: db.findMany, findFirst: db.txFindFirst }, account: { findFirst: db.accountFindFirst } }
+vi.mock("@/lib/security/auth", () => ({
+  requireUser: async () => ({ id: "user-1", email: "dev@example.test", baseCurrency: "GBP" }),
+  requireVault: async () => db.vault
 }));
+vi.mock("@/components/Nav", () => ({ Nav: () => <nav>nav</nav> }));
+vi.mock("@/lib/prisma", () => ({ prisma: { marker: "prisma" } }));
+vi.mock("@/lib/ledger/transaction-filter", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ledger/transaction-filter")>();
+  type Filter = { instrumentId: string | null; accountId: string | null };
+  // The plaintext queries' behaviour, as the page's previous mocks described it.
+  const loadTransactionsView = async (_prisma: unknown, vault: { userId: string }, filter: Filter, eventId: string | null) => {
+    const where = { userId: vault.userId, ...(filter.instrumentId ? { instrumentId: filter.instrumentId } : {}), ...(filter.accountId ? { accountId: filter.accountId } : {}) };
+    const transactions = await db.findMany({ where });
+    const event = eventId ? await db.txFindFirst({ where: { id: eventId, userId: vault.userId } }) : null;
+    const instrumentRow = filter.instrumentId ? await db.txFindFirst({ where: { userId: vault.userId, instrumentId: filter.instrumentId } }) : null;
+    const accountRow = filter.accountId ? await db.accountFindFirst({ where: { id: filter.accountId, userId: vault.userId } }) : null;
+    const instrumentName = instrumentRow?.instrument ? `${instrumentRow.instrument.name}${instrumentRow.instrument.symbol ? ` (${instrumentRow.instrument.symbol})` : ""}` : null;
+    return {
+      filter: {
+        active: filter.instrumentId !== null || filter.accountId !== null,
+        instrument: filter.instrumentId ? { id: filter.instrumentId, label: instrumentName ?? "An instrument you have no transactions in" } : null,
+        account: filter.accountId ? { id: filter.accountId, label: accountRow?.name ?? "An account that is not yours" } : null
+      },
+      transactions,
+      event,
+      eventListed: event !== null && transactions.some((t: { id: string }) => t.id === event.id),
+      eventMissing: eventId !== null && event === null
+    };
+  };
+  return { ...actual, loadTransactionsView: vi.fn(loadTransactionsView) };
+});
 
 import TransactionsPage from "@/app/transactions/page";
 
@@ -30,6 +61,8 @@ describe("Transactions page filter", () => {
     db.txFindFirst.mockResolvedValue({ instrument: { name: "Example Corp", symbol: "EXC" } });
     db.accountFindFirst.mockResolvedValue({ name: "Example ISA" });
     render(await TransactionsPage({ searchParams: Promise.resolve({ instrumentId: "ins-1", accountId: "acc-1" }) }));
+    const { loadTransactionsView } = await import("@/lib/ledger/transaction-filter");
+    expect(loadTransactionsView).toHaveBeenCalledWith({ marker: "prisma" }, db.vault, { instrumentId: "ins-1", accountId: "acc-1" }, null);
     expect(db.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: "user-1", instrumentId: "ins-1", accountId: "acc-1" } }));
     const chip = screen.getByRole("group", { name: "Active filter" });
     expect(within(chip).getByText("Example Corp (EXC)")).toBeInTheDocument();

@@ -66,13 +66,14 @@ import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/d
 import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings, getOverview, getPerformance, getTrustSummary } from "@/lib/analytics/services";
 import { Decimal } from "@/lib/decimal";
 import { prisma } from "@/lib/prisma";
+import type { VaultContext } from "@/lib/vault/context";
 
 /** The plan's target for one page. */
 const TARGET_MS = 500;
 /** What a page must still meet while other work saturates the host. */
 const BUSY_HOST_BOUND_MS = 1_500;
 
-let userId = "";
+let vault: VaultContext;
 let sampleInstrument = "";
 let sampleAccount = "";
 
@@ -83,7 +84,7 @@ beforeAll(async () => {
   await prisma.instrument.deleteMany();
   await prisma.institution.deleteMany();
   const seeded = await seedLatencyPortfolio(prisma);
-  ({ userId, sampleInstrument, sampleAccount } = seeded);
+  ({ vault, sampleInstrument, sampleAccount } = seeded);
   counts = seeded;
   setAnalyticsDeps({
     prisma,
@@ -112,24 +113,24 @@ describe("page latency at about 50,000 position-days", () => {
     expect(counts.positionDays).toBeGreaterThan(45_000);
     expect(counts.positionDays).toBeLessThan(60_000);
     const services: Record<string, () => Promise<unknown>> = {
-      overview: () => Promise.all([getAnalyticsFilters(userId), getOverview(userId, {})]),
+      overview: () => Promise.all([getAnalyticsFilters(vault), getOverview(vault, {})]),
       performance: async () => {
-        const [, data] = await Promise.all([getAnalyticsFilters(userId), getPerformance(userId, {})]);
-        return getTrustSummary(userId, data.query.accountIds, { asOf: data.query.period.end });
+        const [, data] = await Promise.all([getAnalyticsFilters(vault), getPerformance(vault, {})]);
+        return getTrustSummary(vault, data.query.accountIds, { asOf: data.query.period.end });
       },
       diversification: async () => {
-        const [, data] = await Promise.all([getAnalyticsFilters(userId), getDiversification(userId, {})]);
-        return getTrustSummary(userId, data.query.accountIds, { asOf: data.asOf });
+        const [, data] = await Promise.all([getAnalyticsFilters(vault), getDiversification(vault, {})]);
+        return getTrustSummary(vault, data.query.accountIds, { asOf: data.asOf });
       },
       holdings: async () => {
-        const [, data] = await Promise.all([getAnalyticsFilters(userId), getHoldings(userId, { status: "ALL" })]);
-        return getTrustSummary(userId, data.query.accountIds, { asOf: data.query.period.end });
+        const [, data] = await Promise.all([getAnalyticsFilters(vault), getHoldings(vault, { status: "ALL" })]);
+        return getTrustSummary(vault, data.query.accountIds, { asOf: data.query.period.end });
       },
       holdingDetail: async () => {
-        const [, detail] = await Promise.all([getAnalyticsFilters(userId), getHoldingDetail(userId, { instrumentId: sampleInstrument })]);
-        return getTrustSummary(userId, detail!.query.accountIds, { asOf: detail!.query.period.end });
+        const [, detail] = await Promise.all([getAnalyticsFilters(vault), getHoldingDetail(vault, { instrumentId: sampleInstrument })]);
+        return getTrustSummary(vault, detail!.query.accountIds, { asOf: detail!.query.period.end });
       },
-      "overview 1Y one account": () => Promise.all([getAnalyticsFilters(userId), getOverview(userId, { period: "1Y", accounts: { accountIds: [sampleAccount] } })])
+      "overview 1Y one account": () => Promise.all([getAnalyticsFilters(vault), getOverview(vault, { period: "1Y", accounts: { accountIds: [sampleAccount] } })])
     };
     const results: Record<string, { first: number; median: number; max: number; remeasured: number | null }> = {};
     const measure = async (fn: () => Promise<unknown>) => {

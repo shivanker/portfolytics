@@ -1,6 +1,11 @@
 import type { PrismaClient } from "@prisma/client";
+import { accountView, withAccounts } from "@/lib/ledger/accounts";
+import { institutionNames } from "@/lib/ledger/institutions";
+import type { VaultContext } from "@/lib/vault/context";
+import { listAccounts } from "@/lib/vault/repos/accounts";
 
-export async function buildUserExport(prisma: PrismaClient, userId: string) {
+export async function buildUserExport(prisma: PrismaClient, vault: VaultContext) {
+  const userId = vault.userId;
   const [
     user,
     accounts,
@@ -14,8 +19,8 @@ export async function buildUserExport(prisma: PrismaClient, userId: string) {
       where: { id: userId },
       select: { id: true, email: true, baseCurrency: true, role: true, createdAt: true }
     }),
-    prisma.account.findMany({ where: { userId }, include: { institution: true } }),
-    prisma.transaction.findMany({ where: { userId }, include: { account: true, instrument: true } }),
+    listAccounts(prisma, vault),
+    prisma.transaction.findMany({ where: { userId }, include: { instrument: true } }).then((rows) => withAccounts(prisma, vault, rows)),
     prisma.instrument.findMany({ where: { transactions: { some: { userId } } } }),
     prisma.instrumentAlias.findMany({
       where: { instrument: { transactions: { some: { userId } } } }
@@ -24,10 +29,11 @@ export async function buildUserExport(prisma: PrismaClient, userId: string) {
     prisma.reconciliationRun.findMany({ where: { userId }, include: { items: true } })
   ]);
 
+  const names = await institutionNames(prisma, accounts.map((account) => account.institutionSlug));
   return {
     exportedAt: new Date().toISOString(),
     user,
-    accounts,
+    accounts: accounts.map((account) => ({ ...accountView(account), institution: { slug: account.institutionSlug, name: names.get(account.institutionSlug) ?? account.institutionSlug } })),
     transactions,
     instruments,
     aliases,

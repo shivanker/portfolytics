@@ -18,7 +18,9 @@ import {
 } from "@/lib/ledger/ingestion";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { listAccounts } from "@/lib/vault/repos/accounts";
+import { createVaultUser } from "./helpers/vault-user";
 
 const fixture = fs.readFileSync(
   path.join(process.cwd(), "tests/fixtures/trading212.csv"),
@@ -47,17 +49,14 @@ function transactions(content = fixture) {
   });
 }
 
+/** A synthetic user with real keys; `vault` is what a signed-in request carries. */
 async function createUser(email: string) {
-  return prisma.user.create({
-    data: {
-      email,
-      ...TEST_USER_KEYS
-    }
-  });
+  const { user, vault } = await createVaultUser(prisma, { email });
+  return Object.assign(user, { vault });
 }
 
 async function stageImport(params: {
-  userId: string;
+  vault: VaultContext;
   content?: string;
   canonical?: CanonicalTransaction[];
   filename?: string;
@@ -66,7 +65,7 @@ async function stageImport(params: {
   const filename = params.filename ?? "trading212.csv";
   const raw = await storeRawPayload({
     prisma,
-    userId: params.userId,
+    vault: params.vault,
     kind: RawPayloadKind.CSV_TEXT,
     provider: "trading212",
     sourceRef: filename,
@@ -76,7 +75,7 @@ async function stageImport(params: {
 
   return createImportPreview({
     prisma,
-    userId: params.userId,
+    vault: params.vault,
     filename,
     rawPayloadId: raw.id,
     provider: "trading212",
@@ -113,7 +112,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     const user = await createUser("occurrences@example.com");
     const first = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "first.csv",
@@ -127,7 +126,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
     const second = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "second.csv",
@@ -153,7 +152,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
   it("previews and commits transactions, then derives holdings and cash", async () => {
     const user = await createUser("commit@example.com");
-    const preview = await stageImport({ userId: user.id });
+    const preview = await stageImport({ vault: user.vault });
 
     expect(preview.status).toBe("STAGED");
     expect(preview.rows.map((row) => row.disposition)).toEqual(["NEW", "NEW", "NEW"]);
@@ -168,11 +167,11 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(await prisma.instrument.count()).toBe(0);
     expect(await prisma.transaction.count()).toBe(0);
 
-    const committed = await commitImportBatch(prisma, user.id, preview.id);
+    const committed = await commitImportBatch(prisma, user.vault, preview.id);
     expect(committed).toMatchObject({ status: "COMMITTED", insertedCount: 3 });
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
 
-    const ledger = await getLedgerHoldings(prisma, user.id);
+    const ledger = await getLedgerHoldings(prisma, user.vault);
     expect(ledger.holdings).toHaveLength(1);
     expect(ledger.holdings[0]).toMatchObject({ symbol: "VWRP" });
     expect(ledger.holdings[0].quantity.toString()).toBe("8");
@@ -181,7 +180,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(ledger.cash).toHaveLength(1);
     expect(ledger.cash[0].currency).toBe("GBP");
     expect(ledger.cash[0].balance.toString()).toBe("290");
-    await expect(commitImportBatch(prisma, user.id, preview.id)).rejects.toMatchObject({
+    await expect(commitImportBatch(prisma, user.vault, preview.id)).rejects.toMatchObject({
       status: 409
     });
   });
@@ -189,7 +188,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
   it("records shared market-data needs at commit, lowering and never raising them", async () => {
     await prisma.fxCurrencyNeed.deleteMany();
     const user = await createUser("needs@example.com");
-    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id })).id);
+    await commitImportBatch(prisma, user.vault, (await stageImport({ vault: user.vault })).id);
     const needs = async () => (await prisma.fxCurrencyNeed.findMany({ orderBy: { currency: "asc" } })).map((row) => [row.currency, row.neededFrom.toISOString().slice(0, 10)]);
     expect(await needs()).toEqual([["GBP", "2024-01-01"]]);
     // The new instrument had no market link to record on; resolution creates it with a need.
@@ -201,17 +200,17 @@ describe.sequential("ledger ingestion against Postgres", () => {
     const header = fixture.split("\n")[0];
     const earlier = `${header}\nMarket buy,2022-06-15T10:00:00Z,IE00BK5BQT80,VWRP,Vanguard FTSE All-World UCITS ETF,1,80,USD,80,USD,t212-early\n`;
     const later = `${header}\nMarket buy,2026-03-02T10:00:00Z,IE00BK5BQT80,VWRP,Vanguard FTSE All-World UCITS ETF,1,99,GBP,99,GBP,t212-late\n`;
-    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id, content: later, filename: "later.csv" })).id);
+    await commitImportBatch(prisma, user.vault, (await stageImport({ vault: user.vault, content: later, filename: "later.csv" })).id);
     const link = async () => (await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).neededFrom!.toISOString().slice(0, 10);
     expect(await link()).toBe("2024-01-01");
-    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id, content: earlier, filename: "earlier.csv" })).id);
+    await commitImportBatch(prisma, user.vault, (await stageImport({ vault: user.vault, content: earlier, filename: "earlier.csv" })).id);
     expect(await link()).toBe("2022-01-01");
     expect(await needs()).toEqual([["GBP", "2022-01-01"], ["USD", "2022-01-01"]]);
   });
 
   it("stores day-granular creation dates on shared catalogue rows", async () => {
     const user = await createUser("catalogue-dates@example.com");
-    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id })).id);
+    await commitImportBatch(prisma, user.vault, (await stageImport({ vault: user.vault })).id);
     const instrument = await prisma.instrument.findFirstOrThrow({ where: { symbol: "VWRP" }, include: { aliases: true } });
     const midnight = (date: Date) => date.getUTCHours() === 0 && date.getUTCMinutes() === 0 && date.getUTCSeconds() === 0 && date.getUTCMilliseconds() === 0;
     expect(midnight(instrument.createdAt)).toBe(true);
@@ -223,8 +222,8 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
   it("keeps an account's type when a later import does not carry one", async () => {
     const user = await createUser("account-type@example.com");
-    const first = await stageImport({ userId: user.id });
-    await commitImportBatch(prisma, user.id, first.id);
+    const first = await stageImport({ vault: user.vault });
+    await commitImportBatch(prisma, user.vault, first.id);
 
     const [template] = transactions();
     const untyped: CanonicalTransaction = {
@@ -233,21 +232,21 @@ describe.sequential("ledger ingestion against Postgres", () => {
       externalId: "untyped-follow-up",
       description: "Follow-up row from a source without an account type"
     };
-    const second = await stageImport({ userId: user.id, canonical: [untyped], filename: "follow-up.csv", content: "follow-up" });
-    await commitImportBatch(prisma, user.id, second.id);
+    const second = await stageImport({ vault: user.vault, canonical: [untyped], filename: "follow-up.csv", content: "follow-up" });
+    await commitImportBatch(prisma, user.vault, second.id);
 
-    const accounts = await prisma.account.findMany({ where: { userId: user.id } });
+    const accounts = await listAccounts(prisma, user.vault);
     expect(accounts).toHaveLength(1);
     expect(accounts[0].accountType).toBe(AccountType.ISA);
   });
 
   it("classifies an exact re-import as duplicate", async () => {
     const user = await createUser("duplicate@example.com");
-    const first = await stageImport({ userId: user.id });
-    await commitImportBatch(prisma, user.id, first.id);
+    const first = await stageImport({ vault: user.vault });
+    await commitImportBatch(prisma, user.vault, first.id);
 
     const duplicate = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "same-transactions-again.csv"
     });
 
@@ -287,7 +286,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       originalTransactionIds.map((transaction) => transaction.id).sort()
     );
 
-    const committedDuplicate = await commitImportBatch(prisma, user.id, duplicate.id);
+    const committedDuplicate = await commitImportBatch(prisma, user.vault, duplicate.id);
     expect(committedDuplicate).toMatchObject({
       status: "COMMITTED",
       insertedCount: 0,
@@ -303,13 +302,13 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
   it("flags changed economic fields under the same provider transaction ID", async () => {
     const user = await createUser("conflict@example.com");
-    const first = await stageImport({ userId: user.id });
-    await commitImportBatch(prisma, user.id, first.id);
+    const first = await stageImport({ vault: user.vault });
+    await commitImportBatch(prisma, user.vault, first.id);
 
     const changedContent = fixture.replace(",900,GBP,t212-1", ",999,GBP,t212-1");
     expect(transactions(changedContent)[0].amount?.toString()).toBe("-999");
     const conflict = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       content: changedContent,
       filename: "economically-changed.csv"
     });
@@ -319,7 +318,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errors: ["amount"]
     });
     expect(conflict).toMatchObject({ insertedCount: 0, conflictCount: 1, duplicateCount: 2 });
-    const committedConflict = await commitImportBatch(prisma, user.id, conflict.id);
+    const committedConflict = await commitImportBatch(prisma, user.vault, conflict.id);
     expect(committedConflict).toMatchObject({
       status: "COMMITTED",
       insertedCount: 0,
@@ -336,17 +335,17 @@ describe.sequential("ledger ingestion against Postgres", () => {
   it("reclassifies changed economics when two previews were staged as new", async () => {
     const user = await createUser("stale-preview-conflict@example.com");
     const original = transactions()[0];
-    const first = await stageImport({ userId: user.id, canonical: [original] });
+    const first = await stageImport({ vault: user.vault, canonical: [original] });
     const second = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "changed-after-preview.csv",
       canonical: [{ ...original, amount: "-999" }]
     });
     expect(first.rows[0].disposition).toBe("NEW");
     expect(second.rows[0].disposition).toBe("NEW");
 
-    await commitImportBatch(prisma, user.id, first.id);
-    const committed = await commitImportBatch(prisma, user.id, second.id);
+    await commitImportBatch(prisma, user.vault, first.id);
+    const committed = await commitImportBatch(prisma, user.vault, second.id);
 
     expect(committed).toMatchObject({
       insertedCount: 0,
@@ -366,22 +365,22 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
   it("promotes a staged duplicate to new after its referenced transaction is rolled back", async () => {
     const user = await createUser("stale-preview-rollback@example.com");
-    const original = await stageImport({ userId: user.id });
-    await commitImportBatch(prisma, user.id, original.id);
+    const original = await stageImport({ vault: user.vault });
+    await commitImportBatch(prisma, user.vault, original.id);
     const duplicate = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "duplicate-before-rollback.csv"
     });
     expect(duplicate.rows.every((row) => row.disposition === "DUPLICATE")).toBe(true);
 
-    await rollbackImportBatch(prisma, user.id, original.id);
+    await rollbackImportBatch(prisma, user.vault, original.id);
     expect(
       await prisma.importRow.count({
         where: { importBatchId: duplicate.id, transactionId: null }
       })
     ).toBe(3);
 
-    const committed = await commitImportBatch(prisma, user.id, duplicate.id);
+    const committed = await commitImportBatch(prisma, user.vault, duplicate.id);
     expect(committed).toMatchObject({
       insertedCount: 3,
       duplicateCount: 0,
@@ -402,9 +401,9 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ...transactions()[0],
       settleDate: new Date("2024-01-04T10:00:00Z")
     };
-    const first = await stageImport({ userId: user.id, canonical: [original] });
+    const first = await stageImport({ vault: user.vault, canonical: [original] });
     const otherInstrument = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "other-instrument.csv",
       canonical: [
         {
@@ -421,10 +420,10 @@ describe.sequential("ledger ingestion against Postgres", () => {
         }
       ]
     });
-    await commitImportBatch(prisma, user.id, first.id);
+    await commitImportBatch(prisma, user.vault, first.id);
     const instrumentConflict = await commitImportBatch(
       prisma,
-      user.id,
+      user.vault,
       otherInstrument.id
     );
     expect(instrumentConflict.rows[0]).toMatchObject({
@@ -433,7 +432,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
 
     const shifted = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "shifted-time.csv",
       canonical: [
         { ...original, tradeDate: new Date(original.tradeDate.getTime() + 1) }
@@ -444,7 +443,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errors: ["tradeDate"]
     });
     const shiftedSettlement = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "shifted-settlement.csv",
       canonical: [
         { ...original, settleDate: new Date(original.settleDate.getTime() + 1) }
@@ -455,7 +454,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errors: ["settleDate"]
     });
     const sameInstant = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "same-instant.csv",
       canonical: [
         { ...original, tradeDate: new Date("2024-01-02T11:00:00+01:00") }
@@ -467,8 +466,8 @@ describe.sequential("ledger ingestion against Postgres", () => {
   it("recognizes alternate aliases that converge on one canonical instrument", async () => {
     const user = await createUser("alias-convergence@example.com");
     const original = transactions()[0];
-    const first = await stageImport({ userId: user.id, canonical: [original] });
-    await commitImportBatch(prisma, user.id, first.id);
+    const first = await stageImport({ vault: user.vault, canonical: [original] });
+    await commitImportBatch(prisma, user.vault, first.id);
     const transaction = await prisma.transaction.findFirstOrThrow({
       where: { userId: user.id }
     });
@@ -482,7 +481,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
 
     const alternate = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "alternate-alias.csv",
       canonical: [
         {
@@ -497,7 +496,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
 
     expect(alternate.rows[0].disposition).toBe("DUPLICATE");
-    const committed = await commitImportBatch(prisma, user.id, alternate.id);
+    const committed = await commitImportBatch(prisma, user.vault, alternate.id);
     expect(committed.rows[0].disposition).toBe("DUPLICATE");
   });
 
@@ -512,8 +511,8 @@ describe.sequential("ledger ingestion against Postgres", () => {
         figi: "BBG000ORIGINAL"
       }
     };
-    const first = await stageImport({ userId: user.id, canonical: [original] });
-    await commitImportBatch(prisma, user.id, first.id);
+    const first = await stageImport({ vault: user.vault, canonical: [original] });
+    await commitImportBatch(prisma, user.vault, first.id);
 
     for (const [field, value] of [
       ["isin", "IE00DIFFERENT1"],
@@ -521,7 +520,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ["figi", "BBG000DIFFERENT"]
     ] as const) {
       const contradictory = await stageImport({
-        userId: user.id,
+        vault: user.vault,
         filename: `contradictory-${field}.csv`,
         canonical: [
           {
@@ -534,7 +533,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
         disposition: "CONFLICT",
         errors: ["instrumentId"]
       });
-      const committed = await commitImportBatch(prisma, user.id, contradictory.id);
+      const committed = await commitImportBatch(prisma, user.vault, contradictory.id);
       expect(committed.rows[0]).toMatchObject({
         disposition: "CONFLICT",
         errors: ["instrumentId"]
@@ -565,16 +564,16 @@ describe.sequential("ledger ingestion against Postgres", () => {
       aliases: fixtureTransaction.instrument?.aliases
     };
     const weak = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       canonical: [{ ...fixtureTransaction, instrument: weakIdentity }]
     });
-    const weakCommitted = await commitImportBatch(prisma, user.id, weak.id);
+    const weakCommitted = await commitImportBatch(prisma, user.vault, weak.id);
     const weakTransaction = await prisma.transaction.findUniqueOrThrow({
       where: { id: weakCommitted.rows[0].transactionId! }
     });
 
     const unanchored = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "unanchored-isin.csv",
       canonical: [
         {
@@ -588,14 +587,14 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errors: ["instrumentId"]
     });
     await expect(
-      commitImportBatch(prisma, user.id, unanchored.id)
+      commitImportBatch(prisma, user.vault, unanchored.id)
     ).resolves.toMatchObject({ conflictCount: 1 });
     expect(
       await prisma.instrumentAlias.count({ where: { aliasType: "isin" } })
     ).toBe(0);
 
     const unanchoredNewRow = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "unanchored-new-row.csv",
       canonical: [
         {
@@ -606,7 +605,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ]
     });
     await expect(
-      commitImportBatch(prisma, user.id, unanchoredNewRow.id)
+      commitImportBatch(prisma, user.vault, unanchoredNewRow.id)
     ).rejects.toMatchObject({ status: 409 });
     await expect(
       prisma.importBatch.findUniqueOrThrow({ where: { id: unanchoredNewRow.id } })
@@ -618,7 +617,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       aliases: []
     };
     const anchored = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "anchored.csv",
       canonical: [
         {
@@ -628,12 +627,12 @@ describe.sequential("ledger ingestion against Postgres", () => {
         }
       ]
     });
-    const anchoredCommitted = await commitImportBatch(prisma, user.id, anchored.id);
+    const anchoredCommitted = await commitImportBatch(prisma, user.vault, anchored.id);
     const anchoredTransaction = await prisma.transaction.findUniqueOrThrow({
       where: { id: anchoredCommitted.rows[0].transactionId! }
     });
     const enriched = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "anchored-enrichment.csv",
       canonical: [
         {
@@ -643,7 +642,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
         }
       ]
     });
-    const enrichedCommitted = await commitImportBatch(prisma, user.id, enriched.id);
+    const enrichedCommitted = await commitImportBatch(prisma, user.vault, enriched.id);
     const enrichedTransaction = await prisma.transaction.findUniqueOrThrow({
       where: { id: enrichedCommitted.rows[0].transactionId! }
     });
@@ -659,16 +658,16 @@ describe.sequential("ledger ingestion against Postgres", () => {
   it("serializes concurrent commits without leaking uniqueness errors", async () => {
     const user = await createUser("concurrent-commit@example.com");
     const canonical = [transactions()[0]];
-    const first = await stageImport({ userId: user.id, canonical });
+    const first = await stageImport({ vault: user.vault, canonical });
     const second = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "concurrent-identical.csv",
       canonical
     });
 
     const committed = await Promise.all([
-      commitImportBatch(prisma, user.id, first.id),
-      commitImportBatch(prisma, user.id, second.id)
+      commitImportBatch(prisma, user.vault, first.id),
+      commitImportBatch(prisma, user.vault, second.id)
     ]);
 
     expect(committed.reduce((sum, batch) => sum + batch.insertedCount, 0)).toBe(1);
@@ -677,13 +676,13 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(await prisma.instrument.count()).toBe(1);
 
     const sameBatch = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "same-batch-race.csv",
       canonical: [{ ...canonical[0], externalId: "same-batch-race" }]
     });
     const sameBatchResults = await Promise.allSettled([
-      commitImportBatch(prisma, user.id, sameBatch.id),
-      commitImportBatch(prisma, user.id, sameBatch.id)
+      commitImportBatch(prisma, user.vault, sameBatch.id),
+      commitImportBatch(prisma, user.vault, sameBatch.id)
     ]);
     expect(
       sameBatchResults.filter((result) => result.status === "fulfilled")
@@ -696,16 +695,16 @@ describe.sequential("ledger ingestion against Postgres", () => {
   it("serializes concurrent economic conflicts and shared instrument creation", async () => {
     const user = await createUser("concurrent-conflict@example.com");
     const original = transactions()[0];
-    const first = await stageImport({ userId: user.id, canonical: [original] });
+    const first = await stageImport({ vault: user.vault, canonical: [original] });
     const changed = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "concurrent-changed.csv",
       canonical: [{ ...original, amount: "-999" }]
     });
 
     const conflicting = await Promise.all([
-      commitImportBatch(prisma, user.id, first.id),
-      commitImportBatch(prisma, user.id, changed.id)
+      commitImportBatch(prisma, user.vault, first.id),
+      commitImportBatch(prisma, user.vault, changed.id)
     ]);
     expect(conflicting.reduce((sum, batch) => sum + batch.insertedCount, 0)).toBe(1);
     expect(conflicting.reduce((sum, batch) => sum + batch.conflictCount, 0)).toBe(1);
@@ -718,7 +717,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       currency: "GBP"
     };
     const sharedA = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "shared-a.csv",
       canonical: [
         {
@@ -729,7 +728,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ]
     });
     const sharedB = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "shared-b.csv",
       canonical: [
         {
@@ -741,8 +740,8 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
 
     const shared = await Promise.all([
-      commitImportBatch(prisma, user.id, sharedA.id),
-      commitImportBatch(prisma, user.id, sharedB.id)
+      commitImportBatch(prisma, user.vault, sharedA.id),
+      commitImportBatch(prisma, user.vault, sharedB.id)
     ]);
     expect(shared.every((batch) => batch.insertedCount === 1)).toBe(true);
     const sharedTransactions = await prisma.transaction.findMany({
@@ -759,10 +758,10 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
   it("rolls back only the selected batch and treats repeated rollback as idempotent", async () => {
     const user = await createUser("rollback@example.com");
-    const preview = await stageImport({ userId: user.id });
-    await commitImportBatch(prisma, user.id, preview.id);
+    const preview = await stageImport({ vault: user.vault });
+    await commitImportBatch(prisma, user.vault, preview.id);
 
-    const rolledBack = await rollbackImportBatch(prisma, user.id, preview.id);
+    const rolledBack = await rollbackImportBatch(prisma, user.vault, preview.id);
     expect(rolledBack.status).toBe("ROLLED_BACK");
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
     const retained = await prisma.importBatch.findUniqueOrThrow({
@@ -773,7 +772,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(retained.rows).toHaveLength(3);
     expect(retained.rows.every((row) => row.transactionId === null)).toBe(true);
 
-    const repeated = await rollbackImportBatch(prisma, user.id, preview.id);
+    const repeated = await rollbackImportBatch(prisma, user.vault, preview.id);
     expect(repeated.status).toBe("ROLLED_BACK");
     expect(repeated.rolledBackAt).toEqual(rolledBack.rolledBackAt);
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
@@ -781,24 +780,24 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
   it("does not delete transactions confirmed by another committed batch", async () => {
     const user = await createUser("rollback-observation@example.com");
-    const original = await stageImport({ userId: user.id });
-    await commitImportBatch(prisma, user.id, original.id);
+    const original = await stageImport({ vault: user.vault });
+    await commitImportBatch(prisma, user.vault, original.id);
     const duplicate = await stageImport({
-      userId: user.id,
+      vault: user.vault,
       filename: "committed-duplicate.csv"
     });
-    await commitImportBatch(prisma, user.id, duplicate.id);
+    await commitImportBatch(prisma, user.vault, duplicate.id);
 
     await expect(
-      rollbackImportBatch(prisma, user.id, original.id)
+      rollbackImportBatch(prisma, user.vault, original.id)
     ).rejects.toMatchObject({ status: 409 });
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
     await expect(
       prisma.importBatch.findUniqueOrThrow({ where: { id: original.id } })
     ).resolves.toMatchObject({ status: "COMMITTED", rolledBackAt: null });
 
-    await rollbackImportBatch(prisma, user.id, duplicate.id);
-    const rolledBack = await rollbackImportBatch(prisma, user.id, original.id);
+    await rollbackImportBatch(prisma, user.vault, duplicate.id);
+    const rolledBack = await rollbackImportBatch(prisma, user.vault, original.id);
     expect(rolledBack.status).toBe("ROLLED_BACK");
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
   });
@@ -806,22 +805,22 @@ describe.sequential("ledger ingestion against Postgres", () => {
   it("keeps dedupe, batch operations, accounts, and transactions isolated by user", async () => {
     const firstUser = await createUser("first-user@example.com");
     const secondUser = await createUser("second-user@example.com");
-    const firstPreview = await stageImport({ userId: firstUser.id });
-    await commitImportBatch(prisma, firstUser.id, firstPreview.id);
+    const firstPreview = await stageImport({ vault: firstUser.vault });
+    await commitImportBatch(prisma, firstUser.vault, firstPreview.id);
 
     await expect(
-      commitImportBatch(prisma, secondUser.id, firstPreview.id)
+      commitImportBatch(prisma, secondUser.vault, firstPreview.id)
     ).rejects.toMatchObject({ status: 404 });
     await expect(
-      rollbackImportBatch(prisma, secondUser.id, firstPreview.id)
+      rollbackImportBatch(prisma, secondUser.vault, firstPreview.id)
     ).rejects.toMatchObject({ status: 404 });
     await expect(
-      classifyCanonicalTransaction(prisma, secondUser.id, transactions()[0])
+      classifyCanonicalTransaction(prisma, secondUser.vault, transactions()[0])
     ).resolves.toMatchObject({ disposition: "NEW" });
 
-    const secondPreview = await stageImport({ userId: secondUser.id });
+    const secondPreview = await stageImport({ vault: secondUser.vault });
     expect(secondPreview.rows.every((row) => row.disposition === "NEW")).toBe(true);
-    await commitImportBatch(prisma, secondUser.id, secondPreview.id);
+    await commitImportBatch(prisma, secondUser.vault, secondPreview.id);
 
     expect(await prisma.account.count({ where: { userId: firstUser.id } })).toBe(1);
     expect(await prisma.account.count({ where: { userId: secondUser.id } })).toBe(1);
@@ -836,7 +835,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     const canonical = transactions();
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "claim.csv",
@@ -844,7 +843,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
     const previewParams = {
       prisma,
-      userId: user.id,
+      vault: user.vault,
       filename: "claim.csv",
       rawPayloadId: raw.id,
       provider: "trading212",
@@ -858,7 +857,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
     const concurrentRaw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "concurrent.csv",
@@ -885,7 +884,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     const other = await createUser("raw-other@example.com");
     const raw = await storeRawPayload({
       prisma,
-      userId: owner.id,
+      vault: owner.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "owned.csv",
@@ -893,7 +892,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
     const base = {
       prisma,
-      userId: other.id,
+      vault: other.vault,
       filename: "owned.csv",
       rawPayloadId: raw.id,
       provider: "trading212",
@@ -905,7 +904,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
     const wrongKind = await storeRawPayload({
       prisma,
-      userId: other.id,
+      vault: other.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "trading212",
       sourceRef: "wrong-kind.csv",
@@ -917,7 +916,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
     const wrongProvider = await storeRawPayload({
       prisma,
-      userId: other.id,
+      vault: other.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "other-provider",
       sourceRef: "wrong-provider.csv",
@@ -933,7 +932,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
     const wrongFilename = await storeRawPayload({
       prisma,
-      userId: other.id,
+      vault: other.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "actual.csv",
@@ -945,7 +944,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
 
     const wrongTransactionSource = await storeRawPayload({
       prisma,
-      userId: other.id,
+      vault: other.vault,
       kind: RawPayloadKind.CSV_TEXT,
       provider: "trading212",
       sourceRef: "wrong-source.csv",
@@ -966,7 +965,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     // An API payload cannot back a file import, whatever its provider.
     const apiRaw = await storeRawPayload({
       prisma,
-      userId: other.id,
+      vault: other.vault,
       kind: RawPayloadKind.API_JSON,
       provider: "trading212",
       sourceRef: "api.json",

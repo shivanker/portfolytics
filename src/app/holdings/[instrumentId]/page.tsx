@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { VaultContext } from "@/lib/vault/context";
 import { notFound } from "next/navigation";
 import type { SearchParamsRecord } from "@/lib/analytics/search-params";
 import type { AnalyticsFilters, HoldingDetail, TrustSummary } from "@/lib/analytics/types";
@@ -31,10 +32,10 @@ function safeDecode(value: string): string {
  * accounts that held it, narrowed to that account. The unfiltered call also supplies the
  * accounts for the local filter. An `account` outside the scope falls back to all accounts.
  */
-async function loadDetail(userId: string, instrumentId: string, accountId: string | null, input: Parameters<typeof getHoldingDetail>[1]) {
+async function loadDetail(vault: VaultContext, instrumentId: string, accountId: string | null, input: Parameters<typeof getHoldingDetail>[1]) {
   const [all, narrowed] = await Promise.all([
-    getHoldingDetail(userId, { ...input, instrumentId }),
-    accountId ? getHoldingDetail(userId, { ...input, instrumentId, accountId }) : Promise.resolve(null)
+    getHoldingDetail(vault, { ...input, instrumentId }),
+    accountId ? getHoldingDetail(vault, { ...input, instrumentId, accountId }) : Promise.resolve(null)
   ]);
   if (!all) return null;
   const inScope = accountId !== null && all.accounts.some((a) => a.id === accountId);
@@ -50,10 +51,10 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
   let filters: AnalyticsFilters;
   let loaded: Awaited<ReturnType<typeof loadDetail>>;
   try {
-    [filters, loaded] = await Promise.all([getAnalyticsFilters(ctx.user.id), loadDetail(ctx.user.id, instrumentId, accountParam, { ...ctx.input, instrumentId })]);
+    [filters, loaded] = await Promise.all([getAnalyticsFilters(ctx.vault), loadDetail(ctx.vault, instrumentId, accountParam, { ...ctx.input, instrumentId })]);
   } catch (error) {
     if (error instanceof AnalyticsNotImplementedError) {
-      const ledger = await loadLedgerHoldings(ctx.user.id);
+      const ledger = await loadLedgerHoldings(ctx.vault);
       return (
         <FallbackShell user={ctx.identity} title="Holding">
           <NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={null} unavailable />
@@ -73,7 +74,7 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
   const names = accountNames(filters);
   let trust: TrustSummary | null = null;
   try {
-    trust = await getTrustSummary(ctx.user.id, detail.query.accountIds, { asOf: detail.query.period.end });
+    trust = await getTrustSummary(ctx.vault, detail.query.accountIds, { asOf: detail.query.period.end });
   } catch (error) {
     console.error("Holding evidence failed to load", error);
   }
@@ -102,7 +103,7 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
   );
 
   if (query.run === null) {
-    const ledger = await loadLedgerHoldings(ctx.user.id);
+    const ledger = await loadLedgerHoldings(ctx.vault);
     return shell(<NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={trust?.valuation ?? null} />, false);
   }
   if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref(`/holdings/${encodeURIComponent(instrumentId)}`, ctx.params)} />);

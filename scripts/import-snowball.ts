@@ -14,7 +14,8 @@
  * as a raw occurrence, stages a batch, and commits it. Re-running the same or a newer export
  * imports only rows the ledger does not have. Undo with scripts/rollback-import-batch.ts.
  *
- * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost.
+ * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
+ * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +27,8 @@ import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } 
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 import { prisma } from "@/lib/prisma";
+import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
+import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
@@ -68,7 +71,7 @@ async function main() {
   const profilePath = arg("profile");
   const commit = process.argv.includes("--commit");
   if (!email || !filePath || !profilePath) {
-    throw new Error("Usage: import-snowball.ts --user <email> --file <export.csv> --profile <profile.json> [--commit]");
+    throw new Error(`Usage: import-snowball.ts --user <email> --file <export.csv> --profile <profile.json> [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
   }
 
   const content = fs.readFileSync(filePath, "utf8");
@@ -77,15 +80,11 @@ async function main() {
   const parsed = parseSnowballExport(content, { account, instruments: profile.instruments });
   const { transactions, heldOut } = parsed;
 
-  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
-  if (!user) throw new Error(`No user with email ${email}`);
+  const { context: vault, user } = await unlockScriptVault({ prisma });
 
   const problems: string[] = [];
   const durableKey = `${account.institutionSlug}:${account.durableKey}`;
-  const existingAccount = await prisma.account.findUnique({
-    where: { userId_durableKey: { userId: user.id, durableKey } },
-    select: { name: true, currency: true, accountType: true }
-  });
+  const existingAccount = await findAccountByKey(prisma, vault, durableKey);
   if (
     existingAccount &&
     (existingAccount.name !== account.name ||
@@ -116,7 +115,7 @@ async function main() {
 
   const dispositions: string[] = [];
   for (const tx of transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, user.id, tx);
+    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
     dispositions.push(classified.disposition);
     if (classified.disposition === "CONFLICT" || classified.disposition === "INVALID") {
       problems.push(`${tx.externalId}: classified ${classified.disposition}`);
@@ -177,7 +176,7 @@ async function main() {
   const filename = path.basename(filePath);
   const raw = await storeRawPayload({
     prisma,
-    userId: user.id,
+    vault,
     kind: RawPayloadKind.CSV_TEXT,
     provider: SNOWBALL_PROVIDER,
     sourceRef: filename,
@@ -191,7 +190,7 @@ async function main() {
   });
   const preview = await createImportPreview({
     prisma,
-    userId: user.id,
+    vault,
     filename,
     rawPayloadId: raw.id,
     provider: SNOWBALL_PROVIDER,
@@ -201,7 +200,7 @@ async function main() {
   if (preview.rows.some((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID")) {
     throw new Error(`Batch ${preview.id} staged but not committed: some rows conflict or are invalid`);
   }
-  const committed = await commitImportBatch(prisma, user.id, preview.id);
+  const committed = await commitImportBatch(prisma, vault, preview.id);
   console.log(
     `Committed batch ${committed.id}: inserted=${committed.insertedCount} ` +
       `duplicate=${committed.duplicateCount} conflict=${committed.conflictCount} error=${committed.errorCount}`
@@ -209,7 +208,7 @@ async function main() {
   if (committed.insertedCount !== newCount) {
     throw new Error("Committed row count differs from the check; inspect the batch");
   }
-  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 

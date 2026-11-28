@@ -7,7 +7,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { addDays } from "@/lib/analytics/dates";
 import { loadTransactionsView, TRANSACTIONS_PAGE_LIMIT, transactionsHref, withLedgerEvent } from "@/lib/ledger/transaction-filter";
 import { insertTransactions } from "./helpers/analytics-seed";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
@@ -17,25 +19,29 @@ if (databaseName !== "portfolytics_test") throw new Error(`Refusing to run integ
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 let owner: string;
 let stranger: string;
+let ownerVault: VaultContext;
+let strangerVault: VaultContext;
 let accountId: string;
 let instrumentId: string;
 
 beforeAll(async () => {
   await prisma.user.deleteMany({ where: { email: { in: ["tx-event-owner@example.test", "tx-event-stranger@example.test"] } } });
   const [a, b] = await Promise.all(
-    ["tx-event-owner@example.test", "tx-event-stranger@example.test"].map((email) => prisma.user.create({ data: { email, ...TEST_USER_KEYS } }))
+    ["tx-event-owner@example.test", "tx-event-stranger@example.test"].map((email) => createVaultUser(prisma, { email }))
   );
-  owner = a.id;
-  stranger = b.id;
+  owner = a.user.id;
+  stranger = b.user.id;
+  ownerVault = a.vault;
+  strangerVault = b.vault;
   const broker = await prisma.institution.upsert({ where: { slug: "tx-event-broker" }, update: {}, create: { slug: "tx-event-broker", name: "Event Broker" } });
-  const account = await prisma.account.create({ data: { userId: owner, institutionId: broker.id, name: "Event ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${owner}:event` } });
+  const account = await seedAccount(prisma, ownerVault, { institutionSlug: broker.slug, name: "Event ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${owner}:event` });
   accountId = account.id;
   const instrument = await prisma.instrument.create({ data: { name: "Event Holdings plc", symbol: "EVT.L", currency: "GBP" } });
   instrumentId = instrument.id;
   // 520 dividends, one a day from 2024-01-01: the first 20 are older than the newest 500.
   await insertTransactions(
     prisma,
-    owner,
+    ownerVault,
     Array.from({ length: TRANSACTIONS_PAGE_LIMIT + 20 }, (_, i) => ({ accountId, type: "DIVIDEND" as const, date: addDays("2024-01-01", i), amount: "1.00", instrumentId }))
   );
 });
@@ -52,7 +58,7 @@ describe("Transactions event link", () => {
     const oldest = await prisma.transaction.findFirstOrThrow({ where: { userId: owner }, orderBy: { tradeDate: "asc" } });
     const href = withLedgerEvent(transactionsHref(instrumentId, accountId), oldest.id);
     expect(href).toBe(`/transactions?instrumentId=${instrumentId}&accountId=${accountId}&event=${oldest.id}`);
-    const view = await loadTransactionsView(prisma, owner, { instrumentId, accountId }, oldest.id);
+    const view = await loadTransactionsView(prisma, ownerVault, { instrumentId, accountId }, oldest.id);
     expect(view.transactions).toHaveLength(TRANSACTIONS_PAGE_LIMIT);
     expect(view.eventListed).toBe(false);
     expect(view.event).toMatchObject({ id: oldest.id, source: "MANUAL", account: { name: "Event ISA" }, instrument: { symbol: "EVT.L" } });
@@ -61,8 +67,8 @@ describe("Transactions event link", () => {
 
   it("highlights a listed event, and finds nothing for another user", async () => {
     const newest = await prisma.transaction.findFirstOrThrow({ where: { userId: owner }, orderBy: { tradeDate: "desc" } });
-    expect((await loadTransactionsView(prisma, owner, { instrumentId: null, accountId: null }, newest.id)).eventListed).toBe(true);
-    const foreign = await loadTransactionsView(prisma, stranger, { instrumentId: null, accountId: null }, newest.id);
+    expect((await loadTransactionsView(prisma, ownerVault, { instrumentId: null, accountId: null }, newest.id)).eventListed).toBe(true);
+    const foreign = await loadTransactionsView(prisma, strangerVault, { instrumentId: null, accountId: null }, newest.id);
     expect(foreign).toMatchObject({ event: null, eventMissing: true, transactions: [] });
   });
 });

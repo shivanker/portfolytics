@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  vault: { userId: "user-1" },
   ingestManualSnapshot: vi.fn(),
-  requireApiUser: vi.fn(),
+  requireApiVault: vi.fn(),
   prisma: { marker: "mock-prisma" },
 }));
 
@@ -11,7 +12,7 @@ vi.mock("@/lib/ledger/manual-snapshots", () => ({
   MAX_MANUAL_SNAPSHOT_BYTES: 1_000_000,
 }));
 vi.mock("@/lib/security/auth", () => ({
-  requireApiUser: mocks.requireApiUser,
+  requireApiVault: mocks.requireApiVault,
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 
@@ -27,12 +28,12 @@ function request(body: BodyInit, contentType = "application/json") {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireApiUser.mockResolvedValue({ id: "user-1" });
+  mocks.requireApiVault.mockResolvedValue(mocks.vault);
 });
 
 describe("manual snapshot route", () => {
   it("authenticates before inspecting or consuming the request", async () => {
-    mocks.requireApiUser.mockRejectedValue(
+    mocks.requireApiVault.mockRejectedValue(
       Object.assign(new Error("Unauthorized"), { status: 401 }),
     );
 
@@ -65,7 +66,7 @@ describe("manual snapshot route", () => {
 
     expect(mocks.ingestManualSnapshot).toHaveBeenCalledWith({
       prisma: mocks.prisma,
-      userId: "user-1",
+      vault: mocks.vault,
       accountId: "account-1",
       content,
     });

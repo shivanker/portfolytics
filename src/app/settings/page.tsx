@@ -5,7 +5,9 @@ import { MarketDataPanel } from "@/components/settings/MarketDataPanel";
 import { SecuritySettings } from "@/components/settings/SecuritySettings";
 import { thresholdToPercent } from "@/components/settings/settings-api";
 import { prisma } from "@/lib/prisma";
-import { requireUser } from "@/lib/security/auth";
+import { compareNames } from "@/lib/ledger/accounts";
+import { loadAccounts } from "@/lib/ledger/loader";
+import { requireUser, requireVault } from "@/lib/security/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -21,14 +23,11 @@ function supportedTimeZones(): string[] {
 }
 
 export default async function SettingsPage() {
+  const vault = await requireVault();
   const user = await requireUser();
 
-  const [accounts, benchmarks, settings] = await Promise.all([
-    prisma.account.findMany({
-      where: { userId: user.id },
-      select: { id: true, name: true, accountType: true, currency: true, isActive: true, institution: { select: { name: true } } },
-      orderBy: [{ isActive: "desc" }, { name: "asc" }, { id: "asc" }]
-    }),
+  const [loadedAccounts, benchmarks, settings] = await Promise.all([
+    loadAccounts(prisma, vault),
     prisma.benchmark.findMany({
       select: { id: true, code: true, name: true, isDefault: true, marketSymbol: { select: { symbol: true } } },
       orderBy: [{ sortOrder: "asc" }, { code: "asc" }]
@@ -36,6 +35,8 @@ export default async function SettingsPage() {
     prisma.userAnalyticsSettings.findUnique({ where: { userId: user.id } })
   ]);
 
+  // Active first, then by name, then id (names are encrypted, so ordered here).
+  const accounts = [...loadedAccounts].sort((a, b) => Number(b.isActive) - Number(a.isActive) || compareNames(a.name, b.name) || compareNames(a.id, b.id));
   const defaultBenchmark =
     benchmarks.find((b) => b.id === settings?.defaultBenchmarkId)?.code ?? benchmarks.find((b) => b.isDefault)?.code ?? benchmarks[0]?.code ?? "";
 

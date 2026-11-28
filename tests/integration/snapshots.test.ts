@@ -7,7 +7,8 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import { seedAccount } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -31,9 +32,8 @@ async function resetDatabase() {
 }
 
 async function createUser(email: string) {
-  return prisma.user.create({
-    data: { email, ...TEST_USER_KEYS },
-  });
+  const { user, vault } = await createVaultUser(prisma, { email });
+  return Object.assign(user, { vault });
 }
 
 async function createContext(params: {
@@ -46,15 +46,12 @@ async function createContext(params: {
     update: {},
     create: { slug: "snapshot-test", name: "Snapshot Test" },
   });
-  const account = await prisma.account.create({
-    data: {
-      userId: user.id,
-      institutionId: institution.id,
-      name: params.accountLabel ?? "Snapshot account",
-      accountType: AccountType.ISA,
-      currency: "GBP",
-      durableKey: `${institution.slug}:${params.accountLabel ?? params.email}`,
-    },
+  const account = await seedAccount(prisma, user.vault, {
+    institutionSlug: institution.slug,
+    name: params.accountLabel ?? "Snapshot account",
+    accountType: AccountType.ISA,
+    currency: "GBP",
+    durableKey: `${institution.slug}:${params.accountLabel ?? params.email}`,
   });
   return { user, institution, account };
 }
@@ -92,7 +89,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const instrument = await createInstrument();
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       sourceRef: "snapshot.json",
@@ -102,7 +99,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
 
     const stored = await storeBrokerSnapshots({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       rawPayloadId: raw.id,
       provider: "manual",
       source: TransactionSource.MANUAL,
@@ -151,14 +148,14 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const instrument = await createInstrument();
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
     });
     const input = {
       prisma,
-      userId: user.id,
+      vault: user.vault,
       rawPayloadId: raw.id,
       provider: "manual",
       source: TransactionSource.MANUAL,
@@ -199,14 +196,14 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const instrument = await createInstrument();
     const firstRaw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
     });
     const input = {
       prisma,
-      userId: user.id,
+      vault: user.vault,
       rawPayloadId: firstRaw.id,
       provider: "manual",
       source: TransactionSource.MANUAL,
@@ -226,7 +223,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
 
     const duplicateRaw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
@@ -250,7 +247,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const instrument = await createInstrument();
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
@@ -259,7 +256,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     await expect(
       storeBrokerSnapshots({
         prisma,
-        userId: user.id,
+        vault: user.vault,
         rawPayloadId: raw.id,
         provider: "manual",
         source: TransactionSource.MANUAL,
@@ -295,14 +292,14 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const instrument = await createInstrument();
     const raw = await storeRawPayload({
       prisma,
-      userId: owner.user.id,
+      vault: owner.user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
     });
     const input = {
       prisma,
-      userId: other.user.id,
+      vault: other.user.vault,
       rawPayloadId: raw.id,
       provider: "manual",
       source: TransactionSource.MANUAL,
@@ -325,7 +322,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
 
     const otherRaw = await storeRawPayload({
       prisma,
-      userId: other.user.id,
+      vault: other.user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
@@ -348,14 +345,14 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const instrument = await createInstrument();
     const raw = await storeRawPayload({
       prisma,
-      userId: first.user.id,
+      vault: first.user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
     });
     const base = {
       prisma,
-      userId: first.user.id,
+      vault: first.user.vault,
       rawPayloadId: raw.id,
       provider: "manual",
       source: TransactionSource.MANUAL,
@@ -407,7 +404,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
 
     const raw = await storeRawPayload({
       prisma,
-      userId: user.id,
+      vault: user.vault,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",

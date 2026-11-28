@@ -9,6 +9,7 @@
 import type { PrismaClient } from "@prisma/client";
 import type { TrustSummary } from "@/lib/analytics/types";
 import { rebuildValuation, type RebuildStatus } from "@/lib/valuation/persist";
+import type { VaultContext } from "@/lib/vault/context";
 
 export type RecomputeResult = {
   result: { status: RebuildStatus; runId?: string };
@@ -16,13 +17,13 @@ export type RecomputeResult = {
 };
 
 export async function recomputeValuation(
-  deps: { prisma: PrismaClient; getValuationStatus: (userId: string) => Promise<TrustSummary["valuation"]>; demo?: boolean },
-  userId: string,
+  deps: { prisma: PrismaClient; getValuationStatus: (vault: VaultContext) => Promise<TrustSummary["valuation"]>; demo?: boolean },
+  vault: VaultContext,
   now: Date = new Date()
 ): Promise<RecomputeResult> {
   // Demo fixtures are not built from a ledger; there is nothing to rebuild.
-  if (deps.demo) return { result: { status: "SKIPPED_UNCHANGED" }, valuation: await deps.getValuationStatus(userId) };
-  const built = await rebuildValuation(deps.prisma, userId, { force: true, now });
+  if (deps.demo) return { result: { status: "SKIPPED_UNCHANGED" }, valuation: await deps.getValuationStatus(vault) };
+  const built = await rebuildValuation(deps.prisma, vault, { force: true, now });
   const result = built.runId ? { status: built.status, runId: built.runId } : { status: built.status };
-  return { result, valuation: await deps.getValuationStatus(userId) };
+  return { result, valuation: await deps.getValuationStatus(vault) };
 }

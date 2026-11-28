@@ -6,6 +6,8 @@ import {
   type PrismaClient,
 } from "@prisma/client";
 import { D } from "@/lib/decimal";
+import type { VaultContext } from "@/lib/vault/context";
+import { accountExists } from "@/lib/vault/repos/accounts";
 
 type DecimalInput = Prisma.Decimal | string;
 
@@ -68,7 +70,7 @@ function currencyCode(value: string, label: string): string {
 
 export async function storeBrokerSnapshots(params: {
   prisma: PrismaClient;
-  userId: string;
+  vault: VaultContext;
   rawPayloadId: string;
   provider: string;
   source: TransactionSource;
@@ -81,7 +83,7 @@ export async function storeBrokerSnapshots(params: {
 }) {
   const {
     prisma,
-    userId,
+    vault,
     rawPayloadId,
     provider,
     source,
@@ -92,6 +94,7 @@ export async function storeBrokerSnapshots(params: {
     positions,
     cashBalances,
   } = params;
+  const userId = vault.userId;
 
   if (!positionsComplete && !cashComplete) {
     throw Object.assign(new Error("At least one snapshot domain must be complete"), {
@@ -155,11 +158,7 @@ export async function storeBrokerSnapshots(params: {
         );
       }
 
-      const accounts = await tx.account.findMany({
-        where: { id: accountId, userId },
-        select: { id: true },
-      });
-      if (accounts.length !== 1) {
+      if (!(await accountExists(tx, vault, accountId))) {
         throw Object.assign(new Error("Account not found"), { status: 404 });
       }
 

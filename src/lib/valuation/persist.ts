@@ -26,6 +26,7 @@ import { loadValuationInputs, loadValuationSettings } from "@/lib/valuation/inpu
 import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
 import { claimBuildLease, readSnapshotState, releaseFailedBuild, storeBuild, type SnapshotMeta } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
+import type { VaultContext } from "@/lib/vault/context";
 
 export type RebuildStatus = "SKIPPED_UNCHANGED" | "BUILT" | "BUSY";
 /** `runId` is the stored build's id (the "run" of the route and DTO contracts). */
@@ -40,9 +41,10 @@ function dbDate(date: LocalDate | null) {
 
 export async function rebuildValuation(
   prisma: PrismaClient,
-  userId: string,
+  vault: VaultContext,
   opts?: { force?: boolean; now?: Date; hooks?: RebuildHooks }
 ): Promise<RebuildResult> {
+  const userId = vault.userId;
   const { baseCurrency, timeZone } = await loadValuationSettings(prisma, userId);
   const valuationDate = todayIn(timeZone, opts?.now ?? new Date());
   const inputsHash = await computeValuationInputsHash(prisma, userId, valuationDate);
@@ -57,7 +59,7 @@ export async function rebuildValuation(
   if (!(await claimBuildLease(prisma, userId, buildId, started))) return { status: "BUSY" };
 
   try {
-    const inputs = await loadValuationInputs(prisma, userId, { valuationDate });
+    const inputs = await loadValuationInputs(prisma, vault, { valuationDate });
     const computeStarted = Date.now();
     const result = computeValuation(inputs);
     const computeMs = Date.now() - computeStarted;

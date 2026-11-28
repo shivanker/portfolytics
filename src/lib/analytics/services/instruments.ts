@@ -47,7 +47,7 @@ export async function loadInstruments(ctx: AnalyticsContext, ids: Iterable<strin
       where: { id: { in: unique } },
       include: { marketLink: { include: { marketSymbol: { select: { id: true, symbol: true, quoteCurrency: true, currencyInferred: true } } } } }
     }),
-    memo(ctx, `classifications|${ctx.userId}`, () => requestClassifications(ctx.prisma, ctx.userId))
+    memo(ctx, `classifications|${ctx.userId}`, () => requestClassifications(ctx.prisma, ctx.vault))
   ]);
   const wanted = new Set(unique);
   const overrideById = new Map(overrides.filter((o) => wanted.has(o.instrumentId)).map((o) => [o.instrumentId, o]));

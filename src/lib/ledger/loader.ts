@@ -5,7 +5,9 @@
  * source, from plaintext Prisma rows to decrypted vault rows, so its callers never touch a
  * private table themselves.
  *
- * Every function takes the user's id and reads only that user's rows. Money and quantities
+ * Every function takes the signed-in user's vault context (docs/PRIVACY_MODEL.md "Session")
+ * and reads only that user's rows, decrypting through the repositories in
+ * `src/lib/vault/repos/`. Money and quantities
  * come back as the project's `Decimal` (`src/lib/decimal.ts`, 40 significant digits), copied
  * exactly from the stored value, so the valuation engine and the analytics compute with one
  * arithmetic, the same one vault payloads decode to (see docs/ARCHITECTURE.md "Ledger
@@ -13,6 +15,9 @@
  */
 import { Decimal } from "@/lib/decimal";
 import { Prisma, type AccountType, type PrismaClient, type ReconciliationStatus, type TransactionSource, type TransactionType } from "@prisma/client";
+import { institutionNames } from "@/lib/ledger/institutions";
+import type { VaultContext } from "@/lib/vault/context";
+import { accountAggregates, accountExists, listAccounts } from "@/lib/vault/repos/accounts";
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
@@ -44,28 +49,26 @@ export type LoadedTransaction = {
   externalId: string | null;
 };
 
-/** The user's accounts, oldest first. */
-export async function loadAccounts(db: Db, userId: string): Promise<LoadedAccount[]> {
-  return db.account.findMany({
-    where: { userId },
-    select: {
-      id: true,
-      name: true,
-      accountType: true,
-      currency: true,
-      isActive: true,
-      createdAt: true,
-      institution: { select: { slug: true, name: true } }
-    },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }]
-  });
+/** The user's accounts, oldest first, with their institution's name from the shared catalogue. */
+export async function loadAccounts(db: Db, vault: VaultContext): Promise<LoadedAccount[]> {
+  const accounts = await listAccounts(db, vault);
+  const names = await institutionNames(db, accounts.map((account) => account.institutionSlug));
+  return accounts.map((account) => ({
+    id: account.id,
+    name: account.name,
+    accountType: account.accountType,
+    currency: account.currency,
+    isActive: account.isActive,
+    createdAt: account.createdAt,
+    institution: { slug: account.institutionSlug, name: names.get(account.institutionSlug) ?? account.institutionSlug }
+  }));
 }
 
 /**
  * The user's whole ledger in stepper order: trade date, then creation time, then id (rows
  * created by one statement share a creation time; ids are generated in insertion order).
  */
-export async function loadTransactions(db: Db, userId: string): Promise<LoadedTransaction[]> {
+export async function loadTransactions(db: Db, vault: VaultContext): Promise<LoadedTransaction[]> {
   // One raw query: several times faster than findMany for a whole ledger. Prisma returns the
   // same values either way (numeric as Prisma.Decimal, timestamps as Date); each Decimal is
   // then copied, digit for digit, into the project's Decimal.
@@ -73,7 +76,7 @@ export async function loadTransactions(db: Db, userId: string): Promise<LoadedTr
     SELECT id, "accountId", "instrumentId", type::text AS type, source::text AS source, "tradeDate", "createdAt", currency,
       quantity, price, amount, fees, taxes, "fxRate", "externalId"
     FROM "Transaction"
-    WHERE "userId" = ${userId}
+    WHERE "userId" = ${vault.userId}
     ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
   return rows.map((row) => ({
     ...row,
@@ -114,19 +117,19 @@ export type LoadedPositionEvidence = {
   asOf: Date;
 };
 
-export async function loadPositionEvidence(db: Db, userId: string): Promise<LoadedPositionEvidence[]> {
+export async function loadPositionEvidence(db: Db, vault: VaultContext): Promise<LoadedPositionEvidence[]> {
   const rows = await db.positionSnapshot.findMany({
-    where: { marketValue: { not: null }, snapshotSet: { userId } },
+    where: { marketValue: { not: null }, snapshotSet: { userId: vault.userId } },
     select: { instrumentId: true, quantity: true, marketValue: true, currency: true, snapshotSet: { select: { asOf: true } } }
   });
   return rows.map((row) => ({ instrumentId: row.instrumentId, quantity: exact(row.quantity), marketValue: exact(row.marketValue as Prisma.Decimal), currency: row.currency, asOf: row.snapshotSet.asOf }));
 }
 
 /** Per account, the as-of time of its newest complete broker evidence (positions or cash). */
-export async function loadLatestEvidence(db: Db, userId: string, accountIds: string[]): Promise<Map<string, Date>> {
+export async function loadLatestEvidence(db: Db, vault: VaultContext, accountIds: string[]): Promise<Map<string, Date>> {
   if (accountIds.length === 0) return new Map();
   const rows = await db.brokerSnapshotSet.findMany({
-    where: { userId, accountId: { in: accountIds }, OR: [{ positionsComplete: true }, { cashComplete: true }] },
+    where: { userId: vault.userId, accountId: { in: accountIds }, OR: [{ positionsComplete: true }, { cashComplete: true }] },
     orderBy: [{ accountId: "asc" }, { asOf: "desc" }],
     distinct: ["accountId"],
     select: { accountId: true, asOf: true }
@@ -137,9 +140,9 @@ export async function loadLatestEvidence(db: Db, userId: string, accountIds: str
 export type LoadedReconciliation = { asOf: Date; items: Array<{ accountId: string; status: ReconciliationStatus }> };
 
 /** The user's newest reconciliation run with its items' accounts and statuses. */
-export async function loadLatestReconciliation(db: Db, userId: string): Promise<LoadedReconciliation | null> {
+export async function loadLatestReconciliation(db: Db, vault: VaultContext): Promise<LoadedReconciliation | null> {
   return db.reconciliationRun.findFirst({
-    where: { userId },
+    where: { userId: vault.userId },
     orderBy: [{ asOf: "desc" }, { createdAt: "desc" }],
     select: { asOf: true, items: { select: { accountId: true, status: true } } }
   });
@@ -156,10 +159,10 @@ export type LoadedClassification = {
 };
 
 /** The user's classification overrides (all, or for the given instruments). */
-export async function loadClassificationOverrides(db: Db, userId: string, instrumentIds?: string[]): Promise<LoadedClassification[]> {
+export async function loadClassificationOverrides(db: Db, vault: VaultContext, instrumentIds?: string[]): Promise<LoadedClassification[]> {
   if (instrumentIds && instrumentIds.length === 0) return [];
   return db.userInstrumentClassification.findMany({
-    where: { userId, ...(instrumentIds ? { instrumentId: { in: instrumentIds } } : {}) },
+    where: { userId: vault.userId, ...(instrumentIds ? { instrumentId: { in: instrumentIds } } : {}) },
     select: { instrumentId: true, assetClass: true, vehicle: true, sector: true, region: true, country: true, updatedAt: true }
   });
 }
@@ -178,32 +181,38 @@ export type LedgerAggregates = {
   evidence: string;
 };
 
-export async function loadLedgerAggregates(db: Db, userId: string): Promise<LedgerAggregates> {
-  const rows = await db.$queryRaw<LedgerAggregates[]>(Prisma.sql`
+/**
+ * Metadata only, so it takes the owner's id rather than a vault context: the valuation state
+ * a page or the status route reports needs no key.
+ */
+export async function loadLedgerAggregates(db: Db, owner: { userId: string }): Promise<LedgerAggregates> {
+  const userId = owner.userId;
+  const [rows, accounts] = await Promise.all([
+    db.$queryRaw<Array<Omit<LedgerAggregates, "accounts">>>(Prisma.sql`
     SELECT
       (SELECT "baseCurrency" FROM "User" WHERE id = ${userId}) AS "baseCurrency",
       (SELECT "timeZone" FROM "UserAnalyticsSettings" WHERE "userId" = ${userId}) AS "timeZone",
       (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("updatedAt"))::text, '')
          FROM "Transaction" WHERE "userId" = ${userId}) AS "transactions",
-      (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("updatedAt"))::text, '')
-         FROM "Account" WHERE "userId" = ${userId}) AS "accounts",
       (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("createdAt"))::text, '')
-         FROM "BrokerSnapshotSet" WHERE "userId" = ${userId}) AS "evidence"`);
-  return rows[0];
+         FROM "BrokerSnapshotSet" WHERE "userId" = ${userId}) AS "evidence"`),
+    accountAggregates(db, owner)
+  ]);
+  return { ...rows[0], accounts };
 }
 
 /** Each account's first trade date (metadata: trade dates stay plaintext). */
-export async function loadFirstTradeDates(db: Db, userId: string): Promise<Map<string, Date | null>> {
-  const rows = await db.transaction.groupBy({ by: ["accountId"], where: { userId }, _min: { tradeDate: true } });
+export async function loadFirstTradeDates(db: Db, vault: VaultContext): Promise<Map<string, Date | null>> {
+  const rows = await db.transaction.groupBy({ by: ["accountId"], where: { userId: vault.userId }, _min: { tradeDate: true } });
   return new Map(rows.map((row) => [row.accountId, row._min.tradeDate]));
 }
 
 /** Whether the user's ledger has a transaction in the instrument. */
-export async function hasInstrumentTransactions(db: Db, userId: string, instrumentId: string): Promise<boolean> {
-  return (await db.transaction.findFirst({ where: { userId, instrumentId }, select: { id: true } })) !== null;
+export async function hasInstrumentTransactions(db: Db, vault: VaultContext, instrumentId: string): Promise<boolean> {
+  return (await db.transaction.findFirst({ where: { userId: vault.userId, instrumentId }, select: { id: true } })) !== null;
 }
 
 /** Whether the account is the user's. */
-export async function ownsAccount(db: Db, userId: string, accountId: string): Promise<boolean> {
-  return (await db.account.findFirst({ where: { id: accountId, userId }, select: { id: true } })) !== null;
+export async function ownsAccount(db: Db, vault: VaultContext, accountId: string): Promise<boolean> {
+  return accountExists(db, vault, accountId);
 }

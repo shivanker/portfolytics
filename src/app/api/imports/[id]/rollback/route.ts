@@ -1,7 +1,7 @@
 import { jsonError, noStoreJson } from "@/lib/api/response";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
-import { requireApiUser } from "@/lib/security/auth";
+import { requireApiVault } from "@/lib/security/auth";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 /**
@@ -10,10 +10,10 @@ import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
  */
 export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const user = await requireApiUser();
+    const vault = await requireApiVault();
     const { id } = await params;
-    const batch = await rollbackImportBatch(prisma, user.id, id);
-    const afterRollback = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+    const batch = await rollbackImportBatch(prisma, vault, id);
+    const afterRollback = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
     return noStoreJson({ ...batch, afterRollback });
   } catch (error) {
     return jsonError(error);

@@ -2,7 +2,9 @@ import { RunReconciliationButton } from "@/components/RunReconciliationButton";
 import { ManualSnapshotForm } from "@/components/ManualSnapshotForm";
 import { Nav } from "@/components/Nav";
 import { prisma } from "@/lib/prisma";
-import { requireUser } from "@/lib/security/auth";
+import { compareNames } from "@/lib/ledger/accounts";
+import { requireUser, requireVault } from "@/lib/security/auth";
+import { listAccounts } from "@/lib/vault/repos/accounts";
 import { formatDecimal, formatMoney, formatDate } from "@/lib/ui/format";
 
 const statusPresentation = {
@@ -29,18 +31,15 @@ function formatOptionalMoney(value: unknown, currency?: string | null) {
 }
 
 export default async function ReconciliationPage() {
+  const vault = await requireVault();
   const user = await requireUser();
-  const [latest, accounts, instruments] = await Promise.all([
+  const [latestRun, allAccounts, instruments] = await Promise.all([
     prisma.reconciliationRun.findFirst({
       where: { userId: user.id },
       orderBy: { createdAt: "desc" },
-      include: { items: { include: { account: true, instrument: true } } },
+      include: { items: { include: { instrument: true } } },
     }),
-    prisma.account.findMany({
-      where: { userId: user.id, isActive: true },
-      orderBy: { name: "asc" },
-      select: { id: true, name: true, currency: true },
-    }),
+    listAccounts(prisma, vault),
     prisma.instrument.findMany({
       where: {
         OR: [
@@ -52,6 +51,14 @@ export default async function ReconciliationPage() {
       select: { id: true, name: true, symbol: true },
     }),
   ]);
+  const accountName = new Map(allAccounts.map((account) => [account.id, account.name]));
+  const accounts = allAccounts
+    .filter((account) => account.isActive)
+    .sort((a, b) => compareNames(a.name, b.name))
+    .map((account) => ({ id: account.id, name: account.name, currency: account.currency }));
+  const latest = latestRun
+    ? { ...latestRun, items: latestRun.items.map((item) => ({ ...item, account: { name: accountName.get(item.accountId) ?? "" } })) }
+    : null;
 
   return (
     <>

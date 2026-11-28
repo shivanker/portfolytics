@@ -8,6 +8,8 @@ import {
 import { z } from "zod";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
+import type { VaultContext } from "@/lib/vault/context";
+import { getAccount } from "@/lib/vault/repos/accounts";
 
 export const MAX_MANUAL_SNAPSHOT_BYTES = 1_000_000;
 export const MAX_MANUAL_SNAPSHOT_FUTURE_MS = 5 * 60 * 1_000;
@@ -150,24 +152,22 @@ function boundedErrorMessage(error: unknown): string {
 
 export async function ingestManualSnapshot(params: {
   prisma: PrismaClient;
-  userId: string;
+  vault: VaultContext;
   accountId: string;
   content: string;
 }) {
-  const { prisma, userId, accountId, content } = params;
+  const { prisma, vault, accountId, content } = params;
+  const userId = vault.userId;
   if (Buffer.byteLength(content, "utf8") > MAX_MANUAL_SNAPSHOT_BYTES) {
     throw statusError("Manual snapshot body is too large", 413);
   }
 
-  const account = await prisma.account.findFirst({
-    where: { id: accountId, userId },
-    select: { id: true },
-  });
+  const account = await getAccount(prisma, vault, accountId);
   if (!account) throw statusError("Account not found", 404);
 
   const raw = await storeRawPayload({
     prisma,
-    userId,
+    vault,
     kind: RawPayloadKind.MANUAL_JSON,
     provider: "manual",
     sourceRef: `manual-snapshot:${account.id}.json`,
@@ -211,7 +211,7 @@ export async function ingestManualSnapshot(params: {
 
     const stored = await storeBrokerSnapshots({
       prisma,
-      userId,
+      vault,
       rawPayloadId: raw.id,
       provider: "manual",
       source: TransactionSource.MANUAL,

@@ -4,6 +4,7 @@ import { fromDbDate, todayIn, toDbDate, toLocalDate } from "@/lib/analytics/date
 import { D, Decimal } from "@/lib/decimal";
 import { loadAccounts, loadPositionEvidence, loadTransactions } from "@/lib/ledger/loader";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
+import type { VaultContext } from "@/lib/vault/context";
 
 /** The default for users without a `UserAnalyticsSettings` row (TECH_PLAN 1.2). */
 export const DEFAULT_VALUATION_TIME_ZONE = "Europe/London";
@@ -86,17 +87,18 @@ export async function loadValuationSettings(prisma: PrismaClient, userId: string
  */
 export async function loadValuationInputs(
   prisma: PrismaClient,
-  userId: string,
+  vault: VaultContext,
   opts?: { valuationDate?: LocalDate }
 ): Promise<ValuationInputs> {
+  const userId = vault.userId;
   const { baseCurrency, timeZone } = await loadValuationSettings(prisma, userId);
   const valuationDate = opts?.valuationDate ?? todayIn(timeZone);
   const priceCutoff = toDbDate(valuationDate);
 
   const [rows, accountRows, evidenceRows] = await Promise.all([
-    loadTransactions(prisma, userId),
-    loadAccounts(prisma, userId),
-    loadPositionEvidence(prisma, userId)
+    loadTransactions(prisma, vault),
+    loadAccounts(prisma, vault),
+    loadPositionEvidence(prisma, vault)
   ]);
   const accountById = new Map(accountRows.map((account) => [account.id, account]));
   const referenced = [...new Set(rows.map((row) => row.instrumentId).filter((id): id is string => id !== null))];

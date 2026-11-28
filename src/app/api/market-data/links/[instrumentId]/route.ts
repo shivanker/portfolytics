@@ -8,7 +8,7 @@ import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { MarketLinkError, setManualMarketLink, YAHOO_SYMBOL_PATTERN } from "@/lib/market-data/links";
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import { prisma } from "@/lib/prisma";
-import { requireApiUser } from "@/lib/security/auth";
+import { requireApiUser, requireApiVault } from "@/lib/security/auth";
 
 const MAX_BODY_BYTES = 4_096;
 
@@ -52,7 +52,7 @@ export async function PUT(request: Request, { params }: { params: Promise<{ inst
     const { instrumentId } = await params;
     const { note, ...input } = parsed.data;
     const providers = "symbol" in input ? createDefaultMarketDataProviders(env, { policy: INTERACTIVE_HTTP_POLICY }) : undefined;
-    const facts = "symbol" in input ? { facts: (await loadUserInstrumentFacts(prisma, user.id)).get(instrumentId) } : {};
+    const facts = "symbol" in input ? { facts: (await loadUserInstrumentFacts(prisma, await requireApiVault())).get(instrumentId) } : {};
     const result = await setManualMarketLink({ prisma, providers, actor: user, instrumentId, input, note, ...facts });
     return noStoreJson(result);
   } catch (error) {

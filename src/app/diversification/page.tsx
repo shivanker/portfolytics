@@ -18,13 +18,13 @@ export default async function DiversificationPage({ searchParams }: { searchPara
 
   let loaded: [Awaited<ReturnType<typeof getAnalyticsFilters>>, Awaited<ReturnType<typeof getDiversification>>, Awaited<ReturnType<typeof getTrustSummary>>];
   try {
-    const [filters, data] = await Promise.all([getAnalyticsFilters(ctx.user.id), getDiversification(ctx.user.id, { ...ctx.input, dimension, overTimeDimension: dimension })]);
+    const [filters, data] = await Promise.all([getAnalyticsFilters(ctx.vault), getDiversification(ctx.vault, { ...ctx.input, dimension, overTimeDimension: dimension })]);
     // The evidence strip and valuation indicator describe the accounts this view resolved to,
     // with price coverage on the view's own as-of date (it decides whether weights are complete).
-    loaded = [filters, data, await getTrustSummary(ctx.user.id, data.query.accountIds, { asOf: data.asOf })];
+    loaded = [filters, data, await getTrustSummary(ctx.vault, data.query.accountIds, { asOf: data.asOf })];
   } catch (error) {
     if (error instanceof AnalyticsNotImplementedError) {
-      const ledger = await loadLedgerHoldings(ctx.user.id);
+      const ledger = await loadLedgerHoldings(ctx.vault);
       return (
         <FallbackShell user={ctx.identity} title="Diversification">
           <NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={null} unavailable />
@@ -48,7 +48,7 @@ export default async function DiversificationPage({ searchParams }: { searchPara
   );
 
   if (query.run === null) {
-    const ledger = await loadLedgerHoldings(ctx.user.id);
+    const ledger = await loadLedgerHoldings(ctx.vault);
     return shell(<NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={trust.valuation} />, false);
   }
   if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref("/diversification", ctx.params)} />);

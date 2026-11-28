@@ -11,9 +11,12 @@
  * reconciliation results that only say no broker snapshot existed. The valuation is rebuilt
  * afterwards.
  *
- * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost.
+ * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
+ * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
  */
 import { prisma } from "@/lib/prisma";
+import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
+import { accountReferenceCounts, deleteAccountIfEmpty, findAccountByKey } from "@/lib/vault/repos/accounts";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
@@ -25,23 +28,16 @@ async function main() {
   const email = arg("user");
   const durableKey = arg("account");
   if (!email || !durableKey) {
-    throw new Error("Usage: delete-empty-account.ts --user <email> --account <durable key> [--commit]");
+    throw new Error(`Usage: delete-empty-account.ts --user <email> --account <durable key> [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
   }
 
-  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
-  if (!user) throw new Error(`No user with email ${email}`);
+  const { context: vault } = await unlockScriptVault({ prisma });
 
-  const account = await prisma.account.findUnique({
-    where: { userId_durableKey: { userId: user.id, durableKey } },
-    include: {
-      _count: {
-        select: { transactions: true, brokerSnapshotSets: true, reconciliationItems: true }
-      }
-    }
-  });
+  const account = await findAccountByKey(prisma, vault, durableKey);
   if (!account) throw new Error(`No account ${durableKey} for this user`);
 
-  const counts = account._count;
+  const counts = await accountReferenceCounts(prisma, vault, account.id);
+  if (!counts) throw new Error(`No account ${durableKey} for this user`);
   // A reconciliation result with a snapshot set compared the ledger against broker evidence.
   const evidencedItems = await prisma.reconciliationItem.count({
     where: { accountId: account.id, brokerSnapshotSetId: { not: null } }
@@ -66,18 +62,9 @@ async function main() {
   }
 
   // The emptiness check is repeated inside the delete so a row that lands in between blocks it.
-  const deleted = await prisma.account.deleteMany({
-    where: {
-      id: account.id,
-      userId: user.id,
-      transactions: { none: {} },
-      brokerSnapshotSets: { none: {} },
-      reconciliationItems: { none: { brokerSnapshotSetId: { not: null } } }
-    }
-  });
-  if (deleted.count !== 1) throw new Error("The account changed while it was being deleted; nothing was removed");
+  if (!(await deleteAccountIfEmpty(prisma, vault, account.id))) throw new Error("The account changed while it was being deleted; nothing was removed");
   console.log(`Deleted account ${account.durableKey}.`);
-  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 

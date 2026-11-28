@@ -9,7 +9,9 @@ import {
 } from "@prisma/client";
 import { D } from "@/lib/decimal";
 import { computeDedupKey } from "@/lib/ledger/dedup";
-import { resolveAccount } from "@/lib/ledger/accounts";
+import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
+import type { VaultContext } from "@/lib/vault/context";
+import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import {
   findInstrumentByIdentity,
@@ -74,9 +76,10 @@ async function compareInstrumentIdentity(
 
 export async function classifyCanonicalTransaction(
   prisma: DbClient,
-  userId: string,
+  vault: VaultContext,
   tx: CanonicalTransaction
 ): Promise<ClassifiedTransaction> {
+  const userId = vault.userId;
   const errors: string[] = [];
   if (!tx.account?.durableKey) errors.push("Missing account durable key");
   if (!tx.account?.institutionSlug) errors.push("Missing institution");
@@ -95,14 +98,7 @@ export async function classifyCanonicalTransaction(
     return { disposition: "INVALID", transaction: tx, dedupKey, errors };
   }
 
-  const account = await prisma.account.findUnique({
-    where: {
-      userId_durableKey: {
-        userId,
-        durableKey: `${tx.account.institutionSlug}:${tx.account.durableKey}`
-      }
-    }
-  });
+  const account = await findAccountByKey(prisma, vault, ledgerAccountKey(tx.account));
 
   if (!account) {
     return { disposition: "NEW", transaction: tx, dedupKey };
@@ -153,14 +149,15 @@ export const SOURCE_PAYLOAD_KIND: Record<TransactionSource, RawPayloadKind> = {
 
 export async function createImportPreview(params: {
   prisma: PrismaClient;
-  userId: string;
+  vault: VaultContext;
   filename?: string;
   rawPayloadId: string;
   provider: string;
   source: TransactionSource;
   transactions: CanonicalTransaction[];
 }) {
-  const { prisma, userId, filename, rawPayloadId, provider, source, transactions } = params;
+  const { prisma, vault, filename, rawPayloadId, provider, source, transactions } = params;
+  const userId = vault.userId;
 
   const rawPayload = await prisma.rawPayload.findFirst({
     where: { id: rawPayloadId, userId },
@@ -199,7 +196,7 @@ export async function createImportPreview(params: {
     });
   }
   const classified = await Promise.all(
-    transactions.map((tx) => classifyCanonicalTransaction(prisma, userId, tx))
+    transactions.map((tx) => classifyCanonicalTransaction(prisma, vault, tx))
   );
 
   const counts = countClassified(classified);
@@ -347,7 +344,8 @@ export async function withSerializableRetry<T>(
   throw new Error("Serializable transaction retry loop exited unexpectedly");
 }
 
-export async function commitImportBatch(prisma: PrismaClient, userId: string, importBatchId: string) {
+export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
+  const userId = vault.userId;
   return withSerializableRetry(prisma, async (tx) => {
     const batch = await tx.importBatch.findFirst({
       where: { id: importBatchId, userId },
@@ -371,7 +369,7 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
       }
 
       const canonical = reviveCanonical(row.canonical);
-      const classified = await classifyCanonicalTransaction(tx, userId, canonical);
+      const classified = await classifyCanonicalTransaction(tx, vault, canonical);
       if (classified.disposition === "INVALID") {
         counts.error += 1;
         await tx.importRow.update({
@@ -414,7 +412,7 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
         continue;
       }
 
-      const account = await resolveAccount(tx, userId, canonical.account);
+      const account = await resolveAccount(tx, vault, canonical.account);
       const instrument = await resolveInstrument(tx, canonical.instrument);
 
       const inserted = await tx.transaction.createManyAndReturn({
@@ -514,7 +512,8 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
   });
 }
 
-export async function rollbackImportBatch(prisma: PrismaClient, userId: string, importBatchId: string) {
+export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
+  const userId = vault.userId;
   return withSerializableRetry(prisma, async (tx) => {
     const batch = await tx.importBatch.findFirst({
       where: { id: importBatchId, userId },

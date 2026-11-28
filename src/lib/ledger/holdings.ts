@@ -1,6 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
 import type { Decimal } from "@/lib/decimal";
+import { loadAccounts, loadTransactions, type LoadedTransaction } from "@/lib/ledger/loader";
 import { LedgerStepper, type LedgerTransactionInput } from "@/lib/ledger/stepper";
+import type { VaultContext } from "@/lib/vault/context";
 
 export type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 
@@ -74,15 +76,58 @@ export function computeLedgerHoldings(transactions: LedgerTransactionInput[]) {
   return { holdings, cash };
 }
 
-export async function getLedgerHoldings(prisma: PrismaClient, userId: string) {
-  const transactions = await prisma.transaction.findMany({
-    where: { userId },
-    include: {
-      account: { include: { institution: true } },
-      instrument: true
-    },
-    orderBy: [{ tradeDate: "asc" }, { createdAt: "asc" }]
+/**
+ * The user's whole ledger as stepper inputs, in ledger order (trade date, creation time, id),
+ * with account and instrument names joined from the user's accounts and the shared catalogue.
+ */
+export async function loadLedgerInputs(prisma: PrismaClient, vault: VaultContext): Promise<{ transactions: LoadedTransaction[]; inputs: LedgerTransactionInput[]; catalogue: Map<string, CatalogueInstrument> }> {
+  const [transactions, accounts] = await Promise.all([loadTransactions(prisma, vault), loadAccounts(prisma, vault)]);
+  const ids = [...new Set(transactions.map((tx) => tx.instrumentId).filter((id): id is string => id !== null))];
+  // The instrument catalogue is shared reference data.
+  const catalogue = new Map(
+    (ids.length
+      ? await prisma.instrument.findMany({
+          where: { id: { in: ids } },
+          select: { id: true, name: true, symbol: true, exchange: true, currency: true, figi: true, isin: true }
+        })
+      : []
+    ).map((instrument) => [instrument.id, instrument])
+  );
+  const accountById = new Map(accounts.map((account) => [account.id, account]));
+  const inputs = transactions.map((tx): LedgerTransactionInput => {
+    const account = accountById.get(tx.accountId);
+    if (!account) throw new Error("A transaction references an account the user does not own");
+    const instrument = tx.instrumentId ? catalogue.get(tx.instrumentId) ?? null : null;
+    return {
+      accountId: tx.accountId,
+      instrumentId: tx.instrumentId,
+      type: tx.type,
+      currency: tx.currency,
+      quantity: tx.quantity,
+      price: tx.price,
+      amount: tx.amount,
+      fees: tx.fees,
+      taxes: tx.taxes,
+      fxRate: tx.fxRate,
+      account: { name: account.name, currency: account.currency, institution: { name: account.institution.name, slug: account.institution.slug } },
+      instrument: instrument ? { id: instrument.id, name: instrument.name, symbol: instrument.symbol, currency: instrument.currency } : null
+    };
   });
+  return { transactions, inputs, catalogue };
+}
 
-  return computeLedgerHoldings(transactions);
+export type CatalogueInstrument = {
+  id: string;
+  name: string;
+  symbol: string | null;
+  exchange: string | null;
+  currency: string | null;
+  figi: string | null;
+  isin: string | null;
+};
+
+/** Holdings and cash derived from the user's whole ledger. */
+export async function getLedgerHoldings(prisma: PrismaClient, vault: VaultContext) {
+  const { inputs } = await loadLedgerInputs(prisma, vault);
+  return computeLedgerHoldings(inputs);
 }

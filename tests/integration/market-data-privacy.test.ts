@@ -13,7 +13,8 @@ import { backfillNewInstruments, runScheduledMarketData } from "@/lib/market-dat
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import type { DailyBarsResult, MarketDataProviders, RawExchange } from "@/lib/market-data/providers/types";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
-import { TEST_USER_KEYS } from "./helpers/test-user";
+import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
@@ -121,21 +122,19 @@ vi.spyOn(console, "log").mockImplementation(() => undefined);
 
 describe("the market-data cron", () => {
   it("reads and writes shared reference data only", async () => {
-    const user = await prisma.user.create({ data: { email: "cron-privacy@example.test", ...TEST_USER_KEYS } });
+    const { user, vault } = await createVaultUser(prisma, { email: "cron-privacy@example.test" });
     const institution = await prisma.institution.create({ data: { slug: "cron-privacy", name: "Cron Privacy Broker" } });
-    const account = await prisma.account.create({ data: { userId: user.id, institutionId: institution.id, name: "Synthetic", currency: "GBP", durableKey: "cron-privacy" } });
+    const account = await seedAccount(prisma, vault, { institutionSlug: institution.slug, name: "Synthetic", currency: "GBP", durableKey: "cron-privacy" });
     const instrument = await prisma.instrument.create({ data: { name: "Synthetic Q", symbol: "SYNQ", exchange: "NASDAQ", currency: "USD" } });
     const tradeDate = new Date("2024-01-03T15:00:00Z");
-    await prisma.transaction.create({
-      data: { userId: user.id, accountId: account.id, instrumentId: instrument.id, source: TransactionSource.MANUAL, type: TransactionType.BUY, tradeDate, currency: "USD", quantity: "10", price: "40", amount: "-400", dedupKey: "cron-privacy-1" }
-    });
+    await seedTransaction(prisma, vault, { accountId: account.id, instrumentId: instrument.id, source: TransactionSource.MANUAL, type: TransactionType.BUY, tradeDate, currency: "USD", quantity: "10", price: "40", amount: "-400", dedupKey: "cron-privacy-1" });
     const needs = emptyNeeds();
     addNeeds(needs, { instrumentId: instrument.id, tradeDate, currencies: ["USD", "GBP"] });
     await recordMarketDataNeeds(prisma, needs);
     const providers = fakeProviders();
 
     // The user's own request resolves the instrument against the user's trades.
-    const resolved = await backfillNewInstruments({ prisma, providers, now: () => new Date("2024-02-01T23:00:00Z"), clock: () => 0 }, await loadUserInstrumentFacts(prisma, user.id));
+    const resolved = await backfillNewInstruments({ prisma, providers, now: () => new Date("2024-02-01T23:00:00Z"), clock: () => 0 }, await loadUserInstrumentFacts(prisma, vault));
     expect(resolved.status).toBe("COMPLETE");
 
     // A day later the cron refreshes, with no user key.

@@ -10,6 +10,7 @@ import { defaultSeedIndex, resolveClassification, sanitizeClassification, type P
 import type { ClassificationOverrideInput } from "@/lib/analytics/classification/taxonomy";
 import { loadBenchmarks, loadSettings, type AnalyticsSettingsResolved } from "@/lib/analytics/services/query";
 import { assertVisibleInstrument } from "@/lib/analytics/services/scope";
+import type { VaultContext } from "@/lib/vault/context";
 import type { ClassificationField, ProviderHints, ResolvedClassification } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import { loadClassificationOverrides } from "@/lib/ledger/loader";
@@ -28,10 +29,10 @@ export type ClassificationResult = {
   supplied: ResolvedClassification;
 };
 
-async function resultFor(prisma: PrismaClient, userId: string, instrumentId: string): Promise<ClassificationResult> {
+async function resultFor(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<ClassificationResult> {
   const [instrument, row] = await Promise.all([
     prisma.instrument.findUniqueOrThrow({ where: { id: instrumentId }, include: { marketLink: { include: { marketSymbol: { select: { quoteCurrency: true } } } } } }),
-    loadClassificationOverrides(prisma, userId, [instrumentId]).then((rows) => rows[0] ?? null)
+    loadClassificationOverrides(prisma, vault, [instrumentId]).then((rows) => rows[0] ?? null)
   ]);
   const override = row ? sanitizeClassification(Object.fromEntries(FIELDS.filter((f) => row[f] !== null).map((f) => [f, row[f] as string]))) : null;
   const hints = instrument.marketLink?.providerHints && typeof instrument.marketLink.providerHints === "object" ? (instrument.marketLink.providerHints as ProviderHints) : null;
@@ -58,10 +59,11 @@ async function resultFor(prisma: PrismaClient, userId: string, instrumentId: str
  * `expectedUpdatedAt` is given it must match the stored version (null: no override yet), else
  * 409, so a stale editor never overwrites a newer save.
  */
-export async function setClassificationOverride(prisma: PrismaClient, userId: string, instrumentId: string, input: ClassificationOverrideInput): Promise<ClassificationResult> {
-  await assertVisibleInstrument(prisma, userId, instrumentId);
+export async function setClassificationOverride(prisma: PrismaClient, vault: VaultContext, instrumentId: string, input: ClassificationOverrideInput): Promise<ClassificationResult> {
+  const userId = vault.userId;
+  await assertVisibleInstrument(prisma, vault, instrumentId);
   await prisma.$transaction(async (tx) => {
-    const existing = (await loadClassificationOverrides(tx, userId, [instrumentId]))[0] ?? null;
+    const existing = (await loadClassificationOverrides(tx, vault, [instrumentId]))[0] ?? null;
     if (input.expectedUpdatedAt !== undefined) {
       const current = existing?.updatedAt.toISOString() ?? null;
       const expected = input.expectedUpdatedAt === null ? null : new Date(input.expectedUpdatedAt).toISOString();
@@ -80,13 +82,13 @@ export async function setClassificationOverride(prisma: PrismaClient, userId: st
       update: merged
     });
   });
-  return resultFor(prisma, userId, instrumentId);
+  return resultFor(prisma, vault, instrumentId);
 }
 
-export async function clearClassificationOverride(prisma: PrismaClient, userId: string, instrumentId: string): Promise<ClassificationResult> {
-  await assertVisibleInstrument(prisma, userId, instrumentId);
-  await prisma.userInstrumentClassification.deleteMany({ where: { userId, instrumentId } });
-  return resultFor(prisma, userId, instrumentId);
+export async function clearClassificationOverride(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<ClassificationResult> {
+  await assertVisibleInstrument(prisma, vault, instrumentId);
+  await prisma.userInstrumentClassification.deleteMany({ where: { userId: vault.userId, instrumentId } });
+  return resultFor(prisma, vault, instrumentId);
 }
 
 function isTimeZone(value: string): boolean {

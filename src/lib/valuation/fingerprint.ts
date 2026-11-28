@@ -52,7 +52,7 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
  * rebuilt) without a figure moving.
  */
 export async function computeValuationInputsHash(prisma: PrismaClient, userId: string, valuationDate: LocalDate): Promise<string> {
-  const [ledger, marketData] = await Promise.all([loadLedgerAggregates(prisma, userId), marketDataVersion(prisma)]);
+  const [ledger, marketData] = await Promise.all([loadLedgerAggregates(prisma, { userId }), marketDataVersion(prisma)]);
   const payload = JSON.stringify({
     engineVersion: VALUATION_ENGINE_VERSION,
     valuationDate,

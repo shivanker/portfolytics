@@ -101,7 +101,19 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   // ---------------------------------------------------------------------------------------
   // Ledger (converted by WP5a, table by table)
   // ---------------------------------------------------------------------------------------
-  Account: pendingModel(["id", "userId", "institutionId", "name", "accountType", "currency", "durableKey", "externalId", "brokerAccountRef", "isActive", "createdAt", "updatedAt"]),
+  Account: {
+    kind: "private",
+    reason: "a user's broker account (src/lib/vault/repos/accounts.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      identityIndex: index("account-identity of the ledger account key: one ledger account per real account (unique per user)"),
+      payload: sealedColumn("institutionSlug", "name", "accountType", "currency", "durableKey", "externalId", "brokerAccountRef"),
+      isActive: metadata("status: archived accounts are listed last"),
+      createdAt: CREATED,
+      updatedAt: UPDATED
+    }
+  },
   RawPayload: pendingModel(["id", "userId", "kind", "provider", "sourceRef", "sha256", "content", "metadata", "replayStatus", "errorMessage", "createdAt"]),
   ImportBatch: pendingModel(["id", "userId", "rawPayloadId", "status", "source", "filename", "rowCount", "insertedCount", "skippedCount", "duplicateCount", "conflictCount", "errorCount", "committedAt", "rolledBackAt", "createdAt", "updatedAt"]),
   ImportRow: pendingModel(["id", "importBatchId", "rowNumber", "disposition", "canonical", "errors", "dedupKey", "transactionId", "createdAt"]),
@@ -174,6 +186,3 @@ export function sharedModels(): string[] {
     .sort();
 }
 
-// Referenced by the converted models' entries as they land.
-void index;
-void sealedColumn;

@@ -1,6 +1,6 @@
 /**
  * Analytics services (TECH_PLAN 7.2): the only entry point pages use to read analytics.
- * Server-only. Each function takes the authenticated user's id, never one from the request,
+ * Server-only. Each function takes the signed-in user's vault context, never an id from the request,
  * intersects the account scope with that user's accounts, and reads only that user's active
  * valuation run.
  *
@@ -20,6 +20,7 @@ import { buildOverview } from "@/lib/analytics/services/overview";
 import { buildPerformance } from "@/lib/analytics/services/performance";
 import { resolveAnalyticsContext } from "@/lib/analytics/services/query";
 import { buildTrust, valuationStatus } from "@/lib/analytics/services/trust";
+import type { VaultContext } from "@/lib/vault/context";
 import type {
   AnalyticsFilters,
   AnalyticsQueryInput,
@@ -45,23 +46,23 @@ async function demo() {
   return import("@/lib/analytics/fixtures/demo");
 }
 
-export async function getAnalyticsFilters(userId: string): Promise<AnalyticsFilters> {
+export async function getAnalyticsFilters(vault: VaultContext): Promise<AnalyticsFilters> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoFilters;
-  return buildFilters(await resolveAnalyticsContext(userId, {}));
+  return buildFilters(await resolveAnalyticsContext(vault, {}));
 }
 
-export async function getOverview(userId: string, q: AnalyticsQueryInput): Promise<OverviewData> {
+export async function getOverview(vault: VaultContext, q: AnalyticsQueryInput): Promise<OverviewData> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoOverview;
-  return buildOverview(await resolveAnalyticsContext(userId, q));
+  return buildOverview(await resolveAnalyticsContext(vault, q));
 }
 
-export async function getPerformance(userId: string, q: AnalyticsQueryInput): Promise<PerformanceData> {
+export async function getPerformance(vault: VaultContext, q: AnalyticsQueryInput): Promise<PerformanceData> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoPerformance;
-  return buildPerformance(await resolveAnalyticsContext(userId, q));
+  return buildPerformance(await resolveAnalyticsContext(vault, q));
 }
 
 export async function getDiversification(
-  userId: string,
+  vault: VaultContext,
   q: AnalyticsQueryInput & { dimension?: Dimension; overTimeDimension?: Dimension }
 ): Promise<DiversificationData> {
   if (env.ANALYTICS_DEMO_DATA) {
@@ -70,25 +71,25 @@ export async function getDiversification(
     const overTimeDimension = q.overTimeDimension ?? dimension;
     return { ...demoDiversification, dimension, overTime: demoOverTime(overTimeDimension) };
   }
-  return buildDiversification(await resolveAnalyticsContext(userId, q), { dimension: q.dimension, overTimeDimension: q.overTimeDimension });
+  return buildDiversification(await resolveAnalyticsContext(vault, q), { dimension: q.dimension, overTimeDimension: q.overTimeDimension });
 }
 
 export async function getHoldings(
-  userId: string,
+  vault: VaultContext,
   q: AnalyticsQueryInput & { status?: "OPEN" | "CLOSED" | "ALL" }
 ): Promise<HoldingsData> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoHoldingsFor(q.status ?? "OPEN");
-  return buildHoldings(await resolveAnalyticsContext(userId, q), q.status ?? "OPEN");
+  return buildHoldings(await resolveAnalyticsContext(vault, q), q.status ?? "OPEN");
 }
 
 /** null when the user never held the instrument (in the given account): the page 404s. */
 export async function getHoldingDetail(
-  userId: string,
+  vault: VaultContext,
   p: { instrumentId: string; accountId?: string } & AnalyticsQueryInput
 ): Promise<HoldingDetail | null> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoHoldingDetailFor(p.instrumentId, p.accountId);
   const { instrumentId, accountId, ...q } = p;
-  return buildHoldingDetail(await resolveAnalyticsContext(userId, q), instrumentId, accountId);
+  return buildHoldingDetail(await resolveAnalyticsContext(vault, q), instrumentId, accountId);
 }
 
 /**
@@ -98,15 +99,15 @@ export async function getHoldingDetail(
  * Without `asOf` coverage describes the latest valuation date. A date after the valuation
  * date is clamped to it; an unparseable one is ignored.
  */
-export async function getTrustSummary(userId: string, accountIds?: string[], options: { asOf?: LocalDate | null } = {}): Promise<TrustSummary> {
+export async function getTrustSummary(vault: VaultContext, accountIds?: string[], options: { asOf?: LocalDate | null } = {}): Promise<TrustSummary> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoTrust;
-  const ctx = await resolveAnalyticsContext(userId, accountIds === undefined ? {} : { accounts: { accountIds } });
+  const ctx = await resolveAnalyticsContext(vault, accountIds === undefined ? {} : { accounts: { accountIds } });
   const asOf = options.asOf && isLocalDate(options.asOf) ? (ctx.run && options.asOf > ctx.valuationDate ? ctx.valuationDate : options.asOf) : null;
   return buildTrust(ctx, asOf);
 }
 
 /** The valuation state alone, for the "Updating…" poll (no financial data). */
-export async function getValuationStatus(userId: string): Promise<TrustSummary["valuation"]> {
+export async function getValuationStatus(vault: VaultContext): Promise<TrustSummary["valuation"]> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoTrust.valuation;
-  return valuationStatus(await resolveAnalyticsContext(userId, {}));
+  return valuationStatus(await resolveAnalyticsContext(vault, {}));
 }

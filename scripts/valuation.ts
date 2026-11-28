@@ -14,7 +14,9 @@
  * equals the recomputation (its encoded bytes, and row by row).
  *
  * The valuation snapshot is a derived cache; nothing here writes ledger rows. Run with
- * DATABASE_URL and DIRECT_DATABASE_URL pointing at the database to use.
+ * DATABASE_URL and DIRECT_DATABASE_URL pointing at the database to use. Every command unlocks
+ * the user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or, with
+ * `--recovery-code`, their recovery code.
  */
 import type { LocalDate } from "@/lib/analytics/types";
 import { isLocalDate } from "@/lib/analytics/dates";
@@ -28,6 +30,7 @@ import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { decodeAllRows, decodeSummary, encodeValuationSnapshot, PRICE_ROUNDING, SNAPSHOT_MONEY_DECIMALS } from "@/lib/valuation/snapshot";
 import { readSnapshotBlobs } from "@/lib/valuation/snapshot-store";
+import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -39,10 +42,9 @@ const USAGE =
   "       valuation.ts explain --user <email> --instrument <symbol|id> --date YYYY-MM-DD [--account <id>]";
 
 async function userByEmail(email: string | undefined) {
-  if (!email) throw new Error(USAGE);
-  const user = await prisma.user.findUnique({ where: { email }, select: { id: true, email: true, baseCurrency: true } });
-  if (!user) throw new Error(`No user with email ${email}`);
-  return user;
+  if (!email) throw new Error(`${USAGE}\n${SCRIPT_UNLOCK_USAGE}`);
+  const { context, user } = await unlockScriptVault({ prisma });
+  return { ...user, vault: context };
 }
 
 function table(rows: Array<Record<string, unknown>>) {
@@ -53,7 +55,7 @@ function table(rows: Array<Record<string, unknown>>) {
 async function rebuild(email: string | undefined) {
   const user = await userByEmail(email);
   const started = Date.now();
-  const result = await rebuildValuation(prisma, user.id, { force: process.argv.includes("--force") });
+  const result = await rebuildValuation(prisma, user.vault, { force: process.argv.includes("--force") });
   console.log(`rebuild: ${result.status}${result.runId ? ` run ${result.runId}` : ""} in ${Date.now() - started} ms`);
   if (result.status === "BUILT") await printRun(user.id);
 }
@@ -114,7 +116,7 @@ async function explain(email: string | undefined) {
   const instrumentArg = arg("instrument");
   const date = arg("date") as LocalDate | undefined;
   if (!instrumentArg || !date || !isLocalDate(date)) throw new Error(USAGE);
-  const inputs = await loadValuationInputs(prisma, user.id);
+  const inputs = await loadValuationInputs(prisma, user.vault);
   const matches = [...inputs.instruments.entries()].filter(
     ([id, instrument]) => id === instrumentArg || instrument.symbol?.toUpperCase() === instrumentArg.toUpperCase()
   );
@@ -170,7 +172,7 @@ async function explain(email: string | undefined) {
 async function verify(email: string | undefined) {
   const user = await userByEmail(email);
   let started = Date.now();
-  const inputs = await loadValuationInputs(prisma, user.id);
+  const inputs = await loadValuationInputs(prisma, user.vault);
   const loadMs = Date.now() - started;
   started = Date.now();
   const result = computeValuation(inputs);
@@ -185,7 +187,7 @@ async function verify(email: string | undefined) {
   console.log(`Daily identity: ${identity.length ? `${identity.length} VIOLATIONS` : "holds exactly"} over ${result.portfolioDays.length} account-days`);
   table(identity.slice(0, 20));
 
-  const ledger = await getLedgerHoldings(prisma, user.id);
+  const ledger = await getLedgerHoldings(prisma, user.vault);
   const closing = checkClosingAgainstLedger(result, ledger, inputs.baseCurrency);
   console.log(
     `Last day vs getLedgerHoldings(): ${closing.length ? `${closing.length} PROBLEMS` : "quantities and cash match"} ` +

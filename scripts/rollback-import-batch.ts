@@ -6,10 +6,12 @@
  * Without --commit it only reports what the batch holds. The engine refuses a rollback
  * while another committed batch confirms this batch's transactions as duplicates.
  *
- * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost.
+ * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
+ * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
  */
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
+import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
@@ -21,11 +23,10 @@ async function main() {
   const email = arg("user");
   const batchId = arg("batch");
   if (!email || !batchId) {
-    throw new Error("Usage: rollback-import-batch.ts --user <email> --batch <id> [--commit]");
+    throw new Error(`Usage: rollback-import-batch.ts --user <email> --batch <id> [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
   }
 
-  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
-  if (!user) throw new Error(`No user with email ${email}`);
+  const { context: vault, user } = await unlockScriptVault({ prisma });
 
   const batch = await prisma.importBatch.findFirst({
     where: { id: batchId, userId: user.id },
@@ -42,10 +43,10 @@ async function main() {
     return;
   }
 
-  const rolledBack = await rollbackImportBatch(prisma, user.id, batch.id);
+  const rolledBack = await rollbackImportBatch(prisma, vault, batch.id);
   const remaining = await prisma.transaction.count({ where: { importBatchId: batch.id, userId: user.id } });
   console.log(`Batch ${rolledBack.id} is ${rolledBack.status}; ${remaining} transactions remain`);
-  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 

@@ -3,7 +3,7 @@ import { getValuationStatus } from "@/lib/analytics/services";
 import { recomputeValuation } from "@/lib/analytics/services/recompute";
 import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
-import { requireApiUser } from "@/lib/security/auth";
+import { requireApiVault } from "@/lib/security/auth";
 
 /**
  * Rebuilds the session user's valuation inline (forced) and answers 200 with
@@ -13,8 +13,8 @@ import { requireApiUser } from "@/lib/security/auth";
  */
 export async function POST() {
   try {
-    const user = await requireApiUser();
-    return noStoreJson(await recomputeValuation({ prisma, getValuationStatus, demo: env.ANALYTICS_DEMO_DATA }, user.id));
+    const vault = await requireApiVault();
+    return noStoreJson(await recomputeValuation({ prisma, getValuationStatus, demo: env.ANALYTICS_DEMO_DATA }, vault));
   } catch (error) {
     return jsonError(error);
   }

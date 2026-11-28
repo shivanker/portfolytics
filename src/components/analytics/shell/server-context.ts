@@ -3,7 +3,8 @@
  * (it reads the session and the environment).
  */
 import type { User } from "@prisma/client";
-import { requireUser } from "@/lib/security/auth";
+import { requireUser, requireVault } from "@/lib/security/auth";
+import type { VaultContext } from "@/lib/vault/context";
 import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -14,6 +15,8 @@ import type { LedgerHoldingRow } from "@/components/analytics/shared/ValuationSt
 
 export type AnalyticsPageContext = {
   user: User;
+  /** The signed-in user's vault context: pass it to the services; never to a client component. */
+  vault: VaultContext;
   /** Only the email and base currency go to client components. */
   identity: Pick<User, "email" | "baseCurrency">;
   /** The raw search parameters (page-local ones included). */
@@ -36,11 +39,13 @@ export function recordToParams(record: SearchParamsRecord): URLSearchParams {
 }
 
 export async function loadAnalyticsContext(searchParams: Promise<SearchParamsRecord> | SearchParamsRecord): Promise<AnalyticsPageContext> {
+  const vault = await requireVault();
   const user = await requireUser();
   const record = await searchParams;
   const params = recordToParams(record);
   return {
     user,
+    vault,
     identity: { email: user.email, baseCurrency: user.baseCurrency },
     params,
     input: parseAnalyticsSearchParams(record),
@@ -66,8 +71,8 @@ export function accountNames(filters: AnalyticsFilters): Record<string, string> 
 }
 
 /** Ledger-only holdings for the not-built state, as serialisable rows. */
-export async function loadLedgerHoldings(userId: string): Promise<{ holdings: LedgerHoldingRow[]; hasTransactions: boolean }> {
-  const [{ holdings }, transactions] = await Promise.all([getLedgerHoldings(prisma, userId), prisma.transaction.count({ where: { userId } })]);
+export async function loadLedgerHoldings(vault: VaultContext): Promise<{ holdings: LedgerHoldingRow[]; hasTransactions: boolean }> {
+  const [{ holdings }, transactions] = await Promise.all([getLedgerHoldings(prisma, vault), prisma.transaction.count({ where: { userId: vault.userId } })]);
   return {
     hasTransactions: transactions > 0,
     holdings: holdings.map((h) => ({

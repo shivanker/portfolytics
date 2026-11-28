@@ -1,12 +1,12 @@
 import { jsonError, noStoreJson } from "@/lib/api/response";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import { prisma } from "@/lib/prisma";
-import { requireApiUser } from "@/lib/security/auth";
+import { requireApiVault } from "@/lib/security/auth";
 
 export async function GET() {
   try {
-    const user = await requireApiUser();
-    const holdings = await getLedgerHoldings(prisma, user.id);
+    const vault = await requireApiVault();
+    const holdings = await getLedgerHoldings(prisma, vault);
     return noStoreJson({
       holdings: holdings.holdings.map((holding) => ({
         ...holding,
