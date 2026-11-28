@@ -17,7 +17,8 @@ type ResolvedInstrumentLookup = {
 };
 
 export type InstrumentLookup =
-  | { status: "UNRESOLVED" }
+  /** No instrument has this identity. `aliasesToAttach`: the identity's aliases no other instrument holds, for a new instrument. */
+  | { status: "UNRESOLVED"; aliasesToAttach: InstrumentAliasInput[] }
   | ResolvedInstrumentLookup
   | { status: "AMBIGUOUS"; instrumentIds: string[] }
   | { status: "CONTRADICTORY"; fields: string[] };
@@ -116,7 +117,7 @@ export async function findInstrumentByIdentity(
   const strongAliases = directStrongAliases(identity);
   const strongKeys = new Set(strongAliases.map(aliasKey));
   const aliases = instrumentAliases(identity);
-  if (!aliases.length) return { status: "UNRESOLVED" };
+  if (!aliases.length) return { status: "UNRESOLVED", aliasesToAttach: [] };
 
   const aliasMatches = await prisma.instrumentAlias.findMany({
     where: {
@@ -155,11 +156,22 @@ export async function findInstrumentByIdentity(
     return { status: "AMBIGUOUS", instrumentIds: [...strongMatchedIds] };
   }
 
+  const owned = new Set(aliasMatches.map(aliasKey));
+  const unowned = () => aliases.filter((alias) => !owned.has(aliasKey(alias)));
+
   let instrumentId: string | undefined;
   if (strongAliases.length) {
     instrumentId = [...strongMatchedIds][0];
     if (!instrumentId) {
-      if (!weakMatchedIds.size) return { status: "UNRESOLVED" };
+      // A strong identifier the catalogue does not know. A bare symbol held by another instrument
+      // is no reason to refuse it: two instruments may share a ticker (two exchanges), and one
+      // user's file must not decide what another user can import (review 2, finding 2). The new
+      // instrument is created without the aliases another instrument holds, so a symbol-only file
+      // still resolves to one row. A broker's own alias for another instrument (a catalogue broker's
+      // ticker or instrument id) still contradicts the identifier: that is the broker saying it is
+      // a different instrument, and it stays a conflict to review.
+      const brokerOwned = aliasMatches.some((match) => !strongKeys.has(aliasKey(match)) && match.source !== "canonical");
+      if (!brokerOwned) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
       return {
         status: "CONTRADICTORY",
         fields: strongAliases.map((alias) => alias.aliasType),
@@ -170,7 +182,7 @@ export async function findInstrumentByIdentity(
       return { status: "AMBIGUOUS", instrumentIds: [...weakMatchedIds] };
     }
     instrumentId = [...weakMatchedIds][0];
-    if (!instrumentId) return { status: "UNRESOLVED" };
+    if (!instrumentId) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
   }
 
   const instrument = await prisma.instrument.findUniqueOrThrow({
@@ -261,7 +273,6 @@ export async function resolveInstrument(
 ): Promise<Instrument | null> {
   if (!identity) return null;
 
-  const aliases = instrumentAliases(identity);
   const initial = await findInstrumentByIdentity(prisma, identity);
   if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError();
   if (initial.status === "CONTRADICTORY") {
@@ -297,10 +308,11 @@ export async function resolveInstrument(
       assetType: identity.assetType,
     },
   });
-  if (!aliases.length) return candidate;
+  const fresh = initial.aliasesToAttach;
+  if (!fresh.length) return candidate;
 
-  const inserted = await attachAliases(prisma, candidate.id, aliases);
-  if (inserted.length !== aliases.length) {
+  const inserted = await attachAliases(prisma, candidate.id, fresh);
+  if (inserted.length !== fresh.length) {
     throw retryInstrumentResolution();
   }
   return candidate;

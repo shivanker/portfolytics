@@ -25,7 +25,7 @@ import { getImportBatch, getImportBatchWithRows } from "@/lib/vault/repos/import
 import type { JsonValue } from "@/lib/vault/repos/json";
 import { getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
-import { countTransactions } from "@/lib/vault/repos/transactions";
+import { countTransactions, listLedger } from "@/lib/vault/repos/transactions";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -42,7 +42,7 @@ const GENERIC = fixture("generic-2025.csv");
 const T212_SMALL = fs.readFileSync(path.join(process.cwd(), "tests/fixtures/trading212.csv"), "utf8");
 const ACCOUNT_KEY = "ibkr:num:U9000001";
 const EMAIL_PREFIX = "statement-upload-";
-const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP"];
+const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE"];
 
 let vault: VaultContext;
 let userCounter = 0;
@@ -366,6 +366,35 @@ describe("bounding a file's lines and rows before it is stored (review 2, findin
     for (let i = 0; i <= 20_000; i += 1) lines.push(`2025-01-01,Deposit,${i + 1},GBP`);
     await expect(upload(lines.join("\n"), "rows.csv", { account })).rejects.toMatchObject({ status: 413, message: "The file has more than 20,000 rows. Export a shorter period and upload each file separately." });
     expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(0);
+  });
+});
+
+describe("one ticker, two identifiers, two users: the shared catalogue (review 2, finding 2)", () => {
+  const generic = (isin: string | null) =>
+    ["Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference", `2025-01-03,Buy,ZZPROBE,${isin ?? ""},2,10,20.00,GBP,Z-1`].join("\n");
+  const account = { mode: "new" as const, institutionSlug: "manual", name: "Probe", currency: "GBP" };
+
+  it("creates a second instrument for an identifier the catalogue does not know, and leaves the symbol with the first", async () => {
+    const userA = vault;
+    await commitImportBatch(prisma, userA, (await upload(generic("XS0ZZPROBE11"), "a.csv", { account })).id);
+
+    vault = await freshUser();
+    const preview = await upload(generic("XS0ZZPROBE29"), "b.csv", { account });
+    expect(preview.counts).toMatchObject({ new: 1, conflict: 0 });
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    expect(committed.insertedCount).toBe(1);
+
+    const instruments = await prisma.instrument.findMany({ where: { symbol: "ZZPROBE" }, include: { aliases: true }, orderBy: { isin: "asc" } });
+    expect(instruments.map((i) => i.isin)).toEqual(["XS0ZZPROBE11", "XS0ZZPROBE29"]);
+    const symbolAlias = (i: (typeof instruments)[number]) => i.aliases.some((a) => a.source === "canonical" && a.aliasType === "symbol" && a.aliasValue === "ZZPROBE");
+    expect(instruments.map(symbolAlias)).toEqual([true, false]);
+
+    // A symbol-only file still resolves to one instrument: the one holding the symbol.
+    vault = await freshUser();
+    await commitImportBatch(prisma, vault, (await upload(generic(null), "c.csv", { account })).id);
+    expect(await prisma.instrument.count({ where: { symbol: "ZZPROBE" } })).toBe(2);
+    const [row] = await listLedger(prisma, vault);
+    expect(row.instrumentId).toBe(instruments[0].id);
   });
 });
 

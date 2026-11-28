@@ -296,7 +296,10 @@ export const genericCsv: StatementFormat = {
                 symbol,
                 isin,
                 currency: priceCurrency || currency,
-                aliases: symbol ? [{ source: account.institutionSlug, aliasType: "symbol", aliasValue: symbol }] : []
+                // No broker-scoped alias: a generic file is assembled by its user, not exported by the
+                // broker, so its symbol is a canonical symbol only and never claims the broker's own
+                // name for an instrument in the shared catalogue (review 2, finding 2).
+                aliases: []
               }
             : undefined,
           metadata: { csv: { line, columns: Object.fromEntries(header.map((column, index) => [column, cells[index] ?? ""])) } }
