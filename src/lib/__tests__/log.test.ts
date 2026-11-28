@@ -194,6 +194,18 @@ describe("safeError", () => {
     expect(safeError(Object.assign(new Error("x"), { code: 404 })).code).toBe("404");
   });
 
+  it("prefers an error's own name (it survives minification), but only an identifier on an Error", () => {
+    class e extends Error {
+      constructor() {
+        super(CANARY);
+        this.name = "VaultCryptoError";
+      }
+    }
+    expect(safeError(new e()).class).toBe("VaultCryptoError");
+    expect(safeError(Object.assign(new RangeError("x"), { name: `not an identifier ${CANARY}` })).class).toBe("RangeError");
+    expect(safeError({ name: "LooksLikeAClass", message: CANARY }).class).toBe("Object");
+  });
+
   it("is not fooled by a multi-line message that imitates a stack frame", () => {
     const error = new Error(`first line\n    at secret (/private/${CANARY}.ts:1:1)`);
     const safe = safeError(error);
