@@ -12,6 +12,7 @@ import { loadBenchmarks, loadSettings, type AnalyticsSettingsResolved } from "@/
 import { assertVisibleInstrument } from "@/lib/analytics/services/scope";
 import type { ClassificationField, ProviderHints, ResolvedClassification } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
+import { loadClassificationOverrides } from "@/lib/ledger/loader";
 
 const FIELDS: ClassificationField[] = ["assetClass", "vehicle", "sector", "region", "country"];
 
@@ -30,7 +31,7 @@ export type ClassificationResult = {
 async function resultFor(prisma: PrismaClient, userId: string, instrumentId: string): Promise<ClassificationResult> {
   const [instrument, row] = await Promise.all([
     prisma.instrument.findUniqueOrThrow({ where: { id: instrumentId }, include: { marketLink: { include: { marketSymbol: { select: { quoteCurrency: true } } } } } }),
-    prisma.userInstrumentClassification.findUnique({ where: { userId_instrumentId: { userId, instrumentId } } })
+    loadClassificationOverrides(prisma, userId, [instrumentId]).then((rows) => rows[0] ?? null)
   ]);
   const override = row ? sanitizeClassification(Object.fromEntries(FIELDS.filter((f) => row[f] !== null).map((f) => [f, row[f] as string]))) : null;
   const hints = instrument.marketLink?.providerHints && typeof instrument.marketLink.providerHints === "object" ? (instrument.marketLink.providerHints as ProviderHints) : null;
@@ -60,7 +61,7 @@ async function resultFor(prisma: PrismaClient, userId: string, instrumentId: str
 export async function setClassificationOverride(prisma: PrismaClient, userId: string, instrumentId: string, input: ClassificationOverrideInput): Promise<ClassificationResult> {
   await assertVisibleInstrument(prisma, userId, instrumentId);
   await prisma.$transaction(async (tx) => {
-    const existing = await tx.userInstrumentClassification.findUnique({ where: { userId_instrumentId: { userId, instrumentId } } });
+    const existing = (await loadClassificationOverrides(tx, userId, [instrumentId]))[0] ?? null;
     if (input.expectedUpdatedAt !== undefined) {
       const current = existing?.updatedAt.toISOString() ?? null;
       const expected = input.expectedUpdatedAt === null ? null : new Date(input.expectedUpdatedAt).toISOString();

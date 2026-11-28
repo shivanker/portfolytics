@@ -1,0 +1,180 @@
+/**
+ * The ledger loader: the one module through which valuation, analytics, and the market-data
+ * callers read a user's private rows (accounts, transactions, broker snapshot sets,
+ * reconciliation results, and classification overrides). WP5 changes only this module's
+ * source, from plaintext Prisma rows to decrypted vault rows, so its callers never touch a
+ * private table themselves.
+ *
+ * Every function takes the user's id and reads only that user's rows. Values are returned
+ * exactly as Prisma returns them: money and quantities are `Prisma.Decimal` (decimal.js with
+ * 20 significant digits), which the valuation engine has always computed with. Callers that
+ * need the project's `Decimal` convert with `D(value.toString())`. WP5 must keep the
+ * engine's inputs on the same arithmetic or a few figures can move in the 12th decimal place
+ * (see docs/ARCHITECTURE.md "Ledger Loader").
+ */
+import { Prisma, type AccountType, type PrismaClient, type ReconciliationStatus, type TransactionSource, type TransactionType } from "@prisma/client";
+
+type Db = PrismaClient | Prisma.TransactionClient;
+
+export type LoadedAccount = {
+  id: string;
+  name: string;
+  accountType: AccountType;
+  currency: string | null;
+  isActive: boolean;
+  createdAt: Date;
+  institution: { slug: string; name: string };
+};
+
+export type LoadedTransaction = {
+  id: string;
+  accountId: string;
+  instrumentId: string | null;
+  type: TransactionType;
+  source: TransactionSource;
+  tradeDate: Date;
+  createdAt: Date;
+  currency: string;
+  quantity: Prisma.Decimal | null;
+  price: Prisma.Decimal | null;
+  amount: Prisma.Decimal;
+  fees: Prisma.Decimal;
+  taxes: Prisma.Decimal;
+  fxRate: Prisma.Decimal | null;
+  externalId: string | null;
+};
+
+/** The user's accounts, oldest first. */
+export async function loadAccounts(db: Db, userId: string): Promise<LoadedAccount[]> {
+  return db.account.findMany({
+    where: { userId },
+    select: {
+      id: true,
+      name: true,
+      accountType: true,
+      currency: true,
+      isActive: true,
+      createdAt: true,
+      institution: { select: { slug: true, name: true } }
+    },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+  });
+}
+
+/**
+ * The user's whole ledger in stepper order: trade date, then creation time, then id (rows
+ * created by one statement share a creation time; ids are generated in insertion order).
+ */
+export async function loadTransactions(db: Db, userId: string): Promise<LoadedTransaction[]> {
+  // One raw query: several times faster than findMany for a whole ledger. Prisma returns the
+  // same values either way (numeric as Prisma.Decimal, timestamps as Date).
+  return db.$queryRaw<LoadedTransaction[]>(Prisma.sql`
+    SELECT id, "accountId", "instrumentId", type::text AS type, source::text AS source, "tradeDate", "createdAt", currency,
+      quantity, price, amount, fees, taxes, "fxRate", "externalId"
+    FROM "Transaction"
+    WHERE "userId" = ${userId}
+    ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
+}
+
+/** Broker positions that carry a market value: the valuation's price-only evidence. */
+export type LoadedPositionEvidence = {
+  instrumentId: string;
+  quantity: Prisma.Decimal;
+  marketValue: Prisma.Decimal;
+  currency: string | null;
+  asOf: Date;
+};
+
+export async function loadPositionEvidence(db: Db, userId: string): Promise<LoadedPositionEvidence[]> {
+  const rows = await db.positionSnapshot.findMany({
+    where: { marketValue: { not: null }, snapshotSet: { userId } },
+    select: { instrumentId: true, quantity: true, marketValue: true, currency: true, snapshotSet: { select: { asOf: true } } }
+  });
+  return rows.map((row) => ({ instrumentId: row.instrumentId, quantity: row.quantity, marketValue: row.marketValue as Prisma.Decimal, currency: row.currency, asOf: row.snapshotSet.asOf }));
+}
+
+/** Per account, the as-of time of its newest complete broker evidence (positions or cash). */
+export async function loadLatestEvidence(db: Db, userId: string, accountIds: string[]): Promise<Map<string, Date>> {
+  if (accountIds.length === 0) return new Map();
+  const rows = await db.brokerSnapshotSet.findMany({
+    where: { userId, accountId: { in: accountIds }, OR: [{ positionsComplete: true }, { cashComplete: true }] },
+    orderBy: [{ accountId: "asc" }, { asOf: "desc" }],
+    distinct: ["accountId"],
+    select: { accountId: true, asOf: true }
+  });
+  return new Map(rows.map((row) => [row.accountId, row.asOf]));
+}
+
+export type LoadedReconciliation = { asOf: Date; items: Array<{ accountId: string; status: ReconciliationStatus }> };
+
+/** The user's newest reconciliation run with its items' accounts and statuses. */
+export async function loadLatestReconciliation(db: Db, userId: string): Promise<LoadedReconciliation | null> {
+  return db.reconciliationRun.findFirst({
+    where: { userId },
+    orderBy: [{ asOf: "desc" }, { createdAt: "desc" }],
+    select: { asOf: true, items: { select: { accountId: true, status: true } } }
+  });
+}
+
+export type LoadedClassification = {
+  instrumentId: string;
+  assetClass: string | null;
+  vehicle: string | null;
+  sector: string | null;
+  region: string | null;
+  country: string | null;
+  updatedAt: Date;
+};
+
+/** The user's classification overrides (all, or for the given instruments). */
+export async function loadClassificationOverrides(db: Db, userId: string, instrumentIds?: string[]): Promise<LoadedClassification[]> {
+  if (instrumentIds && instrumentIds.length === 0) return [];
+  return db.userInstrumentClassification.findMany({
+    where: { userId, ...(instrumentIds ? { instrumentId: { in: instrumentIds } } : {}) },
+    select: { instrumentId: true, assetClass: true, vehicle: true, sector: true, region: true, country: true, updatedAt: true }
+  });
+}
+
+/**
+ * Cheap aggregates of the user's rows for the valuation fingerprint: counts and newest
+ * timestamps only, which stay plaintext metadata under encryption. Any insert, update, or
+ * delete of a transaction, account, or broker snapshot set changes one of them. The user's
+ * base currency and valuation time zone are preferences (metadata) and come along.
+ */
+export type LedgerAggregates = {
+  baseCurrency: string | null;
+  timeZone: string | null;
+  transactions: string;
+  accounts: string;
+  evidence: string;
+};
+
+export async function loadLedgerAggregates(db: Db, userId: string): Promise<LedgerAggregates> {
+  const rows = await db.$queryRaw<LedgerAggregates[]>(Prisma.sql`
+    SELECT
+      (SELECT "baseCurrency" FROM "User" WHERE id = ${userId}) AS "baseCurrency",
+      (SELECT "timeZone" FROM "UserAnalyticsSettings" WHERE "userId" = ${userId}) AS "timeZone",
+      (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("updatedAt"))::text, '')
+         FROM "Transaction" WHERE "userId" = ${userId}) AS "transactions",
+      (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("updatedAt"))::text, '')
+         FROM "Account" WHERE "userId" = ${userId}) AS "accounts",
+      (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("createdAt"))::text, '')
+         FROM "BrokerSnapshotSet" WHERE "userId" = ${userId}) AS "evidence"`);
+  return rows[0];
+}
+
+/** Each account's first trade date (metadata: trade dates stay plaintext). */
+export async function loadFirstTradeDates(db: Db, userId: string): Promise<Map<string, Date | null>> {
+  const rows = await db.transaction.groupBy({ by: ["accountId"], where: { userId }, _min: { tradeDate: true } });
+  return new Map(rows.map((row) => [row.accountId, row._min.tradeDate]));
+}
+
+/** Whether the user's ledger has a transaction in the instrument. */
+export async function hasInstrumentTransactions(db: Db, userId: string, instrumentId: string): Promise<boolean> {
+  return (await db.transaction.findFirst({ where: { userId, instrumentId }, select: { id: true } })) !== null;
+}
+
+/** Whether the account is the user's. */
+export async function ownsAccount(db: Db, userId: string, accountId: string): Promise<boolean> {
+  return (await db.account.findFirst({ where: { id: accountId, userId }, select: { id: true } })) !== null;
+}

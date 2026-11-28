@@ -4,12 +4,12 @@
  * issues, and reconciliation per account. Not memoised: reconciliation changes independently
  * of the valuation run.
  */
-import type { Prisma } from "@prisma/client";
 import { fromDbDate } from "@/lib/analytics/dates";
 import { moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { loadCashRows } from "@/lib/analytics/services/allocation";
 import { majorUnit } from "@/lib/analytics/services/fx";
-import { loadScopeSeries, loadSnapshots, seriesIndex } from "@/lib/analytics/services/load";
+import { loadScopeSeries, loadSnapshots, loadSnapshotView, seriesIndex } from "@/lib/analytics/services/load";
+import { memo } from "@/lib/analytics/services/memo";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import {
   ESTIMATED_PRICE_SOURCES,
@@ -26,6 +26,8 @@ import {
   type ValuationIssueSummary
 } from "@/lib/analytics/types";
 import { Decimal } from "@/lib/decimal";
+import { loadLatestEvidence, loadLatestReconciliation } from "@/lib/ledger/loader";
+import type { JsonValue } from "@/lib/valuation/snapshot";
 
 const ZERO = new Decimal(0);
 
@@ -48,7 +50,7 @@ const ISSUE_MESSAGES: Record<ValuationIssueKind, string> = {
 const SEVERITY_RANK: Record<ValuationIssueSeverity, number> = { info: 0, warn: 1, error: 2 };
 const RECONCILIATION_RANK: Record<ReconciliationState, number> = { MISMATCHED: 3, STALE: 2, MATCHED: 1, NONE: 0 };
 
-function detailMessage(detail: Prisma.JsonValue): string | null {
+function detailMessage(detail: JsonValue): string | null {
   if (detail && typeof detail === "object" && !Array.isArray(detail) && typeof detail.message === "string") return detail.message;
   return null;
 }
@@ -138,18 +140,34 @@ async function coverage(ctx: AnalyticsContext, asOf: LocalDate | null, missingCa
   };
 }
 
+const KIND_ORDER = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 export async function valuationIssues(ctx: AnalyticsContext, opts: { instrumentId?: string } = {}): Promise<ValuationIssueSummary[]> {
   if (!ctx.run) return [];
-  const rows = await ctx.prisma.valuationIssue.findMany({
-    where: {
-      runId: ctx.run.id,
-      userId: ctx.userId,
-      OR: [{ accountId: null }, { accountId: { in: ctx.query.accountIds } }],
-      ...(opts.instrumentId ? { instrumentId: opts.instrumentId } : {})
-    },
-    include: { instrument: { select: { name: true } } },
-    orderBy: [{ kind: "asc" }, { date: "desc" }, { id: "asc" }]
-  });
+  const view = await loadSnapshotView(ctx);
+  const scope = new Set(ctx.query.accountIds);
+  // Kind ascending, then date descending with undated issues first, then the engine's order.
+  const rows = view
+    .summary()
+    .issues.map((issue, index) => ({ issue, index }))
+    .filter(({ issue }) => (issue.accountId === null || scope.has(issue.accountId)) && (!opts.instrumentId || issue.instrumentId === opts.instrumentId))
+    .sort((a, b) => {
+      const kind = KIND_ORDER(a.issue.kind, b.issue.kind);
+      if (kind !== 0) return kind;
+      const da = a.issue.date;
+      const db = b.issue.date;
+      if (da !== db) {
+        if (da === null) return -1;
+        if (db === null) return 1;
+        return da < db ? 1 : -1;
+      }
+      return a.index - b.index;
+    })
+    .map(({ issue }) => issue);
+  const instrumentIds = [...new Set(rows.map((r) => r.instrumentId).filter((id): id is string => id !== null))];
+  const names = new Map(
+    (instrumentIds.length ? await ctx.prisma.instrument.findMany({ where: { id: { in: instrumentIds } }, select: { id: true, name: true } }) : []).map((i) => [i.id, i.name])
+  );
   const groups = new Map<ValuationIssueKind, ValuationIssueSummary>();
   for (const r of rows) {
     if (!(VALUATION_ISSUE_KINDS as readonly string[]).includes(r.kind)) continue;
@@ -159,10 +177,11 @@ export async function valuationIssues(ctx: AnalyticsContext, opts: { instrumentI
     if (SEVERITY_RANK[severity] > SEVERITY_RANK[group.severity]) group.severity = severity;
     group.count += 1;
     if (group.examples.length < 3) {
-      const example: ValuationIssueSummary["examples"][number] = { message: detailMessage(r.detail) ?? ISSUE_MESSAGES[kind] };
+      const example: ValuationIssueSummary["examples"][number] = { message: detailMessage(r.detail as JsonValue) ?? ISSUE_MESSAGES[kind] };
       if (r.instrumentId) example.instrumentId = r.instrumentId;
-      if (r.instrument?.name) example.name = r.instrument.name;
-      if (r.date) example.date = fromDbDate(r.date);
+      const name = r.instrumentId ? names.get(r.instrumentId) : undefined;
+      if (name) example.name = name;
+      if (r.date) example.date = r.date;
       group.examples.push(example);
     }
     groups.set(kind, group);
@@ -170,24 +189,15 @@ export async function valuationIssues(ctx: AnalyticsContext, opts: { instrumentI
   return [...groups.values()].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.count - a.count);
 }
 
+function latestReconciliation(ctx: AnalyticsContext) {
+  return memo(ctx, `reconciliation|${ctx.userId}`, () => loadLatestReconciliation(ctx.prisma, ctx.userId));
+}
+
 async function accountRows(ctx: AnalyticsContext): Promise<TrustAccountRow[]> {
   const accounts = ctx.scopeAccounts;
   if (accounts.length === 0) return [];
   const ids = accounts.map((a) => a.id);
-  const [latestRun, evidence] = await Promise.all([
-    ctx.prisma.reconciliationRun.findFirst({
-      where: { userId: ctx.userId },
-      orderBy: [{ asOf: "desc" }, { createdAt: "desc" }],
-      include: { items: { where: { accountId: { in: ids } }, select: { accountId: true, status: true } } }
-    }),
-    ctx.prisma.brokerSnapshotSet.findMany({
-      where: { userId: ctx.userId, accountId: { in: ids }, OR: [{ positionsComplete: true }, { cashComplete: true }] },
-      orderBy: [{ accountId: "asc" }, { asOf: "desc" }],
-      distinct: ["accountId"],
-      select: { accountId: true, asOf: true }
-    })
-  ]);
-  const evidenceBy = new Map(evidence.map((e) => [e.accountId, e.asOf]));
+  const [latestRun, evidenceBy] = await Promise.all([latestReconciliation(ctx), loadLatestEvidence(ctx.prisma, ctx.userId, ids)]);
   return accounts.map((a) => {
     const items = latestRun?.items.filter((i) => i.accountId === a.id) ?? [];
     let reconciliation: ReconciliationState = "NONE";
@@ -224,12 +234,12 @@ async function missingCashFxAt(ctx: AnalyticsContext, date: LocalDate | null): P
 export async function buildTrust(ctx: AnalyticsContext, asOf: LocalDate | null, missingCashFx?: string[]): Promise<TrustSummary> {
   const coverageDate = asOf ?? (ctx.run ? ctx.valuationDate : null);
   const cashFx = missingCashFx ?? (await missingCashFxAt(ctx, coverageDate));
-  const [valuation, cov, issues, accounts, latestReconciliation] = await Promise.all([
+  const [valuation, cov, issues, accounts, latestRun] = await Promise.all([
     valuationStatus(ctx),
     coverage(ctx, coverageDate, cashFx),
     valuationIssues(ctx),
     accountRows(ctx),
-    ctx.prisma.reconciliationRun.findFirst({ where: { userId: ctx.userId }, orderBy: [{ asOf: "desc" }, { createdAt: "desc" }], select: { asOf: true } })
+    latestReconciliation(ctx)
   ]);
   let reconciliation: ReconciliationState = "NONE";
   for (const a of accounts) if (RECONCILIATION_RANK[a.reconciliation] > RECONCILIATION_RANK[reconciliation]) reconciliation = a.reconciliation;
@@ -239,7 +249,7 @@ export async function buildTrust(ctx: AnalyticsContext, asOf: LocalDate | null, 
     issues,
     reconciliation: {
       status: reconciliation,
-      asOf: reconciliation === "NONE" ? null : latestReconciliation?.asOf.toISOString() ?? null,
+      asOf: reconciliation === "NONE" ? null : latestRun?.asOf.toISOString() ?? null,
       mismatches: accounts.reduce((s, a) => s + a.mismatches, 0)
     },
     accounts

@@ -8,8 +8,7 @@ import { drawdown } from "@/lib/analytics/math/drawdown";
 import { calendarMonths, calendarYears, monthEndsAndEnd, type CalendarWindow } from "@/lib/analytics/math/periods";
 import { timingEffect } from "@/lib/analytics/math/returns";
 import { benchmarkPriceReturn, compareWithBenchmark, loadBenchmarkCloses } from "@/lib/analytics/services/benchmark";
-import { memo, resultCache } from "@/lib/analytics/services/cache";
-import { classificationVersion, loadInstruments } from "@/lib/analytics/services/instruments";
+import { loadInstruments } from "@/lib/analytics/services/instruments";
 import {
   combineAccountSeries,
   loadAccountSeries,
@@ -23,7 +22,7 @@ import {
   type ScopeSeries
 } from "@/lib/analytics/services/load";
 import { instrumentFigures, loadHoldingPeriodData } from "@/lib/analytics/services/positions";
-import { cacheKey, isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
+import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { flowCount, flowMarkers, scopeMwr, scopeTwr, scopeTwrIndex } from "@/lib/analytics/services/series-returns";
 import { contributionStrings, noBenchmark, noReturn, pennies, prefetch, section, ZERO_MONEY } from "@/lib/analytics/services/shared";
 import type { ContributionBucket, HoldingPerformanceRow, PerformanceData, PeriodRow, PointQuality, ResolvedQuery, ReturnFigure, SectionError } from "@/lib/analytics/types";
@@ -350,7 +349,6 @@ async function computePerformance(ctx: AnalyticsContext): Promise<PerformanceDat
 
 export async function buildPerformance(ctx: AnalyticsContext): Promise<PerformanceData> {
   if (isEmptyContext(ctx)) return emptyPerformance(ctx.query);
-  const version = await classificationVersion(ctx);
-  const data = await memo(resultCache, cacheKey(ctx, "performance", version), () => computePerformance(ctx));
+  const data = await computePerformance(ctx);
   return { ...data, query: ctx.query };
 }

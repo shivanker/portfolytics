@@ -7,7 +7,7 @@ import { addDays, daysBetween, fromDbDate } from "@/lib/analytics/dates";
 import { statRatio, toStatFloat } from "@/lib/analytics/math/boundary";
 import { annualise, unavailableReturn, windowMwr } from "@/lib/analytics/math/returns";
 import { shadowCashFlows, shadowPortfolio, type ShadowResult } from "@/lib/analytics/math/shadow";
-import { dataCache, memo } from "@/lib/analytics/services/cache";
+import { memo } from "@/lib/analytics/services/memo";
 import { valueAt, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
@@ -44,7 +44,7 @@ export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkClo
   if (!benchmark) return Promise.resolve(null);
   const userInception = ctx.accounts.map((a) => a.firstActivity).filter((d): d is LocalDate => d !== null).sort()[0] ?? ctx.valuationDate;
   const from = addDays(userInception, -10);
-  return memo(dataCache, ["benchmark", ctx.run?.id ?? "none", benchmark.code, ctx.baseCurrency, from, ctx.valuationDate].join("|"), async () => {
+  return memo(ctx, ["benchmark", ctx.run?.id ?? "none", benchmark.code, ctx.baseCurrency, from, ctx.valuationDate].join("|"), async () => {
     const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate);
     const closes = raw
       .map((r) => ({ date: r.date, close: D(r.close.toString()) }))

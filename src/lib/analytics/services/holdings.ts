@@ -8,12 +8,11 @@ import { addDays, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import { chartPrice, exactString, moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { lastDisposalDate } from "@/lib/analytics/math/holding-returns";
 import { loadCashRows } from "@/lib/analytics/services/allocation";
-import { memo, resultCache } from "@/lib/analytics/services/cache";
 import { majorUnit } from "@/lib/analytics/services/fx";
-import { classificationVersion, loadInstruments, type InstrumentInfo } from "@/lib/analytics/services/instruments";
+import { loadInstruments, type InstrumentInfo } from "@/lib/analytics/services/instruments";
 import { loadAccountCashAt, loadLedger, loadScopeSeries, loadSnapshots, seriesIndex } from "@/lib/analytics/services/load";
 import { loadHoldingPeriodData, summarizeTracks } from "@/lib/analytics/services/positions";
-import { cacheKey, isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
+import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
 import { contributionStrings, noReturn, pennies, prefetch, section, ZERO_MONEY } from "@/lib/analytics/services/shared";
 import type { HoldingRow, HoldingsData, LocalDate, ResolvedQuery, SectionError, Sparkline } from "@/lib/analytics/types";
@@ -225,7 +224,6 @@ async function computeHoldings(ctx: AnalyticsContext, status: HoldingStatus): Pr
 export async function buildHoldings(ctx: AnalyticsContext, status: HoldingStatus = "OPEN"): Promise<HoldingsData> {
   const s: HoldingStatus = status === "CLOSED" || status === "ALL" ? status : "OPEN";
   if (isEmptyContext(ctx)) return emptyHoldings(ctx.query, s);
-  const version = await classificationVersion(ctx);
-  const data = await memo(resultCache, cacheKey(ctx, "holdings", version, s), () => computeHoldings(ctx, s));
+  const data = await computeHoldings(ctx, s);
   return { ...data, query: ctx.query };
 }

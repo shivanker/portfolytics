@@ -6,8 +6,8 @@ const mocks = vi.hoisted(() => ({
   recomputeValuation: vi.fn(),
   prisma: {
     transaction: { findFirst: vi.fn() },
-    positionDay: { findFirst: vi.fn() },
-    userInstrumentClassification: { findUnique: vi.fn(), deleteMany: vi.fn(), upsert: vi.fn(), delete: vi.fn() },
+    valuationSnapshot: { findUnique: vi.fn() },
+    userInstrumentClassification: { findMany: vi.fn(), deleteMany: vi.fn(), upsert: vi.fn(), delete: vi.fn() },
     instrument: { findUniqueOrThrow: vi.fn() },
     benchmark: { findMany: vi.fn() },
     userAnalyticsSettings: { findUnique: vi.fn(), upsert: vi.fn() },
@@ -94,7 +94,7 @@ describe("POST /api/analytics/recompute", () => {
 describe("/api/analytics/classifications/[instrumentId]", () => {
   it("answers 404 for an instrument the user never held (another tenant's id)", async () => {
     mocks.prisma.transaction.findFirst.mockResolvedValue(null);
-    mocks.prisma.positionDay.findFirst.mockResolvedValue(null);
+    mocks.prisma.valuationSnapshot.findUnique.mockResolvedValue(null);
     const put = await PUT(jsonRequest({ sector: "ENERGY" }), params("foreign-instrument"));
     expect(put.status).toBe(404);
     const del = await DELETE(new Request("http://localhost", { method: "DELETE" }), params("foreign-instrument"));
@@ -114,7 +114,7 @@ describe("/api/analytics/classifications/[instrumentId]", () => {
 
   it("upserts the session user's override for a visible instrument and refuses a stale version", async () => {
     mocks.prisma.transaction.findFirst.mockResolvedValue({ id: "tx-1" });
-    mocks.prisma.userInstrumentClassification.findUnique.mockResolvedValue(null);
+    mocks.prisma.userInstrumentClassification.findMany.mockResolvedValue([]);
     mocks.prisma.instrument.findUniqueOrThrow.mockResolvedValue({ id: "ins-1", name: "Example plc", symbol: "EXM.L", isin: null, figi: null, exchange: null, currency: "GBP", marketLink: null });
     const response = await PUT(jsonRequest({ sector: "energy", region: null }), params("ins-1"));
     expect(response.status).toBe(200);
@@ -123,7 +123,7 @@ describe("/api/analytics/classifications/[instrumentId]", () => {
       create: { userId: "user-1", instrumentId: "ins-1", assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null },
       update: { assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null }
     });
-    mocks.prisma.userInstrumentClassification.findUnique.mockResolvedValue({ updatedAt: new Date("2026-11-02T19:21:40.000Z"), assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null });
+    mocks.prisma.userInstrumentClassification.findMany.mockResolvedValue([{ instrumentId: "ins-1", updatedAt: new Date("2026-11-02T19:21:40.000Z"), assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null }]);
     const stale = await PUT(jsonRequest({ sector: "UTILITIES", expectedUpdatedAt: "2026-11-01T00:00:00.000Z" }), params("ins-1"));
     expect(stale.status).toBe(409);
   });

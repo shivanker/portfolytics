@@ -4,6 +4,11 @@
  * services read for inception, flow counts, cash by currency, and holding detail.
  */
 import { AccountType, TransactionSource, type PriceSource, type Prisma, type PrismaClient, type TransactionType } from "@prisma/client";
+import { D } from "@/lib/decimal";
+import type { PortfolioDayRow, PositionDayRow } from "@/lib/valuation/engine";
+import type { ValuationIssueRow } from "@/lib/valuation/issues";
+import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
+import { bytes } from "@/lib/valuation/snapshot-store";
 
 export type DayValues = Partial<{
   holdingsValue: string;
@@ -48,6 +53,64 @@ export function dayList(from: string, to: string): string[] {
 
 export const dbDate = (d: string) => new Date(`${d}T00:00:00.000Z`);
 
+type SeededBuild = {
+  userId: string;
+  fromDate: string;
+  toDate: string;
+  latestPriceDate: string | null;
+  timeZone: string;
+  portfolioDays: PortfolioDayRow[];
+  positionDays: PositionDayRow[];
+  issues: ValuationIssueRow[];
+};
+
+/** Seeded builds by run id; each insert re-encodes and stores the user's snapshot. */
+const seeded = new Map<string, SeededBuild>();
+
+async function writeSnapshot(prisma: PrismaClient, runId: string) {
+  const build = seeded.get(runId)!;
+  const blobs = encodeValuationSnapshot({
+    fromDate: build.fromDate,
+    toDate: build.toDate,
+    latestPriceDate: build.latestPriceDate,
+    portfolioDays: build.portfolioDays,
+    positionDays: build.positionDays,
+    issues: build.issues,
+    stats: {} as never
+  });
+  const content = {
+    buildId: runId,
+    engineVersion: 1,
+    inputsHash: `hash-${build.userId}`,
+    baseCurrency: "GBP",
+    timeZone: build.timeZone,
+    fromDate: dbDate(build.fromDate),
+    toDate: dbDate(build.toDate),
+    latestPriceDate: build.latestPriceDate ? dbDate(build.latestPriceDate) : null,
+    buildStartedAt: new Date("2026-01-01T06:00:00.000Z"),
+    builtAt: new Date("2026-01-01T06:00:05.000Z"),
+    durationMs: 5000,
+    computeMs: 1,
+    summary: bytes(blobs.summary),
+    accountDays: bytes(blobs.accountDays),
+    positionDays: bytes(blobs.positionDays)
+  };
+  await prisma.valuationSnapshot.upsert({ where: { userId: build.userId }, create: { userId: build.userId, ...content }, update: content });
+}
+
+const dec = (value: string) => D(value);
+const decOrNull = (value: string | null | undefined) => (value === null || value === undefined ? null : D(value));
+
+/** Seeds valuation issues for a seeded run. */
+export async function insertIssues(prisma: PrismaClient, runId: string, issues: ValuationIssueRow[]) {
+  const build = seeded.get(runId)!;
+  await prisma.valuationIssue.createMany({
+    data: issues.map((issue) => ({ runId, userId: build.userId, kind: issue.kind, severity: issue.severity, accountId: issue.accountId, instrumentId: issue.instrumentId, date: issue.date ? dbDate(issue.date) : null, detail: issue.detail as Prisma.InputJsonValue }))
+  });
+  build.issues.push(...issues);
+  await writeSnapshot(prisma, runId);
+}
+
 export async function createRun(prisma: PrismaClient, userId: string, opts: { fromDate: string; toDate: string; latestPriceDate?: string; activate?: boolean; timeZone?: string }) {
   const run = await prisma.valuationRun.create({
     data: {
@@ -67,6 +130,8 @@ export async function createRun(prisma: PrismaClient, userId: string, opts: { fr
   if (opts.activate !== false) {
     await prisma.valuationState.upsert({ where: { userId }, create: { userId, activeRunId: run.id }, update: { activeRunId: run.id } });
   }
+  seeded.set(run.id, { userId, fromDate: opts.fromDate, toDate: opts.toDate, latestPriceDate: opts.latestPriceDate ?? null, timeZone: opts.timeZone ?? "Europe/London", portfolioDays: [], positionDays: [], issues: [] });
+  if (opts.activate !== false) await writeSnapshot(prisma, run.id);
   return run;
 }
 
@@ -92,6 +157,28 @@ export async function insertPortfolioDays(prisma: PrismaClient, runId: string, u
     unpricedPositions: r.unpricedPositions ?? 0
   }));
   for (let i = 0; i < data.length; i += 5000) await prisma.portfolioDay.createMany({ data: data.slice(i, i + 5000) });
+  seeded.get(runId)!.portfolioDays.push(
+    ...data.map((r) => ({
+      accountId,
+      date: r.date.toISOString().slice(0, 10),
+      holdingsValue: dec(r.holdingsValue),
+      cashValue: dec(r.cashValue),
+      totalValue: dec(r.totalValue),
+      deposits: dec(r.deposits),
+      withdrawals: dec(r.withdrawals),
+      externalFlow: dec(r.externalFlow),
+      dividends: dec(r.dividends),
+      interest: dec(r.interest),
+      fees: dec(r.fees),
+      fxEffect: dec(r.fxEffect),
+      realisedGain: dec(r.realisedGain),
+      costBasis: dec(r.costBasis),
+      marketPricedValue: dec(r.marketPricedValue),
+      unpricedPositions: r.unpricedPositions,
+      otherCash: D(0)
+    }))
+  );
+  await writeSnapshot(prisma, runId);
 }
 
 export async function insertPositionDays(
@@ -124,6 +211,28 @@ export async function insertPositionDays(
     inKindFlow: r.inKindFlow ?? "0"
   }));
   for (let i = 0; i < data.length; i += 5000) await prisma.positionDay.createMany({ data: data.slice(i, i + 5000) });
+  seeded.get(runId)!.positionDays.push(
+    ...data.map((r) => ({
+      accountId,
+      instrumentId,
+      date: r.date.toISOString().slice(0, 10),
+      quantity: dec(r.quantity),
+      price: decOrNull(r.price),
+      priceCurrency: r.priceCurrency,
+      priceDate: r.priceDate ? r.priceDate.toISOString().slice(0, 10) : null,
+      priceSource: r.priceSource,
+      fxRate: decOrNull(r.fxRate),
+      value: dec(r.value),
+      tradeCash: dec(r.tradeCash),
+      income: dec(r.income),
+      fees: dec(r.fees),
+      fxEffect: dec(r.fxEffect),
+      realisedGain: dec(r.realisedGain),
+      costBasis: dec(r.costBasis),
+      inKindFlow: dec(r.inKindFlow)
+    }))
+  );
+  await writeSnapshot(prisma, runId);
 }
 
 export type TxSpec = {
@@ -159,7 +268,7 @@ export async function insertTransactions(prisma: PrismaClient, userId: string, t
 const LATENCY_START = "2019-01-01";
 export const LATENCY_END = "2026-11-20";
 const ACCOUNTS = 7;
-const POSITIONS = 6;
+const POSITIONS = 3;
 const INSTRUMENTS = 20;
 
 const dayIndex = (d: string) => Math.round((Date.parse(`${d}T00:00:00Z`) - Date.parse(`${LATENCY_START}T00:00:00Z`)) / 86_400_000);
@@ -167,9 +276,10 @@ const pence = (p: number) => (p / 100).toFixed(2);
 const priceP = (i: number, t: number) => 10000 + Math.round(3000 * Math.sin(t / 40 + i)) + 3 * t + i * 500;
 
 /**
- * A large synthetic run for latency checks: seven accounts × about 2,800 days, six positions
- * each, monthly deposits and purchases, quarterly dividends, and some closed positions. Prices
- * are a deterministic wave in whole pence, so every row is exactly consistent.
+ * A large synthetic build for latency checks: seven accounts × about 2,800 days, three
+ * positions each (about 54,000 position-days), monthly deposits and purchases, quarterly
+ * dividends, and some closed positions. Prices are a deterministic wave in whole pence, so
+ * every row is exactly consistent.
  */
 export async function seedLatencyPortfolio(prisma: PrismaClient) {
   const user = await prisma.user.create({ data: { email: "analytics-latency@example.test", passwordHash: "integration-test-only" } });
@@ -303,6 +413,26 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
   }
   for (let i = 0; i < portfolioRows.length; i += 5000) await prisma.portfolioDay.createMany({ data: portfolioRows.slice(i, i + 5000) });
   for (let i = 0; i < positionRows.length; i += 5000) await prisma.positionDay.createMany({ data: positionRows.slice(i, i + 5000) });
+  const build = seeded.get(run.id)!;
+  const day = (d: Date | string) => (d instanceof Date ? d.toISOString().slice(0, 10) : d.slice(0, 10));
+  const s = (v: unknown) => dec(String(v));
+  build.portfolioDays = portfolioRows.map((r) => ({
+    accountId: r.accountId as string,
+    date: day(r.date),
+    holdingsValue: s(r.holdingsValue), cashValue: s(r.cashValue), totalValue: s(r.totalValue), deposits: s(r.deposits), withdrawals: s(r.withdrawals),
+    externalFlow: s(r.externalFlow), dividends: s(r.dividends), interest: s(r.interest), fees: s(r.fees), fxEffect: s(r.fxEffect),
+    realisedGain: s(r.realisedGain), costBasis: s(r.costBasis), marketPricedValue: s(r.marketPricedValue), unpricedPositions: r.unpricedPositions ?? 0, otherCash: D(0)
+  }));
+  build.positionDays = positionRows.map((r) => ({
+    accountId: r.accountId as string,
+    instrumentId: r.instrumentId as string,
+    date: day(r.date),
+    quantity: s(r.quantity), price: decOrNull(r.price as string | null), priceCurrency: r.priceCurrency ?? null,
+    priceDate: r.priceDate ? day(r.priceDate as Date) : null, priceSource: r.priceSource, fxRate: decOrNull(r.fxRate as string | null),
+    value: s(r.value), tradeCash: s(r.tradeCash), income: s(r.income), fees: s(r.fees), fxEffect: s(r.fxEffect),
+    realisedGain: s(r.realisedGain), costBasis: s(r.costBasis), inKindFlow: s(r.inKindFlow)
+  }));
+  await writeSnapshot(prisma, run.id);
   for (let i = 0; i < txRows.length; i += 5000) await prisma.transaction.createMany({ data: txRows.slice(i, i + 5000) });
   await prisma.$executeRawUnsafe('ANALYZE "PortfolioDay"');
   await prisma.$executeRawUnsafe('ANALYZE "PositionDay"');

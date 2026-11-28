@@ -4,18 +4,17 @@
  * is given. Returns null (the page answers 404) unless the user has transactions for the
  * instrument in those accounts.
  */
-import { Prisma, type TransactionType } from "@prisma/client";
+import type { TransactionType } from "@prisma/client";
 import { addDays, daysBetween, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import { chartMoney, chartPrice, exactString, moneyString, statRatio, toStatFloat } from "@/lib/analytics/math/boundary";
 import { sampleDates } from "@/lib/analytics/math/downsample";
 import { lastDisposalDate } from "@/lib/analytics/math/holding-returns";
 import { isEstimatedSource } from "@/lib/analytics/services/allocation";
-import { memo, resultCache } from "@/lib/analytics/services/cache";
 import { majorUnit } from "@/lib/analytics/services/fx";
-import { classificationVersion, loadInstruments } from "@/lib/analytics/services/instruments";
-import { loadLedger, type LedgerRow } from "@/lib/analytics/services/load";
+import { loadInstruments } from "@/lib/analytics/services/instruments";
+import { loadInstrumentDays, loadLedger, type LedgerRow } from "@/lib/analytics/services/load";
 import { loadHoldingPeriodData, summarizeTracks } from "@/lib/analytics/services/positions";
-import { cacheKey, type AnalyticsContext } from "@/lib/analytics/services/query";
+import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { contributionStrings, pennies, section } from "@/lib/analytics/services/shared";
 import { valuationIssues } from "@/lib/analytics/services/trust";
 import type { HoldingDetail, HoldingTradeType, LocalDate, PointQuality, PriceSource, SectionError } from "@/lib/analytics/types";
@@ -45,21 +44,6 @@ type DayRow = {
   priceCurrency: string | null;
   priceSource: PriceSource;
   fxRate: Decimal | null;
-};
-
-type DaySqlRow = {
-  accountId: string;
-  date: Date;
-  quantity: string;
-  value: string;
-  cost: string;
-  trade_cash: string;
-  income: string;
-  in_kind: string;
-  price: string | null;
-  priceCurrency: string | null;
-  priceSource: PriceSource;
-  fx_rate: string | null;
 };
 
 type SplitEvent = { date: LocalDate; ratio: Decimal; source: "ledger" | "market" | "both" };
@@ -94,35 +78,27 @@ function baseAmount(tx: LedgerRow, baseCurrency: string, day: { dayTotal: Decima
 
 async function computeDetail(ctx: AnalyticsContext, instrumentId: string, accountFilter: string | null, ledger: LedgerRow[]): Promise<HoldingDetail> {
   const errors: SectionError[] = [];
-  const run = ctx.run!;
   const { start, end, openingDate } = ctx.query.period;
-  const accountIds = ctx.query.accountIds;
   const [holdingData, instruments, rawDays, issues] = await Promise.all([
     loadHoldingPeriodData(ctx, start, end),
     loadInstruments(ctx, [instrumentId]),
-    ctx.prisma.$queryRaw<DaySqlRow[]>(Prisma.sql`
-      SELECT "accountId", "date", quantity::text AS quantity, value::text AS value, "costBasis"::text AS cost, "tradeCash"::text AS trade_cash,
-        income::text AS income, "inKindFlow"::text AS in_kind, price::text AS price, "priceCurrency", "priceSource", "fxRate"::text AS fx_rate
-      FROM "PositionDay"
-      WHERE "runId" = ${run.id} AND "userId" = ${ctx.userId} AND "instrumentId" = ${instrumentId}
-        AND "accountId" IN (${Prisma.join(accountIds)}) AND "date" <= ${end}::date
-      ORDER BY "date", "accountId"`),
+    loadInstrumentDays(ctx, instrumentId, end),
     valuationIssues(ctx, { instrumentId })
   ]);
   const info = instruments.get(instrumentId);
   const days: DayRow[] = rawDays.map((r) => ({
     accountId: r.accountId,
-    date: fromDbDate(r.date),
-    quantity: D(r.quantity),
-    value: D(r.value),
-    costBasis: D(r.cost),
-    tradeCash: D(r.trade_cash),
-    income: D(r.income),
-    inKindFlow: D(r.in_kind),
-    price: r.price === null ? null : D(r.price),
+    date: r.date,
+    quantity: r.quantity,
+    value: r.value,
+    costBasis: r.costBasis,
+    tradeCash: r.tradeCash,
+    income: r.income,
+    inKindFlow: r.inKindFlow,
+    price: r.price,
     priceCurrency: r.priceCurrency,
     priceSource: r.priceSource,
-    fxRate: r.fx_rate === null ? null : D(r.fx_rate)
+    fxRate: r.fxRate
   }));
   const dayKey = (accountId: string, date: LocalDate) => `${accountId}|${date}`;
   const dayBy = new Map(days.map((d) => [dayKey(d.accountId, d.date), d]));
@@ -363,8 +339,7 @@ export async function buildHoldingDetail(ctx: AnalyticsContext, instrumentId: st
   const ledger = await loadLedger(dctx);
   if (!ledger.some((t) => t.instrumentId === instrumentId)) return null;
   if (!ctx.run || ctx.query.period.beforeInception) return emptyDetail(dctx, instrumentId, accountId ?? null, ledger);
-  const version = await classificationVersion(dctx);
-  const detail = await memo(resultCache, cacheKey(dctx, "detail", version, instrumentId, accountId ?? "-"), () => computeDetail(dctx, instrumentId, accountId ?? null, ledger));
+  const detail = await computeDetail(dctx, instrumentId, accountId ?? null, ledger);
   return { ...detail, query: dctx.query };
 }
 

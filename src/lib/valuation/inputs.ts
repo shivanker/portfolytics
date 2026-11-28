@@ -2,6 +2,7 @@ import type { AccountType, MarketLinkStatus, PrismaClient } from "@prisma/client
 import type { LocalDate } from "@/lib/analytics/types";
 import { fromDbDate, todayIn, toDbDate, toLocalDate } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
+import { loadAccounts, loadPositionEvidence, loadTransactions } from "@/lib/ledger/loader";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 
 /** The default for users without a `UserAnalyticsSettings` row (TECH_PLAN 1.2). */
@@ -79,9 +80,9 @@ export async function loadValuationSettings(prisma: PrismaClient, userId: string
 }
 
 /**
- * Reads everything one user's valuation needs, scoped to that user's ledger. Market and FX
- * rows are shared reference data; only listings linked to the user's instruments are read.
- * Nothing here writes.
+ * Reads everything one user's valuation needs: the user's ledger through the ledger loader
+ * (`src/lib/ledger/loader.ts`), and shared reference data (the instrument catalogue, links,
+ * closes, splits, FX) for the instruments that ledger references. Nothing here writes.
  */
 export async function loadValuationInputs(
   prisma: PrismaClient,
@@ -92,38 +93,47 @@ export async function loadValuationInputs(
   const valuationDate = opts?.valuationDate ?? todayIn(timeZone);
   const priceCutoff = toDbDate(valuationDate);
 
-  const [rows, accountRows] = await Promise.all([
-    prisma.transaction.findMany({
-      where: { userId },
-      include: { account: { include: { institution: true } }, instrument: true },
-      orderBy: [{ tradeDate: "asc" }, { createdAt: "asc" }]
-    }),
-    prisma.account.findMany({ where: { userId }, include: { institution: true } })
+  const [rows, accountRows, evidenceRows] = await Promise.all([
+    loadTransactions(prisma, userId),
+    loadAccounts(prisma, userId),
+    loadPositionEvidence(prisma, userId)
   ]);
+  const accountById = new Map(accountRows.map((account) => [account.id, account]));
+  const referenced = [...new Set(rows.map((row) => row.instrumentId).filter((id): id is string => id !== null))];
+  // The instrument catalogue is shared reference data.
+  const catalogue = new Map(
+    (referenced.length
+      ? await prisma.instrument.findMany({ where: { id: { in: referenced } }, select: { id: true, name: true, symbol: true, isin: true, currency: true } })
+      : []
+    ).map((instrument) => [instrument.id, instrument])
+  );
 
-  const transactions: ValuationTransaction[] = rows.map((row) => ({
-    id: row.id,
-    tradeDate: row.tradeDate,
-    localDate: toLocalDate(row.tradeDate, timeZone),
-    accountId: row.accountId,
-    instrumentId: row.instrumentId,
-    type: row.type,
-    currency: row.currency,
-    quantity: row.quantity,
-    price: row.price,
-    amount: row.amount,
-    fees: row.fees,
-    taxes: row.taxes,
-    fxRate: row.fxRate,
-    account: {
-      name: row.account.name,
-      currency: row.account.currency,
-      institution: { name: row.account.institution.name, slug: row.account.institution.slug }
-    },
-    instrument: row.instrument
-      ? { id: row.instrument.id, name: row.instrument.name, symbol: row.instrument.symbol, currency: row.instrument.currency }
-      : null
-  }));
+  const transactions: ValuationTransaction[] = rows.map((row) => {
+    const account = accountById.get(row.accountId);
+    if (!account) throw new Error("A transaction references an account the user does not own");
+    const instrument = row.instrumentId ? catalogue.get(row.instrumentId) ?? null : null;
+    return {
+      id: row.id,
+      tradeDate: row.tradeDate,
+      localDate: toLocalDate(row.tradeDate, timeZone),
+      accountId: row.accountId,
+      instrumentId: row.instrumentId,
+      type: row.type,
+      currency: row.currency,
+      quantity: row.quantity,
+      price: row.price,
+      amount: row.amount,
+      fees: row.fees,
+      taxes: row.taxes,
+      fxRate: row.fxRate,
+      account: {
+        name: account.name,
+        currency: account.currency,
+        institution: { name: account.institution.name, slug: account.institution.slug }
+      },
+      instrument: instrument ? { id: instrument.id, name: instrument.name, symbol: instrument.symbol, currency: instrument.currency } : null
+    };
+  });
 
   const accounts = new Map<string, ValuationAccount>();
   for (const account of accountRows) {
@@ -137,8 +147,9 @@ export async function loadValuationInputs(
 
   const instruments = new Map<string, ValuationInstrument>();
   for (const row of rows) {
-    if (row.instrument && !instruments.has(row.instrument.id)) {
-      instruments.set(row.instrument.id, { name: row.instrument.name, symbol: row.instrument.symbol, isin: row.instrument.isin });
+    const instrument = row.instrumentId ? catalogue.get(row.instrumentId) : undefined;
+    if (instrument && !instruments.has(instrument.id)) {
+      instruments.set(instrument.id, { name: instrument.name, symbol: instrument.symbol, isin: instrument.isin });
     }
   }
   const instrumentIds = [...instruments.keys()];
@@ -184,22 +195,7 @@ export async function loadValuationInputs(
       select: { source: true, quote: true, date: true, rate: true },
       orderBy: [{ date: "asc" }]
     }),
-    instrumentIds.length
-      ? prisma.positionSnapshot.findMany({
-          where: {
-            instrumentId: { in: instrumentIds },
-            marketValue: { not: null },
-            snapshotSet: { userId }
-          },
-          select: {
-            instrumentId: true,
-            quantity: true,
-            marketValue: true,
-            currency: true,
-            snapshotSet: { select: { asOf: true } }
-          }
-        })
-      : Promise.resolve([])
+    Promise.resolve(evidenceRows.filter((row) => instruments.has(row.instrumentId)))
   ]);
 
   const prices = new Map<string, Array<{ date: LocalDate; close: Decimal }>>();
@@ -241,9 +237,9 @@ export async function loadValuationInputs(
     if (quantity.isZero() || row.marketValue === null || !row.currency) continue;
     const price = D(row.marketValue).div(quantity);
     if (!price.gt(0)) continue;
-    const date = toLocalDate(row.snapshotSet.asOf, timeZone);
+    const date = toLocalDate(row.asOf, timeZone);
     const key = `${row.instrumentId}|${date}`;
-    const asOf = row.snapshotSet.asOf.getTime();
+    const asOf = row.asOf.getTime();
     const existing = anchorsByKey.get(key);
     if (!existing || asOf > existing.asOf) {
       anchorsByKey.set(key, { instrumentId: row.instrumentId, date, price, currency: row.currency, asOf });

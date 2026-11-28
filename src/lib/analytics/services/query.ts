@@ -13,6 +13,7 @@ import { fromDbDate, todayIn } from "@/lib/analytics/dates";
 import { InvalidPeriodError, resolvePeriod } from "@/lib/analytics/math/periods";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
 import { analyticsDeps, type AnalyticsDeps, type ValuationStateSnapshot } from "@/lib/analytics/services/deps";
+import { requestMemo, requestValuationState } from "@/lib/analytics/services/request";
 import { loadRawAccounts, resolveScope, toAccountInfos, type AccountInfo } from "@/lib/analytics/services/scope";
 import { DEFAULT_PERIOD, type AnalyticsQueryInput, type LocalDate, type ResolvedPeriod, type ResolvedQuery } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
@@ -55,6 +56,8 @@ export type AnalyticsContext = {
   /** First activity of the scope's accounts. */
   inception: LocalDate | null;
   query: ResolvedQuery;
+  /** Per-request memoisation of loaded data (`memo.ts`, `request.ts`); never shared across requests. */
+  memo: Map<string, Promise<unknown>>;
 };
 
 export async function loadBenchmarks(prisma: PrismaClient): Promise<BenchmarkInfo[]> {
@@ -109,7 +112,7 @@ export async function resolveAnalyticsContext(userId: string, input: AnalyticsQu
   const [user, benchmarks, state, settingsRow, rawAccounts] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } }),
     loadBenchmarks(prisma),
-    deps.getValuationState(prisma, userId),
+    requestValuationState(deps.getValuationState, prisma, userId),
     prisma.userAnalyticsSettings.findUnique({ where: { userId } }),
     loadRawAccounts(prisma, userId)
   ]);
@@ -161,17 +164,12 @@ export async function resolveAnalyticsContext(userId: string, input: AnalyticsQu
     run,
     valuationDate,
     inception,
-    query
+    query,
+    memo: requestMemo(userId)
   };
 }
 
 /** True when the page has nothing to compute: no run, an empty scope, or a window before inception. */
 export function isEmptyContext(ctx: AnalyticsContext): boolean {
   return ctx.run === null || ctx.query.scope.empty || ctx.query.accountIds.length === 0 || ctx.query.period.beforeInception || ctx.inception === null;
-}
-
-/** The cache key prefix every memoised result shares. */
-export function cacheKey(ctx: AnalyticsContext, fn: string, ...extra: Array<string | number | null | undefined>): string {
-  const p = ctx.query.period;
-  return [ctx.run?.id ?? "none", ctx.userId, fn, ctx.query.accountIds.join(","), p.key, p.start, p.end, ctx.benchmark?.code ?? "-", ...extra.map((x) => String(x ?? "-"))].join("|");
 }

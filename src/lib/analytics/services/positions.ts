@@ -3,13 +3,12 @@
  * scope, then summarises one position or a group of positions with the pure
  * `summarizeHoldingPeriod` (TECH_PLAN 5.8).
  */
-import type { PriceSource } from "@prisma/client";
 import { addDays } from "@/lib/analytics/dates";
 import { firstAcquisitionDate, lifetimeTotals, summarizeHoldingPeriod, type HoldingPeriodSummary, type PositionHistory } from "@/lib/analytics/math/holding-returns";
 import { loadPositionTracks, loadSnapshots, loadWindowEstimates, type PositionTrack, type PricedActivityRow, type SnapshotRow } from "@/lib/analytics/services/load";
-import { dataCache, memo } from "@/lib/analytics/services/cache";
+import { memo } from "@/lib/analytics/services/memo";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
-import type { LocalDate } from "@/lib/analytics/types";
+import type { LocalDate, PriceSource } from "@/lib/analytics/types";
 import { Decimal } from "@/lib/decimal";
 
 export type HoldingPeriodData = {
@@ -22,7 +21,7 @@ export type HoldingPeriodData = {
 };
 
 export function loadHoldingPeriodData(ctx: AnalyticsContext, start: LocalDate, end: LocalDate): Promise<HoldingPeriodData> {
-  return memo(dataCache, ["holding-period", ctx.run?.id ?? "none", ctx.userId, ctx.query.accountIds.join(","), start, end].join("|"), () => loadHoldingPeriodDataUncached(ctx, start, end));
+  return memo(ctx, ["holding-period", ctx.run?.id ?? "none", ctx.userId, ctx.query.accountIds.join(","), start, end].join("|"), () => loadHoldingPeriodDataUncached(ctx, start, end));
 }
 
 async function loadHoldingPeriodDataUncached(ctx: AnalyticsContext, start: LocalDate, end: LocalDate): Promise<HoldingPeriodData> {

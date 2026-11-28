@@ -193,7 +193,7 @@ export class ValuationSnapshotView {
   private positionsValue: PositionDaysBlob | null = null;
 
   constructor(
-    readonly meta: SnapshotMeta,
+    readonly buildId: string,
     private readonly blobs: EncodedSnapshot
   ) {}
 
@@ -213,9 +213,16 @@ export class ValuationSnapshotView {
   }
 }
 
-/** Opens the stored build `meta` describes; throws when a newer build replaced it meanwhile. */
-export async function openSnapshot(db: Db, meta: SnapshotMeta): Promise<ValuationSnapshotView> {
-  const blobs = await readSnapshotBlobs(db, meta.userId, meta.id);
+/** Opens one stored build; throws when a newer build replaced it meanwhile. */
+export async function openSnapshot(db: Db, userId: string, buildId: string): Promise<ValuationSnapshotView> {
+  const blobs = await readSnapshotBlobs(db, userId, buildId);
   if (!blobs) throw Object.assign(new Error("The valuation was rebuilt during this request; reload the page."), { status: 409 });
-  return new ValuationSnapshotView(meta, blobs);
+  return new ValuationSnapshotView(buildId, blobs);
+}
+
+/** Whether the user's stored build values the instrument anywhere (reads the position index only). */
+export async function snapshotHasInstrument(db: Db, userId: string, instrumentId: string): Promise<boolean> {
+  const row = await db.valuationSnapshot.findUnique({ where: { userId }, select: { positionDays: true } });
+  if (!row?.positionDays) return false;
+  return new PositionDaysBlob(Buffer.from(row.positionDays)).index.some((entry) => entry.instrumentId === instrumentId);
 }

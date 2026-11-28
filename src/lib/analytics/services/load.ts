@@ -1,34 +1,66 @@
 /**
- * Loaders for the persisted valuation rows (TECH_PLAN 1.3, 5.2). Every query filters on the
- * user's id and the user's own active run id, and on the scope's account ids, which are always
- * a subset of the user's accounts. Results that depend only on (run, scope) are memoised in
- * `dataCache`, so changing the period or page reuses them.
+ * In-memory readers over the user's valuation snapshot (docs/ARCHITECTURE.md "Valuation
+ * Snapshot") and ledger (through the ledger loader). Every reader is scoped to the user's own
+ * stored build and to the scope's account ids, which are always a subset of the user's
+ * accounts. Results are memoised on the request's context, so the sections of one page share
+ * them.
  *
- * Money arrives from Postgres as numeric text and becomes Decimal; nothing here converts to
- * float.
+ * Each function returns exactly what its SQL predecessor returned over the valuation tables:
+ * values are the stored decimals and every sum is exact; nothing here converts to float
+ * except the chart and statistics columns through `toStatFloat`.
  */
-import { Prisma, type PriceSource, type TransactionSource, type TransactionType } from "@prisma/client";
-import { addDays, eachDay, fromDbDate, toLocalDate } from "@/lib/analytics/dates";
+import type { PriceSource, TransactionSource, TransactionType } from "@prisma/client";
+import { addDays, daysBetween, eachDay, toLocalDate } from "@/lib/analytics/dates";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
 import { ALWAYS_ESTIMATED_SOURCES, holdingEstimated, isMaterialEstimateDay, MARKET_CARRY_TOLERANCE_DAYS, windowEstimatesMaterial } from "@/lib/analytics/math/estimates";
 import type { PositionActivityRow, PositionSnapshot } from "@/lib/analytics/math/holding-returns";
-import { dataCache, memo } from "@/lib/analytics/services/cache";
 import { applyGrossTradeLegs } from "@/lib/analytics/services/gross-trades";
+import { memo } from "@/lib/analytics/services/memo";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
+import { requestSnapshot, requestTransactions } from "@/lib/analytics/services/request";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
 import { LedgerStepper, type LedgerTransactionInput } from "@/lib/ledger/stepper";
+import { decimalOfScaled, type AccountSeries, type PositionSeries } from "@/lib/valuation/snapshot";
+import type { ValuationSnapshotView } from "@/lib/valuation/snapshot-store";
 
 const ZERO = new Decimal(0);
 const dec = (v: string | null | undefined): Decimal => (v === null || v === undefined ? ZERO : D(v));
 
-function requireRun(ctx: AnalyticsContext): string {
-  if (!ctx.run) throw new Error("No active valuation run");
-  return ctx.run.id;
+/** The request's decoded snapshot (one per build and request). */
+export function loadSnapshotView(ctx: AnalyticsContext): Promise<ValuationSnapshotView> {
+  const run = ctx.run;
+  if (!run) return Promise.reject(new Error("No stored valuation"));
+  return memo(ctx, `snapshot|${run.id}`, () => requestSnapshot(ctx.prisma, ctx.userId, run.id));
 }
 
 function scopeKey(ctx: AnalyticsContext, name: string, ...extra: string[]): string {
   return [name, ctx.run?.id ?? "none", ctx.userId, ctx.query.accountIds.join(","), ...extra].join("|");
+}
+
+/** The scope's account series, in account id order. */
+function scopeAccounts(view: ValuationSnapshotView, ctx: AnalyticsContext): AccountSeries[] {
+  const accounts = view.accounts();
+  return [...new Set(ctx.query.accountIds)]
+    .sort()
+    .map((id) => accounts.get(id))
+    .filter((a): a is AccountSeries => a !== undefined);
+}
+
+/** Index positions of the scope's position series (ascending account, then instrument). */
+function scopePositions(view: ValuationSnapshotView, ctx: AnalyticsContext, filter?: (instrumentId: string, firstDate: LocalDate, lastDate: LocalDate) => boolean): number[] {
+  const scope = new Set(ctx.query.accountIds);
+  return view.positions().select((entry) => scope.has(entry.accountId) && (!filter || filter(entry.instrumentId, entry.firstDate, entry.lastDate)));
+}
+
+/** A position-day counts as estimate-priced for the flag (math/estimates.ts). */
+const ALWAYS_ESTIMATED = new Set<string>(ALWAYS_ESTIMATED_SOURCES);
+function flagEstimate(series: PositionSeries, i: number, includeUnpriced: boolean): boolean {
+  const source = series.priceSource(i);
+  if (ALWAYS_ESTIMATED.has(source) || (includeUnpriced && source === "UNPRICED")) return true;
+  if (source !== "MARKET_STALE") return false;
+  const priceDate = series.priceDate(i);
+  return priceDate === null || daysBetween(priceDate, series.dates[i]) > MARKET_CARRY_TOLERANCE_DAYS;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,61 +239,138 @@ export function buildScopeSeries(rows: Array<{ date: LocalDate } & Omit<SeriesRo
 }
 
 export function loadScopeSeries(ctx: AnalyticsContext): Promise<ScopeSeries> {
-  return memo(dataCache, scopeKey(ctx, "series"), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "series"), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     if (ctx.query.accountIds.length === 0) return buildScopeSeries([]);
-    const [rows, estimates] = await Promise.all([loadSeriesRows(ctx, runId), loadFlagEstimates(ctx)]);
+    const [view, estimates] = await Promise.all([loadSnapshotView(ctx), loadFlagEstimates(ctx)]);
     const byDate = new Map<LocalDate, Decimal>();
     for (const perAccount of estimates.values()) for (const [date, value] of perAccount) byDate.set(date, (byDate.get(date) ?? ZERO).plus(value));
-    return buildScopeSeries(rows.map((r) => ({ ...r, date: fromDbDate(r.date) })), byDate);
+    return seriesFrom(sumAccountDays(scopeAccounts(view, ctx)).map((r) => ({ ...r, flagEstimated: byDate.get(r.date) })));
   });
 }
 
-function loadSeriesRows(ctx: AnalyticsContext, runId: string): Promise<SeriesRow[]> {
-  return ctx.prisma.$queryRaw<SeriesRow[]>(Prisma.sql`
-      SELECT "date",
-        SUM("holdingsValue")::text AS holdings,
-        SUM("cashValue")::text AS cash,
-        SUM("totalValue")::text AS total,
-        SUM("externalFlow")::text AS flow,
-        SUM("deposits" + GREATEST("externalFlow" - "deposits" + "withdrawals", 0))::text AS gross_in,
-        SUM("withdrawals" + GREATEST("deposits" - "withdrawals" - "externalFlow", 0))::text AS gross_out,
-        SUM("dividends")::text AS dividends,
-        SUM("interest")::text AS interest,
-        SUM("fees")::text AS fees,
-        SUM("fxEffect")::text AS fx,
-        SUM("marketPricedValue")::text AS market_priced,
-        SUM("unpricedPositions")::int AS unpriced
-      FROM "PortfolioDay"
-      WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-      GROUP BY "date"
-      ORDER BY "date"`);
+/** Gross money in on an account-day: deposits plus in-kind receipts (BUILD_NOTES ruling 17). */
+function grossIn(deposits: Decimal, withdrawals: Decimal, externalFlow: Decimal): Decimal {
+  return deposits.plus(Decimal.max(externalFlow.minus(deposits).plus(withdrawals), ZERO));
+}
+
+/** Gross money out: withdrawals plus in-kind transfers out (magnitude). */
+function grossOut(deposits: Decimal, withdrawals: Decimal, externalFlow: Decimal): Decimal {
+  return withdrawals.plus(Decimal.max(deposits.minus(withdrawals).minus(externalFlow), ZERO));
+}
+
+type ScaledDay = {
+  date: LocalDate;
+  holdings: bigint;
+  cash: bigint;
+  total: bigint;
+  flow: bigint;
+  grossIn: bigint;
+  grossOut: bigint;
+  dividends: bigint;
+  interest: bigint;
+  fees: bigint;
+  fx: bigint;
+  marketPriced: bigint;
+  unpriced: number;
+};
+
+const BIG_ZERO = BigInt(0);
+const bigMax = (a: bigint, b: bigint) => (a > b ? a : b);
+
+/**
+ * Account-days summed by date over the given accounts, ascending (the old GROUP BY date).
+ * Sums run on exact integers of 10⁻¹² units, then become Decimals once per date and field.
+ */
+function sumAccountDays(accounts: AccountSeries[]): SeriesInput[] {
+  const byDate = new Map<LocalDate, ScaledDay>();
+  for (const a of accounts) {
+    const holdings = a.column("holdingsValue");
+    const cash = a.column("cashValue");
+    const total = a.column("totalValue");
+    const deposits = a.column("deposits");
+    const withdrawals = a.column("withdrawals");
+    const flow = a.column("externalFlow");
+    const dividends = a.column("dividends");
+    const interest = a.column("interest");
+    const fees = a.column("fees");
+    const fx = a.column("fxEffect");
+    const marketPriced = a.column("marketPricedValue");
+    const unpriced = a.unpricedPositions();
+    for (let i = 0; i < a.length; i++) {
+      const date = a.dates[i];
+      let e = byDate.get(date);
+      if (!e) {
+        e = { date, holdings: BIG_ZERO, cash: BIG_ZERO, total: BIG_ZERO, flow: BIG_ZERO, grossIn: BIG_ZERO, grossOut: BIG_ZERO, dividends: BIG_ZERO, interest: BIG_ZERO, fees: BIG_ZERO, fx: BIG_ZERO, marketPriced: BIG_ZERO, unpriced: 0 };
+        byDate.set(date, e);
+      }
+      e.holdings += holdings.scaledAt(i);
+      e.cash += cash.scaledAt(i);
+      e.total += total.scaledAt(i);
+      e.marketPriced += marketPriced.scaledAt(i);
+      e.unpriced += unpriced[i];
+      if (!dividends.isZero(i)) e.dividends += dividends.scaledAt(i);
+      if (!interest.isZero(i)) e.interest += interest.scaledAt(i);
+      if (!fees.isZero(i)) e.fees += fees.scaledAt(i);
+      if (!fx.isZero(i)) e.fx += fx.scaledAt(i);
+      if (!flow.isZero(i) || !deposits.isZero(i) || !withdrawals.isZero(i)) {
+        const d = deposits.scaledAt(i);
+        const w = withdrawals.scaledAt(i);
+        const f = flow.scaledAt(i);
+        e.flow += f;
+        // Gross in: deposits plus in-kind receipts; gross out: withdrawals plus in-kind
+        // transfers out (BUILD_NOTES ruling 17), exactly as grossIn() and grossOut().
+        e.grossIn += d + bigMax(f - d + w, BIG_ZERO);
+        e.grossOut += w + bigMax(d - w - f, BIG_ZERO);
+      }
+    }
+  }
+  return [...byDate.values()]
+    .sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0))
+    .map((e) => ({
+      date: e.date,
+      holdings: decimalOfScaled(e.holdings),
+      cash: decimalOfScaled(e.cash),
+      total: decimalOfScaled(e.total),
+      flow: decimalOfScaled(e.flow),
+      grossIn: decimalOfScaled(e.grossIn),
+      grossOut: decimalOfScaled(e.grossOut),
+      dividends: decimalOfScaled(e.dividends),
+      interest: decimalOfScaled(e.interest),
+      fees: decimalOfScaled(e.fees),
+      fx: decimalOfScaled(e.fx),
+      marketPriced: decimalOfScaled(e.marketPriced),
+      unpriced: e.unpriced
+    }));
 }
 
 /**
  * Estimate-priced security value per account and day for the "includes estimated prices" flag
  * (math/estimates.ts): broker-snapshot and trade-derived prices, and market closes carried more
  * than MARKET_CARRY_TOLERANCE_DAYS. Sparse: only days with such a position. Unpriced positions
- * come from PortfolioDay.unpricedPositions.
+ * come from the account-day's unpriced count.
  */
 export function loadFlagEstimates(ctx: AnalyticsContext): Promise<Map<string, Map<LocalDate, Decimal>>> {
-  return memo(dataCache, scopeKey(ctx, "flag-estimates"), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "flag-estimates"), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     const out = new Map<string, Map<LocalDate, Decimal>>();
     if (ctx.query.accountIds.length === 0) return out;
-    const always = Prisma.join(ALWAYS_ESTIMATED_SOURCES.map((s) => Prisma.sql`${s}::"PriceSource"`));
-    const rows = await ctx.prisma.$queryRaw<Array<{ accountId: string; date: Date; value: string }>>(Prisma.sql`
-      SELECT "accountId", "date", SUM(value)::text AS value
-      FROM "PositionDay"
-      WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-        AND quantity <> 0
-        AND ("priceSource" IN (${always})
-          OR ("priceSource" = 'MARKET_STALE'::"PriceSource" AND ("priceDate" IS NULL OR "date" - "priceDate" > ${MARKET_CARRY_TOLERANCE_DAYS}::int)))
-      GROUP BY "accountId", "date"`);
-    for (const r of rows) {
-      const perAccount = out.get(r.accountId) ?? new Map<LocalDate, Decimal>();
-      perAccount.set(fromDbDate(r.date), D(r.value));
-      out.set(r.accountId, perAccount);
+    const view = await loadSnapshotView(ctx);
+    const blob = view.positions();
+    for (const p of scopePositions(view, ctx)) {
+      const series = blob.series(p);
+      const quantity = series.column("quantity");
+      const value = series.column("value");
+      for (let i = 0; i < series.length; i++) {
+        if (quantity.isZero(i) || !flagEstimate(series, i, false)) continue;
+        let perAccount = out.get(series.accountId);
+        if (!perAccount) {
+          perAccount = new Map();
+          out.set(series.accountId, perAccount);
+        }
+        const date = series.dates[i];
+        perAccount.set(date, (perAccount.get(date) ?? ZERO).plus(value.at(i)));
+      }
     }
     return out;
   });
@@ -352,32 +461,30 @@ export type AccountDaily = {
 };
 
 export function loadAccountSeries(ctx: AnalyticsContext): Promise<Map<string, AccountDaily>> {
-  return memo(dataCache, scopeKey(ctx, "accounts"), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "accounts"), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     const out = new Map<string, AccountDaily>();
     if (ctx.query.accountIds.length === 0) return out;
-    const [rows, estimates] = await Promise.all([
-      ctx.prisma.$queryRaw<Array<{ accountId: string; date: Date; total: string; cash: string; flow: string; unpriced: number }>>(Prisma.sql`
-        SELECT "accountId", "date", "totalValue"::text AS total, "cashValue"::text AS cash, "externalFlow"::text AS flow, "unpricedPositions" AS unpriced
-        FROM "PortfolioDay"
-        WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-        ORDER BY "accountId", "date"`),
-      loadFlagEstimates(ctx)
-    ]);
-    for (const r of rows) {
-      let a = out.get(r.accountId);
-      if (!a) {
-        a = { dates: [], total: [], cash: [], flow: [], unpriced: [], flagEstimated: [], byDate: new Map() };
-        out.set(r.accountId, a);
+    const [view, estimates] = await Promise.all([loadSnapshotView(ctx), loadFlagEstimates(ctx)]);
+    for (const s of scopeAccounts(view, ctx)) {
+      if (s.length === 0) continue;
+      const total = s.column("totalValue");
+      const cash = s.column("cashValue");
+      const flow = s.column("externalFlow");
+      const unpriced = s.unpricedPositions();
+      const flags = estimates.get(s.accountId);
+      const a: AccountDaily = { dates: [], total: [], cash: [], flow: [], unpriced: [], flagEstimated: [], byDate: new Map() };
+      for (let i = 0; i < s.length; i++) {
+        const date = s.dates[i];
+        a.byDate.set(date, a.dates.length);
+        a.dates.push(date);
+        a.total.push(total.at(i));
+        a.cash.push(cash.at(i));
+        a.flow.push(flow.at(i));
+        a.unpriced.push(unpriced[i]);
+        a.flagEstimated.push(flags?.get(date) ?? ZERO);
       }
-      const date = fromDbDate(r.date);
-      a.byDate.set(date, a.dates.length);
-      a.dates.push(date);
-      a.total.push(D(r.total));
-      a.cash.push(D(r.cash));
-      a.flow.push(D(r.flow));
-      a.unpriced.push(r.unpriced);
-      a.flagEstimated.push(estimates.get(r.accountId)?.get(date) ?? ZERO);
+      out.set(s.accountId, a);
     }
     return out;
   });
@@ -449,16 +556,18 @@ function combine(accounts: AccountDaily[]): ScopeSeries {
 /** The valuation's cash value per account on the given dates: `${accountId}|${date}` → value. */
 export function loadAccountCashAt(ctx: AnalyticsContext, dates: LocalDate[]): Promise<Map<string, Decimal>> {
   const unique = [...new Set(dates)].sort();
-  return memo(dataCache, scopeKey(ctx, "cash-at", unique.join(",")), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "cash-at", unique.join(",")), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     const out = new Map<string, Decimal>();
     if (ctx.query.accountIds.length === 0 || unique.length === 0) return out;
-    const rows = await ctx.prisma.$queryRaw<Array<{ accountId: string; date: Date; cash: string }>>(Prisma.sql`
-      SELECT "accountId", "date", "cashValue"::text AS cash
-      FROM "PortfolioDay"
-      WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-        AND "date" IN (${Prisma.join(unique.map((d) => Prisma.sql`${d}::date`))})`);
-    for (const r of rows) out.set(`${r.accountId}|${fromDbDate(r.date)}`, D(r.cash));
+    const view = await loadSnapshotView(ctx);
+    for (const s of scopeAccounts(view, ctx)) {
+      const cash = s.column("cashValue");
+      for (const date of unique) {
+        const i = s.indexOf(date);
+        if (i >= 0) out.set(`${s.accountId}|${date}`, cash.at(i));
+      }
+    }
     return out;
   });
 }
@@ -469,38 +578,39 @@ export function loadAccountCashAt(ctx: AnalyticsContext, dates: LocalDate[]): Pr
 
 export type FlowEntry = { date: LocalDate; accountId: string; kind: "DEPOSIT" | "WITHDRAWAL"; amount: Decimal; count: number };
 
-const FLOW_TYPES: TransactionType[] = ["DEPOSIT", "WITHDRAWAL", "TRANSFER_IN", "TRANSFER_OUT", "VEST"];
+const FLOW_TYPES = new Set<TransactionType>(["DEPOSIT", "WITHDRAWAL", "TRANSFER_IN", "TRANSFER_OUT", "VEST"]);
 
 export function loadFlowEntries(ctx: AnalyticsContext): Promise<FlowEntry[]> {
-  return memo(dataCache, scopeKey(ctx, "flows"), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "flows"), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     if (ctx.query.accountIds.length === 0) return [];
-    const [rows, txs] = await Promise.all([
-      ctx.prisma.$queryRaw<Array<{ accountId: string; date: Date; gross_in: string; gross_out: string }>>(Prisma.sql`
-        SELECT "accountId", "date",
-          ("deposits" + GREATEST("externalFlow" - "deposits" + "withdrawals", 0))::text AS gross_in,
-          ("withdrawals" + GREATEST("deposits" - "withdrawals" - "externalFlow", 0))::text AS gross_out
-        FROM "PortfolioDay"
-        WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-          AND ("externalFlow" <> 0 OR "deposits" <> 0 OR "withdrawals" <> 0)
-        ORDER BY "date", "accountId"`),
-      ctx.prisma.transaction.findMany({
-        where: { userId: ctx.userId, accountId: { in: ctx.query.accountIds }, type: { in: FLOW_TYPES } },
-        select: { accountId: true, type: true, tradeDate: true }
-      })
-    ]);
+    const [view, ledger] = await Promise.all([loadSnapshotView(ctx), loadLedger(ctx)]);
     const counts = new Map<string, number>();
-    for (const tx of txs) {
+    for (const tx of ledger) {
+      if (!FLOW_TYPES.has(tx.type)) continue;
       const kind = tx.type === "WITHDRAWAL" || tx.type === "TRANSFER_OUT" ? "WITHDRAWAL" : "DEPOSIT";
-      const key = `${tx.accountId}|${toLocalDate(tx.tradeDate, ctx.timeZone)}|${kind}`;
+      const key = `${tx.accountId}|${tx.localDate}|${kind}`;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
+    const days: Array<{ date: LocalDate; accountId: string; grossIn: Decimal; grossOut: Decimal }> = [];
+    for (const s of scopeAccounts(view, ctx)) {
+      const deposits = s.column("deposits");
+      const withdrawals = s.column("withdrawals");
+      const flow = s.column("externalFlow");
+      for (let i = 0; i < s.length; i++) {
+        if (flow.isZero(i) && deposits.isZero(i) && withdrawals.isZero(i)) continue;
+        const d = deposits.at(i);
+        const w = withdrawals.at(i);
+        const f = flow.at(i);
+        days.push({ date: s.dates[i], accountId: s.accountId, grossIn: grossIn(d, w, f), grossOut: grossOut(d, w, f) });
+      }
+    }
+    days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
     const out: FlowEntry[] = [];
-    for (const r of rows) {
-      const date = fromDbDate(r.date);
-      for (const [kind, amount] of [["DEPOSIT", D(r.gross_in)], ["WITHDRAWAL", D(r.gross_out)]] as const) {
+    for (const r of days) {
+      for (const [kind, amount] of [["DEPOSIT", r.grossIn], ["WITHDRAWAL", r.grossOut]] as const) {
         if (amount.isZero()) continue;
-        out.push({ date, accountId: r.accountId, kind, amount, count: Math.max(1, counts.get(`${r.accountId}|${date}|${kind}`) ?? 0) });
+        out.push({ date: r.date, accountId: r.accountId, kind, amount, count: Math.max(1, counts.get(`${r.accountId}|${r.date}|${kind}`) ?? 0) });
       }
     }
     return out;
@@ -527,24 +637,24 @@ export type PositionTrack = {
   firstDate: LocalDate;
 };
 
-type ActivitySqlRow = {
-  accountId: string;
-  instrumentId: string;
-  date: Date;
-  quantity: string;
-  value: string;
-  cost: string;
-  trade_cash: string;
-  income: string;
-  fees: string;
-  realised: string;
-  in_kind: string;
-  price: string | null;
-  priceCurrency: string | null;
-  priceDate: Date | null;
-  priceSource: PriceSource;
-  fx_rate: string | null;
-};
+function activityRow(series: PositionSeries, i: number): PricedActivityRow {
+  return {
+    date: series.dates[i],
+    quantity: series.column("quantity").at(i),
+    value: series.column("value").at(i),
+    costBasis: series.column("costBasis").at(i),
+    tradeCash: series.column("tradeCash").at(i),
+    income: series.column("income").at(i),
+    fees: series.column("fees").at(i),
+    realisedGain: series.column("realisedGain").at(i),
+    inKindFlow: series.column("inKindFlow").at(i),
+    price: series.column("price").nullableAt(i),
+    priceCurrency: series.priceCurrency(i),
+    priceDate: series.priceDate(i),
+    priceSource: series.priceSource(i),
+    fxRate: series.column("fxRate").nullableAt(i)
+  };
+}
 
 /**
  * Every position-day with activity: a trade, income, fees, a realised gain, an in-kind flow,
@@ -552,54 +662,26 @@ type ActivitySqlRow = {
  * Days with both buys and sells carry their gross legs from the ledger (`gross-trades.ts`).
  */
 export function loadPositionTracks(ctx: AnalyticsContext): Promise<Map<string, PositionTrack>> {
-  return memo(dataCache, scopeKey(ctx, "tracks"), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "tracks"), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     const tracks = new Map<string, PositionTrack>();
     if (ctx.query.accountIds.length === 0) return tracks;
-    const [rows, ledger] = await Promise.all([loadActivityRows(ctx, runId), loadLedger(ctx)]);
-    for (const r of rows) {
-      const key = `${r.accountId}:${r.instrumentId}`;
-      const date = fromDbDate(r.date);
-      let track = tracks.get(key);
-      if (!track) {
-        track = { key, accountId: r.accountId, instrumentId: r.instrumentId, activity: [], firstDate: date };
-        tracks.set(key, track);
+    const [view, ledger] = await Promise.all([loadSnapshotView(ctx), loadLedger(ctx)]);
+    const blob = view.positions();
+    for (const p of scopePositions(view, ctx)) {
+      const series = blob.series(p);
+      const quantity = series.column("quantity");
+      const activity = [series.column("tradeCash"), series.column("income"), series.column("fees"), series.column("realisedGain"), series.column("inKindFlow")];
+      const track: PositionTrack = { key: series.key, accountId: series.accountId, instrumentId: series.instrumentId, activity: [], firstDate: series.dates[0] };
+      for (let i = 0; i < series.length; i++) {
+        const active = i === 0 || !quantity.sameAs(i, i - 1) || activity.some((column) => !column.isZero(i));
+        if (active) track.activity.push(activityRow(series, i));
       }
-      track.activity.push({
-        date,
-        quantity: D(r.quantity),
-        value: D(r.value),
-        costBasis: D(r.cost),
-        tradeCash: D(r.trade_cash),
-        income: D(r.income),
-        fees: D(r.fees),
-        realisedGain: D(r.realised),
-        inKindFlow: D(r.in_kind),
-        price: r.price === null ? null : D(r.price),
-        priceCurrency: r.priceCurrency,
-        priceDate: r.priceDate ? fromDbDate(r.priceDate) : null,
-        priceSource: r.priceSource,
-        fxRate: r.fx_rate === null ? null : D(r.fx_rate)
-      });
+      tracks.set(track.key, track);
     }
     applyGrossTradeLegs(tracks, ledger, { baseCurrency: ctx.baseCurrency, valuationDate: ctx.valuationDate });
     return tracks;
   });
-}
-
-function loadActivityRows(ctx: AnalyticsContext, runId: string): Promise<ActivitySqlRow[]> {
-  return ctx.prisma.$queryRaw<ActivitySqlRow[]>(Prisma.sql`
-      SELECT "accountId", "instrumentId", "date", quantity::text AS quantity, value::text AS value, "costBasis"::text AS cost,
-        "tradeCash"::text AS trade_cash, income::text AS income, fees::text AS fees, "realisedGain"::text AS realised,
-        "inKindFlow"::text AS in_kind, price::text AS price, "priceCurrency", "priceDate", "priceSource", "fxRate"::text AS fx_rate
-      FROM (
-        SELECT p.*, LAG(quantity) OVER (PARTITION BY "accountId", "instrumentId" ORDER BY "date") AS prev_qty
-        FROM "PositionDay" p
-        WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-      ) d
-      WHERE "tradeCash" <> 0 OR income <> 0 OR fees <> 0 OR "realisedGain" <> 0 OR "inKindFlow" <> 0
-        OR prev_qty IS NULL OR prev_qty <> quantity
-      ORDER BY "accountId", "instrumentId", "date"`);
 }
 
 export type SnapshotRow = PositionSnapshot & {
@@ -613,36 +695,44 @@ export type SnapshotRow = PositionSnapshot & {
   fxRate: Decimal | null;
 };
 
-/** Position rows on the given dates: date → position key → row. */
+function snapshotRow(series: PositionSeries, i: number): SnapshotRow {
+  return {
+    accountId: series.accountId,
+    instrumentId: series.instrumentId,
+    date: series.dates[i],
+    quantity: series.column("quantity").at(i),
+    value: series.column("value").at(i),
+    costBasis: series.column("costBasis").at(i),
+    price: series.column("price").nullableAt(i),
+    priceCurrency: series.priceCurrency(i),
+    priceDate: series.priceDate(i),
+    priceSource: series.priceSource(i),
+    fxRate: series.column("fxRate").nullableAt(i)
+  };
+}
+
+/** Position rows on the given dates: date → position key → row (keys in account, instrument order). */
 export function loadSnapshots(ctx: AnalyticsContext, dates: LocalDate[], instrumentIds?: string[]): Promise<Map<LocalDate, Map<string, SnapshotRow>>> {
   const unique = [...new Set(dates)].sort();
   const instrumentKey = instrumentIds ? [...new Set(instrumentIds)].sort().join(",") : "*";
-  return memo(dataCache, scopeKey(ctx, "snapshots", unique.join(","), instrumentKey), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "snapshots", unique.join(","), instrumentKey), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     const out = new Map<LocalDate, Map<string, SnapshotRow>>(unique.map((d) => [d, new Map()]));
     if (ctx.query.accountIds.length === 0 || unique.length === 0 || (instrumentIds && instrumentIds.length === 0)) return out;
-    const instrumentFilter = instrumentIds ? Prisma.sql`AND "instrumentId" IN (${Prisma.join([...new Set(instrumentIds)])})` : Prisma.empty;
-    const rows = await ctx.prisma.$queryRaw<Array<Omit<ActivitySqlRow, "trade_cash" | "income" | "fees" | "realised" | "in_kind">>>(Prisma.sql`
-      SELECT "accountId", "instrumentId", "date", quantity::text AS quantity, value::text AS value, "costBasis"::text AS cost,
-        price::text AS price, "priceCurrency", "priceDate", "priceSource", "fxRate"::text AS fx_rate
-      FROM "PositionDay"
-      WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-        AND "date" IN (${Prisma.join(unique.map((d) => Prisma.sql`${d}::date`))}) ${instrumentFilter}`);
-    for (const r of rows) {
-      const date = fromDbDate(r.date);
-      out.get(date)?.set(`${r.accountId}:${r.instrumentId}`, {
-        accountId: r.accountId,
-        instrumentId: r.instrumentId,
-        date,
-        quantity: D(r.quantity),
-        value: D(r.value),
-        costBasis: D(r.cost),
-        price: r.price === null ? null : D(r.price),
-        priceCurrency: r.priceCurrency,
-        priceDate: r.priceDate ? fromDbDate(r.priceDate) : null,
-        priceSource: r.priceSource,
-        fxRate: r.fx_rate === null ? null : D(r.fx_rate)
-      });
+    const wanted = instrumentIds ? new Set(instrumentIds) : null;
+    const first = unique[0];
+    const last = unique[unique.length - 1];
+    const view = await loadSnapshotView(ctx);
+    const blob = view.positions();
+    const positions = scopePositions(view, ctx, (instrumentId, firstDate, lastDate) => (!wanted || wanted.has(instrumentId)) && firstDate <= last && lastDate >= first);
+    for (const p of positions) {
+      const entry = blob.index[p];
+      if (!unique.some((date) => date >= entry.firstDate && date <= entry.lastDate)) continue;
+      const series = blob.series(p);
+      for (const date of unique) {
+        const i = series.indexOf(date);
+        if (i >= 0) out.get(date)!.set(series.key, snapshotRow(series, i));
+      }
     }
     return out;
   });
@@ -652,37 +742,68 @@ export function loadSnapshots(ctx: AnalyticsContext, dates: LocalDate[], instrum
  * Per position over [start, end]: the "includes estimated prices" flag under the holding rule
  * (math/estimates.ts `holdingEstimated`: estimate-priced at the opening snapshot or the end, or
  * on more than 5% of the days held), and the window's position FX effect and embedded fees.
+ * Positions with no row from the opening date to the end are absent.
  */
 export function loadWindowEstimates(ctx: AnalyticsContext, start: LocalDate, end: LocalDate): Promise<Map<string, { estimated: boolean; fx: Decimal; fees: Decimal }>> {
-  return memo(dataCache, scopeKey(ctx, "window", start, end), async () => {
-    const runId = requireRun(ctx);
+  return memo(ctx, scopeKey(ctx, "window", start, end), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
     const out = new Map<string, { estimated: boolean; fx: Decimal; fees: Decimal }>();
     if (ctx.query.accountIds.length === 0 || start > end) return out;
     const openingDate = addDays(start, -1);
-    const always = Prisma.join([...ALWAYS_ESTIMATED_SOURCES, "UNPRICED"].map((s) => Prisma.sql`${s}::"PriceSource"`));
-    const isEstimate = Prisma.sql`("priceSource" IN (${always})
-      OR ("priceSource" = 'MARKET_STALE'::"PriceSource" AND ("priceDate" IS NULL OR "date" - "priceDate" > ${MARKET_CARRY_TOLERANCE_DAYS}::int)))`;
-    const inWindow = Prisma.sql`"date" BETWEEN ${start}::date AND ${end}::date`;
-    const rows = await ctx.prisma.$queryRaw<Array<{ accountId: string; instrumentId: string; held: number; estimated_days: number; at_start: boolean | null; at_end: boolean | null; fx: string | null; fees: string | null }>>(Prisma.sql`
-      SELECT "accountId", "instrumentId",
-        COUNT(*) FILTER (WHERE ${inWindow} AND quantity <> 0)::int AS held,
-        COUNT(*) FILTER (WHERE ${inWindow} AND quantity <> 0 AND ${isEstimate})::int AS estimated_days,
-        bool_or("date" = ${openingDate}::date AND quantity <> 0 AND ${isEstimate}) AS at_start,
-        bool_or("date" = ${end}::date AND quantity <> 0 AND ${isEstimate}) AS at_end,
-        (SUM("fxEffect") FILTER (WHERE ${inWindow}))::text AS fx, (SUM(fees) FILTER (WHERE ${inWindow}))::text AS fees
-      FROM "PositionDay"
-      WHERE "runId" = ${runId} AND "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-        AND "date" BETWEEN ${openingDate}::date AND ${end}::date
-      GROUP BY "accountId", "instrumentId"`);
-    for (const r of rows) {
-      out.set(`${r.accountId}:${r.instrumentId}`, {
-        estimated: holdingEstimated({ atStart: r.at_start === true, atEnd: r.at_end === true, estimatedDays: r.estimated_days, heldDays: r.held }),
-        fx: dec(r.fx),
-        fees: dec(r.fees)
-      });
+    const view = await loadSnapshotView(ctx);
+    const blob = view.positions();
+    for (const p of scopePositions(view, ctx, (_id, firstDate, lastDate) => firstDate <= end && lastDate >= openingDate)) {
+      const series = blob.series(p);
+      const from = series.lowerBound(openingDate);
+      if (from >= series.length || series.dates[from] > end) continue;
+      const quantity = series.column("quantity");
+      const fxColumn = series.column("fxEffect");
+      const feesColumn = series.column("fees");
+      let held = 0;
+      let estimatedDays = 0;
+      let atStart = false;
+      let atEnd = false;
+      let fx = ZERO;
+      let fees = ZERO;
+      for (let i = from; i < series.length && series.dates[i] <= end; i++) {
+        const date = series.dates[i];
+        const open = !quantity.isZero(i);
+        const estimate = open && flagEstimate(series, i, true);
+        if (date === openingDate && estimate) atStart = true;
+        if (date === end && estimate) atEnd = true;
+        if (date < start) continue;
+        if (open) held += 1;
+        if (estimate) estimatedDays += 1;
+        if (!fxColumn.isZero(i)) fx = fx.plus(fxColumn.at(i));
+        if (!feesColumn.isZero(i)) fees = fees.plus(feesColumn.at(i));
+      }
+      out.set(series.key, { estimated: holdingEstimated({ atStart, atEnd, estimatedDays, heldDays: held }), fx, fees });
     }
     return out;
   });
+}
+
+/** One instrument's position-days in the scope up to `end`, by date then account. */
+export async function loadInstrumentDays(ctx: AnalyticsContext, instrumentId: string, end: LocalDate): Promise<PositionDayView[]> {
+  const view = await loadSnapshotView(ctx);
+  const blob = view.positions();
+  const rows: PositionDayView[] = [];
+  for (const p of scopePositions(view, ctx, (id, firstDate) => id === instrumentId && firstDate <= end)) {
+    const series = blob.series(p);
+    for (let i = 0; i < series.length && series.dates[i] <= end; i++) {
+      rows.push({ ...snapshotRow(series, i), tradeCash: series.column("tradeCash").at(i), income: series.column("income").at(i), inKindFlow: series.column("inKindFlow").at(i) });
+    }
+  }
+  return rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
+}
+
+export type PositionDayView = SnapshotRow & { tradeCash: Decimal; income: Decimal; inKindFlow: Decimal };
+
+/** Whether the stored build has any position-day for the instrument. */
+export async function snapshotHasInstrument(ctx: AnalyticsContext, instrumentId: string): Promise<boolean> {
+  if (!ctx.run) return false;
+  const view = await loadSnapshotView(ctx);
+  return view.positions().index.some((entry) => entry.instrumentId === instrumentId);
 }
 
 // ---------------------------------------------------------------------------
@@ -702,56 +823,47 @@ export type LedgerRow = LedgerTransactionInput & {
   externalId: string | null;
 };
 
-type LedgerSqlRow = {
-  id: string;
-  tradeDate: Date;
-  accountId: string;
-  instrumentId: string | null;
-  type: TransactionType;
-  currency: string;
-  quantity: string | null;
-  price: string | null;
-  amount: string;
-  fees: string;
-  taxes: string;
-  fx_rate: string | null;
-  source: TransactionSource;
-  externalId: string | null;
-};
-
-/** The scope's ledger in stepper order (trade date, then creation), with account and instrument identity. */
+/** The scope's ledger in stepper order (trade date, then creation, then id), with account and instrument identity. */
 export function loadLedger(ctx: AnalyticsContext): Promise<LedgerRow[]> {
-  return memo(dataCache, scopeKey(ctx, "ledger"), async () => {
+  return memo(ctx, scopeKey(ctx, "ledger"), async () => {
     if (ctx.query.accountIds.length === 0) return [];
-    const rows = await ctx.prisma.$queryRaw<LedgerSqlRow[]>(Prisma.sql`
-      SELECT id, "tradeDate", "accountId", "instrumentId", type, currency, quantity::text AS quantity, price::text AS price,
-        amount::text AS amount, fees::text AS fees, taxes::text AS taxes, "fxRate"::text AS fx_rate, source, "externalId"
-      FROM "Transaction"
-      WHERE "userId" = ${ctx.userId} AND "accountId" IN (${Prisma.join(ctx.query.accountIds)})
-      ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
+    const scope = new Set(ctx.query.accountIds);
+    const rows = (await memo(ctx, `transactions|${ctx.userId}`, () => requestTransactions(ctx.prisma, ctx.userId))).filter((t) => scope.has(t.accountId));
     const instrumentIds = [...new Set(rows.map((r) => r.instrumentId).filter((id): id is string => id !== null))];
+    // The instrument catalogue is shared reference data.
     const instruments = new Map(
       (instrumentIds.length
         ? await ctx.prisma.instrument.findMany({ where: { id: { in: instrumentIds } }, select: { id: true, name: true, symbol: true, currency: true } })
         : []
       ).map((i) => [i.id, i])
     );
+    // An exact copy into the project's Decimal (no rounding, no string round trip).
+    const exact = (value: Decimal.Value) => D(value);
+    const days = new Map<number, LocalDate>();
+    const localDate = (instant: Date) => {
+      let day = days.get(instant.getTime());
+      if (day === undefined) {
+        day = toLocalDate(instant, ctx.timeZone);
+        days.set(instant.getTime(), day);
+      }
+      return day;
+    };
     return rows.map((t) => {
       const account = ctx.accountById.get(t.accountId)!;
       return {
         id: t.id,
         tradeDate: t.tradeDate,
-        localDate: toLocalDate(t.tradeDate, ctx.timeZone),
+        localDate: localDate(t.tradeDate),
         accountId: t.accountId,
         instrumentId: t.instrumentId,
         type: t.type,
         currency: t.currency,
-        quantity: t.quantity === null ? null : D(t.quantity),
-        price: t.price === null ? null : D(t.price),
-        amount: D(t.amount),
-        fees: D(t.fees),
-        taxes: D(t.taxes),
-        fxRate: t.fx_rate === null ? null : D(t.fx_rate),
+        quantity: t.quantity === null ? null : exact(t.quantity),
+        price: t.price === null ? null : exact(t.price),
+        amount: exact(t.amount),
+        fees: exact(t.fees),
+        taxes: exact(t.taxes),
+        fxRate: t.fxRate === null ? null : exact(t.fxRate),
         source: t.source,
         externalId: t.externalId,
         account: { name: account.name, currency: account.currency, institution: { name: account.broker.name, slug: account.broker.slug } },

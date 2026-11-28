@@ -7,7 +7,6 @@
 import type { LocalDate } from "@/lib/analytics/types";
 
 const DAY_MS = 86_400_000;
-const LOCAL_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -30,23 +29,47 @@ function pad(value: number, width: number): string {
   return String(value).padStart(width, "0");
 }
 
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function digit(value: string, index: number): number {
+  const code = value.charCodeAt(index) - 48;
+  return code >= 0 && code <= 9 ? code : -1;
+}
+
+/**
+ * Year, month, and day of a real calendar date written "YYYY-MM-DD", or null. One pass over
+ * the characters, no regular expression and no Date: the analytics loops call this for every
+ * day of every series. Years before 100 are refused, as `Date.UTC` would read them as 19xx.
+ */
+function parseLocalDate(value: unknown): { year: number; month: number; day: number } | null {
+  if (typeof value !== "string" || value.length !== 10 || value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45) return null;
+  const y0 = digit(value, 0);
+  const y1 = digit(value, 1);
+  const y2 = digit(value, 2);
+  const y3 = digit(value, 3);
+  const m0 = digit(value, 5);
+  const m1 = digit(value, 6);
+  const d0 = digit(value, 8);
+  const d1 = digit(value, 9);
+  if (y0 < 0 || y1 < 0 || y2 < 0 || y3 < 0 || m0 < 0 || m1 < 0 || d0 < 0 || d1 < 0) return null;
+  const year = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
+  const month = m0 * 10 + m1;
+  const day = d0 * 10 + d1;
+  if (year < 100 || month < 1 || month > 12 || day < 1) return null;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const last = month === 2 && leap ? 29 : DAYS_IN_MONTH[month - 1];
+  return day <= last ? { year, month, day } : null;
+}
+
 /** True when `value` is a real calendar date written as "YYYY-MM-DD". */
 export function isLocalDate(value: unknown): value is LocalDate {
-  if (typeof value !== "string") return false;
-  const match = LOCAL_DATE_PATTERN.exec(value);
-  if (!match) return false;
-  const [, y, m, d] = match;
-  const instant = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
-  return (
-    instant.getUTCFullYear() === Number(y) &&
-    instant.getUTCMonth() === Number(m) - 1 &&
-    instant.getUTCDate() === Number(d)
-  );
+  return parseLocalDate(value) !== null;
 }
 
 function parts(d: LocalDate): { year: number; month: number; day: number } {
-  if (!isLocalDate(d)) throw new RangeError(`Invalid LocalDate: ${String(d)}`);
-  return { year: Number(d.slice(0, 4)), month: Number(d.slice(5, 7)), day: Number(d.slice(8, 10)) };
+  const parsed = parseLocalDate(d);
+  if (!parsed) throw new RangeError(`Invalid LocalDate: ${String(d)}`);
+  return parsed;
 }
 
 function utcMs(d: LocalDate): number {

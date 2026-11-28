@@ -334,9 +334,37 @@ export function encodeValuationSnapshot(result: Pick<ValuationResult, "fromDate"
 const PRICE_SOURCE_SET = new Set<string>(PRICE_SOURCES);
 const ISSUE_KIND_SET = new Set<string>(VALUATION_ISSUE_KINDS);
 
+/**
+ * A stored money value as an integer count of 10⁻¹² units (money columns have at most 12
+ * places), for exact sums without building a Decimal per term.
+ */
+export function scaledOf(text: string): bigint {
+  if (text === "0") return BigInt(0);
+  const point = text.indexOf(".");
+  if (point < 0) return BigInt(text + "000000000000");
+  const fraction = text.slice(point + 1);
+  if (fraction.length > SNAPSHOT_MONEY_DECIMALS) throw new SnapshotFormatError("A money value has more than 12 places");
+  return BigInt(text.slice(0, point) + fraction.padEnd(SNAPSHOT_MONEY_DECIMALS, "0"));
+}
+
+/** The Decimal for a `scaledOf` integer. */
+export function decimalOfScaled(value: bigint): Decimal {
+  if (value === BigInt(0)) return ZERO;
+  const negative = value < BigInt(0);
+  const digits = (negative ? -value : value).toString().padStart(SNAPSHOT_MONEY_DECIMALS + 1, "0");
+  const whole = digits.slice(0, -SNAPSHOT_MONEY_DECIMALS);
+  const fraction = digits.slice(-SNAPSHOT_MONEY_DECIMALS).replace(/0+$/, "");
+  return D(`${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`);
+}
+
 /** A decimal column read lazily: text is split once, a Decimal made per access. */
 export class DecimalColumn {
   constructor(private readonly text: string[]) {}
+
+  /** The value as `scaledOf` units (money and quantity columns only). */
+  scaledAt(index: number): bigint {
+    return scaledOf(this.text[index]);
+  }
 
   get length(): number {
     return this.text.length;

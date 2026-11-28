@@ -8,11 +8,10 @@ import { timingEffect } from "@/lib/analytics/math/returns";
 import { computeWaterfall } from "@/lib/analytics/math/waterfall";
 import { buildBreakdown, loadCashRows, openPositions, SliceReturns, type AllocationContext, type CashRow } from "@/lib/analytics/services/allocation";
 import { benchmarkIndexAt, compareWithBenchmark, loadBenchmarkCloses, type BenchmarkComparison } from "@/lib/analytics/services/benchmark";
-import { memo, resultCache } from "@/lib/analytics/services/cache";
-import { classificationVersion, loadInstruments } from "@/lib/analytics/services/instruments";
+import { loadInstruments } from "@/lib/analytics/services/instruments";
 import { loadAccountCashAt, loadFlowEntries, loadLedger, loadScopeSeries, seriesIndex, valueAt, windowFlagQuality, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
 import { instrumentFigures, loadHoldingPeriodData, type HoldingFigures } from "@/lib/analytics/services/positions";
-import { cacheKey, isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
+import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { flowMarkers, scopeMwr, scopeTwr, scopeTwrIndex } from "@/lib/analytics/services/series-returns";
 import { contributionStrings, noReturn, pennies, prefetch, section, ZERO_MONEY } from "@/lib/analytics/services/shared";
 import { buildTrust } from "@/lib/analytics/services/trust";
@@ -259,8 +258,6 @@ export async function buildOverview(ctx: AnalyticsContext): Promise<OverviewData
     const asOf = ctx.run && !ctx.query.period.beforeInception && ctx.query.accountIds.length > 0 ? ctx.query.period.end : null;
     return { ...emptyOverview(ctx.query), trust: await buildTrust(ctx, asOf, []) };
   }
-  const version = await classificationVersion(ctx);
-  const { data, missingCashFx } = await memo(resultCache, cacheKey(ctx, "overview", version), () => computeOverview(ctx));
-  // The memo key covers the accounts, not how the scope was asked for (ids, wrapper, broker).
+  const { data, missingCashFx } = await computeOverview(ctx);
   return { ...data, query: ctx.query, trust: await buildTrust(ctx, ctx.query.period.end, missingCashFx) };
 }

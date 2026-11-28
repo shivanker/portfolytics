@@ -21,11 +21,10 @@ import {
   type AllocationContext,
   type CashRow
 } from "@/lib/analytics/services/allocation";
-import { memo, resultCache } from "@/lib/analytics/services/cache";
-import { classificationVersion, loadInstruments, type InstrumentInfo } from "@/lib/analytics/services/instruments";
+import { loadInstruments, type InstrumentInfo } from "@/lib/analytics/services/instruments";
 import { loadAccountCashAt, loadAccountSeries, loadLedger, loadScopeSeries, loadSnapshots, type AccountDaily } from "@/lib/analytics/services/load";
 import { loadHoldingPeriodData } from "@/lib/analytics/services/positions";
-import { cacheKey, isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
+import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { prefetch, section, ZERO_MONEY } from "@/lib/analytics/services/shared";
 import {
   DIMENSIONS,
@@ -159,17 +158,14 @@ async function computeDiversification(ctx: AnalyticsContext, dimension: Dimensio
   const threshold = ctx.settings.concentrationThreshold;
   const data = emptyDiversification(ctx.query, dimension, overTimeDimension, threshold);
   prefetch(() => loadLedger(ctx), () => loadAccountCashAt(ctx, [end]), () => loadSnapshots(ctx, monthEndsAndEnd(start, end)));
-  const [holdingData, accountSeries, scopeSeries, txInstruments] = await Promise.all([
+  const [holdingData, accountSeries, scopeSeries, ledger] = await Promise.all([
     loadHoldingPeriodData(ctx, start, end),
     loadAccountSeries(ctx),
     loadScopeSeries(ctx),
-    ctx.prisma.transaction.findMany({
-      where: { userId: ctx.userId, accountId: { in: ctx.query.accountIds }, instrumentId: { not: null } },
-      distinct: ["instrumentId"],
-      select: { instrumentId: true }
-    })
+    loadLedger(ctx)
   ]);
-  const instrumentIds = new Set<string>([...holdingData.tracks.map((t) => t.instrumentId), ...txInstruments.map((t) => t.instrumentId as string)]);
+  const txInstruments = ledger.map((t) => t.instrumentId).filter((id): id is string => id !== null);
+  const instrumentIds = new Set<string>([...holdingData.tracks.map((t) => t.instrumentId), ...txInstruments]);
   const instruments = await loadInstruments(ctx, instrumentIds);
   const cash: CashRow[] = (await loadCashRows(ctx, [end])).get(end) ?? [];
   const open = openPositions(holdingData);
@@ -293,10 +289,7 @@ export async function buildDiversification(ctx: AnalyticsContext, opts: { dimens
   const dimension = isDimension(opts.dimension) ? opts.dimension : DEFAULT_DIMENSION;
   const overTimeDimension = isDimension(opts.overTimeDimension) ? opts.overTimeDimension : dimension;
   if (isEmptyContext(ctx)) return emptyDiversification(ctx.query, dimension, overTimeDimension, ctx.settings.concentrationThreshold);
-  const version = await classificationVersion(ctx);
-  const data = await memo(resultCache, cacheKey(ctx, "diversification", version, dimension, overTimeDimension, ctx.settings.concentrationThreshold), () =>
-    computeDiversification(ctx, dimension, overTimeDimension)
-  );
+  const data = await computeDiversification(ctx, dimension, overTimeDimension);
   return { ...data, query: ctx.query };
 }
 

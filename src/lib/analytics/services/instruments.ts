@@ -6,7 +6,9 @@
 import type { MarketLinkStatus } from "@prisma/client";
 import { defaultSeedIndex, resolveClassification, sanitizeClassification, type PartialClassification } from "@/lib/analytics/classification/resolve";
 import { instrumentTypeOf } from "@/lib/analytics/classification/taxonomy";
+import { memo } from "@/lib/analytics/services/memo";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
+import { requestClassifications } from "@/lib/analytics/services/request";
 import type { ClassificationField, InstrumentTypeBucket, ProviderHints, ResolvedClassification } from "@/lib/analytics/types";
 
 export type InstrumentInfo = {
@@ -45,9 +47,10 @@ export async function loadInstruments(ctx: AnalyticsContext, ids: Iterable<strin
       where: { id: { in: unique } },
       include: { marketLink: { include: { marketSymbol: { select: { id: true, symbol: true, quoteCurrency: true, currencyInferred: true } } } } }
     }),
-    ctx.prisma.userInstrumentClassification.findMany({ where: { userId: ctx.userId, instrumentId: { in: unique } } })
+    memo(ctx, `classifications|${ctx.userId}`, () => requestClassifications(ctx.prisma, ctx.userId))
   ]);
-  const overrideById = new Map(overrides.map((o) => [o.instrumentId, o]));
+  const wanted = new Set(unique);
+  const overrideById = new Map(overrides.filter((o) => wanted.has(o.instrumentId)).map((o) => [o.instrumentId, o]));
   for (const i of instruments) {
     const row = overrideById.get(i.id);
     const override: PartialClassification | null = row
@@ -87,14 +90,4 @@ export async function loadInstruments(ctx: AnalyticsContext, ids: Iterable<strin
     });
   }
   return out;
-}
-
-/** Changes whenever the user's overrides change, so memoised allocations stay correct. */
-export async function classificationVersion(ctx: AnalyticsContext): Promise<string> {
-  const agg = await ctx.prisma.userInstrumentClassification.aggregate({
-    where: { userId: ctx.userId },
-    _count: { _all: true },
-    _max: { updatedAt: true }
-  });
-  return `${agg._count._all}:${agg._max.updatedAt?.toISOString() ?? "-"}`;
 }

@@ -1,13 +1,14 @@
 /**
- * WP3 latency on a seeded run of about 20,000 PortfolioDay rows (TECH_PLAN 9 WP3 acceptance:
- * warm service latency under 300 ms; 4.3: cold page under 1.5 s, holding detail under 300 ms).
+ * WP3 latency (docs/PLAN.md WP3): the server time of each analytics page is at most 500 ms at
+ * about 50,000 position-days. The seeded build has seven accounts × about 2,800 days (about
+ * 19,500 account-days), three positions each (about 50,000 position-days), monthly deposits
+ * and purchases, quarterly dividends, and some closed positions.
  *
- * Seven accounts × about 2,800 days, six positions each (about 115,000 PositionDay rows),
- * monthly deposits and purchases, quarterly dividends, and some closed positions. Prices are a
- * deterministic wave, in whole pence, so every row is exactly consistent.
- *
- * Measured three ways per service: cold (all caches empty), data-warm (loaded rows cached,
- * result recomputed), and warm (memoised result, the plan's definition).
+ * A page is timed as its server component runs: the filters, the page's service, and the
+ * trust strip, sharing one request scope. React's `cache` provides that scope in a server
+ * render; here it is emulated and reset before every page, so nothing carries over between
+ * pages and every page is a cold request (there is no cross-request cache). Each page is
+ * timed three times; the median is held to the target and the table is the measurement.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dayList, seedLatencyPortfolio } from "./helpers/analytics-seed";
@@ -16,16 +17,51 @@ const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
 if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
 
+/** The emulated request scope: React's `cache` keeps a value per request. */
+const request = vi.hoisted(() => ({ scope: new Map<unknown, Map<string, unknown>>() }));
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const ids = new WeakMap<object, number>();
+  let next = 0;
+  const keyOf = (args: unknown[]) =>
+    args
+      .map((arg) => {
+        if (arg && typeof arg === "object") {
+          if (!ids.has(arg)) ids.set(arg, ++next);
+          return `o${ids.get(arg)}`;
+        }
+        return `${typeof arg}:${String(arg)}`;
+      })
+      .join("|");
+  return {
+    ...actual,
+    cache:
+      <A extends unknown[], R>(fn: (...args: A) => R) =>
+      (...args: A): R => {
+        let values = request.scope.get(fn) as Map<string, R> | undefined;
+        if (!values) {
+          values = new Map();
+          request.scope.set(fn, values);
+        }
+        const key = keyOf(args);
+        if (!values.has(key)) values.set(key, fn(...args));
+        return values.get(key)!;
+      }
+  };
+});
+
 vi.mock("@/lib/prisma", async () => {
   const { PrismaClient: Client } = await import("@prisma/client");
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { clearAnalyticsCaches, resultCache } from "@/lib/analytics/services/cache";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
-import { getDiversification, getHoldingDetail, getHoldings, getOverview, getPerformance } from "@/lib/analytics/services";
+import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings, getOverview, getPerformance, getTrustSummary } from "@/lib/analytics/services";
 import { Decimal } from "@/lib/decimal";
 import { prisma } from "@/lib/prisma";
+
+/** The plan's target for one service call. */
+const TARGET_MS = 500;
 
 let userId = "";
 let sampleInstrument = "";
@@ -54,42 +90,48 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-async function time(fn: () => Promise<unknown>): Promise<number> {
+/** One page request: a fresh request scope, then the page's calls as its server component makes them. */
+async function time(page: () => Promise<unknown>): Promise<number> {
+  request.scope = new Map();
   const t0 = performance.now();
-  await fn();
+  await page();
   return Math.round((performance.now() - t0) * 10) / 10;
 }
 
-describe("service latency on about 20,000 PortfolioDay rows", () => {
-  it("meets the plan's targets", async () => {
-    expect(counts.portfolioDays).toBeGreaterThan(19_000);
+describe("page latency at about 50,000 position-days", () => {
+  it("meets the plan's target", async () => {
+    expect(counts.positionDays).toBeGreaterThan(45_000);
+    expect(counts.positionDays).toBeLessThan(60_000);
     const services: Record<string, () => Promise<unknown>> = {
-      overview: () => getOverview(userId, {}),
-      performance: () => getPerformance(userId, {}),
-      diversification: () => getDiversification(userId, {}),
-      holdings: () => getHoldings(userId, { status: "ALL" }),
-      holdingDetail: () => getHoldingDetail(userId, { instrumentId: sampleInstrument }),
-      "overview 1Y one account": () => getOverview(userId, { period: "1Y", accounts: { accountIds: [sampleAccount] } })
+      overview: () => Promise.all([getAnalyticsFilters(userId), getOverview(userId, {})]),
+      performance: async () => {
+        const [, data] = await Promise.all([getAnalyticsFilters(userId), getPerformance(userId, {})]);
+        return getTrustSummary(userId, data.query.accountIds, { asOf: data.query.period.end });
+      },
+      diversification: async () => {
+        const [, data] = await Promise.all([getAnalyticsFilters(userId), getDiversification(userId, {})]);
+        return getTrustSummary(userId, data.query.accountIds, { asOf: data.asOf });
+      },
+      holdings: async () => {
+        const [, data] = await Promise.all([getAnalyticsFilters(userId), getHoldings(userId, { status: "ALL" })]);
+        return getTrustSummary(userId, data.query.accountIds, { asOf: data.query.period.end });
+      },
+      holdingDetail: async () => {
+        const [, detail] = await Promise.all([getAnalyticsFilters(userId), getHoldingDetail(userId, { instrumentId: sampleInstrument })]);
+        return getTrustSummary(userId, detail!.query.accountIds, { asOf: detail!.query.period.end });
+      },
+      "overview 1Y one account": () => Promise.all([getAnalyticsFilters(userId), getOverview(userId, { period: "1Y", accounts: { accountIds: [sampleAccount] } })])
     };
-    const results: Record<string, { cold: number; dataWarm: number; warm: number }> = {};
+    const results: Record<string, { first: number; median: number; max: number }> = {};
     // Prime Prisma's connection and query engine once.
     await prisma.user.count();
     for (const [name, fn] of Object.entries(services)) {
-      clearAnalyticsCaches();
-      const cold = await time(fn);
-      resultCache.clear();
-      const dataWarm = await time(fn);
-      const warm = await time(fn);
-      results[name] = { cold, dataWarm, warm };
+      const runs = [await time(fn), await time(fn), await time(fn)];
+      const sorted = [...runs].sort((a, b) => a - b);
+      results[name] = { first: runs[0], median: sorted[1], max: sorted[2] };
     }
-    console.log(`analytics latency (ms) on ${counts.portfolioDays} PortfolioDay / ${counts.positionDays} PositionDay / ${counts.transactions} transactions`);
+    console.log(`analytics page latency (ms) on ${counts.portfolioDays} account-days / ${counts.positionDays} position-days / ${counts.transactions} transactions`);
     console.table(results);
-    // Targets: warm (memoised) under 300 ms; a cold page under 1.5 s. The bounds below leave
-    // headroom for a busy shared host; the printed table is the measurement.
-    for (const r of Object.values(results)) {
-      expect(r.warm).toBeLessThan(300);
-      expect(r.dataWarm).toBeLessThan(1000);
-      expect(r.cold).toBeLessThan(3000);
-    }
+    for (const r of Object.values(results)) expect(r.median).toBeLessThan(TARGET_MS);
   }, 300_000);
 });

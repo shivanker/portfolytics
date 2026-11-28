@@ -20,7 +20,7 @@
  */
 import { AccountType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRun, dayList, insertPortfolioDays, insertPositionDays, insertTransactions, type PositionValues } from "./helpers/analytics-seed";
+import { createRun, dayList, insertIssues, insertPortfolioDays, insertPositionDays, insertTransactions, type PositionValues } from "./helpers/analytics-seed";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
@@ -185,12 +185,10 @@ async function seed(): Promise<Ids> {
       ...(d === "2025-03-31" ? { interest: "1" } : {})
     }))
   );
-  await prisma.valuationIssue.createMany({
-    data: [
-      { runId: run.id, userId: userA.id, kind: "UNRESOLVED_SYMBOL", severity: "info", instrumentId: gamma.id, accountId: t.id, detail: {} },
-      { runId: run.id, userId: userA.id, kind: "VALUE_JUMP", severity: "warn", instrumentId: beta.id, accountId: g.id, date: new Date("2025-03-01T00:00:00Z"), detail: { message: "Value fell 10% with no activity." } }
-    ]
-  });
+  await insertIssues(prisma, run.id, [
+    { kind: "UNRESOLVED_SYMBOL", severity: "info", instrumentId: gamma.id, accountId: t.id, date: null, detail: {} as never },
+    { kind: "VALUE_JUMP", severity: "warn", instrumentId: beta.id, accountId: g.id, date: "2025-03-01", detail: { message: "Value fell 10% with no activity." } }
+  ]);
 
   // User B's run: same ALPH instrument, a different portfolio.
   const runB = await createRun(prisma, userB.id, { fromDate: "2025-01-01", toDate: END });

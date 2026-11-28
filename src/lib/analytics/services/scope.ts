@@ -9,6 +9,8 @@
 import type { AccountType, PrismaClient } from "@prisma/client";
 import { LABELS } from "@/lib/analytics/classification/taxonomy";
 import { toLocalDate } from "@/lib/analytics/dates";
+import { hasInstrumentTransactions, loadAccounts, loadFirstTradeDates, ownsAccount } from "@/lib/ledger/loader";
+import { snapshotHasInstrument } from "@/lib/valuation/snapshot-store";
 import type { AccountScopeInput, LocalDate, ResolvedQuery } from "@/lib/analytics/types";
 
 export type AccountInfo = {
@@ -41,23 +43,8 @@ export type RawAccounts = {
 
 /** The user's accounts and each one's first transaction instant (one round trip each, in parallel). */
 export async function loadRawAccounts(prisma: PrismaClient, userId: string): Promise<RawAccounts> {
-  const [accounts, firsts] = await Promise.all([
-    prisma.account.findMany({
-      where: { userId },
-      select: {
-        id: true,
-        name: true,
-        accountType: true,
-        currency: true,
-        isActive: true,
-        createdAt: true,
-        institution: { select: { slug: true, name: true } }
-      },
-      orderBy: [{ createdAt: "asc" }, { id: "asc" }]
-    }),
-    prisma.transaction.groupBy({ by: ["accountId"], where: { userId }, _min: { tradeDate: true } })
-  ]);
-  return { accounts, firstInstants: new Map(firsts.map((f) => [f.accountId, f._min.tradeDate])) };
+  const [accounts, firstInstants] = await Promise.all([loadAccounts(prisma, userId), loadFirstTradeDates(prisma, userId)]);
+  return { accounts, firstInstants };
 }
 
 /** Assigns each account's first transaction to a calendar day in `timeZone`. */
@@ -113,17 +100,14 @@ export function resolveScope(
 
 /** Throws 404 unless the account belongs to the user. */
 export async function assertOwnAccount(prisma: PrismaClient, userId: string, accountId: string): Promise<void> {
-  const found = await prisma.account.findFirst({ where: { id: accountId, userId }, select: { id: true } });
-  if (!found) throw notFound("Account not found");
+  if (!(await ownsAccount(prisma, userId, accountId))) throw notFound("Account not found");
 }
 
 /** An instrument is visible to a user who has transactions or valuation rows for it. */
 export async function isInstrumentVisible(prisma: PrismaClient, userId: string, instrumentId: string): Promise<boolean> {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(instrumentId)) return false;
-  const tx = await prisma.transaction.findFirst({ where: { userId, instrumentId }, select: { id: true } });
-  if (tx) return true;
-  const day = await prisma.positionDay.findFirst({ where: { userId, instrumentId }, select: { runId: true } });
-  return day !== null;
+  if (await hasInstrumentTransactions(prisma, userId, instrumentId)) return true;
+  return snapshotHasInstrument(prisma, userId, instrumentId);
 }
 
 export async function assertVisibleInstrument(prisma: PrismaClient, userId: string, instrumentId: string): Promise<void> {
