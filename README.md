@@ -45,7 +45,15 @@ recovery code once. Market data is fetched only with `MARKET_DATA_ENABLED=true`.
 
 Operations scripts run on the host with `DATABASE_URL` and `DIRECT_DATABASE_URL` pointing at
 the database to use, for example `npx tsx scripts/valuation.ts verify --user <email>` or
-`npx tsx scripts/market-data.ts status`. Each script's header comment lists its commands.
+`npx tsx scripts/market-data.ts status`. Each script's header comment lists its commands. A
+script that reads or writes a user's ledger unlocks that user's vault with their password
+(`PORTFOLYTICS_PASSWORD` or a hidden prompt), or with `--recovery-code` their recovery code
+(`PORTFOLYTICS_RECOVERY_CODE` or a prompt); there is no operator bypass.
+
+Accounts, raw payloads, import batches and rows, and transactions are encrypted at rest. The
+migrations that encrypted them refuse to run over plaintext rows, so a development database
+created before them has to be reset (`npx prisma migrate reset`) and its user re-created with
+`scripts/bootstrap-user.ts`.
 
 The market-data cron route can be exercised locally with
 `curl -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3101/api/cron/market-data`. It

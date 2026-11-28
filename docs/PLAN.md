@@ -66,7 +66,7 @@ an unlocked script, never by an operator alone.
 | WP2 | Vault crypto library and logger | done |
 | WP3 | In-memory analytics, valuation snapshot, shared market-data needs | done |
 | WP4 | Sign-up, sign-in, sessions, and the key ceremony | done |
-| WP5 | Encrypted schema, vault repositories, guardrail tests | not started |
+| WP5 | Encrypted schema, vault repositories, guardrail tests | in progress (5a done; 5b next) |
 | WP6 | Statement formats and upload flow | not started |
 | WP7 | Vercel and Neon deployment | not started |
 | WP8 | Security review and hardening | not started |
@@ -458,6 +458,78 @@ accept. After this commit the rule is again that no expected figure changes.
 
 **Acceptance**: everything works end to end with encrypted storage, the guardrail tests are
 in the default suites, and all checks are green.
+
+**5a outcome (2026-11-28).** Accounts, raw payloads, import batches and rows, and transactions
+are encrypted at rest behind repositories in `src/lib/vault/repos/`; everything that reads the
+ledger takes the request's `VaultContext`. `docs/ARCHITECTURE.md` "Vault" ("Repositories") and
+"Ledger Loader" are the reference. 920 unit tests and 179 Postgres integration tests (from 881
+and 139); typecheck, lint (the 9 existing `console` warnings), and build are green.
+
+- **One Decimal first** (`3ac0189`). The loader now returns the project's 40-digit `Decimal`.
+  No expected value in any test moved: the engine (stepper, settlement, FX resolver, fallback)
+  already copied every input into the project's `Decimal` before computing, and a throwaway
+  comparison of `computeValuation` on a 24-significant-digit portfolio gave identical output
+  with either kind of input. The only arithmetic that ran on `Prisma.Decimal` was the holding
+  detail's `fees + taxes`, exact below 20 significant digits. After it, no expected figure
+  changed: every existing assertion kept its value.
+- **Layout.** As the schema table above, with these choices: the account's identity index is
+  recomputed from its sealed ledger key on every read (it has no plaintext economic column to
+  copy); a raw payload seals its content (compressed) in its own column, its error in a third,
+  copies `kind`, and gains `sizeBytes`; an import batch copies `source` and `rawPayloadId`; an
+  import row seals its dedupe key too (a plaintext dedupe key would correlate across users) and
+  copies batch id, row number, and disposition; a transaction copies account, type, trade date,
+  and source, and both of its blind indexes are recomputed on read. Links that a foreign key
+  can null (`importBatchId`, `rawPayloadId`, `transactionId`) are not copied.
+- **Indexes.** Import identity = HMAC of today's dedupe key, unchanged (`computeDedupKey`), unique
+  per user and account; instrument = HMAC of the catalogue id; account identity = HMAC of
+  `<institution slug>:<durable key>`; content identity = HMAC of the upload's SHA-256 hex. All
+  derived in `src/lib/vault/indexes.ts`.
+- **Numbers.** `storedNumeric` reproduces what `numeric(36,12)` did on insert; a test checks it
+  against Postgres's own cast on 306 values. Metadata keeps exactly what a JSON column kept.
+- **Guarantees kept**, with the existing concurrency tests passing unchanged: the raw payload is
+  claimed with its batch, reclassification runs in the serializable transaction, insertion is
+  `ON CONFLICT DO NOTHING` on the import identity, a lost race is re-read and compared, rollback
+  deletes by batch, and an import replays from its stored raw payload (new test).
+- **Guardrail tests**: `vault-at-rest` (canaries through the real import path; every column of
+  every table dumped, bytea as hex), `vault-integrity` (cross-user, transplant to another row,
+  column, or user, tamper of type, trade date, account, source, kind, disposition, and every
+  blind index), `vault-repositories` (property-style round trips per repository), and the
+  manifest test.
+- **Performance** (latency portfolio: 2,533 transactions, 50,280 position-days; medians, ms;
+  before = `d622841`, after = this package; two alternating runs each on the same host at load
+  2.5 to 3.9 on 4 CPUs). Transactions page: 26.5 / 32.4 before, 53.2 / 56.8 after (filtered to
+  one holding and account: 9.5 / 13.6 before, 19.0 / 15.0 after). Analytics pages, before then
+  after: overview 263 / 250 and 372 / 430; performance 401 / 407 and 502 / 542; diversification
+  332 / 351 and 486 / 493; holdings 181 / 200 and 315 / 322; holding detail 206 / 234 and
+  369 / 407; overview 1Y one account 104 / 106 and 238 / 255. The difference is decrypting the
+  whole ledger once per request (about 200 ms for 2,533 rows: fetch, AES-GCM, codec and schema
+  validation, two HMAC checks per row). Importing keys once per request (`PreparedKey`) took
+  about 150 ms off it; there is no cross-request cache. At that load the performance page's
+  median is just over the 500 ms target, so `analytics-latency` fails whenever the load
+  average stays below the CPU count (its busy-host bound of 1.5 s applies only above it).
+- **Deviations from this plan**: holdings and the instrument facts now read the ledger through
+  the loader, so ties on trade date and creation time break on id as the valuation's do; the
+  transactions register breaks ties on id descending; sealed account names are ordered in code
+  by UTF-16 code unit (what the development and test databases' collation gave); the unused
+  `Transaction.lastSeenAt` is dropped; the account's foreign key to `Institution` goes too
+  (names come from the catalogue by slug); `loadLedgerAggregates` takes only the owner's id
+  (metadata needs no key), so `getValuationState` is unchanged; `crypto.ts` gains
+  `PreparedKey` (no format change); the migrations refuse to run over plaintext rows; the
+  export and reconciliation (5b modules) read accounts, the ledger, and import batches through
+  the repositories, so the export's account and transaction objects lose the plaintext-only
+  `institutionId`, `dedupKey`, and `lastSeenAt` columns. Tests rewritten: the
+  transaction-filter unit cases that mocked plaintext rows moved to
+  `tests/integration/transaction-filter.test.ts`; the transactions page test stubs the view at
+  the module boundary; the account route test mocks the repository; the `transactionWhere`
+  test went with the helper (its scoping is covered against Postgres). No assertion weakened.
+- **For 5b**: convert `BrokerSnapshotSet` (with its position and cash tables),
+  `ReconciliationRun` (with its items), `UserInstrumentClassification`, and seal the
+  `ValuationSnapshot` (its fingerprint as a keyed hash, so `getValuationState` will need the
+  index key); they are the manifest's `notYetEncrypted` models and the at-rest test leaves
+  them out of its assertion. Manual-snapshot visibility, the reconciliation page, and the
+  export already go through the repositories for the converted tables but still read the 5b
+  tables with Prisma. Also left: the user export's final shape, the log canary test, the
+  remaining `console.*` calls and making the lint rule an error, and the `no-store` headers.
 
 ## WP6: statement formats and upload flow
 

@@ -133,22 +133,31 @@ How to start the development database and the dev server is in `README.md`. Comp
 only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pass
 `-p portfolytics`. Operations scripts run on the host: `npx tsx scripts/<name>.ts`.
 Market-data commands that need a user's ledger (`resolve`, `refresh --user`, `status --user`)
-name the user with `--user <email>`.
+name the user with `--user <email>`. Every script that reads or writes a user's ledger unlocks
+that user's vault through `unlockScriptVault()`: the password from `PORTFOLYTICS_PASSWORD` or a
+prompt, or `--recovery-code`. Integration tests make users with real, cheap keys through
+`tests/integration/helpers/vault-user.ts` and seed ledger rows through the repositories with
+`tests/integration/helpers/ledger-seed.ts`; never insert rows of a converted model with Prisma.
 
 ## Code Map
 
 - `src/lib/ledger/loader.ts`: the ledger loader, the one module through which valuation,
   analytics, and market-data callers read a user's private rows (accounts, transactions,
-  broker evidence, reconciliation, classification overrides, fingerprint aggregates). WP5
-  converts only this module. It returns Prisma's values unchanged (`Prisma.Decimal`, which the
-  engine computes with); see `docs/ARCHITECTURE.md` "Ledger Loader".
+  broker evidence, reconciliation, classification overrides, fingerprint aggregates). Every
+  function takes the request's `VaultContext`; money and quantities come back as the project's
+  `Decimal`. See `docs/ARCHITECTURE.md` "Ledger Loader".
 - `src/lib/ledger/instrument-facts.ts`: one user's instrument facts for symbol resolution,
   through the loader.
 - `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit;
   `SOURCE_PAYLOAD_KIND` maps each transaction source to the raw payload kind behind it. The
   commit records shared market-data needs (`src/lib/market-data/needs.ts`).
 - `src/lib/ledger/stepper.ts`: the one ledger stepper; holdings and valuation both run on it.
-- `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash.
+- `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash (`loadLedgerInputs` joins the
+  decrypted ledger with account and instrument names).
+- `src/lib/ledger/accounts.ts`: the ledger account key, `resolveAccount` for imports, and
+  `withAccounts`; `institutions.ts`: institution names from the shared catalogue.
+- `src/lib/ledger/transaction-filter.ts`: the Transactions register (paged in the database on
+  metadata and the instrument blind index, decrypted per listed row).
 - `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
 - `src/lib/ledger/reconciliation.ts`, `snapshots.ts`, `manual-snapshots.ts`: broker evidence
   and its comparison with the ledger.
@@ -173,6 +182,13 @@ name the user with `--user <email>`.
   are pinned by regression vectors; changing one breaks stored data.
 - `src/lib/vault/codec.ts`: the lossless payload codec; one
   `definePayloadCodec(name, zodSchema)` per private payload type.
+- `src/lib/vault/repos/`: one repository per converted private model (`accounts.ts`,
+  `raw-payloads.ts`, `import-batches.ts` for batches and rows, `transactions.ts`); the only code
+  allowed to query those models (lint enforces it). `json.ts` is the JSON-value schema.
+- `src/lib/vault/rows.ts`: repository conventions (`newRowId`, `sealColumn`/`openColumn`,
+  `checkCopies`/`checkIndex` and `VaultIntegrityError`, `storedNumeric`); `indexes.ts`: the four
+  blind indexes; `manifest.ts`: the privacy class of every schema field (its test parses the
+  schema and checks the lint list); `testing.ts`: `testVault()` for unit tests.
 - `src/lib/log.ts`: the only logger in `src/`. Fields are restricted by key name; errors are
   logged as `safeError(e)`.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,

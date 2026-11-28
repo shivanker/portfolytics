@@ -1,11 +1,11 @@
 # Architecture
 
-> **Encryption is not built yet.** Statement and activity upload is the only data source, and
-> nothing runs in the background except a market-data cron. Per-user encryption at rest
-> (`docs/PRIVACY_MODEL.md`) is still to come; `docs/PLAN.md` has the order. Until then private
-> tables, and the valuation snapshot's blobs, are plaintext. The cryptography they will use is in
-> place (see "Vault"), and every read of a user's rows already goes through the one module WP5
-> converts (see "Ledger Loader").
+> **Encryption is half built.** Statement and activity upload is the only data source, and
+> nothing runs in the background except a market-data cron. Accounts, raw payloads, import
+> batches and rows, and transactions are encrypted at rest behind vault repositories (see
+> "Vault"). Broker evidence, reconciliation runs, classification overrides, and the valuation
+> snapshot's blobs are still plaintext until WP5b (`docs/PLAN.md`); the vault manifest lists
+> them as not yet encrypted.
 
 ## Core Principle
 
@@ -85,21 +85,28 @@ Imports are keyed by `TransactionSource` (today `CSV` and `MANUAL`) and each sou
 `API_JSON` stays in the enum so a future connection can add its own source without touching
 the engine; nothing in the commit path assumes a file upload.
 
-1. Store a create-only raw occurrence with provider metadata and SHA-256 hash. Identical
-   bytes remain distinct occurrences; each import batch owns exactly one.
+1. Store a create-only raw occurrence, sealed, with provider metadata and SHA-256 hash (kept
+   as a content-identity blind index). Identical bytes remain distinct occurrences; each
+   import batch owns exactly one.
 2. Parse into canonical account/transaction/instrument DTOs.
 3. Run the dedupe/conflict engine in dry-run mode for preview.
 4. Reclassify every non-invalid row against current ledger state during a serializable
    commit. Insert only rows that are still `NEW`; skip exact duplicates and preserve
-   economic or instrument differences as reviewable conflicts.
+   economic or instrument differences as reviewable conflicts. A row's identity is its dedupe
+   key (`src/lib/ledger/dedup.ts`), stored only as the import-identity blind index; the
+   unique index on (user, account, import identity) with `ON CONFLICT DO NOTHING` makes a
+   repeated import add nothing, and a row that lost a race is re-read by that index and
+   compared.
 5. Manual corrections are represented as import/repair batches, not hidden transaction edits.
 
 ## Identity
 
 Accounts use durable broker metadata such as the broker account number when available. The
-ledger account key is `<institution slug>:<durable key>`, unique per user; a later import of
-the same account updates its descriptive fields and never re-keys it (and never resets a
-wrapper label with an import that carries none).
+ledger account key is `<institution slug>:<durable key>`, unique per user through its
+account-identity blind index; a later import of the same account updates its descriptive
+fields and never re-keys it (and never resets a wrapper label with an import that carries
+none). The key itself, like every descriptive field, is sealed in the account's payload; an
+institution's display name comes from the shared catalogue by slug.
 
 Instruments use aliases from day one so symbols, ISINs, CUSIPs, FIGIs, broker-specific
 symbols, and exchange variants can converge onto one canonical instrument, through the same
@@ -118,19 +125,21 @@ live connections").
 market-data callers read a user's private rows: accounts, transactions (the whole ledger in
 stepper order: trade date, creation time, id), broker position evidence and newest complete
 evidence per account, the newest reconciliation run, classification overrides, first trade
-date per account, and the cheap aggregates the fingerprint uses. WP5 changes its source from
-Prisma rows to decrypted vault rows; its callers do not change. The only other valuation code
-that touches a private table is the snapshot store (`src/lib/valuation/snapshot-store.ts`).
+date per account, and the cheap aggregates the fingerprint uses. Every function takes the
+request's `VaultContext`; accounts and transactions come decrypted from the vault
+repositories, the rest (WP5b) still from Prisma. The only other valuation code that touches a
+private table is the snapshot store (`src/lib/valuation/snapshot-store.ts`).
 
-- Values come back exactly as Prisma returns them. Money and quantities are `Prisma.Decimal`,
-  a decimal.js clone with 20 significant digits, and the valuation engine has always computed
-  with those objects (for example `amount / fxRate` in `settledCash`). Analytics convert to the
-  project's `Decimal` (40 digits) with an exact copy, as the SQL readers' `numeric::text` did.
-  **WP5 must keep the engine's inputs on the same arithmetic**: if the vault decodes to the
-  project's `Decimal`, a division of an input value can differ in the 12th decimal place and
-  `verify` would report the stored snapshot as different from a fresh build.
-- `src/lib/ledger/instrument-facts.ts` builds one user's instrument facts (first and last
-  trade, priced trades, held now) for symbol resolution from the loader's rows.
+- Money and quantities come back as the project's `Decimal` (`src/lib/decimal.ts`, 40
+  significant digits), exact copies of the stored values, so the engine, the analytics, and the
+  vault codec share one arithmetic. (Before WP5 the loader returned `Prisma.Decimal`; the engine
+  copied every input into the project's `Decimal` before computing, so the switch moved no
+  figure.)
+- `loadLedgerAggregates` reads metadata only (counts and newest timestamps) and takes just the
+  owner's id: the valuation state needs no key.
+- `src/lib/ledger/holdings.ts` (`loadLedgerInputs`, `getLedgerHoldings`) and
+  `src/lib/ledger/instrument-facts.ts` build holdings and one user's instrument facts from the
+  loader's rows, in the same order as the valuation.
 
 ## Vault
 
@@ -156,6 +165,50 @@ vectors in its tests pin each format, because changing one breaks stored data.
 - **Codec.** `src/lib/vault/codec.ts` encodes payloads as tagged JSON that round-trips
   Decimal, Date, bigint, and nested data exactly, validated by a zod schema on encode and
   decode. `open` refuses to inflate a compressed payload beyond 64 MiB by default.
+- **Prepared keys.** `preparePayloadKey` and `prepareIndexKey` import a key once into a Node
+  `KeyObject` (`PreparedKey`, opaque, kind-checked); `seal`, `open`, and `blindIndex` accept it
+  and give byte-identical output, about five times faster per call. The `VaultContext` holds
+  its prepared keys for the request; nothing holds them in module state.
+
+### Repositories
+
+Private tables are read and written only through `src/lib/vault/` (the lint rule refuses
+Prisma access to the converted models anywhere else). One module per model in
+`src/lib/vault/repos/` gives typed, decrypted reads and encrypting writes that accept a Prisma
+client or transaction; callers never see ciphertext.
+
+| Model | Plaintext | Sealed (column) | Indexes | Authenticated copies |
+|---|---|---|---|---|
+| `Account` (`accounts.ts`) | id, userId, isActive, timestamps | institution slug, name, type, currency, ledger key, external ids (`payload`) | `identityIndex` (unique per user) | the identity index is recomputed from the key |
+| `RawPayload` (`raw-payloads.ts`) | id, userId, kind, replay status, size, createdAt | content, compressed (`content`); provider, source reference, SHA-256, metadata (`payload`); error (`errorMessage`) | `contentIndex` | kind |
+| `ImportBatch` (`import-batches.ts`) | id, userId, rawPayloadId, status, source, counts, timestamps | file name (`payload`) | | source, rawPayloadId |
+| `ImportRow` (`import-batches.ts`) | id, batch id, row number, disposition, transaction link, createdAt | canonical row, errors, dedupe key (`payload`; bound to the batch owner) | | batch id, row number, disposition |
+| `Transaction` (`transactions.ts`) | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps | instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle date, external id, description, metadata, dedupe key (`payload`) | `importIdentity` (unique per user and account), `instrumentIndex` | accountId, type, tradeDate, source; both indexes recomputed |
+
+- **Conventions** (`src/lib/vault/rows.ts`). Row ids are monotonic UUID v7s made in code before
+  the insert (`newRowId`; ledger order breaks ties on id). `sealColumn` / `openColumn` build
+  the additional authenticated data from the table, column, row id, and the context's user id,
+  so a ciphertext moved to another row, column, or user fails to open. `checkCopies` and
+  `checkIndex` throw `VaultIntegrityError` (table, field, row id; never a value) when a
+  plaintext column or blind index disagrees with the payload. `storedNumeric` stores money,
+  quantities, prices, and rates exactly as the former `numeric(36,12)` columns did (half away
+  from zero to 12 places, at most 24 integer digits), which a test checks against Postgres's
+  own cast. JSON fields keep exactly what a JSON column kept.
+- **Blind indexes** (`src/lib/vault/indexes.ts`), each derived in one place: instrument (the
+  catalogue id), import identity (today's dedupe key, so the same file twice by one user still
+  collides and two users never correlate), account identity (`<institution slug>:<durable
+  key>`), content identity (the SHA-256 hex of the upload).
+- **Queries on encrypted fields.** Filters, ordering, and paging run in the database on
+  plaintext metadata and blind indexes wherever they can (the transactions register pages on
+  trade date, creation time, and id, filters on account and the instrument index, and decrypts
+  only the rows it lists). Account names, now sealed, are ordered in code by UTF-16 code unit.
+- **Manifest** (`src/lib/vault/manifest.ts`). Every field of every model is classified shared,
+  metadata (with a reason), index, private, or not yet encrypted; a test parses
+  `prisma/schema.prisma` against it and checks that the lint rule lists exactly the converted
+  models.
+- **Guardrail tests** (`tests/integration/vault-*.test.ts`): at-rest canaries through the real
+  import path, cross-user and transplant failures, tamper detection, and property-style round
+  trips through every repository.
 
 `src/lib/log.ts` is the only logger in `src/`. A line carries an event name and fields whose
 types are restricted by key, so a value or an error message cannot be logged by accident;
@@ -192,9 +245,10 @@ debugging on.
 - **Vault context** (`src/lib/vault/context.ts`). `requireVault()` (pages) and
   `requireApiVault()` (routes) in `src/lib/security/auth.ts` return a frozen `VaultContext`
   `{ userId, role, keys, debug }`, memoised per request only. Its keys live in a private
-  field, so serialising or inspecting it never shows them. `requireUser()` and
-  `requireApiUser()` verify the same cookie and return the user row for call sites not yet
-  converted. Scripts unlock with `unlockScriptVault()` (`--user <email>` and the password or
+  field, so serialising or inspecting it never shows them. Every page and route that reads
+  converted rows uses these; `requireUser()` and `requireApiUser()` verify the same cookie and
+  return the user row, which pages still use for the navigation bar and a few routes for
+  non-ledger data (settings, admin market links). Scripts unlock with `unlockScriptVault()` (`--user <email>` and the password or
   recovery code); there is no operator bypass.
 - **Throttling** (`throttle.ts`). A claim before each password check counts it as a failure
   in advance (compare-and-swap on the counter, so concurrent guesses cannot slip through);
@@ -473,7 +527,7 @@ is the seam where v2 look-through weights will replace that.
 
 - Pages are server components: `/` (Overview), `/performance`, `/diversification`,
   `/holdings`, and `/holdings/[instrumentId]`. They call the service functions in
-  `src/lib/analytics/services/` with the signed-in user's id and pass serialised DTOs
+  `src/lib/analytics/services/` with the signed-in user's vault context and pass serialised DTOs
   (`src/lib/analytics/types.ts`) to client chart components.
 - Account scope, period, and benchmark travel in the URL (`accounts`, `period`, `from`, `to`,
   `benchmark`) and are preserved across the four pages. An explicit account selection with no
@@ -485,8 +539,11 @@ is the seam where v2 look-through weights will replace that.
   reads, the decoded snapshot, and the ledger shared by every service call of one server
   render (a page calls the filters, its service, and the trust strip), and nothing outlives the
   request (`src/lib/analytics/services/request.ts`). There is no module-level cache of user
-  data. At about 50,000 position-days each analytics page measured about 100 to 450 ms of server time
-  on the development host (`tests/integration/analytics-latency.test.ts`). API routes exist only for mutations and polling:
+  data. At about 50,000 position-days and 2,500 transactions each analytics page measured about
+  100 to 450 ms of server time on the development host before encryption, and about 240 to 540
+  ms once the ledger is decrypted per request (WP5a, host load about 3.5 on 4 CPUs; the
+  performance page's median then sits just above the 500 ms target;
+  `tests/integration/analytics-latency.test.ts`, docs/PLAN.md "5a outcome"). API routes exist only for mutations and polling:
   `/api/analytics/status`, `/api/analytics/recompute`, `/api/cron/market-data` (shared data
   only, bearer secret),
   `/api/analytics/classifications/[instrumentId]`, `/api/analytics/settings`,
