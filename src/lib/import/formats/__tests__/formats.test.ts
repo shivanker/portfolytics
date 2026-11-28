@@ -1,0 +1,317 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { TransactionSource, TransactionType } from "@prisma/client";
+import { detectFormats, getFormat, StatementFormatError } from "@/lib/import/formats";
+import { computeDedupKey } from "@/lib/ledger/dedup";
+import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
+
+/** Synthetic statements (invented accounts, instruments, and amounts). */
+const fixture = (name: string) => fs.readFileSync(path.join(process.cwd(), "tests/fixtures/statements", name), "utf8");
+const IBKR_Q1 = fixture("ibkr-2025-q1.csv");
+const IBKR_FEB_JUN = fixture("ibkr-2025-feb-jun.csv");
+const T212 = fixture("trading212-2025.csv");
+
+const t212Account: CanonicalAccount = { institutionSlug: "trading212", durableKey: "upload:test", name: "T212 test", currency: "GBP" };
+const genericAccount: CanonicalAccount = { institutionSlug: "manual", durableKey: "num:G-1", name: "Generic test", currency: "GBP" };
+
+const row = (tx: CanonicalTransaction) => [tx.tradeDate.toISOString(), tx.type, tx.amount, tx.currency, tx.quantity ?? null, tx.price ?? null, tx.fees, tx.taxes];
+
+describe("the format registry", () => {
+  it("detects each format by its own signature, a broker's format before the generic CSV", () => {
+    expect(detectFormats(IBKR_Q1, "a.csv").map((d) => [d.format.id, d.detection.confidence])).toEqual([["ibkr-activity-statement", "certain"]]);
+    expect(detectFormats(T212, "a.csv").map((d) => [d.format.id, d.detection.confidence])).toEqual([
+      ["trading212-csv", "certain"],
+      ["generic-csv", "possible"]
+    ]);
+    expect(detectFormats("Date,Action,Amount\n2025-01-01,Deposit,10\n", "a.csv").map((d) => d.format.id)).toEqual(["generic-csv"]);
+    expect(detectFormats("hello world\nnot a statement", "a.txt")).toEqual([]);
+    expect(detectFormats("Event,Date,Symbol\nBUY,2024-01-01,ABC\n", "a.csv")).toEqual([]);
+  });
+
+  it("detects a statement whose first line carries a byte-order mark", () => {
+    expect(detectFormats(`﻿${IBKR_Q1}`, "a.csv")[0].format.id).toBe("ibkr-activity-statement");
+  });
+
+  it("knows each format by id", () => {
+    expect(getFormat("trading212-csv")?.identifiesAccount).toBe(false);
+    expect(getFormat("ibkr-activity-statement")?.identifiesAccount).toBe(true);
+    expect(getFormat("generic-csv")?.institutionSlug).toBeNull();
+    expect(getFormat("nope")).toBeNull();
+  });
+});
+
+describe("Trading 212 history exports", () => {
+  const parse = (content = T212, account = t212Account) => getFormat("trading212-csv")!.parse(content, { account });
+
+  it("maps every supported action to a net amount in the account currency", () => {
+    const parsed = parse();
+    expect(parsed.transactions.map(row)).toEqual([
+      ["2025-01-02T09:00:00.000Z", TransactionType.DEPOSIT, "2000", "GBP", null, null, "0", "0"],
+      // A US share: the price is in USD, not the cash currency, so no price is recorded.
+      ["2025-01-03T14:31:05.120Z", TransactionType.BUY, "-720.45", "GBP", "4.5", null, "0.45", "0"],
+      // A London share priced in pence: 2500 GBX is 25 GBP; stamp duty is the tax breakdown.
+      ["2025-01-06T08:15:00.000Z", TransactionType.BUY, "-2505", "GBP", "100", "25", "0", "5"],
+      // The dividend as paid; its withholding tax is in USD, so it is kept in metadata only.
+      ["2025-02-14T12:00:00.000Z", TransactionType.DIVIDEND, "1.53", "GBP", null, null, "0", "0"],
+      ["2025-03-01T00:05:00.000Z", TransactionType.INTEREST, "1.11", "GBP", null, null, "0", "0"],
+      ["2025-03-10T15:00:00.000Z", TransactionType.SELL, "261.75", "GBP", "-1.5", null, "0.15", "0"],
+      ["2025-03-20T10:00:00.000Z", TransactionType.WITHDRAWAL, "-100", "GBP", null, null, "0", "0"]
+    ]);
+    expect(parsed.transactions.every((tx) => tx.source === TransactionSource.CSV && tx.account === t212Account)).toBe(true);
+    expect(parsed.check).toBeNull();
+    expect(parsed.evidence).toEqual([]);
+  });
+
+  it("keeps what it does not record as a field in the row's metadata", () => {
+    const [, buy, , dividend] = parse().transactions;
+    expect(buy.metadata).toEqual({ trading212: { line: 3, action: "Market buy", quotedPrice: "200 USD", exchangeRate: "1.25000000" } });
+    expect(dividend.metadata).toEqual({ trading212: { line: 5, action: "Dividend (Dividend)", "Withholding tax": "0.34 USD", quotedPrice: "0.425 USD" } });
+    expect(buy.instrument).toEqual({ isin: "US99999XMP10", symbol: "XMPL", name: "Example Corp", currency: "USD", aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "XMPL" }] });
+  });
+
+  it("holds out stock split rows with the reason, and counts nothing silently", () => {
+    const parsed = parse();
+    expect(parsed.heldOut.map((r) => [r.location, r.reason])).toEqual([
+      ["line 8", "Trading 212 records a stock split as a closing and an opening row. Splits are not imported from this file yet; record the split as a correction."],
+      ["line 9", "Trading 212 records a stock split as a closing and an opening row. Splits are not imported from this file yet; record the split as a correction."]
+    ]);
+    const dataLines = T212.trim().split("\n").length - 1;
+    expect(parsed.transactions.length + parsed.heldOut.length).toBe(dataLines);
+  });
+
+  it("holds out unsupported actions and unreadable cells instead of failing the file", () => {
+    const header = T212.split("\n")[0];
+    const content = [
+      header,
+      "Currency conversion,2025-04-01 10:00:00,,,,,FX-1,,,,,,,10.00,GBP,,,,,,",
+      "Card debit,2025-04-02 10:00:00,,,,,CARD-1,,,,,,,-5.00,GBP,,,,,,",
+      "Dividend (Return of capital),2025-04-03 10:00:00,US99999XMP10,XMPL,Example Corp,,,1,1,USD,,,,0.80,GBP,,,,,,",
+      "Mystery action,2025-04-04 10:00:00,,,,,M-1,,,,,,,1.00,GBP,,,,,,",
+      "Deposit,04/05/2025,,,,,DEP-9,,,,,,,1.00,GBP,,,,,,",
+      "Deposit,2025-04-06 10:00:00,,,,,DEP-10,,,,,,,1.0.0,GBP,,,,,,",
+      "Market buy,2025-04-07 10:00:00,US99999XMP10,XMPL,Example Corp,,ORD-9,,200,USD,1.25,,,10.00,GBP,,,,,,"
+    ].join("\n");
+    const parsed = parse(content);
+    expect(parsed.transactions).toEqual([]);
+    expect(parsed.heldOut.map((r) => r.reason)).toEqual([
+      "Currency conversions inside the account are not imported yet.",
+      "Card spending and cashback are not imported. Add the cash movement as a correction if the account's cash must include it.",
+      '"Dividend (Return of capital)" rows are not imported yet: the dividend income is imported from the dividend row itself.',
+      'The action "Mystery action" is not supported by this importer.',
+      'Time "04/05/2025" is not a date and time this importer reads (YYYY-MM-DD HH:MM:SS); the row is not imported.',
+      'Total "1.0.0" is not a number; the row is not imported.',
+      "No. of shares must be a positive number on a trade; the row is not imported."
+    ]);
+  });
+
+  it("numbers a repeated id, and keys a row without an id by its facts so an overlapping export adds nothing new", () => {
+    const header = T212.split("\n")[0];
+    const lines = T212.trim().split("\n").slice(1);
+    const dividend = lines.find((line) => line.startsWith("Dividend"))!;
+    // The same rows in a different order, with the dividend's identical twin.
+    const later = parse([header, dividend, ...lines.slice().reverse(), dividend].join("\n"));
+    const first = parse();
+    const keys = (txs: CanonicalTransaction[]) => new Set(txs.map(computeDedupKey));
+    for (const key of keys(first.transactions)) expect(keys(later.transactions).has(key)).toBe(true);
+    const dividends = later.transactions.filter((tx) => tx.type === TransactionType.DIVIDEND);
+    expect(dividends.map((tx) => tx.stableRowKey).sort()).toEqual(["1", "2", "3"]);
+
+    const repeated = parse([header, lines[0], lines[0].replace("2000.00", "2500.00")].join("\n"));
+    expect(repeated.transactions.map((tx) => tx.externalId)).toEqual(["DEP-0001", "DEP-0001#2"]);
+  });
+
+  it("reads old exports whose headings carry the currency, and Time (UTC)", () => {
+    const content = ["Action,Time (UTC),ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Exchange rate,Total (GBP),Stamp duty (GBP),ID", "Market buy,2021-06-01 10:00:00,GB00SAMPLE01,SMPL,Sample,10,2500,GBX,1,251.25,1.25,OLD-1"].join("\n");
+    const [buy] = parse(content).transactions;
+    expect(row(buy)).toEqual(["2021-06-01T10:00:00.000Z", TransactionType.BUY, "-251.25", "GBP", "10", "25", "0", "1.25"]);
+  });
+
+  it("reports columns it does not read and a currency that differs from the account's", () => {
+    const content = T212.replace("Action,Time,", "Action,Time,Mystery column,").replace(/\n([^,\n]*),([^,\n]*),/g, "\n$1,$2,x,");
+    expect(parse(content, { ...t212Account, currency: "EUR" }).notes).toEqual([
+      "Column not read: Mystery column.",
+      "The file's totals are in GBP, but the account's currency is EUR. Amounts are recorded in the currency the file gives."
+    ]);
+  });
+
+  it("refuses an account at another broker, and a missing account", () => {
+    expect(() => parse(T212, genericAccount)).toThrow(StatementFormatError);
+    expect(() => getFormat("trading212-csv")!.parse(T212, {})).toThrow("Choose the Trading 212 account this file belongs to.");
+  });
+});
+
+describe("generic transactions CSV", () => {
+  const parse = (content: string) => getFormat("generic-csv")!.parse(content, { account: genericAccount });
+
+  it("maps recognised actions to net signed amounts, with exact decimals", () => {
+    const parsed = parse(
+      [
+        "Date,Type,Symbol,ISIN,Quantity,Price,Amount,Currency,Commission,Reference",
+        "2025-01-02,Deposit,,,,,1000.10,GBP,,R-1",
+        "02/01/2025,Buy,ABC,XS0000000AB1,3,100.123456789,300.37,GBP,0.0,R-2",
+        "2025-01-05T10:00:00Z,Sell,ABC,XS0000000AB1,1,110,109.5,GBP,0.5,R-3",
+        "2025-01-06,Dividend,ABC,XS0000000AB1,,,1.2,GBP,,R-4",
+        "2025-01-07,Account fee,,,,,2,GBP,,R-5",
+        "2025-01-08,Withdrawal,,,,,50,GBP,,R-6"
+      ].join("\n")
+    );
+    expect(parsed.transactions.map(row)).toEqual([
+      ["2025-01-02T00:00:00.000Z", TransactionType.DEPOSIT, "1000.1", "GBP", null, null, "0", "0"],
+      ["2025-01-02T00:00:00.000Z", TransactionType.BUY, "-300.37", "GBP", "3", "100.123456789", "0", "0"],
+      ["2025-01-05T10:00:00.000Z", TransactionType.SELL, "109.5", "GBP", "-1", "110", "0.5", "0"],
+      ["2025-01-06T00:00:00.000Z", TransactionType.DIVIDEND, "1.2", "GBP", null, null, "0", "0"],
+      ["2025-01-07T00:00:00.000Z", TransactionType.FEE, "-2", "GBP", null, null, "0", "0"],
+      ["2025-01-08T00:00:00.000Z", TransactionType.WITHDRAWAL, "-50", "GBP", null, null, "0", "0"]
+    ]);
+    expect(parsed.transactions[1].externalId).toBe("R-2");
+    expect(parsed.heldOut).toEqual([]);
+  });
+
+  it("holds out what it cannot support, each with its line and reason", () => {
+    const parsed = parse(
+      [
+        "Date,Action,Symbol,Quantity,Amount,Currency",
+        "2025-01-02,Transfer in,ABC,5,0,GBP",
+        "2025-01-03,Stock vest,ABC,5,0,GBP",
+        "2025-01-04,Reorganisation,ABC,5,0,GBP",
+        "2025-13-01,Deposit,,,10,GBP",
+        "2025-01-05,Buy,,1,10,GBP",
+        "2025-01-06,Deposit,,,ten,GBP",
+        "2025-01-07,Deposit,,,10,pounds"
+      ].join("\n")
+    );
+    expect(parsed.transactions).toEqual([]);
+    expect(parsed.heldOut.map((r) => [r.location, r.reason])).toEqual([
+      ["line 2", "Transfers, vests, and splits are not imported from a generic CSV: they need a market value or a ratio the file does not give. Record them as a correction."],
+      ["line 3", "Transfers, vests, and splits are not imported from a generic CSV: they need a market value or a ratio the file does not give. Record them as a correction."],
+      ["line 4", 'The action "Reorganisation" is not recognised (an action must say buy, sell, deposit, withdrawal, dividend, interest, fee, or tax).'],
+      ["line 5", 'Date "2025-13-01" is not a real date; the row is not imported.'],
+      ["line 6", "The row names no instrument (no symbol or ISIN); the row is not imported."],
+      ["line 7", 'Amount "ten" is not a number; the row is not imported.'],
+      ["line 8", 'The currency "POUNDS" is not a currency code; the row is not imported.']
+    ]);
+  });
+
+  it("gives identical rows without an id distinct, position-independent identities", () => {
+    const header = "Date,Action,Amount,Currency";
+    const a = parse([header, "2025-01-02,Deposit,10,GBP", "2025-01-02,Deposit,10,GBP"].join("\n"));
+    const b = parse([header, "2025-01-01,Deposit,5,GBP", "2025-01-02,Deposit,10,GBP", "2025-01-02,Deposit,10,GBP", "2025-01-03,Deposit,7,GBP"].join("\n"));
+    const keysA = a.transactions.map(computeDedupKey);
+    expect(new Set(keysA).size).toBe(2);
+    const keysB = new Set(b.transactions.map(computeDedupKey));
+    for (const key of keysA) expect(keysB.has(key)).toBe(true);
+  });
+
+  it("refuses a file without the core columns, and a missing account", () => {
+    expect(() => parse("Date,Amount\n2025-01-01,1\n")).toThrow("The file needs a date, an action (or type), and an amount column.");
+    expect(() => getFormat("generic-csv")!.parse("Date,Action,Amount\n", {})).toThrow("Choose the account this file belongs to.");
+  });
+});
+
+describe("Interactive Brokers activity statements through the registry", () => {
+  const format = getFormat("ibkr-activity-statement")!;
+
+  it("names its account, and turns every cash-moving row into a ledger row", () => {
+    const parsed = format.parse(IBKR_Q1, { accountType: "GIA" });
+    expect(parsed.accounts).toEqual([
+      { institutionSlug: "ibkr", durableKey: "num:U9000001", name: "Interactive Brokers U9000001", accountType: "GIA", brokerAccountRef: "U9000001", currency: "GBP" }
+    ]);
+    expect(parsed.period).toEqual({ from: "2025-01-01", to: "2025-03-31" });
+    expect(parsed.transactions.map((tx) => [tx.type, tx.amount, tx.currency])).toEqual([
+      [TransactionType.DEPOSIT, "10000", "GBP"],
+      [TransactionType.FX, "-4000", "GBP"],
+      [TransactionType.FX, "5000", "USD"],
+      [TransactionType.FEE, "-2", "GBP"],
+      [TransactionType.BUY, "-4001", "USD"],
+      [TransactionType.BUY, "-2503", "GBP"],
+      [TransactionType.INTEREST, "4.2", "GBP"],
+      [TransactionType.DIVIDEND, "10", "USD"],
+      [TransactionType.TAX, "-1.5", "USD"],
+      [TransactionType.FEE, "-5", "GBP"],
+      [TransactionType.SELL, "1049", "USD"],
+      [TransactionType.WITHDRAWAL, "-500", "GBP"],
+      [TransactionType.TAX, "-1", "GBP"]
+    ]);
+    expect(parsed.periodTotals.map((tx) => tx.amount)).toEqual(["-1"]);
+    expect(parsed.opening).toEqual([{ accountKey: "ibkr:num:U9000001", hasCash: false, hasPositions: false }]);
+  });
+
+  it("passes its self-check, and states its ending positions and cash as evidence", () => {
+    const parsed = format.parse(IBKR_Q1, {});
+    const check = parsed.check!(parsed.transactions);
+    expect(check.passed).toBe(true);
+    expect(check.figures.map((f) => [f.kind, f.label, f.opening.toFixed(), f.computed.toFixed(), f.reported.toFixed(), f.ok])).toEqual([
+      ["cash", "GBP", "0", "2993.2", "2993.2", true],
+      ["cash", "USD", "0", "2056.5", "2056.5", true],
+      ["position", "SMPL", "0", "100", "100", true],
+      ["position", "XMPL", "0", "15", "15", true]
+    ]);
+    expect(parsed.evidence).toHaveLength(1);
+    const [evidence] = parsed.evidence;
+    expect(evidence.asOf.toISOString()).toBe("2025-04-01T03:59:59.000Z"); // 23:59:59 New York time on the last day
+    expect(evidence.positions?.map((p) => [p.instrument.symbol, p.quantity, p.marketValue, p.currency])).toEqual([
+      ["SMPL", "100", "2600", "GBP"],
+      ["XMPL", "15", "3075", "USD"]
+    ]);
+    expect(evidence.cash).toEqual([
+      { currency: "GBP", balance: "2993.2" },
+      { currency: "USD", balance: "2056.5" }
+    ]);
+    // The evidence names each instrument exactly as the trades do, so both resolve to one instrument.
+    expect(evidence.positions![1].instrument).toEqual(parsed.transactions.find((tx) => tx.instrument?.symbol === "XMPL")!.instrument);
+  });
+
+  it("holds out an unknown section and reports detail rows it does not import as separate rows", () => {
+    const parsed = format.parse(IBKR_Q1, {});
+    expect(parsed.heldOut).toEqual([
+      { location: "Broker Notices, row 1", reason: 'The section "Broker Notices" is not understood by this importer.', text: "Synthetic notice about a change of terms" }
+    ]);
+    expect(parsed.notes).toEqual([
+      "1 Trades Trade rows (detail of an Order row) are not separate ledger rows.",
+      "1 Trades ClosedLot rows (detail of an Order row) are not separate ledger rows."
+    ]);
+  });
+
+  it("runs the self-check on exactly the rows given, naming the figure that disagrees", () => {
+    const parsed = format.parse(IBKR_Q1, {});
+    const withoutTotal = parsed.transactions.filter((tx) => !parsed.periodTotals.includes(tx));
+    const check = parsed.check!(withoutTotal);
+    expect(check.passed).toBe(false);
+    expect(check.figures.filter((f) => !f.ok).map((f) => [f.label, f.computed.toFixed(), f.reported.toFixed()])).toEqual([["GBP", "2994.2", "2993.2"]]);
+    expect(check.problems).toEqual([]);
+  });
+
+  it("fails its self-check when a corporate action changes a position, and holds the action out", () => {
+    const content = IBKR_FEB_JUN.replace("Open Positions,Data,Summary,Stocks,GBP,SMPL,100,", "Open Positions,Data,Summary,Stocks,GBP,SMPL,200,").concat(
+      "Corporate Actions,Header,Asset Category,Currency,Report Date,Date/Time,Description,Quantity,Proceeds,Value,Realized P/L,Code\n",
+      'Corporate Actions,Data,Stocks,GBP,2025-05-20,"2025-05-19, 20:25:00",SMPL(GB00SAMPLE01) Split 2 for 1 (SMPL, SAMPLE HOLDINGS PLC, GB00SAMPLE01),100,0,0,0,\n'
+    );
+    const parsed = format.parse(content, {});
+    const check = parsed.check!(parsed.transactions);
+    expect(check.passed).toBe(false);
+    expect(check.figures.filter((f) => !f.ok).map((f) => [f.kind, f.label, f.computed.toFixed(), f.reported.toFixed()])).toEqual([["position", "SMPL", "100", "200"]]);
+    expect(parsed.heldOut.map((r) => r.location)).toEqual(["Corporate Actions, row 1"]);
+    // The broker's own report is still evidence: what reconciliation compares with.
+    expect(parsed.evidence[0].positions?.find((p) => p.instrument.symbol === "SMPL")?.quantity).toBe("200");
+  });
+
+  it("does not store an incomplete position list as complete evidence", () => {
+    const content = IBKR_Q1.replace("Open Positions,Total,,Stocks,,,,,,,,,,", "Open Positions,Data,Summary,Equity and Index Options,USD,XMPL 250620C00200000,1,100,1,100,1,100,0,");
+    const parsed = format.parse(content, {});
+    expect(parsed.evidence[0].positions).toBeNull();
+    expect(parsed.evidence[0].cash).not.toBeNull();
+    expect(parsed.evidence[0].note).toContain("not stored as complete evidence");
+    expect(parsed.heldOut.map((r) => r.reason)).toContain('Positions in "Equity and Index Options" are not imported yet (only stocks and ETFs are).');
+  });
+
+  it("refuses a statement that covers several accounts", () => {
+    const content = IBKR_Q1.replace("Deposits & Withdrawals,Header,Currency,", "Deposits & Withdrawals,Header,Account,Currency,");
+    expect(() => format.parse(content, {})).toThrow("This statement covers several accounts. Download one activity statement per account and upload each.");
+  });
+
+  it("reports a column it does not know in a section it reads", () => {
+    const content = IBKR_Q1.replace("Interest,Header,Currency,Date,Description,Amount", "Interest,Header,Currency,Date,Description,Amount,Mystery");
+    expect(format.parse(content, {}).notes).toContain("Column not read: Interest: Mystery.");
+  });
+});

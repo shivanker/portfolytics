@@ -1,0 +1,47 @@
+Statement,Header,Field Name,Field Value
+Statement,Data,BrokerName,Interactive Brokers
+Statement,Data,Title,Activity Statement
+Statement,Data,Period,"February 1, 2025 - June 30, 2025"
+Account Information,Header,Field Name,Field Value
+Account Information,Data,Name,Synthetic Test Holder
+Account Information,Data,Account,U9000001
+Account Information,Data,Base Currency,GBP
+Cash Report,Header,Currency Summary,Currency,Total,Securities,Futures
+Cash Report,Data,Starting Cash,GBP,3495,3495,0
+Cash Report,Data,Deposits,GBP,1000,1000,0
+Cash Report,Data,Withdrawals,GBP,-500,-500,0
+Cash Report,Data,Sales Tax,GBP,-1,-1,0
+Cash Report,Data,Ending Cash,GBP,3996.3,3996.3,0
+Cash Report,Data,Starting Cash,USD,999,999,0
+Cash Report,Data,Ending Cash,USD,1111.875,1111.875,0
+Mark-to-Market Performance Summary,Header,Asset Category,Symbol,Prior Quantity,Current Quantity,Prior Price,Current Price
+Mark-to-Market Performance Summary,Data,Stocks,SMPL,100,100,25.5,27
+Mark-to-Market Performance Summary,Data,Stocks,XMPL,20,20,201,195
+Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value,Unrealized P/L,Code
+Open Positions,Data,Summary,Stocks,GBP,SMPL,100,1,25.03,2503,27,2700,197,
+Open Positions,Data,Summary,Stocks,USD,XMPL,20,1,197.6,3951.75,195,3900,-51.75,
+Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Realized P/L,MTM P/L,Code
+Trades,Data,Order,Stocks,USD,XMPL,"2025-03-20, 14:00:00",-5,210,209,1050,-1,-1000.25,48.75,5,C
+Trades,Data,Order,Stocks,USD,XMPL,"2025-06-10, 10:00:00",5,190,195,-950,-1,951,0,25,O
+Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount
+Deposits & Withdrawals,Data,GBP,2025-03-25,Disbursement Initiated by Synthetic Test Holder,-500
+Deposits & Withdrawals,Data,GBP,2025-04-02,Electronic Fund Transfer,1000
+Deposits & Withdrawals,Data,Total,,,500
+Fees,Header,Subtitle,Currency,Date,Description,Amount
+Fees,Data,Other Fees,GBP,2025-03-03,Market data subscription for Feb 2025,-5
+Fees,Data,Total,,,,-5
+Dividends,Header,Currency,Date,Description,Amount
+Dividends,Data,USD,2025-02-14,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share (Ordinary Dividend),10
+Dividends,Data,USD,2025-05-15,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share (Ordinary Dividend),7.5
+Dividends,Data,Total,,,17.5
+Withholding Tax,Header,Currency,Date,Description,Amount,Code
+Withholding Tax,Data,USD,2025-02-14,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share - US Tax,-1.5,
+Withholding Tax,Data,USD,2025-05-15,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share - US Tax,-1.125,
+Withholding Tax,Data,Total,,,-2.625,
+Interest,Header,Currency,Date,Description,Amount
+Interest,Data,GBP,2025-02-03,GBP Credit Interest for Jan-2025,4.2
+Interest,Data,GBP,2025-05-02,GBP Credit Interest for Apr-2025,3.1
+Interest,Data,Total,,,7.3
+Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code
+Financial Instrument Information,Data,Stocks,SMPL,SAMPLE HOLDINGS PLC,900000002,GB00SAMPLE01,SMPL,LSE,1,COMMON,
+Financial Instrument Information,Data,Stocks,XMPL,EXAMPLE CORP,900000001,US99999XMP10,XMPL,NASDAQ,1,COMMON,

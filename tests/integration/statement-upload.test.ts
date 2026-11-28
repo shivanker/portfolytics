@@ -1,0 +1,440 @@
+/**
+ * The statement upload flow against Postgres (src/lib/import/statements.ts and the commit and
+ * rollback in src/lib/ledger/ingestion.ts): preview, commit, re-upload, an overlapping later
+ * statement, conflicts, rollback, the evidence rule, and reconciliation from a statement's own
+ * evidence. Every statement is synthetic (tests/fixtures/statements).
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { gzipSync } from "node:zlib";
+import { ImportBatchStatus, PrismaClient, RawPayloadKind, ReplayStatus, TransactionSource, TransactionType } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { readStatementSummary, type StatementSummary } from "@/lib/import/statement-summary";
+import { previewStatementUpload, replayStoredUpload, type StatementUpload } from "@/lib/import/statements";
+import { inflateUpload } from "@/lib/import/upload";
+import { getLedgerHoldings } from "@/lib/ledger/holdings";
+import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { runReconciliation } from "@/lib/ledger/reconciliation";
+import { storeBrokerSnapshots, storeStatementEvidence } from "@/lib/ledger/snapshots";
+import { storeRawPayload } from "@/lib/raw-payloads";
+import type { VaultContext } from "@/lib/vault/context";
+import { findAccountByKey, listAccounts } from "@/lib/vault/repos/accounts";
+import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
+import { getImportBatch, getImportBatchWithRows } from "@/lib/vault/repos/import-batches";
+import type { JsonValue } from "@/lib/vault/repos/json";
+import { getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
+import { countTransactions } from "@/lib/vault/repos/transactions";
+import { createVaultUser } from "./helpers/vault-user";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+  throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
+}
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+
+const fixture = (name: string) => fs.readFileSync(path.join(process.cwd(), "tests/fixtures/statements", name), "utf8");
+const Q1 = fixture("ibkr-2025-q1.csv");
+const FEB_JUN = fixture("ibkr-2025-feb-jun.csv");
+const T212 = fixture("trading212-2025.csv");
+const ACCOUNT_KEY = "ibkr:num:U9000001";
+const EMAIL_PREFIX = "statement-upload-";
+const SYMBOLS = ["XMPL", "SMPL"];
+
+let vault: VaultContext;
+let userCounter = 0;
+
+async function freshUser(): Promise<VaultContext> {
+  userCounter += 1;
+  return (await createVaultUser(prisma, { email: `${EMAIL_PREFIX}${userCounter}-${Date.now()}@example.test` })).vault;
+}
+
+async function cleanUp() {
+  await prisma.user.deleteMany({ where: { email: { startsWith: EMAIL_PREFIX } } });
+  await prisma.instrument.deleteMany({ where: { symbol: { in: SYMBOLS } } });
+}
+
+const upload = (content: string, fileName: string, extra: Partial<StatementUpload> = {}) => previewStatementUpload(prisma, vault, { content, fileName, ...extra });
+
+async function summaryOf(batchId: string): Promise<StatementSummary> {
+  return readStatementSummary((await getImportBatch(prisma, vault, batchId))!.statement)!;
+}
+
+beforeAll(cleanUp);
+beforeEach(async () => {
+  vault = await freshUser();
+});
+afterAll(async () => {
+  await cleanUp();
+  await prisma.$disconnect();
+});
+
+describe("uploading an activity statement", () => {
+  it("stores the file verbatim before staging, and previews rows, held-out rows, the self-check, and evidence", async () => {
+    const preview = await upload(inflateUpload(gzipSync(Buffer.from(Q1, "utf8"))), "q1.csv", { accountType: "GIA" });
+
+    expect(preview.format).toMatchObject({ id: "ibkr-activity-statement", label: "Interactive Brokers activity statement (CSV)" });
+    expect(preview.period).toEqual({ from: "2025-01-01", to: "2025-03-31" });
+    expect(preview.accounts).toEqual([{ name: "Interactive Brokers U9000001", institution: "ibkr", accountType: "GIA", currency: "GBP", status: "new", accountId: null }]);
+    expect(preview.counts).toEqual({ rows: 13, new: 13, duplicate: 0, conflict: 0, invalid: 0, heldOut: 1 });
+    expect(preview.heldOut).toEqual([{ location: "Broker Notices, row 1", reason: 'The section "Broker Notices" is not understood by this importer.', text: "Synthetic notice about a change of terms" }]);
+    expect(preview.selfCheck?.passed).toBe(true);
+    expect(preview.selfCheck?.figures.map((f) => [f.label, f.computed, f.reported, f.difference])).toEqual([
+      ["GBP", "2993.2", "2993.2", "0"],
+      ["USD", "2056.5", "2056.5", "0"],
+      ["SMPL", "100", "100", "0"],
+      ["XMPL", "15", "15", "0"]
+    ]);
+    expect(preview.evidence).toEqual([
+      {
+        account: "Interactive Brokers U9000001",
+        asOf: "2025-04-01T03:59:59.000Z",
+        positions: 2,
+        cash: [
+          { currency: "GBP", balance: "2993.2" },
+          { currency: "USD", balance: "2056.5" }
+        ],
+        disposition: "NEW",
+        note: null,
+        reason: null
+      }
+    ]);
+    // Values cross the API as exact decimal strings.
+    expect(preview.rows.find((row) => row.type === "BUY" && row.currency === "USD")).toMatchObject({ quantity: "20", price: "200", amount: "-4001", instrument: "XMPL" });
+
+    const batch = (await getImportBatch(prisma, vault, preview.id))!;
+    expect(batch).toMatchObject({ status: ImportBatchStatus.STAGED, source: TransactionSource.CSV, heldOutCount: 1, filename: "q1.csv" });
+    const raw = (await getRawPayloadWithContent(prisma, vault, batch.rawPayloadId))!;
+    expect(raw).toMatchObject({ kind: RawPayloadKind.CSV_TEXT, provider: "ibkr-statement", replayStatus: ReplayStatus.PARSED, sourceRef: "q1.csv" });
+    expect(raw.content).toBe(Q1);
+    expect(await countTransactions(prisma, vault)).toBe(0);
+    expect(await listSnapshotSets(prisma, vault)).toEqual([]);
+  });
+
+  it("commits the rows and stores the statement's evidence with the batch, so reconciliation matches from the statement alone", async () => {
+    const preview = await upload(Q1, "q1.csv");
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    expect(committed).toMatchObject({ status: ImportBatchStatus.COMMITTED, insertedCount: 13, duplicateCount: 0, conflictCount: 0 });
+
+    const [set] = await listSnapshotSets(prisma, vault);
+    expect(set).toMatchObject({ rawPayloadId: committed.rawPayloadId, source: TransactionSource.CSV, positionsComplete: true, cashComplete: true });
+    expect(set.asOf.toISOString()).toBe("2025-04-01T03:59:59.000Z");
+    expect(set.cashBalances.map((c) => [c.currency, c.balance.toFixed()])).toEqual([["GBP", "2993.2"], ["USD", "2056.5"]]);
+    expect((await summaryOf(preview.id)).evidence[0].result).toEqual({ disposition: "STORED", setId: set.id });
+
+    const account = (await findAccountByKey(prisma, vault, ACCOUNT_KEY))!;
+    expect(account).toMatchObject({ name: "Interactive Brokers U9000001", currency: "GBP", institutionSlug: "ibkr", brokerAccountRef: "U9000001" });
+    const holdings = await getLedgerHoldings(prisma, vault);
+    expect(holdings.cash.map((c) => [c.currency, c.balance.toFixed()]).sort()).toEqual([["GBP", "2993.2"], ["USD", "2056.5"]]);
+
+    const run = await runReconciliation(prisma, vault);
+    expect(run.status).toBe("MATCHED");
+    expect(run.items.map((item) => [item.kind, item.instrument?.symbol ?? item.currency, item.status, item.brokerSnapshotSetId])).toEqual(
+      expect.arrayContaining([
+        ["POSITION", "XMPL", "MATCHED", set.id],
+        ["POSITION", "SMPL", "MATCHED", set.id],
+        ["CASH", "GBP", "MATCHED", set.id],
+        ["CASH", "USD", "MATCHED", set.id]
+      ])
+    );
+    expect(run.items).toHaveLength(4);
+  });
+
+  it("adds nothing when the same file is uploaded again, and says so", async () => {
+    await commitImportBatch(prisma, vault, (await upload(Q1, "q1.csv")).id);
+    const again = await upload(Q1, "q1-again.csv");
+    expect(again.counts).toMatchObject({ new: 0, duplicate: 13, conflict: 0 });
+    expect(again.accounts[0].status).toBe("existing");
+    expect(again.evidence[0].disposition).toBe("DUPLICATE");
+    expect(again.warnings[0]).toMatch(/^You uploaded this exact file before \(once, last on \d{4}-\d{2}-\d{2}\)/);
+
+    const committed = await commitImportBatch(prisma, vault, again.id);
+    expect(committed.insertedCount).toBe(0);
+    expect(await countTransactions(prisma, vault)).toBe(13);
+    const sets = await listSnapshotSets(prisma, vault);
+    expect(sets).toHaveLength(1);
+    expect((await summaryOf(again.id)).evidence[0].result).toEqual({ disposition: "DUPLICATE", setId: sets[0].id });
+  });
+
+  it("adds only the new rows of an overlapping later statement, holds out its overlapping period total, and matches the broker", async () => {
+    await commitImportBatch(prisma, vault, (await upload(Q1, "q1.csv")).id);
+    const later = await upload(FEB_JUN, "feb-jun.csv");
+    expect(later.counts).toMatchObject({ rows: 11, new: 5, duplicate: 6, conflict: 0, heldOut: 1 });
+    // The later statement's Sales Tax total covers February to June and includes the March charge
+    // already imported with the first statement's total: it is held out, not counted twice.
+    expect(later.heldOut).toEqual([
+      {
+        location: "Cash Report (a total for the whole period)",
+        reason:
+          "This total covers 2025-02-01 to 2025-06-30, which overlaps a statement already imported for this account (2025-01-01 to 2025-03-31). A total cannot be split by date, so it is held out rather than counted twice; the self-check shows the difference.",
+        text: "Sales Tax for 2025-02-01 to 2025-06-30 (the statement gives a total only, so it is dated at the period end): -1 GBP"
+      }
+    ]);
+    // The self-check runs on the staged rows, so it names exactly that difference.
+    expect(later.selfCheck?.passed).toBe(false);
+    expect(later.selfCheck?.figures.filter((f) => !f.ok).map((f) => [f.label, f.computed, f.reported, f.difference])).toEqual([["GBP", "3997.3", "3996.3", "1"]]);
+    expect(later.evidence[0]).toMatchObject({ asOf: "2025-07-01T03:59:59.000Z", disposition: "NEW" });
+
+    await expect(commitImportBatch(prisma, vault, later.id)).rejects.toMatchObject({ status: 409, code: "SELF_CHECK_FAILED" });
+    expect(await countTransactions(prisma, vault)).toBe(13);
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(1);
+
+    const committed = await commitImportBatch(prisma, vault, later.id, { acceptSelfCheckFailure: true });
+    expect(committed.insertedCount).toBe(5);
+    expect(committed.heldOutCount).toBe(1);
+    expect(await countTransactions(prisma, vault)).toBe(18);
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(2);
+
+    const holdings = await getLedgerHoldings(prisma, vault);
+    expect(holdings.cash.map((c) => [c.currency, c.balance.toFixed()]).sort()).toEqual([["GBP", "3996.3"], ["USD", "1111.875"]]);
+    const run = await runReconciliation(prisma, vault);
+    expect(run.status).toBe("MATCHED");
+    const laterSet = (await listSnapshotSets(prisma, vault)).find((set) => set.asOf.toISOString() === "2025-07-01T03:59:59.000Z")!;
+    expect(new Set(run.items.map((item) => item.brokerSnapshotSetId))).toEqual(new Set([laterSet.id]));
+  });
+
+  it("imports a statement's period total when no other statement overlaps it, and warns that it opens with balances", async () => {
+    const alone = await upload(FEB_JUN, "feb-jun.csv");
+    expect(alone.counts).toMatchObject({ rows: 12, new: 12, heldOut: 0 });
+    expect(alone.selfCheck?.passed).toBe(true);
+    expect(alone.warnings).toContain('"Interactive Brokers U9000001" is new to your ledger, but this statement opens with existing cash and positions. Upload the earlier statements too, or the ledger will not match the broker.');
+  });
+  it("keeps an economic difference as a reviewable conflict, never an overwrite, and differing evidence is not stored", async () => {
+    await commitImportBatch(prisma, vault, (await upload(Q1, "q1.csv")).id);
+    const changed = Q1.replace('Trades,Data,Order,Stocks,USD,XMPL,"2025-01-08, 10:30:00",20,200,201,-4000,-1,', 'Trades,Data,Order,Stocks,USD,XMPL,"2025-01-08, 10:30:00",20,200,201,-4000,-2,')
+      .replace("Cash Report,Data,Ending Cash,USD,2056.5,2056.5,0", "Cash Report,Data,Ending Cash,USD,2055.5,2055.5,0");
+    const preview = await upload(changed, "q1-corrected.csv");
+    expect(preview.counts).toMatchObject({ new: 0, duplicate: 12, conflict: 1 });
+    const conflict = preview.rows.find((row) => row.disposition === "CONFLICT")!;
+    expect(conflict.messages).toEqual(["amount: the ledger has -4001, the file has -4002", "fees: the ledger has 1, the file has 2"]);
+    expect(preview.evidence[0]).toMatchObject({ disposition: "CONFLICT", reason: "Evidence for this account at this time is already stored and differs; it is not replaced." });
+
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    expect(committed.conflictCount).toBe(1);
+    const sets = await listSnapshotSets(prisma, vault);
+    expect(sets).toHaveLength(1);
+    expect(sets[0].cashBalances.find((c) => c.currency === "USD")?.balance.toFixed()).toBe("2056.5");
+    const holdings = await getLedgerHoldings(prisma, vault);
+    expect(holdings.cash.find((c) => c.currency === "USD")?.balance.toFixed()).toBe("2056.5");
+    expect((await summaryOf(preview.id)).evidence[0].result?.disposition).toBe("CONFLICT");
+  });
+
+  it("rolls back exactly what a batch added: its rows, its evidence, and the reconciliation runs that used it", async () => {
+    const first = await upload(Q1, "q1.csv");
+    await commitImportBatch(prisma, vault, first.id);
+    const later = await upload(FEB_JUN, "feb-jun.csv");
+    await commitImportBatch(prisma, vault, later.id, { acceptSelfCheckFailure: true });
+    await runReconciliation(prisma, vault);
+    const [q1Set, laterSet] = await listSnapshotSets(prisma, vault);
+
+    const rolledBack = await rollbackImportBatch(prisma, vault, later.id);
+    expect(rolledBack.status).toBe(ImportBatchStatus.ROLLED_BACK);
+    expect(await countTransactions(prisma, vault)).toBe(13);
+    expect((await listSnapshotSets(prisma, vault)).map((set) => set.id)).toEqual([q1Set.id]);
+    expect(await listReconciliationRuns(prisma, vault)).toEqual([]);
+    expect(laterSet.rawPayloadId).toBe((await getImportBatch(prisma, vault, later.id))!.rawPayloadId);
+
+    // Reconciliation now uses the first statement's evidence again.
+    const run = await runReconciliation(prisma, vault);
+    expect(run.status).toBe("MATCHED");
+    expect(new Set(run.items.map((item) => item.brokerSnapshotSetId))).toEqual(new Set([q1Set.id]));
+  });
+
+  it("refuses to roll back evidence another committed upload confirms", async () => {
+    const first = await upload(Q1, "q1.csv");
+    await commitImportBatch(prisma, vault, first.id);
+    // The same ending positions and cash, with no rows: its evidence matches the first's.
+    const lines = Q1.split("\n").filter((line) => /^(Statement|Account Information|Cash Report|Open Positions|Financial Instrument Information),/.test(line) && !line.includes("Sales Tax"));
+    const positionsOnly = lines.join("\n").replace("Cash Report,Data,Starting Cash,GBP,0,0,0", "Cash Report,Data,Starting Cash,GBP,2993.2,2993.2,0").replace("Cash Report,Data,Starting Cash,USD,0,0,0", "Cash Report,Data,Starting Cash,USD,2056.5,2056.5,0");
+    const second = await upload(positionsOnly, "positions.csv");
+    expect(second.counts.rows).toBe(0);
+    expect(second.evidence[0].disposition).toBe("DUPLICATE");
+    await commitImportBatch(prisma, vault, second.id, { acceptSelfCheckFailure: true });
+
+    await expect(rollbackImportBatch(prisma, vault, first.id)).rejects.toMatchObject({ status: 409 });
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(1);
+    await rollbackImportBatch(prisma, vault, second.id);
+    await rollbackImportBatch(prisma, vault, first.id);
+    expect(await listSnapshotSets(prisma, vault)).toEqual([]);
+    expect(await countTransactions(prisma, vault)).toBe(0);
+  });
+
+  it("replays a stored upload from its raw payload to exactly the staged rows", async () => {
+    await commitImportBatch(prisma, vault, (await upload(Q1, "q1.csv")).id);
+    const later = await upload(FEB_JUN, "later.csv");
+    for (const id of [later.id]) {
+      const batch = (await getImportBatchWithRows(prisma, vault, id))!;
+      const raw = (await getRawPayloadWithContent(prisma, vault, batch.rawPayloadId))!;
+      expect(replayStoredUpload(raw.content, readStatementSummary(batch.statement)!, batch.rows.map((row) => row.canonical))).toEqual({ matches: true, rows: 11 });
+      const tampered = batch.rows.map((row, index) => (index === 0 ? ({ ...(row.canonical as object), amount: "999" } as JsonValue) : row.canonical));
+      expect(replayStoredUpload(raw.content, readStatementSummary(batch.statement)!, tampered).matches).toBe(false);
+    }
+  });
+
+  it("refuses a file it cannot read after storing it, and marks the stored file FAILED", async () => {
+    const broken = Q1.replace('Statement,Data,Period,"January 1, 2025 - March 31, 2025"', "Statement,Data,Period,sometime - later");
+    await expect(upload(broken, "broken.csv")).rejects.toMatchObject({ status: 400, message: 'Statement period: "sometime" is not a date' });
+    const raws = await prisma.rawPayload.findMany({ where: { userId: vault.userId }, select: { replayStatus: true } });
+    expect(raws).toEqual([{ replayStatus: ReplayStatus.FAILED }]);
+    expect(await prisma.importBatch.count({ where: { userId: vault.userId } })).toBe(0);
+  });
+});
+
+describe("uploading a file that does not name its account", () => {
+  it("creates the chosen new account, then finds it again when chosen by id", async () => {
+    const first = await upload(T212, "t212.csv", { account: { mode: "new", name: "My ISA", currency: "GBP", accountType: "ISA" } });
+    expect(first.format.id).toBe("trading212-csv");
+    expect(first.accounts).toMatchObject([{ name: "My ISA", institution: "trading212", status: "new" }]);
+    expect(first.counts).toMatchObject({ rows: 7, new: 7, heldOut: 2 });
+    expect(first.selfCheck).toBeNull();
+    expect(first.evidence).toEqual([]);
+    await commitImportBatch(prisma, vault, first.id);
+    const [account] = await listAccounts(prisma, vault);
+    expect(account).toMatchObject({ name: "My ISA", institutionSlug: "trading212", accountType: "ISA", currency: "GBP" });
+    expect(account.durableKey).toMatch(/^trading212:upload:[0-9a-f-]{36}$/);
+
+    const again = await upload(T212, "t212-again.csv", { account: { mode: "existing", accountId: account.id } });
+    expect(again.accounts).toMatchObject([{ status: "existing", accountId: account.id }]);
+    expect(again.counts).toMatchObject({ new: 0, duplicate: 7 });
+  });
+
+  it("warns when the file's rows already sit in another account, so a wrong choice never doubles the ledger silently", async () => {
+    await commitImportBatch(prisma, vault, (await upload(T212, "t212.csv", { account: { mode: "new", name: "My ISA", currency: "GBP" } })).id);
+    const elsewhere = await upload(T212, "t212.csv", { account: { mode: "new", name: "Second ISA", currency: "GBP" } });
+    expect(elsewhere.counts.new).toBe(7);
+    expect(elsewhere.warnings).toContain('6 of this file\'s rows are already in your account "My ISA". If the file belongs to that account, choose it instead; importing here would count those rows twice.');
+  });
+
+  it("matches a new account with an account number to the account already holding that number", async () => {
+    const generic = "Date,Action,Amount,Currency,Reference\n2025-01-02,Deposit,100,GBP,R-1\n";
+    await commitImportBatch(prisma, vault, (await upload(generic, "a.csv", { account: { mode: "new", institutionSlug: "manual", name: "Cash", currency: "GBP", accountNumber: "ACC-77" } })).id);
+    const second = await upload("Date,Action,Amount,Currency,Reference\n2025-01-03,Deposit,50,GBP,R-2\n", "b.csv", { account: { mode: "new", institutionSlug: "manual", name: "Cash", currency: "GBP", accountNumber: "ACC-77" } });
+    expect(second.accounts).toMatchObject([{ status: "existing" }]);
+    await commitImportBatch(prisma, vault, second.id);
+    expect(await listAccounts(prisma, vault)).toHaveLength(1);
+  });
+
+  it("refuses a Trading 212 export for an account at another broker, and a file without an account choice, before storing anything", async () => {
+    await commitImportBatch(prisma, vault, (await upload("Date,Action,Amount,Currency\n2025-01-02,Deposit,100,GBP\n", "a.csv", { account: { mode: "new", institutionSlug: "manual", name: "Cash", currency: "GBP" } })).id);
+    const [other] = await listAccounts(prisma, vault);
+    await expect(upload(T212, "t212.csv", { account: { mode: "existing", accountId: other.id } })).rejects.toMatchObject({ status: 400 });
+    await expect(upload(T212, "t212.csv")).rejects.toMatchObject({ status: 400, message: "Choose the account this file belongs to." });
+    await expect(upload("just some text", "notes.txt", { account: { mode: "existing", accountId: other.id } })).rejects.toMatchObject({ status: 400 });
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(1);
+  });
+});
+
+describe("the evidence rule", () => {
+  /** A staged batch on a fresh CSV payload, with the given summary's evidence. */
+  async function stage(evidence: StatementSummary["evidence"], content = "synthetic statement") {
+    const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "rule-test", content });
+    const summary: StatementSummary = {
+      version: 1,
+      format: "generic-csv",
+      options: { account: null, accountType: null },
+      period: null,
+      accounts: [],
+      heldOut: [],
+      notes: [],
+      warnings: [],
+      selfCheck: null,
+      evidence
+    };
+    const batch = await createImportPreview({ prisma, vault, rawPayloadId: raw.id, provider: "rule-test", source: TransactionSource.CSV, transactions: [], statement: summary as unknown as JsonValue });
+    return { raw, batch };
+  }
+  const evidenceFor = (durableKey: string, asOf: string, balance: string): StatementSummary["evidence"][number] => ({
+    accountKey: `rule-broker:${durableKey}`,
+    account: { institutionSlug: "rule-broker", durableKey, name: `Rule ${durableKey}`, currency: "GBP" },
+    asOf,
+    positions: [],
+    cash: [{ currency: "GBP", balance }],
+    preview: { disposition: "NEW" }
+  });
+
+  it("lets one statement payload back its one batch and one snapshot set per account and as-of time", async () => {
+    const { raw, batch } = await stage([
+      evidenceFor("A", "2025-03-31T23:00:00.000Z", "10"),
+      evidenceFor("A", "2025-06-30T23:00:00.000Z", "20"),
+      evidenceFor("B", "2025-06-30T23:00:00.000Z", "30")
+    ]);
+    await commitImportBatch(prisma, vault, batch.id);
+    const sets = await listSnapshotSets(prisma, vault);
+    expect(sets).toHaveLength(3);
+    expect(new Set(sets.map((set) => set.rawPayloadId))).toEqual(new Set([raw.id]));
+    expect(sets.map((set) => [set.asOf.toISOString(), set.cashBalances[0].balance.toFixed()])).toEqual([
+      ["2025-03-31T23:00:00.000Z", "10"],
+      ["2025-06-30T23:00:00.000Z", "20"],
+      ["2025-06-30T23:00:00.000Z", "30"]
+    ]);
+    expect(new Set(sets.map((set) => set.accountId)).size).toBe(2);
+    expect(await prisma.importBatch.count({ where: { rawPayloadId: raw.id } })).toBe(1);
+
+    await rollbackImportBatch(prisma, vault, batch.id);
+    expect(await listSnapshotSets(prisma, vault)).toEqual([]);
+  });
+
+  it("still refuses a statement payload as manual evidence, while staged and after its commit", async () => {
+    const first = await stage([evidenceFor("A", "2025-03-31T23:00:00.000Z", "10")]);
+    await commitImportBatch(prisma, vault, first.batch.id);
+    const accountId = (await findAccountByKey(prisma, vault, "rule-broker:A"))!.id;
+    const manual = (rawPayloadId: string) =>
+      storeBrokerSnapshots({ prisma, vault, rawPayloadId, provider: "rule-test", source: TransactionSource.CSV, accountId, asOf: new Date("2025-04-01T00:00:00Z"), positionsComplete: false, cashComplete: true, positions: [], cashBalances: [{ currency: "GBP", balance: "1" }] });
+    const second = await stage([evidenceFor("A", "2025-06-30T23:00:00.000Z", "20")], "a later synthetic statement");
+    await expect(manual(second.raw.id)).rejects.toMatchObject({ status: 409, message: "Import payloads cannot be used as broker snapshots" });
+    await commitImportBatch(prisma, vault, second.batch.id);
+    await expect(manual(second.raw.id)).rejects.toMatchObject({ status: 409, message: "Import payloads cannot be used as broker snapshots" });
+    await expect(manual(first.raw.id)).rejects.toMatchObject({ status: 409, message: "Import payloads cannot be used as broker snapshots" });
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(2);
+  });
+
+  it("refuses statement evidence outside its batch's commit, from another batch's payload, or from a manual payload", async () => {
+    const { raw, batch } = await stage([evidenceFor("A", "2025-03-31T23:00:00.000Z", "10")]);
+    await commitImportBatch(prisma, vault, batch.id);
+    const accountId = (await findAccountByKey(prisma, vault, "rule-broker:A"))!.id;
+    const write = (params: { importBatchId: string; rawPayloadId: string; source?: TransactionSource; asOf?: string }) =>
+      prisma.$transaction((tx) =>
+        storeStatementEvidence(tx, vault, {
+          importBatchId: params.importBatchId,
+          rawPayloadId: params.rawPayloadId,
+          source: params.source ?? TransactionSource.CSV,
+          accountId,
+          asOf: new Date(params.asOf ?? "2025-09-30T23:00:00Z"),
+          positionsComplete: false,
+          cashComplete: true,
+          positions: [],
+          cashBalances: [{ currency: "GBP", balance: "1" }]
+        })
+      );
+    // After commit: the batch is no longer staged.
+    await expect(write({ importBatchId: batch.id, rawPayloadId: raw.id })).rejects.toMatchObject({ status: 409, message: "Statement evidence is stored only while its batch is committed" });
+    // Another staged batch's id with this payload.
+    const other = await stage([], "another synthetic statement");
+    await expect(write({ importBatchId: other.batch.id, rawPayloadId: raw.id })).rejects.toMatchObject({ status: 409, message: "Statement evidence must come from the payload of the batch being committed" });
+    // A manual-evidence payload backs only evidence: it has no batch.
+    const manualRaw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.MANUAL_JSON, provider: "manual", content: "{}" });
+    await expect(write({ importBatchId: other.batch.id, rawPayloadId: manualRaw.id, source: TransactionSource.MANUAL })).rejects.toMatchObject({ status: 409 });
+    // A manual payload cannot back an import batch once it has been processed as evidence.
+    await storeBrokerSnapshots({ prisma, vault, rawPayloadId: manualRaw.id, provider: "manual", source: TransactionSource.MANUAL, accountId, asOf: new Date("2025-04-02T00:00:00Z"), positionsComplete: false, cashComplete: true, positions: [], cashBalances: [{ currency: "GBP", balance: "1" }] });
+    await expect(createImportPreview({ prisma, vault, rawPayloadId: manualRaw.id, provider: "manual", source: TransactionSource.MANUAL, transactions: [] })).rejects.toMatchObject({ status: 409 });
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(2);
+  });
+
+  it("refuses a second set for the same account and as-of time from one statement", async () => {
+    const { batch } = await stage([evidenceFor("A", "2025-03-31T23:00:00.000Z", "10"), evidenceFor("A", "2025-03-31T23:00:00.000Z", "11")]);
+    await expect(commitImportBatch(prisma, vault, batch.id)).resolves.toBeDefined();
+    // The second staged set meets the first at commit and is a conflict, not a second row.
+    const summary = await summaryOf(batch.id);
+    expect(summary.evidence.map((ev) => ev.result?.disposition)).toEqual(["STORED", "CONFLICT"]);
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(1);
+  });
+
+  it("stores evidence for an account that has no rows in the file", async () => {
+    const { batch } = await stage([evidenceFor("Z", "2025-03-31T23:00:00.000Z", "5")]);
+    await commitImportBatch(prisma, vault, batch.id);
+    expect(await findAccountByKey(prisma, vault, "rule-broker:Z")).not.toBeNull();
+    const [set] = await listSnapshotSets(prisma, vault);
+    expect(set.cashBalances[0].balance.toFixed()).toBe("5");
+    expect(await prisma.transaction.count({ where: { userId: vault.userId, type: TransactionType.DEPOSIT } })).toBe(0);
+  });
+});

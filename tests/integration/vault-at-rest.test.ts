@@ -8,7 +8,9 @@
  * - No private canary appears in any table, in plain text or as hex bytes: the uploaded file's
  *   amounts, quantities, prices, fees, account name and durable key, external ids,
  *   descriptions, file name, and CSV metadata; the broker evidence's quantities, market values,
- *   and cash balances; the reconciliation results' deltas; the classification override's
+ *   and cash balances, from a manual document and from an uploaded activity statement (its
+ *   account number, ending positions and cash, held-out row, and file name, through the
+ *   statement upload and commit path); the reconciliation results' deltas; the classification override's
  *   fields; and the valuation figures. Each derived canary is first found by decrypting through
  *   its repository (a positive control showing it exists), then searched for in the dump.
  * - Instrument canaries (name, ticker, ISIN, and the catalogue id) and the institution slug
@@ -24,6 +26,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { updateAnalyticsSettings } from "@/lib/analytics/services/mutations";
 import { parseTransactionsCsv } from "@/lib/import/csv";
 import { commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { readStatementSummary } from "@/lib/import/statement-summary";
+import { previewStatementUpload } from "@/lib/import/statements";
+import { getImportBatch } from "@/lib/vault/repos/import-batches";
 import { ingestManualSnapshot } from "@/lib/ledger/manual-snapshots";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeRawPayload } from "@/lib/raw-payloads";
@@ -61,8 +66,38 @@ const PRIVATE = {
   brokerMarketValue: "1357924680.1234",
   brokerCash: "97531.864208642",
   overrideSector: "canary-sector-7d21",
-  overrideRegion: "canary-region-3a90"
+  overrideRegion: "canary-region-3a90",
+  // An uploaded activity statement and the evidence it states.
+  statementAccount: "UCNRY50617",
+  statementFile: "canary-statement-file-a41c.csv",
+  statementDeposit: "6802461357.91",
+  statementQuantity: "31415.926535897",
+  statementValue: "2718281828.4591",
+  statementHeldOut: "canary-held-out-cell-77b3",
+  statementDescription: "canary-statement-desc-1e5d"
 };
+
+const STATEMENT_INSTRUMENT = { name: "Canary Statement Holding 9c04", symbol: "CNRYSTM", isin: "XS0CANARY002" };
+
+const STATEMENT = [
+  "Statement,Header,Field Name,Field Value",
+  "Statement,Data,Title,Activity Statement",
+  'Statement,Data,Period,"March 1, 2024 - March 31, 2024"',
+  "Account Information,Header,Field Name,Field Value",
+  `Account Information,Data,Account,${PRIVATE.statementAccount}`,
+  "Account Information,Data,Base Currency,GBP",
+  "Cash Report,Header,Currency Summary,Currency,Total",
+  "Cash Report,Data,Starting Cash,GBP,0",
+  `Cash Report,Data,Ending Cash,GBP,${PRIVATE.statementDeposit}`,
+  "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Value",
+  `Open Positions,Data,Summary,Stocks,GBP,${STATEMENT_INSTRUMENT.symbol},${PRIVATE.statementQuantity},1,${PRIVATE.statementValue}`,
+  "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
+  `Deposits & Withdrawals,Data,GBP,2024-03-06,${PRIVATE.statementDescription},${PRIVATE.statementDeposit}`,
+  "Unknown Canary Section,Header,Value",
+  `Unknown Canary Section,Data,${PRIVATE.statementHeldOut}`,
+  "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+  `Financial Instrument Information,Data,Stocks,${STATEMENT_INSTRUMENT.symbol},${STATEMENT_INSTRUMENT.name},987650099,${STATEMENT_INSTRUMENT.isin},${STATEMENT_INSTRUMENT.symbol},LSE,1,COMMON,`
+].join("\n");
 
 const INSTRUMENT = { name: "Canary Instrument Name 7f3a", ticker: "CNRYTKR", isin: "XS0CANARY001" };
 const INSTITUTION = "canary-broker-slug-4d2e";
@@ -108,6 +143,7 @@ let issueText = "";
 
 beforeAll(async () => {
   await prisma.user.deleteMany({ where: { email: EMAIL } });
+  await prisma.instrument.deleteMany({ where: { symbol: STATEMENT_INSTRUMENT.symbol } });
   ({ vault } = await createVaultUser(prisma, { email: EMAIL }));
   const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: INSTITUTION, sourceRef: PRIVATE.filename, content: CSV, metadata: { filename: PRIVATE.filename, note: PRIVATE.note } });
   const transactions = parseTransactionsCsv(CSV, {
@@ -134,6 +170,19 @@ beforeAll(async () => {
     })
   });
   await runReconciliation(prisma, vault);
+
+  // An activity statement through the upload path: its rows, held-out row, and evidence.
+  const statement = await previewStatementUpload(prisma, vault, { content: STATEMENT, fileName: PRIVATE.statementFile });
+  expect(statement.selfCheck?.passed).toBe(false); // a position the rows do not explain
+  await commitImportBatch(prisma, vault, statement.id, { acceptSelfCheckFailure: true });
+  const statementBatch = (await getImportBatch(prisma, vault, statement.id))!;
+  const statementSummary = readStatementSummary(statementBatch.statement)!;
+  expect(statementSummary.heldOut[0].text).toBe(PRIVATE.statementHeldOut);
+  const [statementSet] = await listSnapshotSets(prisma, vault, { rawPayloadId: statementBatch.rawPayloadId });
+  expect(statementSet.positions[0].quantity.toString()).toBe(PRIVATE.statementQuantity);
+  expect(statementSet.positions[0].marketValue!.toString()).toBe(PRIVATE.statementValue);
+  expect(statementSet.cashBalances[0].balance.toString()).toBe(PRIVATE.statementDeposit);
+
   await saveClassification(prisma, vault, instrumentId, { assetClass: null, vehicle: null, sector: PRIVATE.overrideSector, region: PRIVATE.overrideRegion, country: null });
   await updateAnalyticsSettings(prisma, vault.userId, { timeZone: "Europe/London" });
   expect((await rebuildAfterLedgerChange(prisma, vault, { backfill: false })).valuation.status).toBe("BUILT");
@@ -166,6 +215,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await prisma.user.deleteMany({ where: { email: EMAIL } });
   await prisma.instrument.deleteMany({ where: { isin: INSTRUMENT.isin } });
+  await prisma.instrument.deleteMany({ where: { symbol: STATEMENT_INSTRUMENT.symbol } });
   await prisma.institution.deleteMany({ where: { slug: INSTITUTION } });
   await prisma.$disconnect();
 });
@@ -189,7 +239,7 @@ describe("at rest", () => {
 
   it("instrument canaries appear only in the shared catalogue, and are found there", () => {
     const shared = new Set(sharedModels());
-    for (const value of [INSTRUMENT.name, INSTRUMENT.ticker, INSTRUMENT.isin, instrumentId]) {
+    for (const value of [INSTRUMENT.name, INSTRUMENT.ticker, INSTRUMENT.isin, instrumentId, STATEMENT_INSTRUMENT.name, STATEMENT_INSTRUMENT.symbol]) {
       const found = tablesContaining(dump, value);
       expect(found.length, value).toBeGreaterThan(0);
       expect(found.filter((table) => !shared.has(table)), value).toEqual([]);
