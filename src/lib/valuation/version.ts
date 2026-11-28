@@ -5,4 +5,6 @@
  */
 // 4: a shared link counts as a market price only when the user's own trades pass the
 //    cross-check (review finding 4).
-export const VALUATION_ENGINE_VERSION = 4;
+// 5: a Trading 212 row's foreign quoted price takes part in the user's cross-check, and a link no
+//    trade of the user's could check raises PRICE_NOT_CHECKED (review 2, remaining gap of finding 4).
+export const VALUATION_ENGINE_VERSION = 5;
