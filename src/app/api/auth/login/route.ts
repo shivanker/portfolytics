@@ -1,30 +1,55 @@
-import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { authCookieName, createSessionToken, verifyPassword } from "@/lib/security/auth";
-import { prisma } from "@/lib/prisma";
+import { z } from "zod";
 import { jsonError } from "@/lib/api/response";
+import { log, safeError } from "@/lib/log";
+import { prisma } from "@/lib/prisma";
+import { signIn } from "@/lib/security/accounts";
+import { PASSWORD_MAX_LENGTH } from "@/lib/security/ceremony";
+import { readAuthJson } from "@/lib/security/request";
+import { issueSession, noStore, readKnownDevice } from "@/lib/security/session";
 
+export const dynamic = "force-dynamic";
+
+const bodySchema = z.object({
+  email: z.string().min(1).max(320),
+  password: z.string().min(1).max(PASSWORD_MAX_LENGTH)
+});
+
+/** Sign-in: verifies the password, unwraps the data key, and sets the session cookie. */
 export async function POST(request: Request) {
   try {
-    const form = await request.formData();
-    const email = String(form.get("email") ?? "").trim().toLowerCase();
-    const password = String(form.get("password") ?? "");
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user || !(await verifyPassword(password, user.passwordHash))) {
-      return NextResponse.json({ error: "Invalid email or password" }, { status: 401 });
+    const input = await readAuthJson(request, bodySchema);
+    const outcome = await signIn(prisma, { ...input, knownDevice: await readKnownDevice(request) });
+    switch (outcome.kind) {
+      case "ok": {
+        const response = noStore(NextResponse.json({ ok: true }));
+        await issueSession(response, outcome.user, outcome.dataKey);
+        outcome.dataKey.fill(0);
+        log.event("auth.sign_in", {
+          outcome: "ok",
+          userId: outcome.user.id,
+          knownDevice: outcome.lane === "known-device",
+          rewrapped: outcome.rewrapped
+        });
+        return response;
+      }
+      case "invalid":
+        log.event("auth.sign_in", { outcome: outcome.userId ? "wrong_password" : "unknown_email", userId: outcome.userId });
+        return noStore(NextResponse.json({ error: "Invalid email or password" }, { status: 401 }));
+      case "throttled":
+        log.warn("auth.sign_in", { outcome: "throttled", userId: outcome.userId });
+        return noStore(
+          NextResponse.json(
+            {
+              error: `Too many failed sign-ins for this account. Try again in ${outcome.retryAfterSeconds} seconds, or use your recovery code.`,
+              retryAfterSeconds: outcome.retryAfterSeconds
+            },
+            { status: 429, headers: { "Retry-After": String(outcome.retryAfterSeconds) } }
+          )
+        );
     }
-
-    const token = await createSessionToken(user);
-    (await cookies()).set(authCookieName, token, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      path: "/",
-      maxAge: 60 * 60 * 24 * 7
-    });
-
-    return NextResponse.json({ ok: true });
   } catch (error) {
-    return jsonError(error);
+    log.error("auth.sign_in_failed", { error: safeError(error) });
+    return noStore(jsonError(error));
   }
 }

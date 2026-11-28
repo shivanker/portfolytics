@@ -1,0 +1,112 @@
+/**
+ * Turning a session cookie into a signed-in user and vault context, and setting or clearing
+ * the cookies on a response. Every request that needs a user goes through
+ * `resolveSessionToken`:
+ *
+ *   1. open the JWE with the session-cookie key (`openSessionToken`; expiry, audience, and
+ *      claim shapes are checked there);
+ *   2. load the user row by id;
+ *   3. require the cookie's epoch to equal the row's `sessionEpoch` (sign-out everywhere,
+ *      password change, and recovery bump it);
+ *   4. derive the subkeys from the cookie's data key and prove them by unwrapping the user's
+ *      private key (`verifyDataKey`), so a cookie minted with AUTH_SECRET but without the real
+ *      data key fails;
+ *   5. build the `VaultContext` with `debug` from the user's `debugUntil`.
+ */
+import type { NextResponse } from "next/server";
+import type { PrismaClient, User } from "@prisma/client";
+import { log } from "@/lib/log";
+import { debugActive } from "@/lib/security/accounts";
+import { verifyDataKey } from "@/lib/security/ceremony";
+import {
+  knownDeviceCookieAttributes,
+  knownDeviceCookieKey,
+  knownDeviceCookieName,
+  sessionCookieAttributes,
+  sessionCookieKey,
+  sessionCookieName
+} from "@/lib/security/config";
+import { openKnownDeviceToken, openSessionToken, sealKnownDeviceToken, sealSessionToken, type KnownDeviceClaims } from "@/lib/security/session-token";
+import { VaultContext } from "@/lib/vault/context";
+import type { DataKey } from "@/lib/vault/crypto";
+
+export type SessionRejection = "no_cookie" | "bad_token" | "unknown_user" | "stale_epoch" | "key_mismatch";
+
+export type ResolvedSession = { ok: true; user: User; context: VaultContext } | { ok: false; reason: SessionRejection };
+
+export async function resolveSessionToken(db: PrismaClient, token: string | undefined | null, now = new Date()): Promise<ResolvedSession> {
+  if (!token) return { ok: false, reason: "no_cookie" };
+  const claims = await openSessionToken(token, sessionCookieKey(), now);
+  if (!claims) return reject("bad_token", null);
+  try {
+    const user = await db.user.findUnique({ where: { id: claims.userId } });
+    if (!user) return reject("unknown_user", null);
+    if (user.sessionEpoch !== claims.epoch) return reject("stale_epoch", user.id);
+    const keys = verifyDataKey(user, claims.dataKey);
+    if (!keys) return reject("key_mismatch", user.id);
+    return { ok: true, user, context: new VaultContext({ userId: user.id, role: user.role, keys, debug: debugActive(user.debugUntil, now) }) };
+  } finally {
+    claims.dataKey.fill(0);
+  }
+}
+
+function reject(reason: Exclude<SessionRejection, "no_cookie">, userId: string | null): ResolvedSession {
+  log.event("auth.session_rejected", { reason, userId });
+  return { ok: false, reason };
+}
+
+/** Reads one cookie from a request's `Cookie` header. */
+export function readCookie(request: Request, name: string): string | undefined {
+  const header = request.headers.get("cookie");
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+    if (index === -1) continue;
+    if (part.slice(0, index).trim() === name) {
+      const value = part.slice(index + 1).trim();
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function readSessionToken(request: Request): string | undefined {
+  return readCookie(request, sessionCookieName());
+}
+
+/** The known-device claims of this request's browser, or null. */
+export async function readKnownDevice(request: Request, now = new Date()): Promise<KnownDeviceClaims | null> {
+  return openKnownDeviceToken(readCookie(request, knownDeviceCookieName()), knownDeviceCookieKey(), now);
+}
+
+/**
+ * Sets the session cookie (data key, user id, role, epoch) and refreshes the known-device
+ * cookie for this account. Call only right after the user proved their password or recovery
+ * code, with the epoch now stored on their row.
+ */
+export async function issueSession(
+  response: NextResponse,
+  user: Pick<User, "id" | "role" | "sessionEpoch">,
+  dataKey: DataKey,
+  now = new Date()
+): Promise<void> {
+  const session = await sealSessionToken({ userId: user.id, role: user.role, epoch: user.sessionEpoch, dataKey }, sessionCookieKey(), now);
+  const device = await sealKnownDeviceToken({ userId: user.id, epoch: user.sessionEpoch }, knownDeviceCookieKey(), now);
+  response.cookies.set(sessionCookieName(), session, sessionCookieAttributes());
+  response.cookies.set(knownDeviceCookieName(), device, knownDeviceCookieAttributes());
+}
+
+/** Expires the session cookie. The known-device cookie stays: it grants nothing. */
+export function clearSession(response: NextResponse): void {
+  response.cookies.set(sessionCookieName(), "", { ...sessionCookieAttributes(), maxAge: 0 });
+}
+
+/** Responses that carry session state must never be cached. */
+export function noStore(response: NextResponse): NextResponse {
+  response.headers.set("Cache-Control", "private, no-store");
+  return response;
+}

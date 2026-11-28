@@ -1,8 +1,11 @@
-import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { authCookieName } from "@/lib/security/auth";
+import { log } from "@/lib/log";
+import { clearSession, noStore } from "@/lib/security/session";
 
+/** Sign-out of this browser: expires the session cookie. */
 export async function POST(request: Request) {
-  (await cookies()).delete(authCookieName);
-  return NextResponse.redirect(new URL("/login", request.url), 303);
+  const response = noStore(NextResponse.redirect(new URL("/login", request.url), 303));
+  clearSession(response);
+  log.event("auth.sign_out");
+  return response;
 }

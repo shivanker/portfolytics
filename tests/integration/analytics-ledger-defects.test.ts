@@ -27,6 +27,7 @@ import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/d
 import { readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { getHoldingDetail, getHoldings, getOverview, getPerformance } from "@/lib/analytics/services";
 import { prisma } from "@/lib/prisma";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const START = "2024-12-01";
 const END = "2025-03-31";
@@ -42,7 +43,7 @@ const etfxStale = (d: string) => d >= "2024-12-25" && d <= "2025-01-02";
 const stalStale = (d: string) => d >= "2025-03-15";
 
 async function seed() {
-  const user = await prisma.user.create({ data: { email: "ledger-defects@example.test", passwordHash: "integration-test-only" } });
+  const user = await prisma.user.create({ data: { email: "ledger-defects@example.test", ...TEST_USER_KEYS } });
   const broker = await prisma.institution.create({ data: { slug: "delta-broker", name: "Delta Broker" } });
   const account = await prisma.account.create({ data: { userId: user.id, institutionId: broker.id, name: "Delta ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:delta` } });
   const instrument = (name: string, symbol: string) => prisma.instrument.create({ data: { name, symbol, currency: "GBP" } });

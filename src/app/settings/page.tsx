@@ -2,6 +2,7 @@ import { Nav } from "@/components/Nav";
 import { AccountWrapperList } from "@/components/settings/AccountWrapperList";
 import { AnalyticsSettingsForm } from "@/components/settings/AnalyticsSettingsForm";
 import { MarketDataPanel } from "@/components/settings/MarketDataPanel";
+import { SecuritySettings } from "@/components/settings/SecuritySettings";
 import { thresholdToPercent } from "@/components/settings/settings-api";
 import { prisma } from "@/lib/prisma";
 import { requireUser } from "@/lib/security/auth";
@@ -66,6 +67,7 @@ export default async function SettingsPage() {
             />
           ) : null}
           {user.role === "ADMIN" ? <MarketDataPanel /> : null}
+          <SecuritySettings debugUntil={user.debugUntil?.toISOString() ?? null} />
           <section className="rounded-lg border border-line bg-panel p-5">
             <h2 className="text-lg font-semibold">Data ownership</h2>
             <p className="mt-2 text-sm text-slate-600">

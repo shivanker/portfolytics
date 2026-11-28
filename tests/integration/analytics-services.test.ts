@@ -48,6 +48,7 @@ import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings,
 import { PERIOD_KEYS, type AnalyticsQueryInput, type OverviewData } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
 import { prisma } from "@/lib/prisma";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const VWRP = "mkt_yahoo_VWRP_L";
 /** FTSE 100's proxy, injected with history that starts inside the seeded window (2025-02-10). */
@@ -88,7 +89,7 @@ function cashG(d: string) {
 
 async function seed(): Promise<Ids> {
   const [userA, userB, userC] = await Promise.all(
-    ["analytics-a@example.test", "analytics-b@example.test", "analytics-c@example.test"].map((email) => prisma.user.create({ data: { email, passwordHash: "integration-test-only" } }))
+    ["analytics-a@example.test", "analytics-b@example.test", "analytics-c@example.test"].map((email) => prisma.user.create({ data: { email, ...TEST_USER_KEYS } }))
   );
   const alphaBroker = await prisma.institution.create({ data: { slug: "alpha-broker", name: "Alpha Broker" } });
   const betaBroker = await prisma.institution.create({ data: { slug: "beta-broker", name: "Beta Broker" } });
@@ -610,7 +611,7 @@ describe("coverage at the closing date being analysed (review item 3)", () => {
   it("a historical close with an unpriced holding is incomplete even though the latest close is fully priced", async () => {
     // User E: one GBP account; 10 EPS bought on 2025-01-01 has no usable price until 02-15,
     // then closes at 60. Cash 500 throughout. Synthetic.
-    const user = await prisma.user.create({ data: { email: "analytics-e@example.test", passwordHash: "integration-test-only" } });
+    const user = await prisma.user.create({ data: { email: "analytics-e@example.test", ...TEST_USER_KEYS } });
     const broker = await prisma.institution.create({ data: { slug: "epsilon-broker", name: "Epsilon Broker" } });
     const account = await prisma.account.create({ data: { userId: user.id, institutionId: broker.id, name: "Epsilon ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:e` } });
     const eps = await prisma.instrument.create({ data: { name: "Epsilon plc", symbol: "EPS.L", currency: "GBP" } });
@@ -711,7 +712,7 @@ describe("benchmark history that starts inside the window", () => {
 describe("display identities with fractional pennies", () => {
   it("every documented identity holds exactly on the rounded strings", async () => {
     // User D: amounts with sub-penny parts, so each part rounds separately.
-    const user = await prisma.user.create({ data: { email: "analytics-d@example.test", passwordHash: "integration-test-only" } });
+    const user = await prisma.user.create({ data: { email: "analytics-d@example.test", ...TEST_USER_KEYS } });
     const institution = await prisma.institution.findUniqueOrThrow({ where: { slug: "alpha-broker" } });
     const account = await prisma.account.create({ data: { userId: user.id, institutionId: institution.id, name: "D's ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${user.id}:d` } });
     const frac = await prisma.instrument.create({ data: { name: "Fraction Holdings plc", symbol: "FRAC.L", currency: "GBP" } });

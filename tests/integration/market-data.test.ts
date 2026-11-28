@@ -25,6 +25,7 @@ import { refreshMarketData } from "@/lib/market-data/refresh";
 import { resolveInstrumentLinks } from "@/lib/market-data/resolution";
 import { backfillNewInstruments, BUDGET_RESERVE_MS, prepareMarketData, runScheduledMarketData } from "@/lib/market-data/jobs";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -161,7 +162,7 @@ async function resetDatabase() {
 }
 
 async function createContext(email = "market-data@example.test", role: UserRole = UserRole.USER) {
-  const user = await prisma.user.create({ data: { email, passwordHash: "integration-test-only", role } });
+  const user = await prisma.user.create({ data: { email, ...TEST_USER_KEYS, role } });
   const institution = await prisma.institution.upsert({
     where: { slug: "market-data-test" },
     update: {},

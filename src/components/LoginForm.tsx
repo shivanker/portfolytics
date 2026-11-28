@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { postAuth } from "@/components/auth/auth-api";
 
 export function LoginForm() {
   const router = useRouter();
@@ -13,11 +14,10 @@ export function LoginForm() {
     setLoading(true);
     setError(null);
     const form = new FormData(event.currentTarget);
-    const response = await fetch("/api/auth/login", { method: "POST", body: form });
+    const result = await postAuth("/api/auth/login", { email: String(form.get("email") ?? ""), password: String(form.get("password") ?? "") });
     setLoading(false);
-    if (!response.ok) {
-      const body = (await response.json()) as { error?: string };
-      setError(body.error ?? "Could not sign in");
+    if (!result.ok) {
+      setError(result.message || "Could not sign in");
       return;
     }
     router.push("/");
@@ -28,13 +28,17 @@ export function LoginForm() {
     <form className="mt-6 space-y-4" onSubmit={submit}>
       <label className="block text-sm font-medium">
         Email
-        <input className="mt-1 w-full rounded border-line" name="email" type="email" required />
+        <input className="mt-1 w-full rounded border-line" name="email" type="email" autoComplete="username" required />
       </label>
       <label className="block text-sm font-medium">
         Password
-        <input className="mt-1 w-full rounded border-line" name="password" type="password" required />
+        <input className="mt-1 w-full rounded border-line" name="password" type="password" autoComplete="current-password" required />
       </label>
-      {error ? <p className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</p> : null}
+      {error ? (
+        <p className="rounded bg-red-50 p-3 text-sm text-red-700" role="alert">
+          {error}
+        </p>
+      ) : null}
       <button
         className="focus-ring w-full rounded bg-teal px-4 py-2 font-medium text-white disabled:opacity-60"
         disabled={loading}

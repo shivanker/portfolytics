@@ -16,6 +16,7 @@ import { readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-s
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { resetReferenceData } from "./helpers/reference-data";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -59,7 +60,7 @@ afterAll(async () => {
 let dedup = 0;
 
 async function createUser(email: string) {
-  return prisma.user.create({ data: { email, passwordHash: "integration-test-only" } });
+  return prisma.user.create({ data: { email, ...TEST_USER_KEYS } });
 }
 
 async function createT212Account(userId: string, key = "t212") {

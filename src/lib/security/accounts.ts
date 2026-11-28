@@ -1,0 +1,256 @@
+/**
+ * The account operations behind the auth routes and the bootstrap script: sign-up, sign-in,
+ * password change, recovery, sign-out everywhere, and the debug switch. Each takes the
+ * Prisma client so tests can run it against the test database.
+ *
+ * The key work is in `ceremony.ts`; this module adds the reads, the conditional writes that
+ * keep concurrent operations from overwriting each other's keys, the session epoch, and
+ * throttling. Nothing here logs secrets: callers log ids and outcomes only.
+ */
+import { randomUUID } from "node:crypto";
+import { Prisma, type PrismaClient, type User, type UserRole } from "@prisma/client";
+import {
+  createAccountKeys,
+  newPasswordProblem,
+  passwordColumns,
+  recoveryColumns,
+  unlockUnknownAccount,
+  unlockUnknownAccountRecovery,
+  unlockWithPassword,
+  unlockWithRecoveryCode,
+  verifyDataKey
+} from "@/lib/security/ceremony";
+import { secretsEqual, type DataKey, type RecoveryCode } from "@/lib/vault/crypto";
+import type { SignUpPolicy } from "@/lib/security/config";
+import type { KnownDeviceClaims } from "@/lib/security/session-token";
+import { CLEARED_THROTTLE, claimSignInAttempt, clearSignInFailures, type ThrottleLane } from "@/lib/security/throttle";
+
+type Db = PrismaClient;
+
+/** Thrown when a user row's keys are inconsistent (a verifier that matches but keys that do not open). */
+export class DamagedKeysError extends Error {
+  constructor() {
+    super("Stored keys for this account are inconsistent");
+    this.name = "DamagedKeysError";
+  }
+}
+
+export function normalizeEmail(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+const EMAIL_PATTERN = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
+
+export function isPlausibleEmail(email: string): boolean {
+  return email.length <= 320 && EMAIL_PATTERN.test(email);
+}
+
+// ---------------------------------------------------------------------------------------
+// Sign-up
+// ---------------------------------------------------------------------------------------
+
+export type CreateUserOutcome =
+  | { kind: "ok"; user: User; dataKey: DataKey; recoveryCode: RecoveryCode }
+  | { kind: "invalid_email" }
+  | { kind: "weak_password"; message: string }
+  | { kind: "email_taken" };
+
+export interface CreateUserInput {
+  email: string;
+  password: string;
+  role?: UserRole;
+  baseCurrency?: string;
+}
+
+/**
+ * The sign-up ceremony without the gate (the bootstrap script calls this directly): a new
+ * user id, every key from `createAccountKeys`, and one insert. Returns the recovery code to
+ * show once.
+ */
+export async function createUserWithKeys(db: Db, input: CreateUserInput): Promise<CreateUserOutcome> {
+  const email = normalizeEmail(input.email);
+  if (!isPlausibleEmail(email)) return { kind: "invalid_email" };
+  const problem = newPasswordProblem(input.password);
+  if (problem) return { kind: "weak_password", message: problem };
+  if (await db.user.findUnique({ where: { email }, select: { id: true } })) return { kind: "email_taken" };
+
+  const id = randomUUID();
+  const { columns, recoveryCode, dataKey } = await createAccountKeys(id, input.password);
+  try {
+    const user = await db.user.create({
+      data: { id, email, role: input.role ?? "USER", baseCurrency: input.baseCurrency ?? "GBP", ...columns }
+    });
+    return { kind: "ok", user, dataKey, recoveryCode };
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return { kind: "email_taken" };
+    throw error;
+  }
+}
+
+export type SignUpOutcome = CreateUserOutcome | { kind: "closed" } | { kind: "bad_invite" };
+
+/** Sign-up through the web: checks the gate, then runs the ceremony as a USER. */
+export async function signUp(db: Db, input: { email: string; password: string; inviteCode?: string | null }, policy: SignUpPolicy): Promise<SignUpOutcome> {
+  if (policy.mode === "closed") return { kind: "closed" };
+  if (policy.mode === "invite") {
+    if (!policy.inviteCode || !secretsEqual(input.inviteCode?.trim() ?? "", policy.inviteCode)) return { kind: "bad_invite" };
+  }
+  return createUserWithKeys(db, { email: input.email, password: input.password, role: "USER" });
+}
+
+// ---------------------------------------------------------------------------------------
+// Sign-in
+// ---------------------------------------------------------------------------------------
+
+export type SignInOutcome =
+  | { kind: "ok"; user: User; dataKey: DataKey; lane: ThrottleLane; rewrapped: boolean }
+  | { kind: "invalid"; userId: string | null }
+  | { kind: "throttled"; userId: string; retryAfterSeconds: number };
+
+/**
+ * Sign-in: an unknown email costs the same scrypt derivation as a wrong password; a known one
+ * claims a throttle slot (in the known-device lane when the browser's known-device cookie
+ * names this account at its current epoch), checks the verifier, unwraps the data key, proves
+ * it against the wrapped private key, and re-wraps under the current scrypt cost when the
+ * stored parameters are weaker.
+ */
+export async function signIn(
+  db: Db,
+  input: { email: string; password: string; knownDevice: KnownDeviceClaims | null },
+  now = new Date()
+): Promise<SignInOutcome> {
+  const email = normalizeEmail(input.email);
+  const user = await db.user.findUnique({ where: { email } });
+  if (!user) {
+    await unlockUnknownAccount(input.password);
+    return { kind: "invalid", userId: null };
+  }
+
+  const known = input.knownDevice;
+  const lane: ThrottleLane = known && known.userId === user.id && known.epoch === user.sessionEpoch ? "known-device" : "unknown-device";
+  const claim = await claimSignInAttempt(db, user.id, lane, now);
+  if (!claim.ok) return { kind: "throttled", userId: user.id, retryAfterSeconds: claim.retryAfterSeconds };
+
+  const unlocked = await unlockWithPassword(user, input.password);
+  if (!unlocked.ok) return { kind: "invalid", userId: user.id };
+  if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
+
+  await clearSignInFailures(db, user.id, lane);
+  let rewrapped = false;
+  if (unlocked.needsRewrap) {
+    const columns = await passwordColumns(user.id, input.password, unlocked.dataKey);
+    // Conditional on the verifier, so a concurrent password change is never overwritten.
+    const updated = await db.user.updateMany({ where: { id: user.id, authVerifierHash: { equals: user.authVerifierHash } }, data: columns });
+    rewrapped = updated.count === 1;
+  }
+  return { kind: "ok", user, dataKey: unlocked.dataKey, lane, rewrapped };
+}
+
+// ---------------------------------------------------------------------------------------
+// Password change
+// ---------------------------------------------------------------------------------------
+
+export type ChangePasswordOutcome =
+  | { kind: "ok"; user: User; dataKey: DataKey }
+  | { kind: "signed_out" }
+  | { kind: "weak_password"; message: string }
+  | { kind: "invalid" }
+  | { kind: "throttled"; retryAfterSeconds: number }
+  | { kind: "conflict" };
+
+/**
+ * Password change for a signed-in user: re-checks the current password (throttled in the
+ * known-device lane), re-wraps the same data key under the new password, and bumps the
+ * session epoch so every other session ends. The recovery code is unchanged. Nothing is
+ * re-encrypted.
+ */
+export async function changePassword(
+  db: Db,
+  session: { userId: string; epoch: number },
+  input: { currentPassword: string; newPassword: string },
+  now = new Date()
+): Promise<ChangePasswordOutcome> {
+  const user = await db.user.findUnique({ where: { id: session.userId } });
+  if (!user || user.sessionEpoch !== session.epoch) return { kind: "signed_out" };
+  const problem = newPasswordProblem(input.newPassword);
+  if (problem) return { kind: "weak_password", message: problem };
+
+  const claim = await claimSignInAttempt(db, user.id, "known-device", now);
+  if (!claim.ok) return { kind: "throttled", retryAfterSeconds: claim.retryAfterSeconds };
+  const unlocked = await unlockWithPassword(user, input.currentPassword);
+  if (!unlocked.ok) return { kind: "invalid" };
+  if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
+
+  const columns = await passwordColumns(user.id, input.newPassword, unlocked.dataKey);
+  const updated = await db.user.updateMany({
+    where: { id: user.id, sessionEpoch: user.sessionEpoch, authVerifierHash: { equals: user.authVerifierHash } },
+    data: { ...columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
+  });
+  if (updated.count !== 1) return { kind: "conflict" };
+  const fresh = await db.user.findUniqueOrThrow({ where: { id: user.id } });
+  return { kind: "ok", user: fresh, dataKey: unlocked.dataKey };
+}
+
+// ---------------------------------------------------------------------------------------
+// Recovery
+// ---------------------------------------------------------------------------------------
+
+export type RecoverOutcome =
+  | { kind: "ok"; user: User; dataKey: DataKey; recoveryCode: RecoveryCode }
+  | { kind: "weak_password"; message: string }
+  | { kind: "invalid"; userId: string | null }
+  | { kind: "conflict" };
+
+/**
+ * Recovery after a forgotten password: the recovery code unwraps the data key, which is
+ * re-wrapped under the new password and under a newly issued recovery code (the old code
+ * stops working). The session epoch is bumped and both throttle lanes are cleared.
+ */
+export async function recoverAccount(db: Db, input: { email: string; recoveryCode: string; newPassword: string }): Promise<RecoverOutcome> {
+  const problem = newPasswordProblem(input.newPassword);
+  if (problem) return { kind: "weak_password", message: problem };
+  const user = await db.user.findUnique({ where: { email: normalizeEmail(input.email) } });
+  if (!user) return { kind: "invalid", userId: unlockUnknownAccountRecovery(input.recoveryCode) };
+
+  const dataKey = unlockWithRecoveryCode(user, input.recoveryCode);
+  if (!dataKey) return { kind: "invalid", userId: user.id };
+  if (!verifyDataKey(user, dataKey)) throw new DamagedKeysError();
+
+  const password = await passwordColumns(user.id, input.newPassword, dataKey);
+  const recovery = recoveryColumns(user.id, dataKey);
+  const updated = await db.user.updateMany({
+    where: { id: user.id, recoveryWrappedDataKey: { equals: user.recoveryWrappedDataKey } },
+    data: { ...password, ...recovery.columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
+  });
+  if (updated.count !== 1) return { kind: "conflict" };
+  const fresh = await db.user.findUniqueOrThrow({ where: { id: user.id } });
+  return { kind: "ok", user: fresh, dataKey, recoveryCode: recovery.recoveryCode };
+}
+
+// ---------------------------------------------------------------------------------------
+// Sign out everywhere and the debug switch
+// ---------------------------------------------------------------------------------------
+
+/** Bumps the session epoch: every session cookie issued before now stops working. */
+export async function signOutEverywhere(db: Db, userId: string): Promise<number> {
+  const user = await db.user.update({ where: { id: userId }, data: { sessionEpoch: { increment: 1 } }, select: { sessionEpoch: true } });
+  return user.sessionEpoch;
+}
+
+export const DEBUG_DEFAULT_MINUTES = 30;
+export const DEBUG_MAX_MINUTES = 120;
+
+/**
+ * Opens (for `minutes`, default 30, at most 120) or closes (`null`) this user's debug window.
+ * Only the signed-in user calls this, for themselves; there is no global or operator switch.
+ */
+export async function setDebugWindow(db: Db, userId: string, minutes: number | null, now = new Date()): Promise<Date | null> {
+  const until = minutes === null ? null : new Date(now.getTime() + Math.min(Math.max(1, Math.floor(minutes)), DEBUG_MAX_MINUTES) * 60_000);
+  await db.user.update({ where: { id: userId }, data: { debugUntil: until } });
+  return until;
+}
+
+/** Whether the debug window is open at `now`. */
+export function debugActive(debugUntil: Date | null, now = new Date()): boolean {
+  return debugUntil !== null && debugUntil.getTime() > now.getTime();
+}

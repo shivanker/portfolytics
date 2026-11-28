@@ -7,6 +7,7 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -31,7 +32,7 @@ async function resetDatabase() {
 
 async function createUser(email: string) {
   return prisma.user.create({
-    data: { email, passwordHash: "integration-test-only" },
+    data: { email, ...TEST_USER_KEYS },
   });
 }
 

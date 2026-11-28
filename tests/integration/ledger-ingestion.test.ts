@@ -18,6 +18,7 @@ import {
 } from "@/lib/ledger/ingestion";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const fixture = fs.readFileSync(
   path.join(process.cwd(), "tests/fixtures/trading212.csv"),
@@ -50,7 +51,7 @@ async function createUser(email: string) {
   return prisma.user.create({
     data: {
       email,
-      passwordHash: "integration-test-only"
+      ...TEST_USER_KEYS
     }
   });
 }

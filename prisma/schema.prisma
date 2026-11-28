@@ -85,11 +85,36 @@ enum ReconciliationItemKind {
 model User {
   id                        String                         @id @default(cuid())
   email                     String                         @unique
-  passwordHash              String
   role                      UserRole                       @default(USER)
   baseCurrency              String                         @default("GBP")
   createdAt                 DateTime                       @default(now())
   updatedAt                 DateTime                       @updatedAt
+  // Key ceremony (docs/PRIVACY_MODEL.md "Keys"; src/lib/security/ceremony.ts). Every value
+  // here is a salt, public parameters, a hash, a public key, or a wrapped key: none of them
+  // opens the data key without the password or the recovery code.
+  /// scrypt salt (16 bytes) and parameters ({ kdf, N, r, p }) for the password master key.
+  kdfSalt                   Bytes
+  kdfParams                 Json
+  /// SHA-256 of the auth verifier (first half of the scrypt output).
+  authVerifierHash          Bytes
+  /// The data key wrapped under the password wrapping key ("data-key:password").
+  passwordWrappedDataKey    Bytes
+  /// HKDF salt for the recovery key, and the data key wrapped under it ("data-key:recovery").
+  recoverySalt              Bytes
+  recoveryWrappedDataKey    Bytes
+  /// Raw X25519 public key, and the private key wrapped under a data-key subkey.
+  publicKey                 Bytes
+  wrappedPrivateKey         Bytes
+  /// Session cookies carry the epoch they were issued under; bumping it signs out everywhere.
+  sessionEpoch              Int                            @default(0)
+  /// Verbose logging for this user's requests until this time (set only by the user).
+  debugUntil                DateTime?
+  /// Per-account sign-in back-off, one counter for unrecognised browsers and one for
+  /// browsers that signed in to this account before (src/lib/security/throttle.ts).
+  signInFailures            Int                            @default(0)
+  signInBlockedUntil        DateTime?
+  knownDeviceSignInFailures Int                            @default(0)
+  knownDeviceBlockedUntil   DateTime?
   accounts                  Account[]
   rawPayloads               RawPayload[]
   importBatches             ImportBatch[]

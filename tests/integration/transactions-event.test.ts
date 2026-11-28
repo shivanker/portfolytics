@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { addDays } from "@/lib/analytics/dates";
 import { loadTransactionsView, TRANSACTIONS_PAGE_LIMIT, transactionsHref, withLedgerEvent } from "@/lib/ledger/transaction-filter";
 import { insertTransactions } from "./helpers/analytics-seed";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
@@ -22,7 +23,7 @@ let instrumentId: string;
 beforeAll(async () => {
   await prisma.user.deleteMany({ where: { email: { in: ["tx-event-owner@example.test", "tx-event-stranger@example.test"] } } });
   const [a, b] = await Promise.all(
-    ["tx-event-owner@example.test", "tx-event-stranger@example.test"].map((email) => prisma.user.create({ data: { email, passwordHash: "integration-test-only" } }))
+    ["tx-event-owner@example.test", "tx-event-stranger@example.test"].map((email) => prisma.user.create({ data: { email, ...TEST_USER_KEYS } }))
   );
   owner = a.id;
   stranger = b.id;

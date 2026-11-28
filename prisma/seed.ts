@@ -1,5 +1,8 @@
-import bcrypt from "bcryptjs";
-import { PrismaClient, UserRole } from "@prisma/client";
+/**
+ * Seeds shared reference data (institutions). It does not create users: every user needs the
+ * key ceremony, so the first one comes from `npx tsx scripts/bootstrap-user.ts`.
+ */
+import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 
@@ -20,21 +23,6 @@ async function main() {
       where: { slug },
       update: { name, country },
       create: { slug, name, country }
-    });
-  }
-
-  const email = process.env.BOOTSTRAP_EMAIL;
-  const password = process.env.BOOTSTRAP_PASSWORD;
-  if (email && password) {
-    await prisma.user.upsert({
-      where: { email },
-      update: {},
-      create: {
-        email,
-        passwordHash: await bcrypt.hash(password, 12),
-        role: UserRole.ADMIN,
-        baseCurrency: process.env.BOOTSTRAP_BASE_CURRENCY ?? "GBP"
-      }
     });
   }
 }

@@ -1,60 +1,73 @@
-import bcrypt from "bcryptjs";
-import { SignJWT, jwtVerify } from "jose";
+/**
+ * Authentication for pages and API routes, through the encrypted session cookie
+ * (`session.ts`).
+ *
+ * - `requireVault()` (pages) and `requireApiVault()` (routes) return the request-scoped
+ *   `VaultContext` `{ userId, role, keys, debug }`. New code uses these; WP5 moves the
+ *   remaining call sites over as it converts them.
+ * - `requireUser()` and `requireApiUser()` keep their old signatures for existing call sites
+ *   and verify the same cookie the same way (epoch and data-key proof included), returning
+ *   the user row.
+ *
+ * Pages redirect to /login when there is no valid session; routes throw a 401 error that
+ * `jsonError` turns into a response. Resolution is memoised per request with React's
+ * `cache` (scoped to one server render; no state survives the request).
+ */
+import { cache } from "react";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import type { User } from "@prisma/client";
-import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
+import { sessionCookieName } from "@/lib/security/config";
+import { resolveSessionToken, type ResolvedSession } from "@/lib/security/session";
+import type { VaultContext } from "@/lib/vault/context";
 
-export const authCookieName = "portfolytics_session";
+export type { VaultContext } from "@/lib/vault/context";
 
-const secret = new TextEncoder().encode(env.AUTH_SECRET);
+const currentSession = cache(async (): Promise<ResolvedSession> => {
+  const token = (await cookies()).get(sessionCookieName())?.value;
+  return resolveSessionToken(prisma, token);
+});
 
-export async function hashPassword(password: string): Promise<string> {
-  return bcrypt.hash(password, 12);
+function unauthorized(): Error {
+  return Object.assign(new Error("Unauthorized"), { status: 401 });
 }
 
-export async function verifyPassword(password: string, hash: string): Promise<boolean> {
-  return bcrypt.compare(password, hash);
-}
-
-export async function createSessionToken(user: Pick<User, "id" | "email" | "role">): Promise<string> {
-  return new SignJWT({ email: user.email, role: user.role })
-    .setProtectedHeader({ alg: "HS256" })
-    .setSubject(user.id)
-    .setIssuedAt()
-    .setExpirationTime("7d")
-    .sign(secret);
-}
-
-export async function verifySessionToken(token: string): Promise<{ userId: string } | null> {
-  try {
-    const verified = await jwtVerify(token, secret);
-    if (!verified.payload.sub) return null;
-    return { userId: verified.payload.sub };
-  } catch {
-    return null;
-  }
-}
-
+/** The signed-in user, or null. */
 export async function getCurrentUser(): Promise<User | null> {
-  const token = (await cookies()).get(authCookieName)?.value;
-  if (!token) return null;
-  const session = await verifySessionToken(token);
-  if (!session) return null;
-  return prisma.user.findUnique({ where: { id: session.userId } });
+  const session = await currentSession();
+  return session.ok ? session.user : null;
 }
 
 export async function requireUser(): Promise<User> {
-  const user = await getCurrentUser();
-  if (!user) redirect("/login");
-  return user;
+  const session = await currentSession();
+  if (!session.ok) redirect("/login");
+  return session.user;
 }
 
 export async function requireApiUser(): Promise<User> {
-  const user = await getCurrentUser();
-  if (!user) {
-    throw Object.assign(new Error("Unauthorized"), { status: 401 });
-  }
-  return user;
+  const session = await currentSession();
+  if (!session.ok) throw unauthorized();
+  return session.user;
+}
+
+/** The vault context of this page request; redirects to /login without a valid session. */
+export async function requireVault(): Promise<VaultContext> {
+  const session = await currentSession();
+  if (!session.ok) redirect("/login");
+  return session.context;
+}
+
+/** The vault context of this API request; throws a 401 error without a valid session. */
+export async function requireApiVault(): Promise<VaultContext> {
+  const session = await currentSession();
+  if (!session.ok) throw unauthorized();
+  return session.context;
+}
+
+/** The user row and the context together, for the auth routes that need both. */
+export async function requireApiSession(): Promise<{ user: User; context: VaultContext }> {
+  const session = await currentSession();
+  if (!session.ok) throw unauthorized();
+  return { user: session.user, context: session.context };
 }

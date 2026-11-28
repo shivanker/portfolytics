@@ -13,6 +13,7 @@ import type { PortfolioDayRow, PositionDayRow } from "@/lib/valuation/engine";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
 import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
 import { bytes } from "@/lib/valuation/snapshot-store";
+import { TEST_USER_KEYS } from "./test-user";
 
 export type DayValues = Partial<{
   holdingsValue: string;
@@ -266,7 +267,7 @@ const priceP = (i: number, t: number) => 10000 + Math.round(3000 * Math.sin(t / 
  * every row is exactly consistent.
  */
 export async function seedLatencyPortfolio(prisma: PrismaClient) {
-  const user = await prisma.user.create({ data: { email: "analytics-latency@example.test", passwordHash: "integration-test-only" } });
+  const user = await prisma.user.create({ data: { email: "analytics-latency@example.test", ...TEST_USER_KEYS } });
   const institution = await prisma.institution.create({ data: { slug: "latency-broker", name: "Latency Broker" } });
   const instruments = await Promise.all(
     Array.from({ length: INSTRUMENTS }, (_, i) => prisma.instrument.create({ data: { name: `Latency Instrument ${i}`, symbol: `LAT${i}.L`, currency: "GBP" } }))

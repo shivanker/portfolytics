@@ -1,20 +1,41 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/security/auth";
+import { signUpPolicy } from "@/lib/security/config";
 import { LoginForm } from "@/components/LoginForm";
+import { AuthPage, EncryptionNote } from "@/components/auth/AuthPage";
+
+export const dynamic = "force-dynamic";
 
 export default async function LoginPage() {
   const user = await getCurrentUser();
   if (user) redirect("/");
+  const signUpOpen = signUpPolicy().mode !== "closed";
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-paper px-6">
-      <section className="w-full max-w-md rounded-lg border border-line bg-panel p-8 shadow-sm">
-        <h1 className="text-2xl font-semibold text-ink">Sign in to Portfolytics</h1>
-        <p className="mt-2 text-sm text-slate-600">
-          Use the bootstrap user from your `.env` for the first login.
-        </p>
-        <LoginForm />
-      </section>
-    </main>
+    <AuthPage
+      title="Sign in"
+      intro={<EncryptionNote />}
+      footer={
+        <div className="space-y-2">
+          <p>
+            Forgot your password?{" "}
+            <Link className="font-medium text-teal underline" href="/recover">
+              Use your recovery code
+            </Link>
+          </p>
+          {signUpOpen ? (
+            <p>
+              New here?{" "}
+              <Link className="font-medium text-teal underline" href="/signup">
+                Create an account
+              </Link>
+            </p>
+          ) : null}
+        </div>
+      }
+    >
+      <LoginForm />
+    </AuthPage>
   );
 }
