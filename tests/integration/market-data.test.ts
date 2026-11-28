@@ -444,6 +444,8 @@ describe("symbol resolution", () => {
     expect(link.providerHints).toEqual({ figiSecurityType: "ETP", figiMarketSector: "Equity", figiExchCode: "LN", figiName: "ABC TEST PLC", yahooInstrumentType: "EQUITY" });
     // Only identifiers left the host.
     expect(ids.calls).toEqual([[{ idType: "ID_BB_GLOBAL", idValue: "BBG00TESTABC" }]]);
+    // The shared catalogue row takes the identifier provider's name over the first file's (review 2, finding 3).
+    expect((await prisma.instrument.findUniqueOrThrow({ where: { id: instrument.id } })).name).toBe("ABC TEST PLC");
   });
 
   it("moves to the next candidate after a cross-check failure", async () => {

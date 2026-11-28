@@ -177,7 +177,7 @@ const CANARY = {
   recoveredPassword: RECOVERED_PASSWORD
 };
 const TICKER = "LCNRY";
-const ISIN = "XS0LOGCANARY";
+const ISIN = "XS0LOGCANAR9";
 
 const CSV = [
   "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),Fee,ID,Note",
@@ -206,7 +206,7 @@ const STATEMENT = [
   `${CANARY.malformed} Section,Header,Value`,
   `${CANARY.malformed} Section,Data,${CANARY.total}`,
   "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
-  `Financial Instrument Information,Data,Stocks,LCSTM,${CANARY.statementInstrument},987650001,XS0LOGCNRY02,LCSTM,LSE,1,COMMON,`
+  `Financial Instrument Information,Data,Stocks,LCSTM,${CANARY.statementInstrument},987650001,XS0LOGCNRY09,LCSTM,LSE,1,COMMON,`
 ].join("\n");
 
 /** The upload form as the browser sends it: the file gzipped, its name, and the account fields. */

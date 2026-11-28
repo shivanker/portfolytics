@@ -19,6 +19,7 @@
 import { decimalString } from "@/lib/import/formats/values";
 import { IBKR_DEFAULT_TIME_ZONE, IBKR_STATEMENT_PROVIDER, isTimeZone, parseIbkrStatement } from "@/lib/import/ibkr-statement";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
+import { isInstrumentName } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount } from "@/lib/ledger/types";
 import { StatementFormatError, type FormatOptions, type ParsedStatement, type SelfCheck, type StatementFormat } from "./types";
 
@@ -97,7 +98,8 @@ export const ibkrActivityStatement: StatementFormat = {
       ? result.openPositions.rows.map((row) => ({
           instrument: instrumentOf(row.symbol) ?? {
             symbol: row.symbol,
-            name: info.get(row.symbol)?.description,
+            // A description not of a name's shape is left out rather than reaching the shared catalogue (review 2, finding 3).
+            name: [info.get(row.symbol)?.description].find((name) => name !== undefined && isInstrumentName(name)),
             exchange: info.get(row.symbol)?.listingExchange,
             currency: row.currency,
             aliases: info.get(row.symbol)?.conid ? [{ source: "ibkr", aliasType: "conid", aliasValue: info.get(row.symbol)!.conid }] : []

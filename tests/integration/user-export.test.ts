@@ -26,7 +26,7 @@ const EMAILS = ["export-owner@example.test", "export-other@example.test"];
 const CSV = [
   "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
   "Deposit,2024-04-01T09:00:00Z,,,,,,GBP,1000.000000000001,GBP,exp-0",
-  "Market buy,2024-04-02T10:00:00Z,XS0EXPORT0001,EXPT,Export Example plc,3.5,100.123456,GBP,350.432096,GBP,exp-1"
+  "Market buy,2024-04-02T10:00:00Z,XS0EXPORT000,EXPT,Export Example plc,3.5,100.123456,GBP,350.432096,GBP,exp-1"
 ].join("\n");
 
 async function importCsv(vault: VaultContext, durableKey: string, filename: string) {
@@ -38,7 +38,7 @@ async function importCsv(vault: VaultContext, durableKey: string, filename: stri
 
 async function reset() {
   await prisma.user.deleteMany({ where: { email: { in: EMAILS } } });
-  await prisma.instrument.deleteMany({ where: { isin: "XS0EXPORT0001" } });
+  await prisma.instrument.deleteMany({ where: { isin: "XS0EXPORT000" } });
   await prisma.institution.deleteMany({ where: { slug: "export-broker" } });
 }
 
@@ -58,7 +58,7 @@ beforeAll(async () => {
   other = (await createVaultUser(prisma, { email: EMAILS[1] })).vault;
   const batch = await importCsv(owner, "owner-isa", "owner-statement.csv");
   await importCsv(other, "other-isa", "other-statement.csv");
-  const instrument = await prisma.instrument.findFirstOrThrow({ where: { isin: "XS0EXPORT0001" } });
+  const instrument = await prisma.instrument.findFirstOrThrow({ where: { isin: "XS0EXPORT000" } });
   const accountId = (await prisma.transaction.findFirstOrThrow({ where: { importBatchId: batch.id }, select: { accountId: true } })).accountId;
   await ingestManualSnapshot({
     prisma,
@@ -100,7 +100,7 @@ describe("the user's export", () => {
     expect(exported.reconciliationRuns).toHaveLength(1);
     expect(exported.reconciliationRuns[0].items.every((item: { brokerSnapshotSetId: string | null }) => item.brokerSnapshotSetId === exported.brokerEvidence[0].id)).toBe(true);
     expect(exported.classificationOverrides).toEqual([expect.objectContaining({ sector: "ENERGY" })]);
-    expect(exported.instruments.map((i: { isin: string }) => i.isin)).toEqual(["XS0EXPORT0001"]);
+    expect(exported.instruments.map((i: { isin: string }) => i.isin)).toEqual(["XS0EXPORT000"]);
   });
 
   it("holds nothing of another user's and no key material", async () => {

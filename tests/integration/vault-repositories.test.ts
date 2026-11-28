@@ -103,7 +103,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await prisma.user.deleteMany({ where: { email: EMAIL } });
   await prisma.institution.deleteMany({ where: { slug: { in: ["round-trip", "replay-broker"] } } });
-  await prisma.instrument.deleteMany({ where: { isin: "XS0REPLAY0001" } });
+  await prisma.instrument.deleteMany({ where: { isin: "XS0REPLAY004" } });
   await prisma.$disconnect();
 });
 
@@ -368,7 +368,7 @@ describe("replay from the stored raw payload", () => {
     const csv = [
       "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
       "Deposit,2024-05-01T09:00:00Z,,,,,,GBP,1000.123456789012,GBP,rp-0",
-      "Market buy,2024-05-02T10:00:00.123Z,XS0REPLAY0001,RPLY,Replay plc,3.333333333333,123.456789,GBP,370.37036,GBP,rp-1"
+      "Market buy,2024-05-02T10:00:00.123Z,XS0REPLAY004,RPLY,Replay plc,3.333333333333,123.456789,GBP,370.37036,GBP,rp-1"
     ].join("\n");
     const options = { institutionSlug: "replay-broker", accountName: "Replay ISA", accountType: AccountType.ISA, accountCurrency: "GBP", durableAccountKey: "replay-isa" };
     const raw = await createRawPayload(prisma, vault, { kind: RawPayloadKind.CSV_TEXT, provider: "replay-broker", sourceRef: "replay.csv", content: csv });

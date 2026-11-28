@@ -17,6 +17,7 @@ import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts, PricedTrade } from "@/lib/market-data/facts";
 import type { DailyBarsResult, FigiJob, FigiListing, MarketDataProviders } from "@/lib/market-data/providers/types";
 import { crossCheckTrades, describePriceCheck, type PriceCheck } from "@/lib/market-data/cross-check";
+import { isFigi, isInstrumentName, isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 
 export {
   CROSS_CHECK_BAND,
@@ -108,16 +109,35 @@ export function candidateSymbols(
       for (const symbol of figiCandidates(listingsMatchingInstrument(figiListings, instrument), instrument)) push(symbol, "openfigi_isin");
     }
   }
-  push(instrument.symbol, "ledger_symbol");
-  for (const symbol of exchangeSuffixCandidates(instrument)) push(symbol, "exchange_suffix");
+  // A file's symbol is requested only when it has a ticker's shape (review 2, finding 3).
+  if (instrument.symbol && isTickerSymbol(instrument.symbol.trim())) {
+    push(instrument.symbol, "ledger_symbol");
+    for (const symbol of exchangeSuffixCandidates(instrument)) push(symbol, "exchange_suffix");
+  }
   return out;
 }
 
-/** The identifier OpenFIGI is asked about: the FIGI, or the ISIN when there is no FIGI. */
+/**
+ * The identifier OpenFIGI is asked about: the FIGI, or the ISIN when there is no FIGI. Only an
+ * identifier of its shape (a FIGI's twelve characters, an ISIN with a check digit that agrees)
+ * leaves the host (review 2, finding 3).
+ */
 export function figiJobFor(instrument: InstrumentFacts["instrument"]): FigiJob | null {
-  if (instrument.figi?.trim()) return { idType: "ID_BB_GLOBAL", idValue: instrument.figi.trim() };
-  if (instrument.isin?.trim()) return { idType: "ID_ISIN", idValue: instrument.isin.trim() };
+  const figi = instrument.figi?.trim();
+  if (figi && isFigi(figi)) return { idType: "ID_BB_GLOBAL", idValue: figi };
+  const isin = instrument.isin?.trim();
+  if (isin && isIsin(isin)) return { idType: "ID_ISIN", idValue: isin };
   return null;
+}
+
+/**
+ * The name the identifier provider gives the instrument's listings, when it gave one of an
+ * instrument name's shape: preferred for the shared catalogue row over the name the first
+ * importer's file gave (review 2, finding 3).
+ */
+export function providerName(listings: FigiListing[] | null | undefined, instrument: InstrumentFacts["instrument"]): string | null {
+  const name = figiHints(listings, instrument)?.figiName?.trim();
+  return name && isInstrumentName(name) ? name : null;
 }
 
 export function figiHints(listings: FigiListing[] | null | undefined, instrument: InstrumentFacts["instrument"]): ProviderHints | null {
@@ -674,6 +694,8 @@ export async function resolveInstrumentLinks(p: {
           update: data,
           create: { instrumentId: instrument.id, ...data }
         });
+        const named = providerName(figiListings, instrument);
+        if (named && named !== instrument.name) await tx.instrument.update({ where: { id: instrument.id }, data: { name: named } });
       }, TRANSACTION_OPTIONS);
       result.written = true;
       if (!link || link.status !== status || link.marketSymbolId !== marketSymbolId) {

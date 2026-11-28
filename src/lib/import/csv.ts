@@ -19,7 +19,8 @@ export const fieldAliases: Record<string, string[]> = {
   id: ["id", "transaction id", "reference", "activity id"],
   isin: ["isin"],
   symbol: ["ticker", "symbol", "instrument", "epic"],
-  name: ["name", "instrument name", "description"],
+  // Not "description": a description is private free text, and a name reaches the shared catalogue (review 2, finding 3).
+  name: ["name", "instrument name"],
   quantity: ["no. of shares", "shares", "quantity", "qty", "units"],
   price: ["price / share", "price", "share price"],
   priceCurrency: ["currency (price / share)", "price currency"],

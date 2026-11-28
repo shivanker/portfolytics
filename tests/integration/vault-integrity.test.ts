@@ -42,7 +42,7 @@ const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 const fixture = [
   "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
   "Deposit,2024-01-01T09:00:00Z,,,,,,GBP,1000,GBP,int-0",
-  "Market buy,2024-01-02T10:00:00Z,XS0INTEGRITY1,INTG,Integrity Holdings plc,10,90,GBP,900,GBP,int-1"
+  "Market buy,2024-01-02T10:00:00Z,XS0INTEGRTY0,INTG,Integrity Holdings plc,10,90,GBP,900,GBP,int-1"
 ].join("\n");
 
 type User = { id: string; vault: VaultContext };
@@ -59,7 +59,7 @@ let bob: User;
 
 async function reset() {
   await prisma.user.deleteMany({ where: { email: { in: ["integrity-alice@example.test", "integrity-bob@example.test"] } } });
-  await prisma.instrument.deleteMany({ where: { isin: "XS0INTEGRITY1" } });
+  await prisma.instrument.deleteMany({ where: { isin: "XS0INTEGRTY0" } });
   await prisma.institution.deleteMany({ where: { slug: "integrity-broker" } });
 }
 
@@ -197,8 +197,8 @@ describe("a tampered plaintext column is detected through its authenticated copy
     const sameInstant = [
       "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
       "Deposit,2024-01-01T09:00:00Z,,,,,,GBP,1000,GBP,ord-0",
-      "Market buy,2024-01-02T10:00:00Z,XS0INTEGRITY1,INTG,Integrity Holdings plc,10,90,GBP,900,GBP,ord-1",
-      "Market sell,2024-01-02T10:00:00Z,XS0INTEGRITY1,INTG,Integrity Holdings plc,10,95,GBP,950,GBP,ord-2"
+      "Market buy,2024-01-02T10:00:00Z,XS0INTEGRTY0,INTG,Integrity Holdings plc,10,90,GBP,900,GBP,ord-1",
+      "Market sell,2024-01-02T10:00:00Z,XS0INTEGRTY0,INTG,Integrity Holdings plc,10,95,GBP,950,GBP,ord-2"
     ].join("\n");
     const raw = await storeRawPayload({ prisma, vault: alice.vault, kind: RawPayloadKind.CSV_TEXT, provider: "integrity-broker", sourceRef: "order.csv", content: sameInstant });
     const parsed = parseTransactionsCsv(sameInstant, { institutionSlug: "integrity-broker", accountName: "Integrity order", accountType: AccountType.ISA, accountCurrency: "GBP", durableAccountKey: "alice-order" });
@@ -248,7 +248,7 @@ describe("a tampered plaintext column is detected through its authenticated copy
 describe("broker evidence", () => {
   async function evidenceFor(user: User, key: string) {
     const account = await seedAccount(prisma, user.vault, { institutionSlug: "integrity-broker", name: `Evidence ${key}`, durableKey: `integrity-broker:${key}` });
-    const instrument = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const instrument = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRTY0", currency: "GBP" } });
     const asOf = new Date("2024-02-01T12:00:00.000Z");
     const first = await seedSnapshotSet(prisma, user.vault, { accountId: account.id, asOf, positionsComplete: true, cashComplete: true, positions: [{ instrumentId: instrument.id, quantity: "10", marketValue: "950", currency: "GBP" }], cashBalances: [{ currency: "GBP", balance: "12.5" }] });
     const second = await seedSnapshotSet(prisma, user.vault, { accountId: account.id, asOf: new Date("2024-02-02T12:00:00.000Z"), positionsComplete: false, cashComplete: true, cashBalances: [] });
@@ -331,7 +331,7 @@ describe("classification overrides", () => {
   const fields = { assetClass: null, vehicle: null, sector: "ENERGY", region: "UK", country: null };
 
   it("another user can neither find nor open an override, and the indexes do not correlate", async () => {
-    const instrument = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const instrument = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRTY0", currency: "GBP" } });
     const saved = await saveClassification(prisma, alice.vault, instrument.id, fields);
     await saveClassification(prisma, bob.vault, instrument.id, fields);
     expect(await getClassification(prisma, bob.vault, instrument.id)).toMatchObject({ sector: "ENERGY" });
@@ -343,8 +343,8 @@ describe("classification overrides", () => {
   });
 
   it("an override moved to another instrument (index or payload) is detected", async () => {
-    const one = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
-    const two = await prisma.instrument.create({ data: { name: "Integrity Two plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const one = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRTY0", currency: "GBP" } });
+    const two = await prisma.instrument.create({ data: { name: "Integrity Two plc", isin: "XS0INTEGRTY0", currency: "GBP" } });
     const first = await saveClassification(prisma, alice.vault, one.id, fields);
     const second = await saveClassification(prisma, alice.vault, two.id, { ...fields, sector: "UTILITIES" });
     const rows = await prisma.userInstrumentClassification.findMany({ where: { userId: alice.id }, select: { id: true, instrumentIndex: true, payload: true } });

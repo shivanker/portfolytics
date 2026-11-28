@@ -81,7 +81,7 @@ const PRIVATE = {
   statementDescription: "canary-statement-desc-1e5d"
 };
 
-const STATEMENT_INSTRUMENT = { name: "Canary Statement Holding 9c04", symbol: "CNRYSTM", isin: "XS0CANARY002" };
+const STATEMENT_INSTRUMENT = { name: "Canary Statement Holding 9c04", symbol: "CNRYSTM", isin: "XS0CANARY022" };
 
 const STATEMENT = [
   "Statement,Header,Field Name,Field Value",
@@ -103,7 +103,7 @@ const STATEMENT = [
   `Financial Instrument Information,Data,Stocks,${STATEMENT_INSTRUMENT.symbol},${STATEMENT_INSTRUMENT.name},987650099,${STATEMENT_INSTRUMENT.isin},${STATEMENT_INSTRUMENT.symbol},LSE,1,COMMON,`
 ].join("\n");
 
-const INSTRUMENT = { name: "Canary Instrument Name 7f3a", ticker: "CNRYTKR", isin: "XS0CANARY001" };
+const INSTRUMENT = { name: "Canary Instrument Name 7f3a", ticker: "CNRYTKR", isin: "XS0CANARY014" };
 const INSTITUTION = "canary-broker-slug-4d2e";
 const EMAIL = "at-rest-canary@example.test";
 

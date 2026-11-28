@@ -37,7 +37,7 @@ if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !==
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 
 const EMAIL = "tamper-owner@example.test";
-const ISIN = "XS0TAMPER0001";
+const ISIN = "XS0TAMPER002";
 const CSV = [
   "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
   "Deposit,2024-01-01T09:00:00Z,,,,,,GBP,1000,GBP,tmp-0",

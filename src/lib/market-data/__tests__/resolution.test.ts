@@ -142,9 +142,16 @@ describe("candidate order", () => {
       { symbol: "ROG.SW", method: "openfigi_isin" },
       { symbol: "FUND", method: "ledger_symbol" }
     ]);
-    expect(figiJobFor(instrument({ figi: "BBG1", isin: "X" }))).toEqual({ idType: "ID_BB_GLOBAL", idValue: "BBG1" });
+    expect(figiJobFor(instrument({ figi: "BBG000BBJQV0", isin: "X" }))).toEqual({ idType: "ID_BB_GLOBAL", idValue: "BBG000BBJQV0" });
     expect(figiJobFor(instrument({ isin: "IE00BK5BQT80" }))).toEqual({ idType: "ID_ISIN", idValue: "IE00BK5BQT80" });
     expect(figiJobFor(instrument({}))).toBeNull();
+  });
+
+  it("sends only identifiers and symbols of their shape to a provider (review 2, finding 3)", () => {
+    expect(figiJobFor(instrument({ figi: "BBG1", isin: "Free text, not an ISIN" }))).toBeNull();
+    expect(figiJobFor(instrument({ isin: "IE00BK5BQT81" }))).toBeNull();
+    expect(candidateSymbols(instrument({ symbol: "Some free text here", currency: "GBP" }), null)).toEqual([]);
+    expect(candidateSymbols(instrument({ symbol: "VWRP", currency: "GBP" }), null).map((c) => c.symbol)).toEqual(["VWRP", "VWRP.L"]);
   });
 
   it("skips duplicate candidates (the identifier's method wins)", () => {

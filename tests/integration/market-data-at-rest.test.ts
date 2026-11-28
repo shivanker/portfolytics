@@ -108,7 +108,7 @@ async function importCsv(vault: VaultContext, durableKey: string, rows: string[]
   return commitImportBatch(prisma, vault, preview.id);
 }
 
-const ISINS = { traded: "XS0MDREST001", outOfRange: "XS0MDREST002", manual: "XS0MDREST003" };
+const ISINS = { traded: "XS0MDREST018", outOfRange: "XS0MDREST026", manual: "XS0MDREST034" };
 
 async function reset() {
   await prisma.user.deleteMany({ where: { email: { in: EMAILS } } });

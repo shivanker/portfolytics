@@ -34,6 +34,7 @@
  */
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
+import { checkInstrumentText } from "@/lib/ledger/identifiers";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { CellError, RowHeldOut, cellCountReason, cellDecimal, currencyCell, heldOutReason, STORED_DECIMAL_PLACES, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
@@ -220,11 +221,11 @@ export const trading212Csv: StatementFormat = {
           continue;
         }
 
-        const isin = cell("ISIN") || undefined;
-        const ticker = cell("Ticker") || undefined;
-        const name = cell("Name") || undefined;
         const trade = type === TransactionType.BUY || type === TransactionType.SELL;
         const instrumentRow = trade || type === TransactionType.DIVIDEND;
+        const text = checkInstrumentText(instrumentRow ? { symbol: cell("Ticker"), isin: cell("ISIN"), name: cell("Name") } : {});
+        if (!text.ok) throw new CellError(text.reason);
+        const { symbol: ticker, isin, name } = text;
         if (instrumentRow && !isin && !ticker) throw new CellError("The row names no instrument (no ISIN or Ticker)");
         const quantity = cellDecimal(cell("No. of shares"), "No. of shares");
         if (trade && (quantity === null || !quantity.gt(0))) throw new CellError("No. of shares must be a positive number on a trade");
@@ -287,7 +288,7 @@ export const trading212Csv: StatementFormat = {
           fees: decimalString(feeBreakdown.sum),
           taxes: decimalString(taxBreakdown.sum),
           externalId,
-          description: [action, name ?? ticker].filter(Boolean).join(" "),
+          description: [action, instrumentRow ? (name ?? ticker) : cell("Name") || cell("Ticker")].filter(Boolean).join(" "),
           instrument: instrumentRow
             ? {
                 isin,

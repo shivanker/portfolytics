@@ -68,7 +68,7 @@ describe("Trading 212 history exports", () => {
     const [, buy, , dividend] = parse().transactions;
     expect(buy.metadata).toEqual({ trading212: { line: 3, action: "Market buy", quotedPrice: "200 USD", exchangeRate: "1.25000000" } });
     expect(dividend.metadata).toEqual({ trading212: { line: 5, action: "Dividend (Dividend)", "Withholding tax": "0.34 USD", quotedPrice: "0.425 USD" } });
-    expect(buy.instrument).toEqual({ isin: "US99999XMP10", symbol: "XMPL", name: "Example Corp", currency: "USD", aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "XMPL" }] });
+    expect(buy.instrument).toEqual({ isin: "US99999XMP17", symbol: "XMPL", name: "Example Corp", currency: "USD", aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "XMPL" }] });
   });
 
   it("holds out stock split rows with the reason, and counts nothing silently", () => {
@@ -87,11 +87,11 @@ describe("Trading 212 history exports", () => {
       header,
       "Currency conversion,2025-04-01 10:00:00,,,,,FX-1,,,,,,,10.00,GBP,,,,,,",
       "Card debit,2025-04-02 10:00:00,,,,,CARD-1,,,,,,,-5.00,GBP,,,,,,",
-      "Dividend (Return of capital),2025-04-03 10:00:00,US99999XMP10,XMPL,Example Corp,,,1,1,USD,,,,0.80,GBP,,,,,,",
+      "Dividend (Return of capital),2025-04-03 10:00:00,US99999XMP17,XMPL,Example Corp,,,1,1,USD,,,,0.80,GBP,,,,,,",
       "Mystery action,2025-04-04 10:00:00,,,,,M-1,,,,,,,1.00,GBP,,,,,,",
       "Deposit,04/05/2025,,,,,DEP-9,,,,,,,1.00,GBP,,,,,,",
       "Deposit,2025-04-06 10:00:00,,,,,DEP-10,,,,,,,1.0.0,GBP,,,,,,",
-      "Market buy,2025-04-07 10:00:00,US99999XMP10,XMPL,Example Corp,,ORD-9,,200,USD,1.25,,,10.00,GBP,,,,,,"
+      "Market buy,2025-04-07 10:00:00,US99999XMP17,XMPL,Example Corp,,ORD-9,,200,USD,1.25,,,10.00,GBP,,,,,,"
     ].join("\n");
     const parsed = parse(content);
     expect(parsed.transactions).toEqual([]);
@@ -158,7 +158,7 @@ describe("Trading 212 history exports", () => {
   });
 
   it("reads old exports whose headings carry the currency, and Time (UTC)", () => {
-    const content = ["Action,Time (UTC),ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Exchange rate,Total (GBP),Stamp duty (GBP),ID", "Market buy,2021-06-01 10:00:00,GB00SAMPLE01,SMPL,Sample,10,2500,GBX,1,251.25,1.25,OLD-1"].join("\n");
+    const content = ["Action,Time (UTC),ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Exchange rate,Total (GBP),Stamp duty (GBP),ID", "Market buy,2021-06-01 10:00:00,GB00SAMPLE09,SMPL,Sample,10,2500,GBX,1,251.25,1.25,OLD-1"].join("\n");
     const [buy] = parse(content).transactions;
     expect(row(buy)).toEqual(["2021-06-01T10:00:00.000Z", TransactionType.BUY, "-251.25", "GBP", "10", "25", "0", "1.25"]);
   });
@@ -185,9 +185,9 @@ describe("generic transactions CSV", () => {
       [
         "Date,Type,Symbol,ISIN,Quantity,Price,Amount,Currency,Commission,Reference",
         "2025-01-02,Deposit,,,,,1000.10,GBP,,R-1",
-        "02/01/2025,Buy,ABC,XS0000000AB1,3,100.123456789,300.37,GBP,0.0,R-2",
-        "2025-01-05T10:00:00Z,Sell,ABC,XS0000000AB1,1,110,109.5,GBP,0.5,R-3",
-        "2025-01-06,Dividend,ABC,XS0000000AB1,,,1.2,GBP,,R-4",
+        "02/01/2025,Buy,ABC,XS0000000AB5,3,100.123456789,300.37,GBP,0.0,R-2",
+        "2025-01-05T10:00:00Z,Sell,ABC,XS0000000AB5,1,110,109.5,GBP,0.5,R-3",
+        "2025-01-06,Dividend,ABC,XS0000000AB5,,,1.2,GBP,,R-4",
         "2025-01-07,Account fee,,,,,2,GBP,,R-5",
         "2025-01-08,Withdrawal,,,,,50,GBP,,R-6"
       ].join("\n")
@@ -423,6 +423,48 @@ describe("parser assumptions a self-check cannot notice (review 2, finding 10)",
   });
 });
 
+describe("instrument text at the format boundary (review 2, finding 3)", () => {
+  const generic = (content: string) => getFormat("generic-csv")!.parse(content, { account: genericAccount });
+
+  it("holds out a row whose symbol, ISIN, or name is not of its shape, and never reads a description as a name", () => {
+    const parsed = generic(
+      [
+        "Date,Action,Instrument,ISIN,Description,Quantity,Amount,Currency",
+        "2025-01-02,Buy,Some free text here,XS0000000AB5,My notes about this holding,1,10,GBP",
+        "2025-01-03,Buy,ABC,Not an ISIN at all,,1,10,GBP",
+        "2025-01-04,Buy,ABC,XS0000000AB1,,1,10,GBP",
+        "2025-01-05,Buy,ABC,xs0000000ab5,Private description,1,10,GBP"
+      ].join("\n")
+    );
+    expect(parsed.heldOut.map((r) => r.reason)).toEqual([
+      'The symbol "Some free text here" is not a ticker (letters and digits, at most 24 characters); the row is not imported.',
+      'The ISIN "NOT AN ISIN AT ALL" is not a valid ISIN (12 characters ending in a check digit that agrees); the row is not imported.',
+      'The ISIN "XS0000000AB1" is not a valid ISIN (12 characters ending in a check digit that agrees); the row is not imported.'
+    ]);
+    expect(parsed.transactions.map((tx) => tx.instrument)).toEqual([{ name: undefined, symbol: "ABC", isin: "XS0000000AB5", currency: "GBP", aliases: [] }]);
+    expect(parsed.notes).toContain("Column not read: Description.");
+  });
+
+  it("holds out a name longer than an instrument's name can be", () => {
+    const parsed = generic(["Date,Action,Symbol,Name,Quantity,Amount,Currency", `2025-01-02,Buy,ABC,${"N".repeat(121)},1,10,GBP`].join("\n"));
+    expect(parsed.heldOut[0].reason).toBe("The instrument name is longer than 120 characters or contains control characters; the row is not imported.");
+  });
+
+  it("holds out a Trading 212 row with an ISIN whose check digit does not agree", () => {
+    const header = T212.split("\n")[0];
+    const parsed = getFormat("trading212-csv")!.parse([header, "Market buy,2025-01-03 14:31:05,US99999XMP10,XMPL,Example Corp,,ORD-1,1,200.00,USD,1.25,,,160.00,GBP,,,,,,"].join("\n"), { account: t212Account });
+    expect(parsed.transactions).toEqual([]);
+    expect(parsed.heldOut[0].reason).toContain('The ISIN "US99999XMP10" is not a valid ISIN');
+  });
+
+  it("holds out an Interactive Brokers trade whose symbol is not a ticker", () => {
+    const content = IBKR_Q1.replaceAll("XMPL", "XMPL is a free text name");
+    const parsed = getFormat("ibkr-activity-statement")!.parse(content, {});
+    expect(parsed.transactions.some((tx) => tx.instrument?.symbol?.startsWith("XMPL"))).toBe(false);
+    expect(parsed.heldOut.some((r) => r.reason.startsWith('The symbol "XMPL is a free text name" is not a ticker'))).toBe(true);
+  });
+});
+
 describe("Interactive Brokers activity statements through the registry", () => {
   const format = getFormat("ibkr-activity-statement")!;
 
@@ -499,7 +541,7 @@ describe("Interactive Brokers activity statements through the registry", () => {
   it("fails its self-check when a corporate action changes a position, and holds the action out", () => {
     const content = IBKR_FEB_JUN.replace("Open Positions,Data,Summary,Stocks,GBP,SMPL,100,", "Open Positions,Data,Summary,Stocks,GBP,SMPL,200,").concat(
       "Corporate Actions,Header,Asset Category,Currency,Report Date,Date/Time,Description,Quantity,Proceeds,Value,Realized P/L,Code\n",
-      'Corporate Actions,Data,Stocks,GBP,2025-05-20,"2025-05-19, 20:25:00",SMPL(GB00SAMPLE01) Split 2 for 1 (SMPL, SAMPLE HOLDINGS PLC, GB00SAMPLE01),100,0,0,0,\n'
+      'Corporate Actions,Data,Stocks,GBP,2025-05-20,"2025-05-19, 20:25:00",SMPL(GB00SAMPLE09) Split 2 for 1 (SMPL, SAMPLE HOLDINGS PLC, GB00SAMPLE09),100,0,0,0,\n'
     );
     const parsed = format.parse(content, {});
     const check = parsed.check!(parsed.transactions);

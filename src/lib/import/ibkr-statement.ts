@@ -3,6 +3,7 @@ import { parse } from "csv-parse/sync";
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { MAX_FILE_LINES } from "@/lib/import/limits";
+import { isInstrumentName, isTickerSymbol, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -367,8 +368,13 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   const tradedCurrency = new Map<string, string>();
   const missingInfo = new Set<string>();
 
+  /** The instrument a row names. A symbol or description not of an instrument's shape holds the row out (review 2, finding 3). */
   function identity(symbol: string): InstrumentIdentity {
+    if (!isTickerSymbol(symbol)) throw new RowError(`The symbol "${symbol.slice(0, 40)}" is not a ticker`);
     const info = instrumentBySymbol.get(symbol);
+    if (info?.description && !isInstrumentName(info.description)) {
+      throw new RowError(`The description of ${symbol} in Financial Instrument Information is longer than ${MAX_INSTRUMENT_NAME_LENGTH} characters or contains control characters`);
+    }
     if (!info && !missingInfo.has(symbol)) {
       missingInfo.add(symbol);
       problems.push(`symbol ${symbol} is missing from Financial Instrument Information`);
@@ -605,6 +611,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     }
     const what = `Open Positions ${row.Symbol}`;
     try {
+      if (!isTickerSymbol(row.Symbol ?? "")) throw new RowError(`${what}: the symbol is not a ticker`);
       const quantity = decimal(row.Quantity, what);
       const currency = currencyCode(row.Currency, what);
       const value = row.Value === undefined || row.Value === "" ? null : decimal(row.Value, what);

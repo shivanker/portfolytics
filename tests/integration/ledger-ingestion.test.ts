@@ -713,7 +713,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     const sharedIdentity = {
       name: "Shared concurrent instrument",
       symbol: "SHARED",
-      isin: "GB00SHARED0001",
+      isin: "GB00SHARED04",
       currency: "GBP"
     };
     const sharedA = await stageImport({

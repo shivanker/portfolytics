@@ -31,17 +31,17 @@ Fees,Header,Subtitle,Currency,Date,Description,Amount
 Fees,Data,Other Fees,GBP,2025-03-03,Market data subscription for Feb 2025,-5
 Fees,Data,Total,,,,-5
 Dividends,Header,Currency,Date,Description,Amount
-Dividends,Data,USD,2025-02-14,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share (Ordinary Dividend),10
-Dividends,Data,USD,2025-05-15,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share (Ordinary Dividend),7.5
+Dividends,Data,USD,2025-02-14,XMPL(US99999XMP17) Cash Dividend USD 0.50 per Share (Ordinary Dividend),10
+Dividends,Data,USD,2025-05-15,XMPL(US99999XMP17) Cash Dividend USD 0.50 per Share (Ordinary Dividend),7.5
 Dividends,Data,Total,,,17.5
 Withholding Tax,Header,Currency,Date,Description,Amount,Code
-Withholding Tax,Data,USD,2025-02-14,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share - US Tax,-1.5,
-Withholding Tax,Data,USD,2025-05-15,XMPL(US99999XMP10) Cash Dividend USD 0.50 per Share - US Tax,-1.125,
+Withholding Tax,Data,USD,2025-02-14,XMPL(US99999XMP17) Cash Dividend USD 0.50 per Share - US Tax,-1.5,
+Withholding Tax,Data,USD,2025-05-15,XMPL(US99999XMP17) Cash Dividend USD 0.50 per Share - US Tax,-1.125,
 Withholding Tax,Data,Total,,,-2.625,
 Interest,Header,Currency,Date,Description,Amount
 Interest,Data,GBP,2025-02-03,GBP Credit Interest for Jan-2025,4.2
 Interest,Data,GBP,2025-05-02,GBP Credit Interest for Apr-2025,3.1
 Interest,Data,Total,,,7.3
 Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code
-Financial Instrument Information,Data,Stocks,SMPL,SAMPLE HOLDINGS PLC,900000002,GB00SAMPLE01,SMPL,LSE,1,COMMON,
-Financial Instrument Information,Data,Stocks,XMPL,EXAMPLE CORP,900000001,US99999XMP10,XMPL,NASDAQ,1,COMMON,
+Financial Instrument Information,Data,Stocks,SMPL,SAMPLE HOLDINGS PLC,900000002,GB00SAMPLE09,SMPL,LSE,1,COMMON,
+Financial Instrument Information,Data,Stocks,XMPL,EXAMPLE CORP,900000001,US99999XMP17,XMPL,NASDAQ,1,COMMON,

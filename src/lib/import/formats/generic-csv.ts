@@ -24,6 +24,7 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { fieldAliases, inferType } from "@/lib/import/csv";
+import { checkInstrumentText } from "@/lib/ledger/identifiers";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { CellError, RowHeldOut, cellCountReason, cellDecimal, currencyCell, heldOutReason, STORED_DECIMAL_PLACES, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
@@ -247,10 +248,10 @@ export const genericCsv: StatementFormat = {
         }
         if (!/^[A-Z]{3}$/.test(currency)) throw new CellError(`The currency "${currency}" is not a currency code`);
         const trade = type === TransactionType.BUY || type === TransactionType.SELL;
-        const symbol = get("symbol");
-        const isin = get("isin");
-        const name = get("name");
         const instrumentRow = trade || type === TransactionType.DIVIDEND;
+        const text = checkInstrumentText(instrumentRow ? { symbol: get("symbol"), isin: get("isin"), name: get("name") } : {});
+        if (!text.ok) throw new CellError(text.reason);
+        const { symbol, isin, name } = text;
         if (instrumentRow && !symbol && !isin) throw new CellError("The row names no instrument (no symbol or ISIN)");
         const quantity = cellDecimal(get("quantity"), label("quantity"));
         if (trade && (quantity === null || !quantity.gt(0))) throw new CellError("A trade needs a positive quantity");
@@ -289,7 +290,7 @@ export const genericCsv: StatementFormat = {
           fees: decimalString(fees),
           taxes: decimalString(taxes),
           externalId,
-          description: action ?? name,
+          description: action,
           instrument: instrumentRow
             ? {
                 name,

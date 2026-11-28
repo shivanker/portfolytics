@@ -28,7 +28,9 @@ export type FieldClass = "shared" | "metadata" | "index" | "private";
  * - `operator`: the seeded catalogue, or what an admin set (a note, a benchmark).
  * - `statement`: an instrument's public name and identifiers as an uploaded statement gave
  *   them: reference data about the security, not the user's holding (that a row appears at all
- *   is the "catalogue timing" leak the privacy model records).
+ *   is the "catalogue timing" leak the privacy model records). Formats hold out a row whose
+ *   symbol, ISIN, or name is not of its shape (`src/lib/ledger/identifiers.ts`), the catalogue
+ *   refuses one, and a name is replaced by the identifier provider's once resolution has one.
  * - `system`: made by the application from shared data only (ids, method names, fixed text,
  *   request keys built from tickers, identifiers, and shared needs).
  * - `need`: a shared need rounded to a year (the "history depth" leak the privacy model records).

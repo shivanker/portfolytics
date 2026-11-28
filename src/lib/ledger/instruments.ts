@@ -1,4 +1,5 @@
 import type { Instrument, Prisma, PrismaClient } from "@prisma/client";
+import { checkInstrumentText } from "@/lib/ledger/identifiers";
 import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 
@@ -267,11 +268,21 @@ export function isRetryableInstrumentResolutionError(error: unknown) {
   );
 }
 
+/**
+ * The last check before anything reaches the shared catalogue: a symbol, ISIN, or name not of
+ * its shape is refused (formats already hold such rows out; this covers every other caller).
+ */
+function assertCatalogueText(identity: InstrumentIdentity) {
+  const checked = checkInstrumentText({ symbol: identity.symbol, isin: identity.isin, name: identity.name });
+  if (!checked.ok) throw Object.assign(new Error(`${checked.reason}, so it is not added to the instrument catalogue.`), { status: 400 });
+}
+
 export async function resolveInstrument(
   prisma: Prisma.TransactionClient,
   identity: InstrumentIdentity | undefined,
 ): Promise<Instrument | null> {
   if (!identity) return null;
+  assertCatalogueText(identity);
 
   const initial = await findInstrumentByIdentity(prisma, identity);
   if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError();
