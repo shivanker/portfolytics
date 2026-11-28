@@ -327,6 +327,31 @@ export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTran
   return rows.map((row) => decode(vault, row, instrumentIndexes));
 }
 
+/** A position in ledger order: the last row of the previous page. */
+export type LedgerCursor = { tradeDate: Date; id: string };
+
+/**
+ * One page of the user's ledger in ledger order (trade date, then id), after `cursor`, for a
+ * reader that must not hold the whole ledger at once (the streamed export). Paging through it
+ * gives exactly `listLedger`'s rows in `listLedger`'s order. Pass the same `instrumentIndexes`
+ * map to every page so each distinct instrument's index is recomputed once. The cursor's time
+ * is compared as UTC text, so the result does not depend on the session's time zone.
+ */
+export async function pageLedger(db: Db, vault: VaultContext, cursor: LedgerCursor | null, take: number, instrumentIndexes: Map<string, string> = new Map()): Promise<VaultTransaction[]> {
+  if (!Number.isInteger(take) || take < 1) throw new RangeError("A ledger page needs a positive whole size");
+  const after = cursor
+    ? Prisma.sql`AND ("tradeDate", id) > ((${cursor.tradeDate.toISOString()}::timestamptz AT TIME ZONE 'UTC'), ${cursor.id})`
+    : Prisma.empty;
+  const rows = await db.$queryRaw<StoredTransaction[]>(Prisma.sql`
+    SELECT id, "userId", "accountId", "importBatchId", "rawPayloadId", source::text AS source, type::text AS type, "tradeDate",
+      "importIdentity", "instrumentIndex", payload, "createdAt", "updatedAt"
+    FROM "Transaction"
+    WHERE "userId" = ${vault.userId} ${after}
+    ORDER BY "tradeDate" ASC, id ASC
+    LIMIT ${take}`);
+  return rows.map((row) => decode(vault, row, instrumentIndexes));
+}
+
 /**
  * The newest of the user's transactions, optionally in one account and one instrument (the
  * instrument through its blind index): trade date, then id, both descending.

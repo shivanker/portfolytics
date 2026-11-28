@@ -220,20 +220,27 @@ export async function getImportBatchWithRows(db: Db, vault: VaultContext, id: st
   return row ? { ...decodeBatch(vault, row), rows: row.rows.map((r) => decodeRow(vault, r)) } : null;
 }
 
-/** The user's batches, newest first (creation time, then id). */
-export async function listImportBatches(db: Db, vault: VaultContext, options: { take?: number } = {}): Promise<VaultImportBatch[]> {
-  const rows = await db.importBatch.findMany({ where: { userId: vault.userId }, select: BATCH_SELECT, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: options.take });
+/** The user's batches without their rows, newest first (creation time, then id) unless `oldestFirst`. */
+export async function listImportBatches(db: Db, vault: VaultContext, options: { take?: number; oldestFirst?: boolean } = {}): Promise<VaultImportBatch[]> {
+  const direction = options.oldestFirst ? "asc" : "desc";
+  const rows = await db.importBatch.findMany({ where: { userId: vault.userId }, select: BATCH_SELECT, orderBy: [{ createdAt: direction }, { id: direction }], take: options.take });
   return rows.map((row) => decodeBatch(vault, row));
 }
 
-/** The user's batches with their rows, oldest first (for the export). */
-export async function listImportBatchesWithRows(db: Db, vault: VaultContext): Promise<VaultImportBatchWithRows[]> {
-  const rows = await db.importBatch.findMany({
-    where: { userId: vault.userId },
-    select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+/**
+ * One page of one of the user's batches' rows in row order, after row number `afterRowNumber`
+ * (row numbers are unique within a batch), for a reader that must not hold a whole batch at
+ * once (the streamed export). A batch that is not the user's has no rows.
+ */
+export async function pageImportRows(db: Db, vault: VaultContext, importBatchId: string, afterRowNumber: number | null, take: number): Promise<VaultImportRow[]> {
+  if (!Number.isInteger(take) || take < 1) throw new RangeError("An import-row page needs a positive whole size");
+  const rows = await db.importRow.findMany({
+    where: { importBatchId, importBatch: { userId: vault.userId }, ...(afterRowNumber === null ? {} : { rowNumber: { gt: afterRowNumber } }) },
+    select: ROW_SELECT,
+    orderBy: { rowNumber: "asc" },
+    take
   });
-  return rows.map((row) => ({ ...decodeBatch(vault, row), rows: row.rows.map((r) => decodeRow(vault, r)) }));
+  return rows.map((row) => decodeRow(vault, row));
 }
 
 /** Records a row's classification at commit time (re-sealing its payload). */

@@ -3,12 +3,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   vault: { userId: "user-1" },
   requireApiVault: vi.fn(),
-  buildUserExport: vi.fn()
+  streamUserExport: vi.fn(),
+  logError: vi.fn()
 }));
 
 vi.mock("@/lib/security/auth", () => ({ requireApiVault: mocks.requireApiVault }));
 vi.mock("@/lib/prisma", () => ({ prisma: {} }));
-vi.mock("@/lib/export/user-export", () => ({ buildUserExport: mocks.buildUserExport }));
+vi.mock("@/lib/export/user-export", () => ({ streamUserExport: mocks.streamUserExport }));
+vi.mock("@/lib/log", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/log")>();
+  return { ...actual, log: { ...actual.log, error: mocks.logError } };
+});
 
 import { GET } from "@/app/api/export/route";
 
@@ -17,7 +22,10 @@ const request = (headers: Record<string, string>) => new Request("http://localho
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireApiVault.mockResolvedValue(mocks.vault);
-  mocks.buildUserExport.mockResolvedValue({ synthetic: true });
+  mocks.streamUserExport.mockImplementation(async function* () {
+    yield '{\n  "synthetic": ';
+    yield "true\n}";
+  });
 });
 
 describe("GET /api/export", () => {
@@ -26,6 +34,32 @@ describe("GET /api/export", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("content-disposition")).toMatch(/^attachment;/);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("content-type")).toBe("application/json");
+    expect(response.headers.get("content-length")).toBeNull(); // streamed, never buffered whole
+    expect(await response.text()).toBe('{\n  "synthetic": true\n}');
+    expect(mocks.streamUserExport).toHaveBeenCalledWith(expect.anything(), mocks.vault);
+  });
+
+  it("checks the session before the response starts", async () => {
+    mocks.requireApiVault.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
+    const response = await GET(request({ "sec-fetch-site": "same-origin" }));
+    expect(response.status).toBe(401);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(mocks.streamUserExport).not.toHaveBeenCalled();
+  });
+
+  it("breaks the stream off on a failure mid-way and logs only the error's safe form", async () => {
+    mocks.streamUserExport.mockImplementation(async function* () {
+      yield "{";
+      throw new Error("synthetic-canary-amount 123.45");
+    });
+    const response = await GET(request({ "sec-fetch-site": "same-origin" }));
+    expect(response.status).toBe(200);
+    await expect(response.text()).rejects.toThrow();
+    expect(mocks.logError).toHaveBeenCalledTimes(1);
+    const [event, fields] = mocks.logError.mock.calls[0];
+    expect(event).toBe("export.stream_failed");
+    expect(JSON.stringify(fields)).not.toContain("synthetic-canary-amount");
   });
 
   // Review finding 11: a link or redirect on another site must not make a signed-in browser
@@ -37,6 +71,6 @@ describe("GET /api/export", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("content-disposition")).toBeNull();
     expect(mocks.requireApiVault).not.toHaveBeenCalled();
-    expect(mocks.buildUserExport).not.toHaveBeenCalled();
+    expect(mocks.streamUserExport).not.toHaveBeenCalled();
   });
 });

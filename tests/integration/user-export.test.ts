@@ -1,17 +1,19 @@
 /**
- * The user's own export (`buildUserExport`, `GET /api/export`): complete, decrypted for its
- * owner, exact, and nobody else's. All values are synthetic.
+ * The user's own export (`streamUserExport`, `GET /api/export`): complete, decrypted for its
+ * owner, exact, and nobody else's; streamed a page at a time, with the same text whatever the
+ * page size. All values are synthetic.
  */
 import { AccountType, PrismaClient, RawPayloadKind, TransactionSource } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseTransactionsCsv } from "@/lib/import/csv";
-import { USER_EXPORT_FORMAT, buildUserExport } from "@/lib/export/user-export";
+import { USER_EXPORT_FORMAT, streamUserExport, type UserExportOptions } from "@/lib/export/user-export";
 import { commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
 import { ingestManualSnapshot } from "@/lib/ledger/manual-snapshots";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { saveClassification } from "@/lib/vault/repos/classifications";
+import { listLedger } from "@/lib/vault/repos/transactions";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -38,6 +40,13 @@ async function reset() {
   await prisma.user.deleteMany({ where: { email: { in: EMAILS } } });
   await prisma.instrument.deleteMany({ where: { isin: "XS0EXPORT0001" } });
   await prisma.institution.deleteMany({ where: { slug: "export-broker" } });
+}
+
+/** The whole streamed export as text. */
+async function exportText(vault: VaultContext, options: UserExportOptions = {}): Promise<string> {
+  let text = "";
+  for await (const piece of streamUserExport(prisma, vault, options)) text += piece;
+  return text;
 }
 
 let owner: VaultContext;
@@ -68,7 +77,9 @@ afterAll(async () => {
 
 describe("the user's export", () => {
   it("is complete, exact, and decrypted for its owner", async () => {
-    const exported = JSON.parse(JSON.stringify(await buildUserExport(prisma, owner)));
+    const text = await exportText(owner);
+    const exported = JSON.parse(text);
+    expect(text).toBe(JSON.stringify(exported, null, 2)); // the same text a whole-document JSON.stringify gives
     expect(exported.format).toBe(USER_EXPORT_FORMAT);
     expect(exported.user).toMatchObject({ id: owner.userId, email: EMAILS[0] });
     expect(exported.accounts).toEqual([expect.objectContaining({ name: "Export owner-isa", durableKey: "export-broker:owner-isa", institution: { slug: "export-broker", name: expect.any(String) } })]);
@@ -93,7 +104,7 @@ describe("the user's export", () => {
   });
 
   it("holds nothing of another user's and no key material", async () => {
-    const text = JSON.stringify(await buildUserExport(prisma, owner));
+    const text = await exportText(owner);
     expect(text).not.toContain(other.userId);
     expect(text).not.toContain("other-statement.csv");
     expect(text).not.toContain("other-isa");
@@ -102,5 +113,14 @@ describe("the user's export", () => {
       expect(text).not.toContain(key.toString("hex"));
       expect(text).not.toContain(key.toString("base64"));
     }
+  });
+
+  it("is the same document whatever the page size, with the ledger in ledger order", async () => {
+    const now = () => new Date("2024-05-01T00:00:00.000Z");
+    const whole = await exportText(owner, { now });
+    for (const pageSize of [1, 2, 3]) expect(await exportText(owner, { now, pageSize, chunkChars: 1 })).toBe(whole);
+    const exported = JSON.parse(whole);
+    expect(exported.transactions.map((tx: { id: string }) => tx.id)).toEqual((await listLedger(prisma, owner)).map((tx) => tx.id));
+    expect(exported.exportedAt).toBe("2024-05-01T00:00:00.000Z");
   });
 });

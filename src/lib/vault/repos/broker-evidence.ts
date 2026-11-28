@@ -198,6 +198,25 @@ export async function listSnapshotSets(db: Db, vault: VaultContext, filter: Snap
 }
 
 /**
+ * One page of the user's snapshot sets in `listSnapshotSets` order (creation time, then id),
+ * after the set `cursor` names, for a reader that must not hold every set at once (the streamed
+ * export).
+ */
+export async function pageSnapshotSets(db: Db, vault: VaultContext, cursor: { createdAt: Date; id: string } | null, take: number): Promise<VaultSnapshotSet[]> {
+  if (!Number.isInteger(take) || take < 1) throw new RangeError("A snapshot-set page needs a positive whole size");
+  const rows = await db.brokerSnapshotSet.findMany({
+    where: {
+      userId: vault.userId,
+      ...(cursor ? { OR: [{ createdAt: { gt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { gt: cursor.id } }] } : {})
+    },
+    select: SELECT,
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    take
+  });
+  return rows.map((row) => decode(vault, row));
+}
+
+/**
  * Deletes the user's snapshot sets parsed from one raw payload (an uploaded statement whose
  * import batch is being rolled back) and returns their ids. Run inside the rollback's
  * transaction.
