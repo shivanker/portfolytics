@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Decimal } from "@/lib/decimal";
-import { log, safeError, setLogSink, type LogLevel } from "@/lib/log";
+import { installConsoleGuard, log, safeError, setLogSink, type LogLevel } from "@/lib/log";
 
 // All values are synthetic. CANARY strings stand in for private data that must never appear.
 
@@ -320,5 +320,43 @@ describe("default sink", () => {
       err.mockRestore();
       restore = setLogSink((line, level) => lines.push({ line, level }));
     }
+  });
+});
+
+describe("installConsoleGuard", () => {
+  function fakeConsole() {
+    const calls: unknown[][] = [];
+    const record = (...args: unknown[]) => void calls.push(args);
+    return { calls, target: { log: record, info: record, debug: record, trace: record, warn: record, error: record } as unknown as Console };
+  }
+
+  it("in production turns every console call into a redacted line and never reads the arguments", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const { calls, target } = fakeConsole();
+    const restoreConsole = installConsoleGuard(target);
+    target.error("⨯ Error rendering", new RangeError(`Decimal ${CANARY}`), { digest: CANARY });
+    target.log(`value ${CANARY}`);
+    target.warn({ account: CANARY });
+    expect(calls).toHaveLength(0);
+    expect(output()).not.toContain(CANARY);
+    expect(records()).toEqual([
+      expect.objectContaining({ level: "error", event: "console.redacted", method: "error", argCount: 3, error: expect.objectContaining({ class: "RangeError" }) }),
+      expect.objectContaining({ level: "info", event: "console.redacted", method: "log", argCount: 1, error: null }),
+      expect.objectContaining({ level: "warn", event: "console.redacted", method: "warn", argCount: 1, error: null })
+    ]);
+    restoreConsole();
+    target.log("restored");
+    expect(calls).toEqual([["restored"]]);
+  });
+
+  it("changes nothing outside production", () => {
+    vi.stubEnv("NODE_ENV", "test");
+    const { calls, target } = fakeConsole();
+    installConsoleGuard(target)();
+    target.error(CANARY);
+    installConsoleGuard(target);
+    target.error(CANARY);
+    expect(calls).toEqual([[CANARY], [CANARY]]);
+    expect(lines).toHaveLength(0);
   });
 });
