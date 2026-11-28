@@ -6,17 +6,18 @@
  *   npx tsx scripts/valuation.ts explain --user <email> --instrument <symbol|id> --date YYYY-MM-DD [--account <id>]
  *   npx tsx scripts/valuation.ts verify  --user <email>
  *
- * `rebuild` runs one build (the same rebuild the import and Update-now routes run) and swaps it in. `status` shows the
- * active run, whether it is current, coverage on its last day, and its issues. `explain` prints
- * the price source chain for one instrument on one day, plus the stored rows for it. `verify`
- * recomputes in memory (writes nothing) and checks the daily identity, the last day against
- * `getLedgerHoldings()`, and the active run's rows against the recomputation.
+ * `rebuild` runs one build (the same rebuild the import and Update-now routes run) and stores
+ * it. `status` shows the stored build, whether it is current, coverage on its last day, and its
+ * issues. `explain` prints the price source chain for one instrument on one day, plus the
+ * stored position-days for it. `verify` recomputes in memory (writes nothing) and checks the
+ * daily identity, the last day against `getLedgerHoldings()`, and that the stored snapshot
+ * equals the recomputation (its encoded bytes, and row by row).
  *
- * Valuation tables are derived caches; nothing here writes ledger rows. Run with
+ * The valuation snapshot is a derived cache; nothing here writes ledger rows. Run with
  * DATABASE_URL and DIRECT_DATABASE_URL pointing at the database to use.
  */
 import type { LocalDate } from "@/lib/analytics/types";
-import { fromDbDate, isLocalDate, toDbDate } from "@/lib/analytics/dates";
+import { isLocalDate } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import { prisma } from "@/lib/prisma";
@@ -25,6 +26,8 @@ import { buildPricing, computeValuation } from "@/lib/valuation/engine";
 import { majorCurrency } from "@/lib/valuation/fx-resolver";
 import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
+import { decodeAllRows, decodeSummary, encodeValuationSnapshot, PRICE_ROUNDING, SNAPSHOT_MONEY_DECIMALS } from "@/lib/valuation/snapshot";
+import { readSnapshotBlobs } from "@/lib/valuation/snapshot-store";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -57,43 +60,40 @@ async function rebuild(email: string | undefined) {
 
 async function printRun(userId: string) {
   const state = await getValuationState(prisma, userId);
-  const run = state.activeRun;
+  const run = state.snapshot;
   if (!run) {
-    console.log("No active run.");
-    return;
+    console.log(`No stored valuation.${state.lastFailedAt ? ` The last build failed at ${state.lastFailedAt.toISOString()}.` : ""}`);
+    return null;
   }
   console.log(
-    `Active run ${run.id}: ${run.status}, engine v${run.engineVersion}, ${run.baseCurrency}, ${run.timeZone}, ` +
-      `${run.fromDate ? fromDbDate(run.fromDate) : "-"} → ${run.toDate ? fromDbDate(run.toDate) : "-"}, ` +
-      `latest market close ${run.latestPriceDate ? fromDbDate(run.latestPriceDate) : "none"}`
+    `Stored build ${run.id}: engine v${run.engineVersion}, ${run.baseCurrency}, ${run.timeZone}, ` +
+      `${run.fromDate ?? "-"} → ${run.toDate}, latest market close ${run.latestPriceDate ?? "none"}`
   );
   console.log(
-    `Built ${run.finishedAt?.toISOString() ?? "-"} in ${run.durationMs ?? "-"} ms; current: ${state.isCurrent ? "yes" : "NO (inputs changed)"}; ` +
-      `a build is running: ${state.running ? "yes" : "no"}`
+    `Built ${run.builtAt.toISOString()} in ${run.durationMs ?? "-"} ms (compute ${run.computeMs ?? "-"} ms); current: ${state.isCurrent ? "yes" : "NO (inputs changed)"}; ` +
+      `a build is running: ${state.running ? "yes" : "no"}${state.lastFailedAt ? `; a later build failed at ${state.lastFailedAt.toISOString()}` : ""}`
   );
-  const stats = (run.stats ?? {}) as Record<string, unknown>;
-  const { latestDay, positionDaysBySource, splitCheck, timings, issues, ...counts } = stats;
+  const blobs = await readSnapshotBlobs(prisma, userId, run.id);
+  if (!blobs) return null;
+  console.log(`Blob sizes: summary ${blobs.summary.length} B, account-days ${blobs.accountDays.length} B, position-days ${blobs.positionDays.length} B`);
+  const summary = decodeSummary(blobs.summary);
+  const { latestDay, positionDaysBySource, splitCheck, issues, ...counts } = summary.stats;
   console.log("Counts:", counts);
-  console.log("Timings:", timings);
   console.log("Position-days by price source (open positions):", positionDaysBySource);
   console.log("Split check:", splitCheck);
   console.log("Latest day:", latestDay);
-  const latest = latestDay as { holdingsValue?: string; marketPricedValue?: string } | null | undefined;
-  if (latest?.holdingsValue && D(latest.holdingsValue).gt(0)) {
-    console.log(`Share of securities value priced from market data: ${D(latest.marketPricedValue ?? 0).div(latest.holdingsValue).times(100).toDecimalPlaces(2).toFixed(2)}%`);
+  if (latestDay?.holdingsValue && D(latestDay.holdingsValue).gt(0)) {
+    console.log(`Share of securities value priced from market data: ${D(latestDay.marketPricedValue ?? 0).div(latestDay.holdingsValue).times(100).toDecimalPlaces(2).toFixed(2)}%`);
   }
   console.log("Issues:", issues);
+  return summary;
 }
 
 async function status(email: string | undefined) {
   const user = await userByEmail(email);
-  await printRun(user.id);
-  const state = await prisma.valuationState.findUnique({ where: { userId: user.id }, select: { activeRunId: true } });
-  if (!state?.activeRunId) return;
-  const issues = await prisma.valuationIssue.findMany({
-    where: { userId: user.id, runId: state.activeRunId },
-    orderBy: [{ kind: "asc" }, { date: "asc" }]
-  });
+  const summary = await printRun(user.id);
+  if (!summary) return;
+  const issues = [...summary.issues].sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : (a.date ?? "") < (b.date ?? "") ? -1 : (a.date ?? "") > (b.date ?? "") ? 1 : 0));
   const grouped = new Map<string, typeof issues>();
   for (const issue of issues) {
     const key = `${issue.kind} (${issue.severity})`;
@@ -146,22 +146,22 @@ async function explain(email: string | undefined) {
     if (!rate && majorCurrency(explanation.result.currency) !== inputs.baseCurrency) console.log("  no rate: the position counts as UNPRICED");
   }
 
-  const state = await prisma.valuationState.findUnique({ where: { userId: user.id }, select: { activeRunId: true } });
-  if (state?.activeRunId) {
-    const rows = await prisma.positionDay.findMany({
-      where: { userId: user.id, runId: state.activeRunId, instrumentId, date: toDbDate(date), ...(arg("account") ? { accountId: arg("account") } : {}) }
-    });
-    console.log(`Stored PositionDay rows in active run ${state.activeRunId}:`);
+  const { snapshot } = await getValuationState(prisma, user.id);
+  const blobs = snapshot ? await readSnapshotBlobs(prisma, user.id, snapshot.id) : null;
+  if (snapshot && blobs) {
+    const account = arg("account");
+    const rows = decodeAllRows(blobs).positionDays.filter((row) => row.instrumentId === instrumentId && row.date === date && (!account || row.accountId === account));
+    console.log(`Stored position-days in build ${snapshot.id}:`);
     table(
       rows.map((row) => ({
         account: row.accountId,
-        quantity: row.quantity.toString(),
-        price: row.price?.toString() ?? null,
+        quantity: row.quantity.toFixed(),
+        price: row.price?.toFixed() ?? null,
         currency: row.priceCurrency,
-        priceDate: row.priceDate ? fromDbDate(row.priceDate) : null,
+        priceDate: row.priceDate,
         source: row.priceSource,
-        fxRate: row.fxRate?.toString() ?? null,
-        value: row.value.toString()
+        fxRate: row.fxRate?.toFixed() ?? null,
+        value: row.value.toFixed()
       }))
     );
   }
@@ -194,52 +194,62 @@ async function verify(email: string | undefined) {
   for (const problem of closing.slice(0, 20)) console.log(`  - ${problem}`);
 
   const state = await getValuationState(prisma, user.id);
-  if (!state.activeRun) {
-    console.log("No active run to compare.");
+  let stored: "identical" | "different" | "none" = "none";
+  if (!state.snapshot) {
+    console.log("No stored valuation to compare.");
   } else if (!state.isCurrent) {
-    console.log(`Active run ${state.activeRun.id} is not current (inputs changed); rebuild before comparing stored rows.`);
+    console.log(`Stored build ${state.snapshot.id} is not current (inputs changed); rebuild before comparing it.`);
   } else {
-    const runId = state.activeRun.id;
-    const [portfolioRows, positionRows] = await Promise.all([
-      prisma.portfolioDay.findMany({ where: { userId: user.id, runId } }),
-      prisma.positionDay.findMany({ where: { userId: user.id, runId } })
-    ]);
-    const mismatches: string[] = [];
+    const blobs = await readSnapshotBlobs(prisma, user.id, state.snapshot.id);
+    if (!blobs) throw new Error("The stored build changed while it was being read; run verify again");
+    // The recomputation, encoded exactly as a build stores it. Encoding is deterministic, so
+    // equal bytes mean equal content; a row-by-row comparison names any difference.
+    const fresh = encodeValuationSnapshot(result);
+    const sameBytes = (["summary", "accountDays", "positionDays"] as const).filter((blob) => !fresh[blob].equals(blobs[blob]));
+    const mismatches: string[] = sameBytes.map((blob) => `${blob} bytes differ`);
+    const storedRows = decodeAllRows(blobs);
+    const freshRows = decodeAllRows(fresh);
     const money = ["holdingsValue", "cashValue", "totalValue", "deposits", "withdrawals", "externalFlow", "dividends", "interest", "fees", "fxEffect", "realisedGain", "costBasis", "marketPricedValue"] as const;
-    const memoryDays = new Map(result.portfolioDays.map((row) => [`${row.accountId}|${row.date}`, row]));
-    for (const stored of portfolioRows) {
-      const memory = memoryDays.get(`${stored.accountId}|${fromDbDate(stored.date)}`);
+    const freshDays = new Map(freshRows.portfolioDays.map((row) => [`${row.accountId}|${row.date}`, row]));
+    for (const row of storedRows.portfolioDays) {
+      const memory = freshDays.get(`${row.accountId}|${row.date}`);
       if (!memory) {
-        mismatches.push(`extra PortfolioDay ${stored.accountId} ${fromDbDate(stored.date)}`);
+        mismatches.push(`extra account-day ${row.accountId} ${row.date}`);
         continue;
       }
-      for (const field of money) if (!D(stored[field]).eq(memory[field])) mismatches.push(`PortfolioDay ${stored.accountId} ${memory.date} ${field}`);
-      if (stored.unpricedPositions !== memory.unpricedPositions) mismatches.push(`PortfolioDay ${stored.accountId} ${memory.date} unpricedPositions`);
+      for (const field of money) if (!row[field].eq(memory[field])) mismatches.push(`account-day ${row.accountId} ${row.date} ${field}`);
+      if (row.unpricedPositions !== memory.unpricedPositions) mismatches.push(`account-day ${row.accountId} ${row.date} unpricedPositions`);
     }
     const positionMoney = ["quantity", "value", "tradeCash", "income", "fees", "fxEffect", "realisedGain", "costBasis", "inKindFlow"] as const;
-    const memoryPositions = new Map(result.positionDays.map((row) => [`${row.accountId}|${row.instrumentId}|${row.date}`, row]));
-    for (const stored of positionRows) {
-      const memory = memoryPositions.get(`${stored.accountId}|${stored.instrumentId}|${fromDbDate(stored.date)}`);
+    const freshPositions = new Map(freshRows.positionDays.map((row) => [`${row.accountId}|${row.instrumentId}|${row.date}`, row]));
+    for (const row of storedRows.positionDays) {
+      const memory = freshPositions.get(`${row.accountId}|${row.instrumentId}|${row.date}`);
       if (!memory) {
-        mismatches.push(`extra PositionDay ${stored.accountId} ${stored.instrumentId} ${fromDbDate(stored.date)}`);
+        mismatches.push(`extra position-day ${row.accountId} ${row.instrumentId} ${row.date}`);
         continue;
       }
-      for (const field of positionMoney) if (!D(stored[field]).eq(memory[field])) mismatches.push(`PositionDay ${stored.instrumentId} ${memory.date} ${field}`);
-      if (stored.priceSource !== memory.priceSource) mismatches.push(`PositionDay ${stored.instrumentId} ${memory.date} priceSource`);
-      const price = memory.price?.toDecimalPlaces(10);
-      if ((stored.price === null) !== (price === undefined) || (price && stored.price && !D(stored.price).eq(price))) {
-        mismatches.push(`PositionDay ${stored.instrumentId} ${memory.date} price`);
+      for (const field of positionMoney) if (!row[field].eq(memory[field])) mismatches.push(`position-day ${row.instrumentId} ${row.date} ${field}`);
+      for (const field of ["price", "fxRate"] as const) {
+        const a = row[field];
+        const b = memory[field];
+        if ((a === null) !== (b === null) || (a && b && !a.eq(b))) mismatches.push(`position-day ${row.instrumentId} ${row.date} ${field}`);
+      }
+      if (row.priceSource !== memory.priceSource || row.priceCurrency !== memory.priceCurrency || row.priceDate !== memory.priceDate) {
+        mismatches.push(`position-day ${row.instrumentId} ${row.date} price source`);
       }
     }
-    if (portfolioRows.length !== result.portfolioDays.length) mismatches.push(`PortfolioDay count ${portfolioRows.length} vs ${result.portfolioDays.length}`);
-    if (positionRows.length !== result.positionDays.length) mismatches.push(`PositionDay count ${positionRows.length} vs ${result.positionDays.length}`);
+    if (storedRows.portfolioDays.length !== freshRows.portfolioDays.length) mismatches.push(`account-day count ${storedRows.portfolioDays.length} vs ${freshRows.portfolioDays.length}`);
+    if (storedRows.positionDays.length !== freshRows.positionDays.length) mismatches.push(`position-day count ${storedRows.positionDays.length} vs ${freshRows.positionDays.length}`);
+    if (JSON.stringify(storedRows.summary) !== JSON.stringify(freshRows.summary)) mismatches.push("summary (stats or issues) differs");
+    stored = mismatches.length ? "different" : "identical";
     console.log(
-      `Stored rows of active run ${runId} vs recomputation: ${mismatches.length ? `${mismatches.length} MISMATCHES` : "identical"} ` +
-        `(${portfolioRows.length} portfolio days, ${positionRows.length} position days)`
+      `Stored build ${state.snapshot.id} vs recomputation: ${mismatches.length ? `${mismatches.length} MISMATCHES` : "identical"} ` +
+        `(${storedRows.portfolioDays.length} account-days, ${storedRows.positionDays.length} position-days, values rounded as stored: ` +
+        `money ${SNAPSHOT_MONEY_DECIMALS} places, prices ${PRICE_ROUNDING} places)`
     );
     for (const mismatch of mismatches.slice(0, 20)) console.log(`  - ${mismatch}`);
   }
-  if (identity.length || closing.length) process.exitCode = 2;
+  if (identity.length || closing.length || stored === "different") process.exitCode = 2;
 }
 
 async function main() {

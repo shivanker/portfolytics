@@ -1,4 +1,4 @@
-import type { PriceSource } from "@prisma/client";
+import type { PriceSource } from "@/lib/analytics/types";
 import type { LocalDate } from "@/lib/analytics/types";
 import { daysBetween } from "@/lib/analytics/dates";
 import { Decimal } from "@/lib/decimal";

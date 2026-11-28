@@ -31,6 +31,8 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 
 /** Scale of the money and quantity columns (the predecessor's `Decimal(36, 12)`). */
 export const SNAPSHOT_MONEY_DECIMALS = 12;
+/** Scale of the price and FX-rate columns (the predecessor's `Decimal(24, 10)`). */
+export const PRICE_ROUNDING = PRICE_DECIMALS;
 /** Format version written into each blob's payloads. */
 export const SNAPSHOT_FORMAT = 1;
 

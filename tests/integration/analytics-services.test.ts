@@ -41,8 +41,8 @@ vi.mock("@/lib/prisma", async () => {
 
 import { PUT as putClassification } from "@/app/api/analytics/classifications/[instrumentId]/route";
 import { waterfallResidual } from "@/lib/analytics/math/waterfall";
-import { clearAnalyticsCaches } from "@/lib/analytics/services/cache";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
+import { readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
 import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings, getOverview, getPerformance, getTrustSummary } from "@/lib/analytics/services";
 import { PERIOD_KEYS, type AnalyticsQueryInput, type OverviewData } from "@/lib/analytics/types";
@@ -221,12 +221,10 @@ beforeAll(async () => {
   ids = await seed();
   setAnalyticsDeps({
     prisma,
-    // A seeded run has no real inputs hash, so treat any successful active run as current.
+    // A seeded snapshot has no real inputs fingerprint, so treat any stored build as current.
     getValuationState: async (db, userId) => {
-      const state = await db.valuationState.findUnique({ where: { userId }, include: { activeRun: true } });
-      const run = state?.activeRun ?? null;
-      const activeRun = run && run.userId === userId && run.status === "SUCCEEDED" ? run : null;
-      return { activeRun, currentHash: activeRun?.inputsHash ?? "", isCurrent: activeRun !== null, running: false };
+      const { snapshot } = await readSnapshotState(db, userId);
+      return { snapshot, currentHash: snapshot?.inputsHash ?? "", isCurrent: snapshot !== null, running: false, lastFailedAt: null };
     },
     loadBaseCurrencySeries: async (_prisma, marketSymbolId, _base, from, to) =>
       marketSymbolId === VWRP
@@ -238,7 +236,6 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  clearAnalyticsCaches();
   session.userId = "";
 });
 

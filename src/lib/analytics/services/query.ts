@@ -1,14 +1,14 @@
 /**
  * Resolves a parsed analytics query (WP0's `parseAnalyticsSearchParams`) against the user's own
- * accounts, settings, benchmarks, and active valuation run (TECH_PLAN 7.1).
+ * accounts, settings, benchmarks, and stored valuation build (TECH_PLAN 7.1).
  *
- * - The period is anchored at the active run's valuation date (today in the user's zone when
- *   no run exists). A custom `to` after it is clamped to it, as the URL contract promises; an
+ * - The period is anchored at the stored build's valuation date (today in the user's zone when
+ *   there is none). A custom `to` after it is clamped to it, as the URL contract promises; an
  *   unusable custom range falls back to the default period.
  * - The benchmark is the requested code when it exists, else the user's default, else the
  *   seeded default.
  */
-import type { PrismaClient, ValuationRun } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 import { fromDbDate, todayIn } from "@/lib/analytics/dates";
 import { InvalidPeriodError, resolvePeriod } from "@/lib/analytics/math/periods";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
@@ -17,6 +17,7 @@ import { requestMemo, requestValuationState } from "@/lib/analytics/services/req
 import { loadRawAccounts, resolveScope, toAccountInfos, type AccountInfo } from "@/lib/analytics/services/scope";
 import { DEFAULT_PERIOD, type AnalyticsQueryInput, type LocalDate, type ResolvedPeriod, type ResolvedQuery } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
+import type { SnapshotMeta } from "@/lib/valuation/snapshot-store";
 
 export const DEFAULT_TIME_ZONE = "Europe/London";
 export const DEFAULT_CONCENTRATION_THRESHOLD = 0.1;
@@ -42,7 +43,7 @@ export type AnalyticsContext = {
   prisma: PrismaClient;
   userId: string;
   baseCurrency: string;
-  /** The zone ledger instants are assigned to days in: the active run's, else the setting. */
+  /** The zone ledger instants are assigned to days in: the stored build's, else the setting. */
   timeZone: string;
   settings: AnalyticsSettingsResolved;
   accounts: AccountInfo[];
@@ -51,7 +52,8 @@ export type AnalyticsContext = {
   benchmarks: BenchmarkInfo[];
   benchmark: BenchmarkInfo | null;
   state: ValuationStateSnapshot;
-  run: ValuationRun | null;
+  /** The user's stored valuation build, or null when none exists. */
+  run: SnapshotMeta | null;
   valuationDate: LocalDate;
   /** First activity of the scope's accounts. */
   inception: LocalDate | null;
@@ -118,14 +120,14 @@ export async function resolveAnalyticsContext(userId: string, input: AnalyticsQu
   ]);
   if (!user) throw Object.assign(new Error("Unauthorized"), { status: 401 });
   const settings = settingsFrom(settingsRow, benchmarks);
-  const run = state.activeRun && state.activeRun.userId === userId && state.activeRun.status === "SUCCEEDED" ? state.activeRun : null;
+  const run = state.snapshot && state.snapshot.userId === userId ? state.snapshot : null;
   const timeZone = run?.timeZone ?? settings.timeZone;
   const accounts = toAccountInfos(rawAccounts, timeZone);
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const { accountIds, scope, scopeLabel } = resolveScope(accounts, input.accounts);
   const scopeAccounts = accountIds.map((id) => accountById.get(id) as AccountInfo);
   const inception = scopeAccounts.map((a) => a.firstActivity).filter((d): d is LocalDate => d !== null).sort()[0] ?? null;
-  const valuationDate = run?.toDate ? fromDbDate(run.toDate) : todayIn(timeZone, deps.now());
+  const valuationDate = run ? run.toDate : todayIn(timeZone, deps.now());
   const period = resolveQueryPeriod(input, valuationDate, inception);
   const requested = input.benchmark ? benchmarks.find((b) => b.code === input.benchmark) : undefined;
   const benchmark = requested ?? benchmarks.find((b) => b.code === settings.defaultBenchmarkCode) ?? null;
@@ -141,9 +143,9 @@ export async function resolveAnalyticsContext(userId: string, input: AnalyticsQu
     run: run
       ? {
           id: run.id,
-          builtAt: (run.finishedAt ?? run.startedAt).toISOString(),
+          builtAt: run.builtAt.toISOString(),
           valuationDate,
-          latestPriceDate: run.latestPriceDate ? fromDbDate(run.latestPriceDate) : null
+          latestPriceDate: run.latestPriceDate
         }
       : null
   };

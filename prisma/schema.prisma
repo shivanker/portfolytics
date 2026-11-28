@@ -98,8 +98,6 @@ model User {
   reconciliationRuns        ReconciliationRun[]
   instrumentClassifications UserInstrumentClassification[]
   analyticsSettings         UserAnalyticsSettings?
-  valuationRuns             ValuationRun[]
-  valuationState            ValuationState?
   valuationSnapshot         ValuationSnapshot?
 }
 
@@ -130,8 +128,6 @@ model Account {
   transactions        Transaction[]
   brokerSnapshotSets  BrokerSnapshotSet[]
   reconciliationItems ReconciliationItem[]
-  portfolioDays       PortfolioDay[]
-  positionDays        PositionDay[]
 
   @@unique([userId, durableKey])
   @@unique([id, userId])
@@ -156,8 +152,6 @@ model Instrument {
   reconciliationItems     ReconciliationItem[]
   marketLink              InstrumentMarketLink?
   classificationOverrides UserInstrumentClassification[]
-  positionDays            PositionDay[]
-  valuationIssues         ValuationIssue[]
 
   @@index([symbol, exchange])
   @@index([isin])
@@ -592,130 +586,4 @@ model ValuationSnapshot {
   /// The last build that failed after the current content was built (cleared by a success).
   lastFailedAt    DateTime?
   user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-}
-
-enum ValuationRunStatus {
-  RUNNING
-  SUCCEEDED
-  FAILED
-}
-
-enum PriceSource {
-  MARKET // provider close, <= 5 calendar days old on this date
-  MARKET_STALE // provider close carried more than 5 days (suspension, data gap)
-  BROKER_SNAPSHOT // marketValue / quantity from a broker position snapshot
-  TRADE_INTERPOLATED // log-linear between two ledger trade prices
-  TRADE_CARRIED // last ledger trade price carried forward (open, no market data)
-  UNPRICED // no price at all; value counted as zero and flagged
-}
-
-/// migration.sql adds, by hand (Prisma cannot model partial indexes):
-/// CREATE UNIQUE INDEX "ValuationRun_one_running_per_user" ON "ValuationRun"("userId") WHERE "status" = 'RUNNING';
-model ValuationRun {
-  id              String             @id @default(cuid())
-  userId          String
-  status          ValuationRunStatus @default(RUNNING)
-  inputsHash      String
-  engineVersion   Int
-  baseCurrency    String
-  timeZone        String
-  fromDate        DateTime?          @db.Date
-  toDate          DateTime?          @db.Date // valuation date (today in the user's zone)
-  latestPriceDate DateTime?          @db.Date // newest MARKET close used for an open position
-  startedAt       DateTime           @default(now())
-  finishedAt      DateTime?
-  durationMs      Int?
-  stats           Json? // row counts, coverage by source, issue counts
-  errorMessage    String?
-  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  portfolioDays   PortfolioDay[]
-  positionDays    PositionDay[]
-  issues          ValuationIssue[]
-  activeFor       ValuationState?
-
-  @@index([userId, status, startedAt])
-}
-
-/// Pointer to the run that readers use. Swapped atomically after a successful build.
-model ValuationState {
-  userId      String        @id
-  activeRunId String?       @unique
-  updatedAt   DateTime      @updatedAt
-  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  activeRun   ValuationRun? @relation(fields: [activeRunId], references: [id], onDelete: SetNull)
-}
-
-/// One row per account per calendar day from the account's first transaction to toDate.
-/// All money in the run's base currency. Signs: positive = into the portfolio / gain.
-model PortfolioDay {
-  runId             String
-  accountId         String
-  date              DateTime     @db.Date
-  userId            String
-  holdingsValue     Decimal      @db.Decimal(36, 12)
-  cashValue         Decimal      @db.Decimal(36, 12)
-  totalValue        Decimal      @db.Decimal(36, 12)
-  deposits          Decimal      @db.Decimal(36, 12) // >= 0
-  withdrawals       Decimal      @db.Decimal(36, 12) // >= 0
-  externalFlow      Decimal      @db.Decimal(36, 12) // deposits - withdrawals (+ in-kind in - in-kind out)
-  dividends         Decimal      @db.Decimal(36, 12)
-  interest          Decimal      @db.Decimal(36, 12)
-  fees              Decimal      @db.Decimal(36, 12) // >= 0: FEE/TAX rows + fees/taxes inside BUY/SELL
-  fxEffect          Decimal      @db.Decimal(36, 12)
-  realisedGain      Decimal      @db.Decimal(36, 12)
-  costBasis         Decimal      @db.Decimal(36, 12) // base-currency average cost of open positions at close
-  marketPricedValue Decimal      @db.Decimal(36, 12) // part of holdingsValue with PriceSource MARKET
-  unpricedPositions Int          @default(0)
-  run               ValuationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
-  account           Account      @relation(fields: [accountId], references: [id], onDelete: Cascade)
-
-  @@id([runId, accountId, date])
-  @@index([userId, runId, date])
-}
-
-/// One row per account x instrument per calendar day while quantity != 0, plus any day with
-/// activity for that position (a trade, a dividend paid after closing, a split).
-model PositionDay {
-  runId         String
-  accountId     String
-  instrumentId  String
-  date          DateTime     @db.Date
-  userId        String
-  quantity      Decimal      @db.Decimal(36, 12)
-  price         Decimal?     @db.Decimal(24, 10) // raw, in priceCurrency units
-  priceCurrency String? // "USD", "GBX", ...
-  priceDate     DateTime?    @db.Date // session date of the close used
-  priceSource   PriceSource
-  fxRate        Decimal?     @db.Decimal(24, 10) // base per 1 major unit of priceCurrency
-  value         Decimal      @db.Decimal(36, 12) // base currency
-  tradeCash     Decimal      @db.Decimal(36, 12) // sells - buys, settled, base currency
-  income        Decimal      @db.Decimal(36, 12) // dividends on this instrument, base
-  fees          Decimal      @db.Decimal(36, 12) // fees/taxes inside this day's trades, base
-  fxEffect      Decimal      @db.Decimal(36, 12)
-  realisedGain  Decimal      @db.Decimal(36, 12)
-  costBasis     Decimal      @db.Decimal(36, 12) // base-currency average-cost pool at close
-  inKindFlow    Decimal      @db.Decimal(36, 12) // market value of TRANSFER_IN/VEST(+)/TRANSFER_OUT(-)
-  run           ValuationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
-  account       Account      @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  instrument    Instrument   @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
-
-  @@id([runId, accountId, instrumentId, date])
-  @@index([runId, date])
-  @@index([runId, instrumentId, date])
-}
-
-model ValuationIssue {
-  id           String       @id @default(cuid())
-  runId        String
-  userId       String
-  kind         String // see ValuationIssueKind in src/lib/analytics/types.ts
-  severity     String // "info" | "warn" | "error"
-  accountId    String?
-  instrumentId String?
-  date         DateTime?    @db.Date
-  detail       Json
-  run          ValuationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
-  instrument   Instrument?  @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
-
-  @@index([runId, kind])
 }

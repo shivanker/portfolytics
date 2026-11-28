@@ -35,7 +35,7 @@ async function main() {
     where: { userId_durableKey: { userId: user.id, durableKey } },
     include: {
       _count: {
-        select: { transactions: true, brokerSnapshotSets: true, reconciliationItems: true, portfolioDays: true, positionDays: true }
+        select: { transactions: true, brokerSnapshotSets: true, reconciliationItems: true }
       }
     }
   });
@@ -51,7 +51,7 @@ async function main() {
       `${counts.transactions} transactions, ${counts.brokerSnapshotSets} broker snapshots, ` +
       `${evidencedItems} reconciliation results against broker evidence; derived rows that would go ` +
       `with it: ${counts.reconciliationItems - evidencedItems} reconciliation results without broker ` +
-      `evidence, ${counts.portfolioDays + counts.positionDays} valuation rows`
+      `evidence (the valuation snapshot is rebuilt afterwards)`
   );
 
   const blockers: string[] = [];

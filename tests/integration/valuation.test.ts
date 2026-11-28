@@ -1,26 +1,18 @@
-import {
-  ImportBatchStatus,
-  PrismaClient,
-  RawPayloadKind,
-  TransactionSource,
-  type MarketLinkStatus,
-  type PortfolioDay,
-  type PositionDay,
-  type TransactionType
-} from "@prisma/client";
+import { ImportBatchStatus, PrismaClient, RawPayloadKind, TransactionSource, type MarketLinkStatus, type TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { LocalDate } from "@/lib/analytics/types";
-import { fromDbDate, toDbDate } from "@/lib/analytics/dates";
-import { D } from "@/lib/decimal";
+import { toDbDate } from "@/lib/analytics/dates";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { checkClosingAgainstLedger, checkDailyIdentity } from "@/lib/valuation/checks";
-import { computeValuation, type PortfolioDayRow, type PositionDayRow } from "@/lib/valuation/engine";
+import { computeValuation } from "@/lib/valuation/engine";
 import { computeValuationInputsHash } from "@/lib/valuation/fingerprint";
 import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
+import { decodeAllRows } from "@/lib/valuation/snapshot";
+import { readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { resetReferenceData } from "./helpers/reference-data";
@@ -171,52 +163,18 @@ async function seedGolden(email = "golden@example.com") {
   return { user, account, xyz };
 }
 
-function toPortfolioRow(row: PortfolioDay): PortfolioDayRow {
-  return {
-    accountId: row.accountId,
-    date: fromDbDate(row.date),
-    holdingsValue: D(row.holdingsValue),
-    cashValue: D(row.cashValue),
-    totalValue: D(row.totalValue),
-    deposits: D(row.deposits),
-    withdrawals: D(row.withdrawals),
-    externalFlow: D(row.externalFlow),
-    dividends: D(row.dividends),
-    interest: D(row.interest),
-    fees: D(row.fees),
-    fxEffect: D(row.fxEffect),
-    realisedGain: D(row.realisedGain),
-    costBasis: D(row.costBasis),
-    marketPricedValue: D(row.marketPricedValue),
-    unpricedPositions: row.unpricedPositions,
-    otherCash: D(0)
-  };
-}
-
-function toPositionRow(row: PositionDay): PositionDayRow {
-  return {
-    accountId: row.accountId,
-    instrumentId: row.instrumentId,
-    date: fromDbDate(row.date),
-    quantity: D(row.quantity),
-    price: row.price === null ? null : D(row.price),
-    priceCurrency: row.priceCurrency,
-    priceDate: row.priceDate ? fromDbDate(row.priceDate) : null,
-    priceSource: row.priceSource,
-    fxRate: row.fxRate === null ? null : D(row.fxRate),
-    value: D(row.value),
-    tradeCash: D(row.tradeCash),
-    income: D(row.income),
-    fees: D(row.fees),
-    fxEffect: D(row.fxEffect),
-    realisedGain: D(row.realisedGain),
-    costBasis: D(row.costBasis),
-    inKindFlow: D(row.inKindFlow)
-  };
-}
-
+/** The id of the user's stored build (the run the routes report), or null. */
 async function activeRunId(userId: string) {
-  return (await prisma.valuationState.findUnique({ where: { userId } }))?.activeRunId ?? null;
+  return (await readSnapshotState(prisma, userId)).snapshot?.id ?? null;
+}
+
+/** The decoded rows of one stored build, ordered by date; null when it is not the stored build. */
+async function storedRows(userId: string, buildId: string | undefined) {
+  const blobs = buildId ? await readSnapshotBlobs(prisma, userId, buildId) : null;
+  if (!blobs) return null;
+  const rows = decodeAllRows(blobs);
+  const byDate = <T extends { date: string }>(list: T[]) => [...list].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
+  return { days: byDate(rows.portfolioDays), positions: byDate(rows.positionDays), issues: rows.summary.issues, summary: rows.summary };
 }
 
 describe.sequential("valuation against Postgres", () => {
@@ -226,19 +184,20 @@ describe.sequential("valuation against Postgres", () => {
     expect(result.status).toBe("BUILT");
     expect(await activeRunId(user.id)).toBe(result.runId);
 
-    const run = await prisma.valuationRun.findUniqueOrThrow({ where: { id: result.runId } });
-    expect(run).toMatchObject({ status: "SUCCEEDED", baseCurrency: "GBP", timeZone: "Europe/London", engineVersion: VALUATION_ENGINE_VERSION });
-    expect(fromDbDate(run.fromDate!)).toBe("2024-01-02");
-    expect(fromDbDate(run.toDate!)).toBe("2024-01-10");
-    expect(run.latestPriceDate).toBeNull();
-    expect(run.stats).toMatchObject({ portfolioDayRows: 9, positionDayRows: 7, splitCheck: { matched: 1, missingInLedger: 0, missingInMarketData: 0 } });
+    const { snapshot: run } = await readSnapshotState(prisma, user.id);
+    expect(run).toMatchObject({ id: result.runId, baseCurrency: "GBP", timeZone: "Europe/London", engineVersion: VALUATION_ENGINE_VERSION });
+    expect(run!.fromDate).toBe("2024-01-02");
+    expect(run!.toDate).toBe("2024-01-10");
+    expect(run!.latestPriceDate).toBeNull();
+    const stored = (await storedRows(user.id, result.runId))!;
+    expect(stored.summary.stats).toMatchObject({ portfolioDayRows: 9, positionDayRows: 7, splitCheck: { matched: 1, missingInLedger: 0, missingInMarketData: 0 } });
 
-    const days = await prisma.portfolioDay.findMany({ where: { userId: user.id, runId: run.id }, orderBy: { date: "asc" } });
-    const positions = await prisma.positionDay.findMany({ where: { userId: user.id, runId: run.id }, orderBy: { date: "asc" } });
+    const days = stored.days;
+    const positions = stored.positions;
     expect(days).toHaveLength(9);
     expect(positions).toHaveLength(7);
-    const dayOn = (date: string) => days.find((d) => fromDbDate(d.date) === date)!;
-    const positionOn = (date: string) => positions.find((p) => fromDbDate(p.date) === date)!;
+    const dayOn = (date: string) => days.find((d) => d.date === date)!;
+    const positionOn = (date: string) => positions.find((p) => p.date === date)!;
 
     expect(dayOn("2024-01-02").totalValue.toString()).toBe("10000");
     expect(dayOn("2024-01-03").holdingsValue.toString()).toBe("1000");
@@ -250,18 +209,17 @@ describe.sequential("valuation against Postgres", () => {
     expect(dayOn("2024-01-10").totalValue.toString()).toBe("10202");
     expect(positionOn("2024-01-03")).toMatchObject({ instrumentId: xyz.id, priceSource: "MARKET", priceCurrency: "USD" });
     expect(positionOn("2024-01-03").fxRate?.toString()).toBe("0.9090909091");
-    expect(positionOn("2024-01-06").priceDate && fromDbDate(positionOn("2024-01-06").priceDate!)).toBe("2024-01-05");
+    expect(positionOn("2024-01-06").priceDate).toBe("2024-01-05");
     expect(positionOn("2024-01-08").tradeCash.toString()).toBe("1000");
 
     // Stored rows equal the in-memory computation and satisfy the identity exactly.
     const memory = computeValuation(await loadValuationInputs(prisma, user.id, { valuationDate: "2024-01-10" }));
-    const stored = { portfolioDays: days.map(toPortfolioRow), positionDays: positions.map(toPositionRow) };
-    expect(stored.portfolioDays.map((d) => [d.date, d.totalValue.toFixed(), d.fxEffect.toFixed()])).toEqual(
+    expect(days.map((d) => [d.date, d.totalValue.toFixed(), d.fxEffect.toFixed()])).toEqual(
       memory.portfolioDays.map((d) => [d.date, d.totalValue.toFixed(), d.fxEffect.toFixed()])
     );
-    expect(checkDailyIdentity(stored)).toEqual([]);
+    expect(checkDailyIdentity({ portfolioDays: days, positionDays: positions })).toEqual([]);
     expect(checkClosingAgainstLedger(memory, await getLedgerHoldings(prisma, user.id), "GBP")).toEqual([]);
-    expect(await prisma.valuationIssue.count({ where: { runId: run.id } })).toBe(0);
+    expect(stored.issues).toHaveLength(0);
   });
 
   it("skips an unchanged rebuild and reports the state as current", async () => {
@@ -271,16 +229,27 @@ describe.sequential("valuation against Postgres", () => {
     expect(second).toEqual({ status: "SKIPPED_UNCHANGED", runId: first.runId });
     const state = await getValuationState(prisma, user.id, { now: NOW });
     expect(state).toMatchObject({ isCurrent: true, running: false });
-    expect(state.activeRun?.id).toBe(first.runId);
+    expect(state.snapshot?.id).toBe(first.runId);
 
     const forced = await rebuildValuation(prisma, user.id, { now: NOW, force: true });
     expect(forced.status).toBe("BUILT");
     expect(forced.runId).not.toBe(first.runId);
-    // The superseded run and its rows are gone.
-    expect(await prisma.valuationRun.findUnique({ where: { id: first.runId } })).toBeNull();
-    expect(await prisma.portfolioDay.count({ where: { runId: first.runId } })).toBe(0);
+    // The superseded build and its content are gone.
+    expect(await activeRunId(user.id)).toBe(forced.runId);
+    expect(await storedRows(user.id, first.runId)).toBeNull();
     // A new valuation date changes the hash.
     expect(await computeValuationInputsHash(prisma, user.id, "2024-01-11")).not.toBe(state.currentHash);
+  });
+
+  it("builds byte-identical content twice from the same inputs", async () => {
+    const { user } = await seedGolden();
+    const first = await rebuildValuation(prisma, user.id, { now: NOW });
+    const firstBlobs = (await readSnapshotBlobs(prisma, user.id, first.runId!))!;
+    const second = await rebuildValuation(prisma, user.id, { now: NOW, force: true });
+    expect(second.runId).not.toBe(first.runId);
+    const secondBlobs = (await readSnapshotBlobs(prisma, user.id, second.runId!))!;
+    for (const blob of ["summary", "accountDays", "positionDays"] as const) expect(secondBlobs[blob].equals(firstBlobs[blob])).toBe(true);
+    expect(decodeAllRows(secondBlobs)).toEqual(decodeAllRows(firstBlobs));
   });
 
   it("rebuilds after an import batch is rolled back, with its rows gone", async () => {
@@ -294,7 +263,7 @@ describe.sequential("valuation against Postgres", () => {
 
     const before = await rebuildValuation(prisma, user.id, { now: NOW });
     expect(before.status).toBe("BUILT");
-    expect(await prisma.positionDay.count({ where: { runId: before.runId, instrumentId: extra.id } })).toBe(2);
+    expect((await storedRows(user.id, before.runId))!.positions.filter((p) => p.instrumentId === extra.id)).toHaveLength(2);
     const hashBefore = (await getValuationState(prisma, user.id, { now: NOW })).currentHash;
 
     await rollbackImportBatch(prisma, user.id, batch.id);
@@ -304,8 +273,9 @@ describe.sequential("valuation against Postgres", () => {
 
     const after = await rebuildValuation(prisma, user.id, { now: NOW });
     expect(after.status).toBe("BUILT");
-    expect(await prisma.positionDay.count({ where: { runId: after.runId, instrumentId: extra.id } })).toBe(0);
-    expect((await prisma.portfolioDay.findFirstOrThrow({ where: { runId: after.runId, date: toDbDate("2024-01-10") } })).totalValue.toString()).toBe("10202");
+    const rebuilt = (await storedRows(user.id, after.runId))!;
+    expect(rebuilt.positions.filter((p) => p.instrumentId === extra.id)).toHaveLength(0);
+    expect(rebuilt.days.find((d) => d.date === "2024-01-10")!.totalValue.toString()).toBe("10202");
   });
 
   it("changes the hash when a market price row arrives, with or without a lastChangedAt bump", async () => {
@@ -325,33 +295,36 @@ describe.sequential("valuation against Postgres", () => {
     expect(rebuilt.runId).not.toBe(built.runId);
   });
 
-  it("returns BUSY while another build runs, and readers keep seeing the old run until the swap", async () => {
+  it("returns BUSY while another build runs, and readers keep seeing the old build until the swap", async () => {
     const { user } = await seedGolden();
     const old = await rebuildValuation(prisma, user.id, { now: NOW });
-    const oldRows = await prisma.portfolioDay.count({ where: { runId: old.runId } });
+    const oldRows = (await storedRows(user.id, old.runId))!.days.length;
 
-    let observed: { active: string | null; oldRows: number; newRows: number; concurrent: string } | null = null;
+    let observed: { active: string | null; oldRows: number; newStored: boolean; running: boolean; concurrent: string } | null = null;
     const next = await rebuildValuation(prisma, user.id, {
       now: NOW,
       force: true,
       hooks: {
-        afterRowsInserted: async (runId) => {
+        beforeStore: async (buildId) => {
           const concurrent = await rebuildValuation(prisma, user.id, { now: NOW, force: true });
           observed = {
             active: await activeRunId(user.id),
-            oldRows: await prisma.portfolioDay.count({ where: { runId: (await activeRunId(user.id)) ?? "" } }),
-            newRows: await prisma.portfolioDay.count({ where: { runId } }),
+            oldRows: (await storedRows(user.id, (await activeRunId(user.id)) ?? undefined))?.days.length ?? 0,
+            newStored: (await storedRows(user.id, buildId)) !== null,
+            running: (await getValuationState(prisma, user.id, { now: NOW })).running,
             concurrent: concurrent.status
           };
         }
       }
     });
     expect(next.status).toBe("BUILT");
-    expect(observed).toEqual({ active: old.runId, oldRows, newRows: oldRows, concurrent: "BUSY" });
+    expect(observed).toEqual({ active: old.runId, oldRows, newStored: false, running: true, concurrent: "BUSY" });
     expect(await activeRunId(user.id)).toBe(next.runId);
+    expect((await storedRows(user.id, next.runId))!.days).toHaveLength(oldRows);
+    expect((await getValuationState(prisma, user.id, { now: NOW })).running).toBe(false);
   });
 
-  it("a failed build leaves the previous run active and no partial rows", async () => {
+  it("a failed build leaves the previous build in place and stores nothing of its own", async () => {
     const { user } = await seedGolden();
     const old = await rebuildValuation(prisma, user.id, { now: NOW });
     let failedRunId = "";
@@ -360,21 +333,23 @@ describe.sequential("valuation against Postgres", () => {
         now: NOW,
         force: true,
         hooks: {
-          afterRowsInserted: (runId) => {
-            failedRunId = runId;
-            throw new Error("simulated failure after insert");
+          beforeStore: (buildId) => {
+            failedRunId = buildId;
+            throw new Error("simulated failure before store");
           }
         }
       })
-    ).rejects.toThrow("simulated failure after insert");
+    ).rejects.toThrow("simulated failure before store");
     expect(await activeRunId(user.id)).toBe(old.runId);
-    const failed = await prisma.valuationRun.findUniqueOrThrow({ where: { id: failedRunId } });
-    expect(failed).toMatchObject({ status: "FAILED", errorMessage: "simulated failure after insert" });
-    expect(await prisma.portfolioDay.count({ where: { runId: failedRunId } })).toBe(0);
-    expect(await prisma.positionDay.count({ where: { runId: failedRunId } })).toBe(0);
-    expect(await prisma.portfolioDay.count({ where: { runId: old.runId } })).toBe(9);
-    // The next build is not blocked by the failed run.
+    const state = await getValuationState(prisma, user.id, { now: NOW });
+    // The failure is recorded (the trust strip shows FAILED once inputs change) and the lease released.
+    expect(state).toMatchObject({ running: false, isCurrent: true });
+    expect(state.lastFailedAt).toBeInstanceOf(Date);
+    expect(await storedRows(user.id, failedRunId)).toBeNull();
+    expect((await storedRows(user.id, old.runId))!.days).toHaveLength(9);
+    // The next build is not blocked by the failed one, and its success clears the failure.
     expect((await rebuildValuation(prisma, user.id, { now: NOW, force: true })).status).toBe("BUILT");
+    expect((await getValuationState(prisma, user.id, { now: NOW })).lastFailedAt).toBeNull();
   });
 
   it("keeps tenants apart: shared instrument and prices, separate rows, cascading deletes", async () => {
@@ -389,60 +364,36 @@ describe.sequential("valuation against Postgres", () => {
     expect(aliceRun.status).toBe("BUILT");
     expect(bobRun.status).toBe("BUILT");
 
-    const bobAccounts = await prisma.portfolioDay.findMany({ where: { runId: bobRun.runId }, distinct: ["accountId"], select: { accountId: true, userId: true } });
-    expect(bobAccounts).toEqual([{ accountId: bobAccount.id, userId: bob.id }]);
-    const bobPositions = await prisma.positionDay.findMany({ where: { runId: bobRun.runId }, distinct: ["accountId"], select: { accountId: true } });
-    expect(bobPositions).toEqual([{ accountId: bobAccount.id }]);
+    const bobRows = (await storedRows(bob.id, bobRun.runId))!;
+    const aliceRows = (await storedRows(alice.id, aliceRun.runId))!;
+    expect([...new Set(bobRows.days.map((d) => d.accountId))]).toEqual([bobAccount.id]);
+    expect([...new Set(bobRows.positions.map((p) => p.accountId))]).toEqual([bobAccount.id]);
     // Bob's ledger has no SPLIT row, so the shared provider split is flagged for Bob only.
-    const bobLast = await prisma.positionDay.findFirstOrThrow({ where: { runId: bobRun.runId, date: toDbDate("2024-01-04") } });
+    const bobLast = bobRows.positions.find((p) => p.date === "2024-01-04")!;
     expect(bobLast.quantity.toString()).toBe("1");
-    expect(await prisma.valuationIssue.count({ where: { runId: bobRun.runId, kind: "SPLIT_MISSING_IN_LEDGER" } })).toBe(1);
-    expect(await prisma.valuationIssue.count({ where: { runId: aliceRun.runId, kind: "SPLIT_MISSING_IN_LEDGER" } })).toBe(0);
+    expect(bobRows.issues.filter((i) => i.kind === "SPLIT_MISSING_IN_LEDGER")).toHaveLength(1);
+    expect(aliceRows.issues.filter((i) => i.kind === "SPLIT_MISSING_IN_LEDGER")).toHaveLength(0);
 
     await prisma.user.delete({ where: { id: alice.id } });
-    expect(await prisma.valuationRun.count({ where: { userId: alice.id } })).toBe(0);
-    expect(await prisma.portfolioDay.count({ where: { userId: alice.id } })).toBe(0);
-    expect(await prisma.valuationRun.count({ where: { userId: bob.id } })).toBe(1);
-    expect(await prisma.positionDay.count({ where: { runId: bobRun.runId } })).toBeGreaterThan(0);
+    expect(await prisma.valuationSnapshot.count({ where: { userId: alice.id } })).toBe(0);
+    expect(await prisma.valuationSnapshot.count({ where: { userId: bob.id } })).toBe(1);
+    expect((await storedRows(bob.id, bobRun.runId))!.positions.length).toBeGreaterThan(0);
   });
 
-  it("recovers a RUNNING run abandoned for more than 15 minutes", async () => {
-    const { user, account } = await seedGolden();
-    const stale = await prisma.valuationRun.create({
-      data: {
-        userId: user.id,
-        status: "RUNNING",
-        inputsHash: "stale",
-        engineVersion: 1,
-        baseCurrency: "GBP",
-        timeZone: "Europe/London",
-        startedAt: new Date(Date.now() - 20 * 60 * 1_000)
-      }
-    });
-    await prisma.portfolioDay.create({
-      data: {
-        runId: stale.id, accountId: account.id, userId: user.id, date: toDbDate("2024-01-02"),
-        holdingsValue: "0", cashValue: "0", totalValue: "0", deposits: "0", withdrawals: "0", externalFlow: "0",
-        dividends: "0", interest: "0", fees: "0", fxEffect: "0", realisedGain: "0", costBasis: "0", marketPricedValue: "0"
-      }
-    });
-    await prisma.valuationRun.create({
-      data: { userId: user.id, status: "FAILED", inputsHash: "other", engineVersion: 1, baseCurrency: "GBP", timeZone: "Europe/London" }
-    });
+  it("takes over a build lease abandoned for more than 15 minutes", async () => {
+    const { user } = await seedGolden();
+    await prisma.valuationSnapshot.create({ data: { userId: user.id, pendingBuildId: "abandoned", buildingSince: new Date(Date.now() - 20 * 60 * 1_000) } });
     expect((await getValuationState(prisma, user.id, { now: NOW })).running).toBe(false);
 
     const result = await rebuildValuation(prisma, user.id, { now: NOW });
     expect(result.status).toBe("BUILT");
-    expect(await prisma.portfolioDay.count({ where: { runId: stale.id } })).toBe(0);
-    expect(await prisma.valuationRun.count({ where: { userId: user.id, status: "RUNNING" } })).toBe(0);
-    expect(await prisma.valuationRun.findMany({ where: { userId: user.id }, select: { id: true } })).toEqual([{ id: result.runId }]);
+    const row = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: user.id } });
+    expect(row).toMatchObject({ buildId: result.runId, pendingBuildId: null, buildingSince: null });
   });
 
-  it("a fresh RUNNING run blocks with BUSY and shows as running", async () => {
+  it("a fresh build lease blocks with BUSY and shows as running", async () => {
     const { user } = await seedGolden();
-    await prisma.valuationRun.create({
-      data: { userId: user.id, status: "RUNNING", inputsHash: "x", engineVersion: 1, baseCurrency: "GBP", timeZone: "Europe/London" }
-    });
+    await prisma.valuationSnapshot.create({ data: { userId: user.id, pendingBuildId: "running", buildingSince: new Date() } });
     expect(await rebuildValuation(prisma, user.id, { now: NOW })).toEqual({ status: "BUSY" });
     expect((await getValuationState(prisma, user.id, { now: NOW })).running).toBe(true);
   });
@@ -463,10 +414,11 @@ describe.sequential("valuation against Postgres", () => {
     expect(first.status).toBe("BUILT");
     if (first.status === "FAILED") throw new Error("unreachable");
 
-    const positions = await prisma.positionDay.findMany({ where: { runId: first.runId }, orderBy: { date: "desc" }, take: 1 });
+    const firstRows = (await storedRows(user.id, first.runId))!;
+    const positions = [...firstRows.positions].reverse().slice(0, 1);
     expect(positions[0]).toMatchObject({ priceSource: "TRADE_CARRIED", priceCurrency: "GBX" });
     expect(positions[0].value.toString()).toBe("50");
-    const issues = await prisma.valuationIssue.findMany({ where: { runId: first.runId }, select: { kind: true, severity: true } });
+    const issues = firstRows.issues.map((issue) => ({ kind: issue.kind, severity: issue.severity }));
     expect(issues).toEqual([{ kind: "UNRESOLVED_SYMBOL", severity: "warn" }]);
 
     const second = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false, now });
@@ -481,13 +433,14 @@ describe.sequential("valuation against Postgres", () => {
     await addTransaction({ userId: user.id, accountId: account.id, instrumentId: gift.id, type: "TRANSFER_IN", date: "2024-01-08", quantity: "3", amount: "0" });
     const built = await rebuildValuation(prisma, user.id, { now: NOW });
     expect(built.status).toBe("BUILT");
-    const rows = await prisma.positionDay.findMany({ where: { runId: built.runId }, orderBy: { date: "asc" } });
+    const builtRows = (await storedRows(user.id, built.runId))!;
+    const rows = builtRows.positions;
     expect(rows).toHaveLength(3);
     expect(rows[2]).toMatchObject({ priceSource: "UNPRICED", price: null, priceCurrency: null, priceDate: null, fxRate: null });
     expect(rows[2].value.toString()).toBe("0");
-    const last = await prisma.portfolioDay.findFirstOrThrow({ where: { runId: built.runId, date: toDbDate("2024-01-10") } });
+    const last = builtRows.days.find((d) => d.date === "2024-01-10")!;
     expect(last.unpricedPositions).toBe(1);
-    const kinds = (await prisma.valuationIssue.findMany({ where: { runId: built.runId }, select: { kind: true, severity: true } })).map((i) => `${i.kind}:${i.severity}`).sort();
+    const kinds = builtRows.issues.map((i) => `${i.kind}:${i.severity}`).sort();
     expect(kinds).toEqual(["IN_KIND_TRANSFER:info", "UNPRICED_POSITION:error"]);
   });
 

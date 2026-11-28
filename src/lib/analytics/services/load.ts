@@ -9,7 +9,7 @@
  * values are the stored decimals and every sum is exact; nothing here converts to float
  * except the chart and statistics columns through `toStatFloat`.
  */
-import type { PriceSource, TransactionSource, TransactionType } from "@prisma/client";
+import type { TransactionSource, TransactionType } from "@prisma/client";
 import { addDays, daysBetween, eachDay, toLocalDate } from "@/lib/analytics/dates";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
 import { ALWAYS_ESTIMATED_SOURCES, holdingEstimated, isMaterialEstimateDay, MARKET_CARRY_TOLERANCE_DAYS, windowEstimatesMaterial } from "@/lib/analytics/math/estimates";
@@ -18,7 +18,7 @@ import { applyGrossTradeLegs } from "@/lib/analytics/services/gross-trades";
 import { memo } from "@/lib/analytics/services/memo";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { requestSnapshot, requestTransactions } from "@/lib/analytics/services/request";
-import type { LocalDate } from "@/lib/analytics/types";
+import type { LocalDate, PriceSource } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
 import { LedgerStepper, type LedgerTransactionInput } from "@/lib/ledger/stepper";
 import { decimalOfScaled, type AccountSeries, type PositionSeries } from "@/lib/valuation/snapshot";

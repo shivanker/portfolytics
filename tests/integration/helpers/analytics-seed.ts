@@ -1,9 +1,13 @@
 /**
- * Seeds valuation runs directly (WP3 integration tests): ValuationRun, ValuationState,
- * PortfolioDay, PositionDay, and ValuationIssue rows, plus the ledger transactions the
- * services read for inception, flow counts, cash by currency, and holding detail.
+ * Seeds valuation builds directly for the analytics integration tests: the user's
+ * ValuationSnapshot (account-days, position-days, and issues, encoded exactly as a build
+ * stores them), plus the ledger transactions the services read for inception, flow counts,
+ * cash by currency, and holding detail. The helpers keep the shape of the predecessor's
+ * row-by-row seeding: a "run" is one snapshot build, and every insert re-encodes it.
  */
-import { AccountType, TransactionSource, type PriceSource, type Prisma, type PrismaClient, type TransactionType } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { AccountType, TransactionSource, type Prisma, type PrismaClient, type TransactionType } from "@prisma/client";
+import type { PriceSource } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import type { PortfolioDayRow, PositionDayRow } from "@/lib/valuation/engine";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
@@ -59,6 +63,7 @@ type SeededBuild = {
   toDate: string;
   latestPriceDate: string | null;
   timeZone: string;
+  active: boolean;
   portfolioDays: PortfolioDayRow[];
   positionDays: PositionDayRow[];
   issues: ValuationIssueRow[];
@@ -69,6 +74,7 @@ const seeded = new Map<string, SeededBuild>();
 
 async function writeSnapshot(prisma: PrismaClient, runId: string) {
   const build = seeded.get(runId)!;
+  if (!build.active) return;
   const blobs = encodeValuationSnapshot({
     fromDate: build.fromDate,
     toDate: build.toDate,
@@ -101,37 +107,17 @@ async function writeSnapshot(prisma: PrismaClient, runId: string) {
 const dec = (value: string) => D(value);
 const decOrNull = (value: string | null | undefined) => (value === null || value === undefined ? null : D(value));
 
-/** Seeds valuation issues for a seeded run. */
+/** Seeds valuation issues for a seeded run, in the order given (the engine's order). */
 export async function insertIssues(prisma: PrismaClient, runId: string, issues: ValuationIssueRow[]) {
-  const build = seeded.get(runId)!;
-  await prisma.valuationIssue.createMany({
-    data: issues.map((issue) => ({ runId, userId: build.userId, kind: issue.kind, severity: issue.severity, accountId: issue.accountId, instrumentId: issue.instrumentId, date: issue.date ? dbDate(issue.date) : null, detail: issue.detail as Prisma.InputJsonValue }))
-  });
-  build.issues.push(...issues);
+  seeded.get(runId)!.issues.push(...issues);
   await writeSnapshot(prisma, runId);
 }
 
+/** Starts a seeded build for the user; `activate: false` keeps it out of the user's snapshot. */
 export async function createRun(prisma: PrismaClient, userId: string, opts: { fromDate: string; toDate: string; latestPriceDate?: string; activate?: boolean; timeZone?: string }) {
-  const run = await prisma.valuationRun.create({
-    data: {
-      userId,
-      status: "SUCCEEDED",
-      inputsHash: `hash-${userId}`,
-      engineVersion: 1,
-      baseCurrency: "GBP",
-      timeZone: opts.timeZone ?? "Europe/London",
-      fromDate: dbDate(opts.fromDate),
-      toDate: dbDate(opts.toDate),
-      latestPriceDate: opts.latestPriceDate ? dbDate(opts.latestPriceDate) : null,
-      startedAt: new Date("2026-01-01T06:00:00.000Z"),
-      finishedAt: new Date("2026-01-01T06:00:05.000Z")
-    }
-  });
-  if (opts.activate !== false) {
-    await prisma.valuationState.upsert({ where: { userId }, create: { userId, activeRunId: run.id }, update: { activeRunId: run.id } });
-  }
-  seeded.set(run.id, { userId, fromDate: opts.fromDate, toDate: opts.toDate, latestPriceDate: opts.latestPriceDate ?? null, timeZone: opts.timeZone ?? "Europe/London", portfolioDays: [], positionDays: [], issues: [] });
-  if (opts.activate !== false) await writeSnapshot(prisma, run.id);
+  const run = { id: randomUUID() };
+  seeded.set(run.id, { userId, fromDate: opts.fromDate, toDate: opts.toDate, latestPriceDate: opts.latestPriceDate ?? null, timeZone: opts.timeZone ?? "Europe/London", active: opts.activate !== false, portfolioDays: [], positionDays: [], issues: [] });
+  await writeSnapshot(prisma, run.id);
   return run;
 }
 
@@ -156,7 +142,6 @@ export async function insertPortfolioDays(prisma: PrismaClient, runId: string, u
     marketPricedValue: r.marketPricedValue ?? r.holdingsValue ?? "0",
     unpricedPositions: r.unpricedPositions ?? 0
   }));
-  for (let i = 0; i < data.length; i += 5000) await prisma.portfolioDay.createMany({ data: data.slice(i, i + 5000) });
   seeded.get(runId)!.portfolioDays.push(
     ...data.map((r) => ({
       accountId,
@@ -210,7 +195,6 @@ export async function insertPositionDays(
     costBasis: r.costBasis,
     inKindFlow: r.inKindFlow ?? "0"
   }));
-  for (let i = 0; i < data.length; i += 5000) await prisma.positionDay.createMany({ data: data.slice(i, i + 5000) });
   seeded.get(runId)!.positionDays.push(
     ...data.map((r) => ({
       accountId,
@@ -290,8 +274,8 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
   const run = await createRun(prisma, user.id, { fromDate: LATENCY_START, toDate: LATENCY_END, latestPriceDate: LATENCY_END });
   let sampleAccount = "";
   const days = dayList(LATENCY_START, LATENCY_END);
-  const portfolioRows: Prisma.PortfolioDayCreateManyInput[] = [];
-  const positionRows: Prisma.PositionDayCreateManyInput[] = [];
+  const portfolioRows: Array<{ accountId: string; date: Date; unpricedPositions: number } & Record<"holdingsValue" | "cashValue" | "totalValue" | "deposits" | "withdrawals" | "externalFlow" | "dividends" | "interest" | "fees" | "fxEffect" | "realisedGain" | "costBasis" | "marketPricedValue", string> & { runId: string; userId: string }> = [];
+  const positionRows: Array<{ runId: string; userId: string; accountId: string; instrumentId: string; date: Date; price: string | null; priceCurrency: string | null; priceDate: Date | null; priceSource: PriceSource; fxRate: string | null } & Record<"quantity" | "value" | "tradeCash" | "income" | "fees" | "fxEffect" | "realisedGain" | "costBasis" | "inKindFlow", string>> = [];
   const txRows: Prisma.TransactionCreateManyInput[] = [];
   for (let k = 0; k < ACCOUNTS; k++) {
     const account = await prisma.account.create({
@@ -411,8 +395,6 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
       });
     }
   }
-  for (let i = 0; i < portfolioRows.length; i += 5000) await prisma.portfolioDay.createMany({ data: portfolioRows.slice(i, i + 5000) });
-  for (let i = 0; i < positionRows.length; i += 5000) await prisma.positionDay.createMany({ data: positionRows.slice(i, i + 5000) });
   const build = seeded.get(run.id)!;
   const day = (d: Date | string) => (d instanceof Date ? d.toISOString().slice(0, 10) : d.slice(0, 10));
   const s = (v: unknown) => dec(String(v));
@@ -434,8 +416,6 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
   }));
   await writeSnapshot(prisma, run.id);
   for (let i = 0; i < txRows.length; i += 5000) await prisma.transaction.createMany({ data: txRows.slice(i, i + 5000) });
-  await prisma.$executeRawUnsafe('ANALYZE "PortfolioDay"');
-  await prisma.$executeRawUnsafe('ANALYZE "PositionDay"');
   return { userId: user.id, sampleAccount, sampleInstrument: instruments[0].id, portfolioDays: portfolioRows.length, positionDays: positionRows.length, transactions: txRows.length };
 }
 

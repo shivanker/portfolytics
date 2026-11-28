@@ -16,13 +16,7 @@
  * This file is type-only apart from a few constants, so client components can import it.
  * Prisma enums are imported as types only and erased at build time.
  */
-import type {
-  AccountType,
-  MarketLinkStatus,
-  PriceSource as PrismaPriceSource,
-  TransactionSource,
-  TransactionType
-} from "@prisma/client";
+import type { AccountType, MarketLinkStatus, TransactionSource, TransactionType } from "@prisma/client";
 
 export type { AccountType, MarketLinkStatus };
 
@@ -40,8 +34,16 @@ export type DecimalString = string;
 /** ISO-8601 UTC instant, e.g. "2026-11-20T06:42:10.000Z". */
 export type Instant = string;
 
-/** How a valuation price was obtained (mirrors the Prisma enum `PriceSource`). */
-export type PriceSource = PrismaPriceSource;
+/**
+ * How a valuation price was obtained; every position-day in the valuation snapshot keeps one.
+ *
+ * - MARKET: a provider close no more than 5 calendar days old on the day.
+ * - MARKET_STALE: a provider close carried more than 5 days (suspension, data gap).
+ * - BROKER_SNAPSHOT: market value / quantity from a broker position snapshot.
+ * - TRADE_INTERPOLATED: log-linear between two ledger trade prices.
+ * - TRADE_CARRIED: the last ledger trade price carried forward.
+ * - UNPRICED: no price at all; valued at zero and flagged.
+ */
 export const PRICE_SOURCES = [
   "MARKET",
   "MARKET_STALE",
@@ -49,7 +51,8 @@ export const PRICE_SOURCES = [
   "TRADE_INTERPOLATED",
   "TRADE_CARRIED",
   "UNPRICED"
-] as const satisfies readonly PriceSource[];
+] as const;
+export type PriceSource = (typeof PRICE_SOURCES)[number];
 /** Sources the design labels "estimated" (everything that is not a fresh market close). */
 export const ESTIMATED_PRICE_SOURCES = [
   "MARKET_STALE",

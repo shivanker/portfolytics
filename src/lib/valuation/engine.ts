@@ -1,5 +1,5 @@
-import { TransactionType, type PriceSource } from "@prisma/client";
-import type { LocalDate, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
+import { TransactionType } from "@prisma/client";
+import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
 import { PRICE_SOURCES } from "@/lib/analytics/types";
 import { daysBetween, eachDay } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";

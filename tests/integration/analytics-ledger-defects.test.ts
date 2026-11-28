@@ -10,7 +10,7 @@
  *   2025-02-10 BUY 10 RTRP at 20 (200) and SELL 10 RTRP at 19.50 (195): a same-day round trip.
  */
 import { AccountType } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createRun, dayList, insertPortfolioDays, insertPositionDays, insertTransactions, type PositionValues } from "./helpers/analytics-seed";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -23,8 +23,8 @@ vi.mock("@/lib/prisma", async () => {
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { clearAnalyticsCaches } from "@/lib/analytics/services/cache";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
+import { readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { getHoldingDetail, getHoldings, getOverview, getPerformance } from "@/lib/analytics/services";
 import { prisma } from "@/lib/prisma";
 
@@ -116,17 +116,15 @@ beforeAll(async () => {
   ids = await seed();
   setAnalyticsDeps({
     prisma,
+    // A seeded snapshot has no real inputs fingerprint, so treat any stored build as current.
     getValuationState: async (db, userId) => {
-      const state = await db.valuationState.findUnique({ where: { userId }, include: { activeRun: true } });
-      const run = state?.activeRun ?? null;
-      const activeRun = run && run.userId === userId && run.status === "SUCCEEDED" ? run : null;
-      return { activeRun, currentHash: activeRun?.inputsHash ?? "", isCurrent: activeRun !== null, running: false };
+      const { snapshot } = await readSnapshotState(db, userId);
+      return { snapshot, currentHash: snapshot?.inputsHash ?? "", isCurrent: snapshot !== null, running: false, lastFailedAt: null };
     },
     loadBaseCurrencySeries: async () => []
   });
 });
 
-beforeEach(() => clearAnalyticsCaches());
 
 afterAll(async () => {
   resetAnalyticsDeps();

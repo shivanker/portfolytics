@@ -4,7 +4,6 @@
  * issues, and reconciliation per account. Not memoised: reconciliation changes independently
  * of the valuation run.
  */
-import { fromDbDate } from "@/lib/analytics/dates";
 import { moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { loadCashRows } from "@/lib/analytics/services/allocation";
 import { majorUnit } from "@/lib/analytics/services/fx";
@@ -56,23 +55,19 @@ function detailMessage(detail: JsonValue): string | null {
 }
 
 export async function valuationStatus(ctx: AnalyticsContext): Promise<TrustSummary["valuation"]> {
-  const latest = await ctx.prisma.valuationRun.findFirst({
-    where: { userId: ctx.userId },
-    orderBy: [{ startedAt: "desc" }, { id: "desc" }],
-    select: { status: true, startedAt: true }
-  });
   const run = ctx.run;
+  const failedAt = ctx.state.lastFailedAt;
   let state: TrustSummary["valuation"]["state"];
   if (ctx.state.running) state = "UPDATING";
-  else if (!run) state = latest?.status === "FAILED" ? "FAILED" : "NOT_BUILT";
-  else if (!ctx.state.isCurrent) state = latest?.status === "FAILED" && latest.startedAt > run.startedAt ? "FAILED" : "STALE";
+  else if (!run) state = failedAt ? "FAILED" : "NOT_BUILT";
+  else if (!ctx.state.isCurrent) state = failedAt && failedAt > run.buildStartedAt ? "FAILED" : "STALE";
   else state = "CURRENT";
   return {
     state,
     runId: run?.id ?? null,
-    builtAt: run ? (run.finishedAt ?? run.startedAt).toISOString() : null,
-    valuationDate: run?.toDate ? fromDbDate(run.toDate) : null,
-    latestPriceDate: run?.latestPriceDate ? fromDbDate(run.latestPriceDate) : null
+    builtAt: run ? run.builtAt.toISOString() : null,
+    valuationDate: run ? run.toDate : null,
+    latestPriceDate: run?.latestPriceDate ?? null
   };
 }
 

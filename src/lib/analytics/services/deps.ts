@@ -2,22 +2,17 @@
  * The services' injectable dependencies.
  *
  * `getValuationState()` and `loadBaseCurrencySeries()` come from the valuation package.
- * Tests inject their own (a seeded run has no real inputs hash, so the real state function
- * would report it as stale).
+ * Tests inject their own (a seeded snapshot has no real inputs fingerprint, so the real state
+ * function would report it as stale).
  */
-import type { PrismaClient, ValuationRun } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 import type { LocalDate } from "@/lib/analytics/types";
 import type { Decimal } from "@/lib/decimal";
 import { prisma as defaultPrisma } from "@/lib/prisma";
-import { getValuationState } from "@/lib/valuation/persist";
+import { getValuationState, type ValuationState } from "@/lib/valuation/persist";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
 
-export type ValuationStateSnapshot = {
-  activeRun: ValuationRun | null;
-  currentHash: string;
-  isCurrent: boolean;
-  running: boolean;
-};
+export type ValuationStateSnapshot = ValuationState;
 
 /** Daily, calendar-filled close of a listing converted to `base`. */
 export type BaseCurrencyClose = { date: LocalDate; close: Decimal; stale: boolean };
