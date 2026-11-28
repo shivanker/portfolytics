@@ -397,22 +397,29 @@ async function page(file: string, props: { params?: Record<string, string>; sear
   }
 }
 
-/** Every route (with each exported method) and page loader in src/app. */
-function discover(): string[] {
+/** The HTTP methods a Next.js route module can export. */
+const ROUTE_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const;
+
+/**
+ * Every route (with each exported method) and page loader in src/app. Route methods are read from
+ * each module's exports (review guardrail gap: a source regex missed `export const GET =` and
+ * re-exports), so any exported handler, however written, must be driven.
+ */
+async function discover(): Promise<string[]> {
   const out: string[] = [];
-  const visit = (dir: string) => {
+  const visit = async (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) visit(full);
+      if (entry.isDirectory()) await visit(full);
       else if (entry.name === "route.ts") {
-        const source = fs.readFileSync(full, "utf8");
-        for (const [, method] of source.matchAll(/export\s+(?:async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE)\b/g)) out.push(`${path.relative(process.cwd(), full)} ${method}`);
+        const mod = (await import(full)) as Record<string, unknown>;
+        for (const method of ROUTE_METHODS) if (typeof mod[method] === "function") out.push(`${path.relative(process.cwd(), full)} ${method}`);
       } else if (/^(page|layout|not-found|error|loading|template|default)\.tsx$/.test(entry.name)) {
         out.push(path.relative(process.cwd(), full));
       }
     }
   };
-  visit(APP);
+  await visit(APP);
   return out.sort();
 }
 
@@ -738,9 +745,13 @@ const output = () => captured.join("");
 const outboundText = () => outbound.map((r) => `${r.via} ${r.method} ${r.url}\n${r.headers}\n${r.body}`).join("\n");
 
 describe("log canary", () => {
-  it("drove every route method and page loader in src/app", () => {
-    expect(discover().filter((entry) => !driven.has(entry))).toEqual([]);
-    expect(discover().length).toBeGreaterThanOrEqual(40);
+  it("drove every route method and page loader in src/app", async () => {
+    const entries = await discover();
+    expect(entries.filter((entry) => !driven.has(entry))).toEqual([]);
+    expect(entries.length).toBeGreaterThanOrEqual(40);
+    // Discovery reads exports: it finds the handlers the source declares, whatever their form.
+    const declared = fs.readFileSync(path.join(APP, "api/market-data/links/route.ts"), "utf8").match(/export\s+(?:async\s+)?function\s+(GET|PUT)\b/g) ?? [];
+    expect(entries.filter((entry) => entry.startsWith("src/app/api/market-data/links/route.ts"))).toHaveLength(declared.length);
   });
 
   it("captured real output and real outbound requests (positive controls)", () => {
