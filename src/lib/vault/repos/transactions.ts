@@ -1,0 +1,304 @@
+/**
+ * Ledger transactions: the only module that reads or writes `Transaction`.
+ *
+ * Stored layout. Plaintext: `id`, `userId`, `accountId`, `importBatchId`, `rawPayloadId`,
+ * `source`, `type`, `tradeDate`, timestamps, `importIdentity` (the import-identity blind index
+ * of the dedupe key; unique per user and account, which makes a repeated import add nothing),
+ * and `instrumentIndex` (the instrument blind index, null for a cash row). Sealed in
+ * `payload`: the instrument id, currency, quantity, price, amount, fees, taxes, FX rate,
+ * settle date, external id, description, metadata, the dedupe key, and authenticated copies of
+ * `accountId`, `type`, `tradeDate`, and `source`.
+ *
+ * On every read the copies are compared with the plaintext columns and both blind indexes are
+ * recomputed from the decrypted values; any difference throws `VaultIntegrityError`, so an
+ * edited plaintext column cannot change the ledger.
+ *
+ * Money, quantities, prices, and rates are stored as the `numeric(36,12)` columns stored them
+ * (`storedNumeric`) and come back as the project's `Decimal`.
+ */
+import { Prisma, TransactionSource, TransactionType } from "@prisma/client";
+import { z } from "zod";
+import type { Decimal } from "@/lib/decimal";
+import { definePayloadCodec, zFiniteDecimal } from "@/lib/vault/codec";
+import type { VaultContext } from "@/lib/vault/context";
+import { importIdentityIndex, instrumentIndex, instrumentIndexOrNull } from "@/lib/vault/indexes";
+import { zJson, type JsonValue } from "@/lib/vault/repos/json";
+import { checkCopies, checkIndex, newRowId, openColumn, sealColumn, storedNumeric, storedNumericOrNull, type Db } from "@/lib/vault/rows";
+
+const transactionPayload = z
+  .object({
+    accountId: z.string(),
+    type: z.nativeEnum(TransactionType),
+    tradeDate: z.date(),
+    source: z.nativeEnum(TransactionSource),
+    instrumentId: z.string().nullable(),
+    settleDate: z.date().nullable(),
+    currency: z.string(),
+    quantity: zFiniteDecimal.nullable(),
+    price: zFiniteDecimal.nullable(),
+    amount: zFiniteDecimal,
+    fees: zFiniteDecimal,
+    taxes: zFiniteDecimal,
+    fxRate: zFiniteDecimal.nullable(),
+    externalId: z.string().nullable(),
+    description: z.string().nullable(),
+    metadata: zJson.nullable(),
+    dedupKey: z.string()
+  })
+  .strict();
+type TransactionPayload = z.infer<typeof transactionPayload>;
+
+export const TRANSACTION_PAYLOAD = definePayloadCodec<TransactionPayload>("vault.transaction", transactionPayload);
+
+export type VaultTransaction = {
+  id: string;
+  userId: string;
+  accountId: string;
+  importBatchId: string | null;
+  rawPayloadId: string | null;
+  source: TransactionSource;
+  type: TransactionType;
+  tradeDate: Date;
+  createdAt: Date;
+  updatedAt: Date;
+  instrumentId: string | null;
+  settleDate: Date | null;
+  currency: string;
+  quantity: Decimal | null;
+  price: Decimal | null;
+  amount: Decimal;
+  fees: Decimal;
+  taxes: Decimal;
+  fxRate: Decimal | null;
+  externalId: string | null;
+  description: string | null;
+  metadata: JsonValue | null;
+  dedupKey: string;
+};
+
+/** A transaction to insert. Decimal-like values are stored as `numeric(36,12)` stored them. */
+export type NewTransaction = {
+  accountId: string;
+  importBatchId?: string | null;
+  rawPayloadId?: string | null;
+  source: TransactionSource;
+  type: TransactionType;
+  tradeDate: Date;
+  settleDate?: Date | null;
+  currency: string;
+  instrumentId?: string | null;
+  quantity?: Decimal.Value | null;
+  price?: Decimal.Value | null;
+  amount: Decimal.Value;
+  fees?: Decimal.Value | null;
+  taxes?: Decimal.Value | null;
+  fxRate?: Decimal.Value | null;
+  externalId?: string | null;
+  description?: string | null;
+  /** Kept exactly as a JSON column kept it. */
+  metadata?: Record<string, unknown> | null;
+  dedupKey: string;
+};
+
+const SELECT = {
+  id: true,
+  userId: true,
+  accountId: true,
+  importBatchId: true,
+  rawPayloadId: true,
+  source: true,
+  type: true,
+  tradeDate: true,
+  importIdentity: true,
+  instrumentIndex: true,
+  payload: true,
+  createdAt: true,
+  updatedAt: true
+} as const;
+type StoredTransaction = Prisma.TransactionGetPayload<{ select: typeof SELECT }>;
+
+const column = (rowId: string) => ({ table: "Transaction", column: "payload", rowId }) as const;
+
+function decode(vault: VaultContext, row: StoredTransaction): VaultTransaction {
+  const payload = openColumn(vault, TRANSACTION_PAYLOAD, column(row.id), row.payload);
+  checkCopies("Transaction", row.id, {
+    accountId: [row.accountId, payload.accountId],
+    type: [row.type, payload.type],
+    tradeDate: [row.tradeDate, payload.tradeDate],
+    source: [row.source, payload.source]
+  });
+  checkIndex("Transaction", row.id, "importIdentity", row.importIdentity, importIdentityIndex(vault, payload.dedupKey));
+  checkIndex("Transaction", row.id, "instrumentIndex", row.instrumentIndex, instrumentIndexOrNull(vault, payload.instrumentId));
+  return {
+    id: row.id,
+    userId: row.userId,
+    accountId: row.accountId,
+    importBatchId: row.importBatchId,
+    rawPayloadId: row.rawPayloadId,
+    source: row.source,
+    type: row.type,
+    tradeDate: row.tradeDate,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    instrumentId: payload.instrumentId,
+    settleDate: payload.settleDate,
+    currency: payload.currency,
+    quantity: payload.quantity,
+    price: payload.price,
+    amount: payload.amount,
+    fees: payload.fees,
+    taxes: payload.taxes,
+    fxRate: payload.fxRate,
+    externalId: payload.externalId,
+    description: payload.description,
+    metadata: payload.metadata,
+    dedupKey: payload.dedupKey
+  };
+}
+
+function rowData(vault: VaultContext, input: NewTransaction): Prisma.TransactionCreateManyInput {
+  const id = newRowId();
+  const payload: TransactionPayload = {
+    accountId: input.accountId,
+    type: input.type,
+    tradeDate: input.tradeDate,
+    source: input.source,
+    instrumentId: input.instrumentId ?? null,
+    settleDate: input.settleDate ?? null,
+    currency: input.currency,
+    quantity: storedNumericOrNull(input.quantity, "quantity"),
+    price: storedNumericOrNull(input.price, "price"),
+    amount: storedNumeric(input.amount, "amount"),
+    fees: storedNumeric(input.fees ?? 0, "fees"),
+    taxes: storedNumeric(input.taxes ?? 0, "taxes"),
+    fxRate: storedNumericOrNull(input.fxRate, "fxRate"),
+    externalId: input.externalId ?? null,
+    description: input.description ?? null,
+    metadata: input.metadata === undefined || input.metadata === null ? null : (JSON.parse(JSON.stringify(input.metadata)) as JsonValue),
+    dedupKey: input.dedupKey
+  };
+  return {
+    id,
+    userId: vault.userId,
+    accountId: input.accountId,
+    importBatchId: input.importBatchId ?? null,
+    rawPayloadId: input.rawPayloadId ?? null,
+    source: input.source,
+    type: input.type,
+    tradeDate: input.tradeDate,
+    importIdentity: importIdentityIndex(vault, input.dedupKey),
+    instrumentIndex: instrumentIndexOrNull(vault, payload.instrumentId),
+    payload: sealColumn(vault, TRANSACTION_PAYLOAD, column(id), payload)
+  };
+}
+
+/**
+ * Inserts one transaction unless the account already has one with the same import identity
+ * (the unique index decides, inside the caller's transaction). Returns the stored row, or null
+ * when it already existed.
+ */
+export async function insertTransactionIfNew(db: Db, vault: VaultContext, input: NewTransaction): Promise<VaultTransaction | null> {
+  const [row] = await db.transaction.createManyAndReturn({ data: [rowData(vault, input)], skipDuplicates: true, select: SELECT });
+  return row ? decode(vault, row) : null;
+}
+
+/** Inserts transactions in the given order (ids sort in that order) and returns their ids. */
+export async function insertTransactions(db: Db, vault: VaultContext, inputs: NewTransaction[]): Promise<string[]> {
+  const rows = inputs.map((input) => rowData(vault, input));
+  for (let i = 0; i < rows.length; i += 2000) await db.transaction.createMany({ data: rows.slice(i, i + 2000) });
+  return rows.map((row) => row.id as string);
+}
+
+/** The account's transaction with this dedupe key, or null. */
+export async function findByImportIdentity(db: Db, vault: VaultContext, accountId: string, dedupKey: string): Promise<VaultTransaction | null> {
+  const row = await db.transaction.findUnique({
+    where: { userId_accountId_importIdentity: { userId: vault.userId, accountId, importIdentity: importIdentityIndex(vault, dedupKey) } },
+    select: SELECT
+  });
+  return row ? decode(vault, row) : null;
+}
+
+/** The user's whole ledger in ledger order: trade date, then creation time, then id. */
+export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTransaction[]> {
+  const rows = await db.transaction.findMany({
+    where: { userId: vault.userId },
+    select: SELECT,
+    orderBy: [{ tradeDate: "asc" }, { createdAt: "asc" }, { id: "asc" }]
+  });
+  return rows.map((row) => decode(vault, row));
+}
+
+/**
+ * The newest of the user's transactions, optionally in one account and one instrument (the
+ * instrument through its blind index): trade date, creation time, then id, all descending.
+ */
+export async function listNewestTransactions(
+  db: Db,
+  vault: VaultContext,
+  options: { accountId?: string | null; instrumentId?: string | null; take: number }
+): Promise<VaultTransaction[]> {
+  const rows = await db.transaction.findMany({
+    where: {
+      userId: vault.userId,
+      ...(options.accountId ? { accountId: options.accountId } : {}),
+      ...(options.instrumentId ? { instrumentIndex: instrumentIndex(vault, options.instrumentId) } : {})
+    },
+    select: SELECT,
+    orderBy: [{ tradeDate: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+    take: options.take
+  });
+  return rows.map((row) => decode(vault, row));
+}
+
+/** One of the user's transactions, or null when unknown or another user's. */
+export async function getTransaction(db: Db, vault: VaultContext, id: string): Promise<VaultTransaction | null> {
+  const row = await db.transaction.findFirst({ where: { id, userId: vault.userId }, select: SELECT });
+  return row ? decode(vault, row) : null;
+}
+
+/** Whether the user has a transaction in the instrument (through its blind index). */
+export async function hasInstrumentTransaction(db: Db, vault: VaultContext, instrumentId: string): Promise<boolean> {
+  return (await db.transaction.findFirst({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId) }, select: { id: true } })) !== null;
+}
+
+/** Which of these instruments the user has a transaction in (one query on the blind index). */
+export async function instrumentsWithTransactions(db: Db, vault: VaultContext, instrumentIds: readonly string[]): Promise<Set<string>> {
+  const byIndex = new Map([...new Set(instrumentIds)].map((id) => [instrumentIndex(vault, id), id]));
+  if (byIndex.size === 0) return new Set();
+  const rows = await db.transaction.findMany({
+    where: { userId: vault.userId, instrumentIndex: { in: [...byIndex.keys()] } },
+    select: { instrumentIndex: true },
+    distinct: ["instrumentIndex"]
+  });
+  return new Set(rows.map((row) => byIndex.get(row.instrumentIndex as string) as string));
+}
+
+/** Each account's first trade date (metadata). */
+export async function firstTradeDates(db: Db, vault: VaultContext): Promise<Map<string, Date | null>> {
+  const rows = await db.transaction.groupBy({ by: ["accountId"], where: { userId: vault.userId }, _min: { tradeDate: true } });
+  return new Map(rows.map((row) => [row.accountId, row._min.tradeDate]));
+}
+
+/** How many of the user's transactions there are, optionally in one batch (metadata). */
+export async function countTransactions(db: Db, owner: { userId: string }, where: { importBatchId?: string } = {}): Promise<number> {
+  return db.transaction.count({ where: { userId: owner.userId, ...where } });
+}
+
+/** Ids of the batch's transactions (metadata). */
+export async function transactionIdsOfBatch(db: Db, vault: VaultContext, importBatchId: string): Promise<string[]> {
+  const rows = await db.transaction.findMany({ where: { userId: vault.userId, importBatchId }, select: { id: true } });
+  return rows.map((row) => row.id);
+}
+
+/** Deletes the batch's transactions (a rollback); the import rows' links clear through the foreign key. */
+export async function deleteTransactionsOfBatch(db: Db, vault: VaultContext, importBatchId: string): Promise<number> {
+  return (await db.transaction.deleteMany({ where: { userId: vault.userId, importBatchId } })).count;
+}
+
+/** Count and newest `updatedAt` of the user's transactions, for the valuation fingerprint (metadata only). */
+export async function transactionAggregates(db: Db, owner: { userId: string }): Promise<string> {
+  const rows = await db.$queryRaw<Array<{ value: string }>>(Prisma.sql`
+    SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("updatedAt"))::text, '') AS value
+    FROM "Transaction" WHERE "userId" = ${owner.userId}`);
+  return rows[0].value;
+}

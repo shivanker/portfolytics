@@ -1,0 +1,265 @@
+/**
+ * Import batches and their rows: the only module that reads or writes `ImportBatch` and
+ * `ImportRow`.
+ *
+ * `ImportBatch` keeps ids, the raw payload link, status, source, counts, and timestamps in
+ * plaintext; the file name is sealed in `payload` together with authenticated copies of
+ * `source` and `rawPayloadId`. `ImportRow` keeps ids, the batch link, row number, disposition,
+ * and the transaction link in plaintext; the canonical row, its errors or conflict fields,
+ * and its dedupe key are sealed in `payload` together with authenticated copies of the batch
+ * id, row number, and disposition. Copies are compared on every read. The transaction link is
+ * not copied: deleting a transaction (a rollback) clears it through the foreign key.
+ *
+ * An import row has no user column; its payload is bound to the batch owner's id.
+ */
+import { ImportBatchStatus, ImportRowDisposition, Prisma, TransactionSource } from "@prisma/client";
+import { z } from "zod";
+import { definePayloadCodec } from "@/lib/vault/codec";
+import type { VaultContext } from "@/lib/vault/context";
+import { zJson, type JsonValue } from "@/lib/vault/repos/json";
+import { checkCopies, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
+
+const batchPayload = z
+  .object({
+    filename: z.string().nullable(),
+    source: z.nativeEnum(TransactionSource),
+    rawPayloadId: z.string()
+  })
+  .strict();
+type BatchPayload = z.infer<typeof batchPayload>;
+export const IMPORT_BATCH_PAYLOAD = definePayloadCodec<BatchPayload>("vault.importBatch", batchPayload);
+
+const rowPayload = z
+  .object({
+    importBatchId: z.string(),
+    rowNumber: z.number().int(),
+    disposition: z.nativeEnum(ImportRowDisposition),
+    canonical: zJson,
+    errors: zJson.nullable(),
+    dedupKey: z.string().nullable()
+  })
+  .strict();
+type RowPayload = z.infer<typeof rowPayload>;
+export const IMPORT_ROW_PAYLOAD = definePayloadCodec<RowPayload>("vault.importRow", rowPayload);
+
+export type ImportCounts = {
+  rowCount?: number;
+  insertedCount: number;
+  skippedCount?: number;
+  duplicateCount: number;
+  conflictCount: number;
+  errorCount: number;
+};
+
+export type VaultImportRow = {
+  id: string;
+  importBatchId: string;
+  rowNumber: number;
+  disposition: ImportRowDisposition;
+  /** The canonical transaction as JSON (dates and decimals as strings), exactly as staged. */
+  canonical: JsonValue;
+  /** INVALID: the reasons; CONFLICT: the conflicting fields; otherwise null. */
+  errors: JsonValue | null;
+  dedupKey: string | null;
+  transactionId: string | null;
+  createdAt: Date;
+};
+
+export type VaultImportBatch = {
+  id: string;
+  userId: string;
+  rawPayloadId: string;
+  status: ImportBatchStatus;
+  source: TransactionSource;
+  filename: string | null;
+  rowCount: number;
+  insertedCount: number;
+  skippedCount: number;
+  duplicateCount: number;
+  conflictCount: number;
+  errorCount: number;
+  committedAt: Date | null;
+  rolledBackAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+export type VaultImportBatchWithRows = VaultImportBatch & { rows: VaultImportRow[] };
+
+const BATCH_SELECT = {
+  id: true,
+  userId: true,
+  rawPayloadId: true,
+  status: true,
+  source: true,
+  payload: true,
+  rowCount: true,
+  insertedCount: true,
+  skippedCount: true,
+  duplicateCount: true,
+  conflictCount: true,
+  errorCount: true,
+  committedAt: true,
+  rolledBackAt: true,
+  createdAt: true,
+  updatedAt: true
+} as const;
+const ROW_SELECT = { id: true, importBatchId: true, rowNumber: true, disposition: true, transactionId: true, payload: true, createdAt: true } as const;
+type StoredBatch = Prisma.ImportBatchGetPayload<{ select: typeof BATCH_SELECT }>;
+type StoredRow = Prisma.ImportRowGetPayload<{ select: typeof ROW_SELECT }>;
+
+const batchColumn = (rowId: string) => ({ table: "ImportBatch", column: "payload", rowId }) as const;
+const rowColumn = (rowId: string) => ({ table: "ImportRow", column: "payload", rowId }) as const;
+
+function decodeBatch(vault: VaultContext, row: StoredBatch): VaultImportBatch {
+  const payload = openColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(row.id), row.payload);
+  checkCopies("ImportBatch", row.id, { source: [row.source, payload.source], rawPayloadId: [row.rawPayloadId, payload.rawPayloadId] });
+  const { payload: _sealed, ...plain } = row;
+  void _sealed;
+  return { ...plain, filename: payload.filename };
+}
+
+function decodeRow(vault: VaultContext, row: StoredRow): VaultImportRow {
+  const payload = openColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), row.payload);
+  checkCopies("ImportRow", row.id, {
+    importBatchId: [row.importBatchId, payload.importBatchId],
+    rowNumber: [row.rowNumber, payload.rowNumber],
+    disposition: [row.disposition, payload.disposition]
+  });
+  return {
+    id: row.id,
+    importBatchId: row.importBatchId,
+    rowNumber: row.rowNumber,
+    disposition: row.disposition,
+    canonical: payload.canonical,
+    errors: payload.errors,
+    dedupKey: payload.dedupKey,
+    transactionId: row.transactionId,
+    createdAt: row.createdAt
+  };
+}
+
+export type NewImportRow = {
+  rowNumber: number;
+  disposition: ImportRowDisposition;
+  canonical: JsonValue;
+  errors: JsonValue | null;
+  dedupKey: string | null;
+  transactionId: string | null;
+};
+
+/**
+ * Stages a batch and all its rows in one statement. The caller has claimed the raw payload in
+ * the same transaction; the unique `rawPayloadId` makes a second batch for it fail (P2002).
+ */
+export async function createImportBatch(
+  db: Db,
+  vault: VaultContext,
+  input: { rawPayloadId: string; source: TransactionSource; filename: string | null; counts: ImportCounts; rows: NewImportRow[] }
+): Promise<VaultImportBatchWithRows> {
+  const id = newRowId();
+  const rows = input.rows.map((row) => {
+    const rowId = newRowId();
+    const payload: RowPayload = { importBatchId: id, rowNumber: row.rowNumber, disposition: row.disposition, canonical: row.canonical, errors: row.errors, dedupKey: row.dedupKey };
+    return { id: rowId, rowNumber: row.rowNumber, disposition: row.disposition, transactionId: row.transactionId, payload: sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(rowId), payload) };
+  });
+  const created = await db.importBatch.create({
+    data: {
+      id,
+      userId: vault.userId,
+      rawPayloadId: input.rawPayloadId,
+      source: input.source,
+      payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), { filename: input.filename, source: input.source, rawPayloadId: input.rawPayloadId }),
+      rowCount: input.counts.rowCount ?? input.rows.length,
+      insertedCount: input.counts.insertedCount,
+      skippedCount: input.counts.skippedCount ?? 0,
+      duplicateCount: input.counts.duplicateCount,
+      conflictCount: input.counts.conflictCount,
+      errorCount: input.counts.errorCount,
+      rows: { create: rows }
+    },
+    select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } }
+  });
+  return { ...decodeBatch(vault, created), rows: created.rows.map((row) => decodeRow(vault, row)) };
+}
+
+/** One of the user's batches, or null. */
+export async function getImportBatch(db: Db, vault: VaultContext, id: string): Promise<VaultImportBatch | null> {
+  const row = await db.importBatch.findFirst({ where: { id, userId: vault.userId }, select: BATCH_SELECT });
+  return row ? decodeBatch(vault, row) : null;
+}
+
+/** One of the user's batches with its rows in row order, or null. */
+export async function getImportBatchWithRows(db: Db, vault: VaultContext, id: string): Promise<VaultImportBatchWithRows | null> {
+  const row = await db.importBatch.findFirst({
+    where: { id, userId: vault.userId },
+    select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } }
+  });
+  return row ? { ...decodeBatch(vault, row), rows: row.rows.map((r) => decodeRow(vault, r)) } : null;
+}
+
+/** The user's batches, newest first (creation time, then id). */
+export async function listImportBatches(db: Db, vault: VaultContext, options: { take?: number } = {}): Promise<VaultImportBatch[]> {
+  const rows = await db.importBatch.findMany({ where: { userId: vault.userId }, select: BATCH_SELECT, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: options.take });
+  return rows.map((row) => decodeBatch(vault, row));
+}
+
+/** The user's batches with their rows, oldest first (for the export). */
+export async function listImportBatchesWithRows(db: Db, vault: VaultContext): Promise<VaultImportBatchWithRows[]> {
+  const rows = await db.importBatch.findMany({
+    where: { userId: vault.userId },
+    select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+  });
+  return rows.map((row) => ({ ...decodeBatch(vault, row), rows: row.rows.map((r) => decodeRow(vault, r)) }));
+}
+
+/** Records a row's classification at commit time (re-sealing its payload). */
+export async function updateImportRow(
+  db: Db,
+  vault: VaultContext,
+  row: VaultImportRow,
+  change: { disposition: ImportRowDisposition; dedupKey: string | null; transactionId: string | null; errors: JsonValue | null }
+): Promise<void> {
+  const payload: RowPayload = { importBatchId: row.importBatchId, rowNumber: row.rowNumber, disposition: change.disposition, canonical: row.canonical, errors: change.errors, dedupKey: change.dedupKey };
+  await db.importRow.update({
+    where: { id: row.id },
+    data: { disposition: change.disposition, transactionId: change.transactionId, payload: sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), payload) }
+  });
+}
+
+/** STAGED to COMMITTED with the commit's counts. */
+export async function markImportCommitted(db: Db, vault: VaultContext, id: string, counts: ImportCounts): Promise<void> {
+  await db.importBatch.updateMany({
+    where: { id, userId: vault.userId },
+    data: {
+      status: ImportBatchStatus.COMMITTED,
+      insertedCount: counts.insertedCount,
+      skippedCount: counts.skippedCount ?? 0,
+      duplicateCount: counts.duplicateCount,
+      conflictCount: counts.conflictCount,
+      errorCount: counts.errorCount,
+      committedAt: new Date()
+    }
+  });
+}
+
+/** Marks a batch rolled back (its transactions are deleted by the caller in the same transaction). */
+export async function markImportRolledBack(db: Db, vault: VaultContext, id: string): Promise<void> {
+  await db.importBatch.updateMany({ where: { id, userId: vault.userId }, data: { status: ImportBatchStatus.ROLLED_BACK, rolledBackAt: new Date() } });
+}
+
+/**
+ * How many rows of the user's other committed batches confirm one of these transactions as a
+ * duplicate (metadata only). A rollback is refused while any do.
+ */
+export async function countConfirmingDuplicates(db: Db, vault: VaultContext, transactionIds: string[], exceptBatchId: string): Promise<number> {
+  if (transactionIds.length === 0) return 0;
+  return db.importRow.count({
+    where: {
+      transactionId: { in: transactionIds },
+      disposition: ImportRowDisposition.DUPLICATE,
+      importBatch: { id: { not: exceptBatchId }, userId: vault.userId, status: ImportBatchStatus.COMMITTED }
+    }
+  });
+}

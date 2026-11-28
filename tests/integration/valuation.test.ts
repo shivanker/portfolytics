@@ -17,7 +17,7 @@ import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { resetReferenceData } from "./helpers/reference-data";
 import type { VaultContext } from "@/lib/vault/context";
-import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { seedAccount, seedCommittedBatch, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -255,9 +255,7 @@ describe.sequential("valuation against Postgres", () => {
     const { user, account } = await seedGolden();
     const extra = await createInstrument("ABC", "GBP");
     const raw = await storeRawPayload({ prisma, vault: user.vault, kind: RawPayloadKind.CSV_TEXT, provider: "test", content: "abc" });
-    const batch = await prisma.importBatch.create({
-      data: { userId: user.id, rawPayloadId: raw.id, status: ImportBatchStatus.COMMITTED, source: TransactionSource.CSV, committedAt: new Date() }
-    });
+    const batch = await seedCommittedBatch(prisma, user.vault, raw.id);
     await addTransaction({ vault: user.vault, accountId: account.id, instrumentId: extra.id, type: "BUY", date: "2024-01-09", quantity: "5", price: "10", amount: "-50", importBatchId: batch.id });
 
     const before = await rebuildValuation(prisma, user.vault, { now: NOW });

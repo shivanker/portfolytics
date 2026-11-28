@@ -20,7 +20,9 @@ import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
+import { getImportBatch, getImportBatchWithRows } from "@/lib/vault/repos/import-batches";
 import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+import { getTransaction, listLedger } from "@/lib/vault/repos/transactions";
 import { createVaultUser } from "./helpers/vault-user";
 
 const fixture = fs.readFileSync(
@@ -48,6 +50,11 @@ function transactions(content = fixture) {
     accountCurrency: "GBP",
     durableAccountKey: "integration-test-isa"
   });
+}
+
+/** The user's ledger, decrypted through the vault (rows are encrypted at rest). */
+async function ledgerOf(user: { vault: VaultContext }) {
+  return listLedger(prisma, user.vault);
 }
 
 /** A synthetic user with real keys; `vault` is what a signed-in request carries. */
@@ -265,11 +272,12 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errorCount: 0
     });
     expect(duplicate.rawPayloadId).not.toBe(first.rawPayloadId);
+    // Staged in this order, so creation order is [first, duplicate].
     const occurrences = await Promise.all(
-      (await prisma.importBatch.findMany({ where: { id: { in: [first.id, duplicate.id] } }, orderBy: { createdAt: "asc" } })).map(async (batch) => ({
-        ...batch,
-        rawPayload: (await getRawPayload(prisma, user.vault, batch.rawPayloadId))!
-      }))
+      [first.id, duplicate.id].map(async (id) => {
+        const batch = (await getImportBatch(prisma, user.vault, id))!;
+        return { ...batch, rawPayload: (await getRawPayload(prisma, user.vault, batch.rawPayloadId))! };
+      })
     );
     expect(occurrences).toHaveLength(2);
     expect(occurrences.map((batch) => batch.filename)).toEqual([
@@ -330,9 +338,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       duplicateCount: 2
     });
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(3);
-    const original = await prisma.transaction.findFirstOrThrow({
-      where: { userId: user.id, externalId: "t212-1" }
-    });
+    const original = (await ledgerOf(user)).find((tx) => tx.externalId === "t212-1")!;
     expect(original.amount.toString()).toBe("-900");
   });
 
@@ -361,9 +367,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errors: ["amount"]
     });
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(1);
-    const retained = await prisma.transaction.findFirstOrThrow({
-      where: { userId: user.id }
-    });
+    const [retained] = await ledgerOf(user);
     expect(retained.amount.toString()).toBe("-900");
   });
 
@@ -472,9 +476,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     const original = transactions()[0];
     const first = await stageImport({ vault: user.vault, canonical: [original] });
     await commitImportBatch(prisma, user.vault, first.id);
-    const transaction = await prisma.transaction.findFirstOrThrow({
-      where: { userId: user.id }
-    });
+    const [transaction] = await ledgerOf(user);
     await prisma.instrumentAlias.create({
       data: {
         instrumentId: transaction.instrumentId!,
@@ -572,9 +574,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       canonical: [{ ...fixtureTransaction, instrument: weakIdentity }]
     });
     const weakCommitted = await commitImportBatch(prisma, user.vault, weak.id);
-    const weakTransaction = await prisma.transaction.findUniqueOrThrow({
-      where: { id: weakCommitted.rows[0].transactionId! }
-    });
+    const weakTransaction = (await getTransaction(prisma, user.vault, weakCommitted.rows[0].transactionId!))!;
 
     const unanchored = await stageImport({
       vault: user.vault,
@@ -632,9 +632,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ]
     });
     const anchoredCommitted = await commitImportBatch(prisma, user.vault, anchored.id);
-    const anchoredTransaction = await prisma.transaction.findUniqueOrThrow({
-      where: { id: anchoredCommitted.rows[0].transactionId! }
-    });
+    const anchoredTransaction = (await getTransaction(prisma, user.vault, anchoredCommitted.rows[0].transactionId!))!;
     const enriched = await stageImport({
       vault: user.vault,
       filename: "anchored-enrichment.csv",
@@ -647,9 +645,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ]
     });
     const enrichedCommitted = await commitImportBatch(prisma, user.vault, enriched.id);
-    const enrichedTransaction = await prisma.transaction.findUniqueOrThrow({
-      where: { id: enrichedCommitted.rows[0].transactionId! }
-    });
+    const enrichedTransaction = (await getTransaction(prisma, user.vault, enrichedCommitted.rows[0].transactionId!))!;
     expect(enrichedTransaction.instrumentId).toBe(anchoredTransaction.instrumentId);
     expect(enrichedTransaction.instrumentId).not.toBe(weakTransaction.instrumentId);
     expect(
@@ -748,9 +744,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
       commitImportBatch(prisma, user.vault, sharedB.id)
     ]);
     expect(shared.every((batch) => batch.insertedCount === 1)).toBe(true);
-    const sharedTransactions = await prisma.transaction.findMany({
-      where: { userId: user.id, externalId: { in: ["shared-a", "shared-b"] } }
-    });
+    const sharedTransactions = (await ledgerOf(user)).filter((tx) => tx.externalId === "shared-a" || tx.externalId === "shared-b");
     expect(sharedTransactions).toHaveLength(2);
     expect(new Set(sharedTransactions.map((transaction) => transaction.instrumentId)).size).toBe(
       1

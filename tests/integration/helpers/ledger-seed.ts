@@ -5,6 +5,8 @@
 import { TransactionSource, type AccountType, type Prisma, type PrismaClient, type TransactionType } from "@prisma/client";
 import type { VaultContext } from "@/lib/vault/context";
 import { upsertImportedAccount, type VaultAccount } from "@/lib/vault/repos/accounts";
+import { createImportBatch, markImportCommitted } from "@/lib/vault/repos/import-batches";
+import { insertTransactions } from "@/lib/vault/repos/transactions";
 
 export type AccountSeed = {
   /** The institution's slug; create the `Institution` row first when its name matters. */
@@ -52,38 +54,22 @@ export type TransactionSeed = {
 
 /** Inserts the user's transactions in the order given and returns their ids in that order. */
 export async function seedTransactions(prisma: PrismaClient, vault: VaultContext, seeds: TransactionSeed[]): Promise<string[]> {
-  const ids: string[] = [];
-  for (const seed of seeds) {
-    const row = await prisma.transaction.create({
-      data: {
-        userId: vault.userId,
-        accountId: seed.accountId,
-        instrumentId: seed.instrumentId ?? null,
-        importBatchId: seed.importBatchId ?? null,
-        rawPayloadId: seed.rawPayloadId ?? null,
-        source: seed.source ?? TransactionSource.MANUAL,
-        type: seed.type,
-        tradeDate: seed.tradeDate,
-        settleDate: seed.settleDate ?? null,
-        currency: seed.currency,
-        quantity: seed.quantity ?? null,
-        price: seed.price ?? null,
-        amount: seed.amount,
-        fees: seed.fees ?? "0",
-        taxes: seed.taxes ?? "0",
-        fxRate: seed.fxRate ?? null,
-        externalId: seed.externalId ?? null,
-        description: seed.description ?? null,
-        dedupKey: seed.dedupKey
-      },
-      select: { id: true }
-    });
-    ids.push(row.id);
-  }
-  return ids;
+  return insertTransactions(
+    prisma,
+    vault,
+    seeds.map((seed) => ({ ...seed, source: seed.source ?? TransactionSource.MANUAL, fees: seed.fees ?? "0", taxes: seed.taxes ?? "0" }))
+  );
 }
 
 export async function seedTransaction(prisma: PrismaClient, vault: VaultContext, seed: TransactionSeed): Promise<{ id: string }> {
   const [id] = await seedTransactions(prisma, vault, [seed]);
   return { id };
+}
+
+/** An empty committed import batch over the given raw payload (for rows seeded into it). */
+export async function seedCommittedBatch(prisma: PrismaClient, vault: VaultContext, rawPayloadId: string, source: TransactionSource = TransactionSource.CSV) {
+  const zero = { insertedCount: 0, duplicateCount: 0, conflictCount: 0, errorCount: 0 };
+  const batch = await createImportBatch(prisma, vault, { rawPayloadId, source, filename: null, counts: zero, rows: [] });
+  await markImportCommitted(prisma, vault, batch.id, zero);
+  return batch;
 }

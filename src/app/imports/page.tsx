@@ -1,16 +1,14 @@
 import { ImportForm } from "@/components/ImportForm";
 import { Nav } from "@/components/Nav";
 import { prisma } from "@/lib/prisma";
-import { requireUser } from "@/lib/security/auth";
+import { requireUser, requireVault } from "@/lib/security/auth";
+import { listImportBatches } from "@/lib/vault/repos/import-batches";
 import { formatDate } from "@/lib/ui/format";
 
 export default async function ImportsPage() {
+  const vault = await requireVault();
   const user = await requireUser();
-  const batches = await prisma.importBatch.findMany({
-    where: { userId: user.id },
-    orderBy: { createdAt: "desc" },
-    take: 20
-  });
+  const batches = await listImportBatches(prisma, vault, { take: 20 });
 
   return (
     <>

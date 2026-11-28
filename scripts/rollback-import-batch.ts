@@ -12,6 +12,8 @@
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
+import { getImportBatch } from "@/lib/vault/repos/import-batches";
+import { countTransactions } from "@/lib/vault/repos/transactions";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
@@ -26,17 +28,14 @@ async function main() {
     throw new Error(`Usage: rollback-import-batch.ts --user <email> --batch <id> [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
   }
 
-  const { context: vault, user } = await unlockScriptVault({ prisma });
+  const { context: vault } = await unlockScriptVault({ prisma });
 
-  const batch = await prisma.importBatch.findFirst({
-    where: { id: batchId, userId: user.id },
-    include: { _count: { select: { transactions: true } } }
-  });
+  const batch = await getImportBatch(prisma, vault, batchId);
   if (!batch) throw new Error(`Import batch ${batchId} not found for this user`);
 
   console.log(
     `Batch ${batch.id}: ${batch.source} ${batch.status}, file ${batch.filename ?? "-"}, ` +
-      `${batch._count.transactions} transactions`
+      `${await countTransactions(prisma, vault, { importBatchId: batch.id })} transactions`
   );
   if (!process.argv.includes("--commit")) {
     console.log("Check only. Re-run with --commit to roll back.");
@@ -44,7 +43,7 @@ async function main() {
   }
 
   const rolledBack = await rollbackImportBatch(prisma, vault, batch.id);
-  const remaining = await prisma.transaction.count({ where: { importBatchId: batch.id, userId: user.id } });
+  const remaining = await countTransactions(prisma, vault, { importBatchId: batch.id });
   console.log(`Batch ${rolledBack.id} is ${rolledBack.status}; ${remaining} transactions remain`);
   const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);

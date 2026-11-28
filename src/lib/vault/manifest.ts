@@ -130,9 +130,63 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       createdAt: CREATED
     }
   },
-  ImportBatch: pendingModel(["id", "userId", "rawPayloadId", "status", "source", "filename", "rowCount", "insertedCount", "skippedCount", "duplicateCount", "conflictCount", "errorCount", "committedAt", "rolledBackAt", "createdAt", "updatedAt"]),
-  ImportRow: pendingModel(["id", "importBatchId", "rowNumber", "disposition", "canonical", "errors", "dedupKey", "transactionId", "createdAt"]),
-  Transaction: pendingModel(["id", "userId", "accountId", "instrumentId", "importBatchId", "rawPayloadId", "source", "type", "tradeDate", "settleDate", "currency", "quantity", "price", "amount", "fees", "taxes", "fxRate", "externalId", "dedupKey", "description", "metadata", "lastSeenAt", "createdAt", "updatedAt"]),
+  ImportBatch: {
+    kind: "private",
+    reason: "one import of one raw payload (src/lib/vault/repos/import-batches.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      rawPayloadId: metadata("link to the user's own raw payload; unique, so each batch owns exactly one"),
+      status: metadata("status: staged, committed, rolled back"),
+      source: metadata("enum source: which raw payload kind backs the batch"),
+      payload: sealedColumn("filename", "source (authenticated copy)", "rawPayloadId (authenticated copy)"),
+      rowCount: metadata("count"),
+      insertedCount: metadata("count"),
+      skippedCount: metadata("count"),
+      duplicateCount: metadata("count"),
+      conflictCount: metadata("count"),
+      errorCount: metadata("count"),
+      committedAt: metadata("timestamp"),
+      rolledBackAt: metadata("timestamp"),
+      createdAt: CREATED,
+      updatedAt: UPDATED
+    }
+  },
+  ImportRow: {
+    kind: "private",
+    reason: "one parsed row of an import batch (src/lib/vault/repos/import-batches.ts); sealed under the batch owner's id",
+    fields: {
+      id: ROW_ID,
+      importBatchId: metadata("link to the user's own batch"),
+      rowNumber: metadata("ordering within the batch; unique per batch"),
+      disposition: metadata("status: new, duplicate, conflict, invalid"),
+      transactionId: metadata("link to the user's own transaction it inserted or matched"),
+      payload: sealedColumn("canonical", "errors", "dedupKey", "importBatchId, rowNumber, disposition (authenticated copies)"),
+      createdAt: CREATED
+    }
+  },
+  Transaction: {
+    kind: "private",
+    reason: "a ledger transaction (src/lib/vault/repos/transactions.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      accountId: metadata("link to the user's own account: scoping and ledger order"),
+      importBatchId: metadata("provenance link to the user's own batch; rollback deletes by it"),
+      rawPayloadId: metadata("provenance link to the user's own raw payload"),
+      source: metadata("enum source"),
+      type: metadata("transaction type (the activity pattern is a residual leak the privacy model accepts)"),
+      tradeDate: metadata("trade date: ledger order and paging"),
+      importIdentity: index("import-identity of the dedupe key: a repeated import adds nothing (unique per user and account)"),
+      instrumentIndex: index("instrument: filter a user's rows by instrument"),
+      payload: sealedColumn(
+        "instrumentId", "currency", "quantity", "price", "amount", "fees", "taxes", "fxRate", "settleDate", "externalId", "description", "metadata",
+        "dedupKey", "accountId, type, tradeDate, source (authenticated copies)"
+      ),
+      createdAt: CREATED,
+      updatedAt: UPDATED
+    }
+  },
 
   // ---------------------------------------------------------------------------------------
   // Private models WP5b converts

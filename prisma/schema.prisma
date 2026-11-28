@@ -171,7 +171,6 @@ model Instrument {
   createdAt               DateTime                       @default(dbgenerated("CURRENT_DATE")) @db.Date
   updatedAt               DateTime                       @updatedAt
   aliases                 InstrumentAlias[]
-  transactions            Transaction[]
   positionSnapshots       PositionSnapshot[]
   reconciliationItems     ReconciliationItem[]
   marketLink              InstrumentMarketLink?
@@ -224,13 +223,16 @@ model RawPayload {
   @@index([userId, contentIndex])
 }
 
+/// One staged or committed import of one raw payload. Plaintext: ids, status, source,
+/// counts, timestamps; the file name is sealed (src/lib/vault/repos/import-batches.ts).
 model ImportBatch {
-  id             String            @id @default(cuid())
+  id             String            @id
   userId         String
   rawPayloadId   String            @unique
   status         ImportBatchStatus @default(STAGED)
   source         TransactionSource
-  filename       String?
+  /// Sealed: file name, and copies of `source` and `rawPayloadId`.
+  payload        Bytes
   rowCount       Int               @default(0)
   insertedCount  Int               @default(0)
   skippedCount   Int               @default(0)
@@ -249,58 +251,59 @@ model ImportBatch {
   @@index([userId, status, createdAt])
 }
 
+/// One parsed row of an import batch. Plaintext: ids, row number, disposition, and the
+/// transaction it inserted or matched; the canonical row, errors, and dedupe key are sealed.
 model ImportRow {
-  id            String               @id @default(cuid())
+  id            String               @id
   importBatchId String
   rowNumber     Int
   disposition   ImportRowDisposition
-  canonical     Json
-  errors        Json?
-  dedupKey      String?
   transactionId String?
+  /// Sealed: canonical row, errors or conflict fields, dedupe key, and copies of the batch id,
+  /// row number, and disposition.
+  payload       Bytes
   createdAt     DateTime             @default(now())
   importBatch   ImportBatch          @relation(fields: [importBatchId], references: [id], onDelete: Cascade)
   transaction   Transaction?         @relation(fields: [transactionId], references: [id], onDelete: SetNull)
 
   @@unique([importBatchId, rowNumber])
   @@index([importBatchId, disposition])
+  @@index([transactionId])
 }
 
+/// A ledger transaction. Plaintext: ids and links, source, type, trade date, timestamps, and
+/// two blind indexes; every economic field is sealed in `payload`
+/// (src/lib/vault/repos/transactions.ts).
 model Transaction {
-  id            String            @id @default(cuid())
-  userId        String
-  accountId     String
-  instrumentId  String?
-  importBatchId String?
-  rawPayloadId  String?
-  source        TransactionSource
-  type          TransactionType
-  tradeDate     DateTime
-  settleDate    DateTime?
-  currency      String
-  quantity      Decimal?          @db.Decimal(36, 12)
-  price         Decimal?          @db.Decimal(36, 12)
-  amount        Decimal           @db.Decimal(36, 12)
-  fees          Decimal           @default(0) @db.Decimal(36, 12)
-  taxes         Decimal           @default(0) @db.Decimal(36, 12)
-  fxRate        Decimal?          @db.Decimal(36, 12)
-  externalId    String?
-  dedupKey      String
-  description   String?
-  metadata      Json?
-  lastSeenAt    DateTime          @default(now())
-  createdAt     DateTime          @default(now())
-  updatedAt     DateTime          @updatedAt
-  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  account       Account           @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  instrument    Instrument?       @relation(fields: [instrumentId], references: [id], onDelete: SetNull)
-  importBatch   ImportBatch?      @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
-  rawPayload    RawPayload?       @relation(fields: [rawPayloadId], references: [id], onDelete: SetNull)
-  importRows    ImportRow[]
+  id              String            @id
+  userId          String
+  accountId       String
+  importBatchId   String?
+  rawPayloadId    String?
+  source          TransactionSource
+  type            TransactionType
+  tradeDate       DateTime
+  /// Blind index of the dedupe key: a repeated import adds nothing (unique per account).
+  importIdentity  String
+  /// Blind index of the instrument id; null for a cash row.
+  instrumentIndex String?
+  /// Sealed: instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle
+  /// date, external id, description, metadata, dedupe key, and copies of the account id,
+  /// type, trade date, and source.
+  payload         Bytes
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  user            User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account         Account           @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  importBatch     ImportBatch?      @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+  rawPayload      RawPayload?       @relation(fields: [rawPayloadId], references: [id], onDelete: SetNull)
+  importRows      ImportRow[]
 
-  @@unique([userId, accountId, dedupKey])
+  @@unique([userId, accountId, importIdentity])
   @@index([userId, tradeDate])
   @@index([accountId, tradeDate])
+  @@index([userId, instrumentIndex])
+  @@index([importBatchId])
 }
 
 model BrokerSnapshotSet {

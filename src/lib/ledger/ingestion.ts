@@ -1,4 +1,4 @@
-import type { PrismaClient, Transaction } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 import {
   ImportRowDisposition,
   ImportBatchStatus,
@@ -13,6 +13,23 @@ import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { claimRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
+import {
+  countConfirmingDuplicates,
+  createImportBatch,
+  getImportBatch,
+  getImportBatchWithRows,
+  markImportCommitted,
+  markImportRolledBack,
+  updateImportRow
+} from "@/lib/vault/repos/import-batches";
+import { asJson } from "@/lib/vault/repos/json";
+import {
+  deleteTransactionsOfBatch,
+  findByImportIdentity,
+  insertTransactionIfNew,
+  transactionIdsOfBatch,
+  type VaultTransaction
+} from "@/lib/vault/repos/transactions";
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import {
   findInstrumentByIdentity,
@@ -33,7 +50,7 @@ function nullableDecimalKey(value: unknown) {
 }
 
 function compareEconomicFields(
-  existing: Transaction,
+  existing: VaultTransaction,
   tx: CanonicalTransaction,
 ): string[] {
   const conflicts: string[] = [];
@@ -58,7 +75,7 @@ function compareEconomicFields(
 
 async function compareInstrumentIdentity(
   prisma: DbClient,
-  existing: Transaction,
+  existing: VaultTransaction,
   tx: CanonicalTransaction,
 ) {
   if (!tx.instrument) {
@@ -80,7 +97,6 @@ export async function classifyCanonicalTransaction(
   vault: VaultContext,
   tx: CanonicalTransaction
 ): Promise<ClassifiedTransaction> {
-  const userId = vault.userId;
   const errors: string[] = [];
   if (!tx.account?.durableKey) errors.push("Missing account durable key");
   if (!tx.account?.institutionSlug) errors.push("Missing institution");
@@ -105,15 +121,7 @@ export async function classifyCanonicalTransaction(
     return { disposition: "NEW", transaction: tx, dedupKey };
   }
 
-  const existing = await prisma.transaction.findUnique({
-    where: {
-      userId_accountId_dedupKey: {
-        userId,
-        accountId: account.id,
-        dedupKey
-      }
-    }
-  });
+  const existing = await findByImportIdentity(prisma, vault, account.id, dedupKey);
 
   if (!existing) return { disposition: "NEW", transaction: tx, dedupKey };
 
@@ -205,36 +213,33 @@ export async function createImportPreview(params: {
         throw Object.assign(new Error("Raw payload has already been processed"), { status: 409 });
       }
 
-      return tx.importBatch.create({
-        data: {
-          userId,
-          rawPayloadId,
-          filename: filename ?? rawPayload.sourceRef,
-          source,
+      return createImportBatch(tx, vault, {
+        rawPayloadId,
+        filename: filename ?? rawPayload.sourceRef,
+        source,
+        counts: {
           rowCount: classified.length,
           insertedCount: counts.inserted,
           duplicateCount: counts.duplicate,
           conflictCount: counts.conflict,
-          errorCount: counts.error,
-          rows: {
-            create: classified.map((row, index) => ({
-              rowNumber: index + 1,
-              disposition: row.disposition as ImportRowDisposition,
-              canonical: toInputJson(canonicalToJson(row.transaction)),
-              errors:
-                row.disposition === "INVALID"
-                  ? toInputJson(row.errors)
-                  : row.disposition === "CONFLICT"
-                    ? toInputJson(row.conflicts)
-                    : undefined,
-              dedupKey: "dedupKey" in row ? row.dedupKey : undefined,
-              transactionId:
-                row.disposition === "DUPLICATE" || row.disposition === "CONFLICT"
-                  ? row.transactionId
-                  : undefined
-            }))
-          }
-        }
+          errorCount: counts.error
+        },
+        rows: classified.map((row, index) => ({
+          rowNumber: index + 1,
+          disposition: row.disposition as ImportRowDisposition,
+          canonical: asJson(canonicalToJson(row.transaction)),
+          errors:
+            row.disposition === "INVALID"
+              ? asJson(row.errors)
+              : row.disposition === "CONFLICT"
+                ? asJson(row.conflicts)
+                : null,
+          dedupKey: "dedupKey" in row && row.dedupKey !== undefined ? row.dedupKey : null,
+          transactionId:
+            row.disposition === "DUPLICATE" || row.disposition === "CONFLICT"
+              ? row.transactionId
+              : null
+        }))
       });
     })
     .catch((error: unknown) => {
@@ -246,10 +251,7 @@ export async function createImportPreview(params: {
       throw error;
     });
 
-  return prisma.importBatch.findUniqueOrThrow({
-    where: { id: batch.id },
-    include: { rows: { orderBy: { rowNumber: "asc" } } }
-  });
+  return batch;
 }
 
 function requireAmount(tx: CanonicalTransaction) {
@@ -279,10 +281,6 @@ function canonicalToJson(tx: CanonicalTransaction) {
     taxes: decimalLikeToJson(tx.taxes ?? 0),
     fxRate: decimalLikeToJson(tx.fxRate)
   };
-}
-
-function toInputJson(value: unknown): Prisma.InputJsonValue {
-  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }
 
 function countClassified(classified: ClassifiedTransaction[]): IngestionCounts {
@@ -341,10 +339,7 @@ export async function withSerializableRetry<T>(
 export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
   const userId = vault.userId;
   return withSerializableRetry(prisma, async (tx) => {
-    const batch = await tx.importBatch.findFirst({
-      where: { id: importBatchId, userId },
-      include: { rows: { orderBy: { rowNumber: "asc" } } }
-    });
+    const batch = await getImportBatchWithRows(tx, vault, importBatchId);
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status !== ImportBatchStatus.STAGED) {
       throw Object.assign(new Error("Only staged batches can be committed"), { status: 409 });
@@ -356,7 +351,7 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
     const needs = emptyNeeds();
     const owner = await tx.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } });
 
-    for (const row of batch.rows.sort((a, b) => a.rowNumber - b.rowNumber)) {
+    for (const row of [...batch.rows].sort((a, b) => a.rowNumber - b.rowNumber)) {
       if (row.disposition === ImportRowDisposition.INVALID) {
         counts.error += 1;
         continue;
@@ -366,14 +361,11 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
       const classified = await classifyCanonicalTransaction(tx, vault, canonical);
       if (classified.disposition === "INVALID") {
         counts.error += 1;
-        await tx.importRow.update({
-          where: { id: row.id },
-          data: {
-            disposition: ImportRowDisposition.INVALID,
-            dedupKey: classified.dedupKey,
-            transactionId: null,
-            errors: toInputJson(classified.errors)
-          }
+        await updateImportRow(tx, vault, row, {
+          disposition: ImportRowDisposition.INVALID,
+          dedupKey: classified.dedupKey ?? null,
+          transactionId: null,
+          errors: asJson(classified.errors)
         });
         continue;
       }
@@ -381,27 +373,21 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
       const dedupKey = classified.dedupKey;
       if (classified.disposition === "DUPLICATE") {
         counts.duplicate += 1;
-        await tx.importRow.update({
-          where: { id: row.id },
-          data: {
-            disposition: ImportRowDisposition.DUPLICATE,
-            dedupKey,
-            transactionId: classified.transactionId,
-            errors: Prisma.DbNull
-          }
+        await updateImportRow(tx, vault, row, {
+          disposition: ImportRowDisposition.DUPLICATE,
+          dedupKey,
+          transactionId: classified.transactionId,
+          errors: null
         });
         continue;
       }
       if (classified.disposition === "CONFLICT") {
         counts.conflict += 1;
-        await tx.importRow.update({
-          where: { id: row.id },
-          data: {
-            disposition: ImportRowDisposition.CONFLICT,
-            dedupKey,
-            transactionId: classified.transactionId,
-            errors: toInputJson(classified.conflicts)
-          }
+        await updateImportRow(tx, vault, row, {
+          disposition: ImportRowDisposition.CONFLICT,
+          dedupKey,
+          transactionId: classified.transactionId,
+          errors: asJson(classified.conflicts)
         });
         continue;
       }
@@ -409,65 +395,42 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
       const account = await resolveAccount(tx, vault, canonical.account);
       const instrument = await resolveInstrument(tx, canonical.instrument);
 
-      const inserted = await tx.transaction.createManyAndReturn({
-        data: [{
-          userId,
-          accountId: account.id,
-          instrumentId: instrument?.id,
-          importBatchId: batch.id,
-          rawPayloadId: batch.rawPayloadId,
-          source: canonical.source,
-          type: canonical.type,
-          tradeDate: canonical.tradeDate,
-          settleDate: canonical.settleDate,
-          currency: canonical.currency,
-          quantity:
-            canonical.quantity === undefined || canonical.quantity === null
-              ? undefined
-              : D(canonical.quantity).toString(),
-          price:
-            canonical.price === undefined || canonical.price === null
-              ? undefined
-              : D(canonical.price).toString(),
-          amount: D(requireAmount(canonical)).toString(),
-          fees: D(canonical.fees ?? 0).toString(),
-          taxes: D(canonical.taxes ?? 0).toString(),
-          fxRate:
-            canonical.fxRate === undefined || canonical.fxRate === null
-              ? undefined
-              : D(canonical.fxRate).toString(),
-          externalId: canonical.externalId,
-          dedupKey,
-          description: canonical.description,
-          metadata: canonical.metadata ? toInputJson(canonical.metadata) : undefined
-        }],
-        skipDuplicates: true
+      const inserted = await insertTransactionIfNew(tx, vault, {
+        accountId: account.id,
+        instrumentId: instrument?.id ?? null,
+        importBatchId: batch.id,
+        rawPayloadId: batch.rawPayloadId,
+        source: canonical.source,
+        type: canonical.type,
+        tradeDate: canonical.tradeDate,
+        settleDate: canonical.settleDate ?? null,
+        currency: canonical.currency,
+        quantity: canonical.quantity === undefined || canonical.quantity === null ? null : D(canonical.quantity),
+        price: canonical.price === undefined || canonical.price === null ? null : D(canonical.price),
+        amount: D(requireAmount(canonical)),
+        fees: D(canonical.fees ?? 0),
+        taxes: D(canonical.taxes ?? 0),
+        fxRate: canonical.fxRate === undefined || canonical.fxRate === null ? null : D(canonical.fxRate),
+        externalId: canonical.externalId ?? null,
+        description: canonical.description ?? null,
+        metadata: canonical.metadata ?? null,
+        dedupKey
       });
 
-      if (inserted[0]) {
+      if (inserted) {
         counts.inserted += 1;
         addNeeds(needs, { instrumentId: instrument?.id ?? null, tradeDate: canonical.tradeDate, currencies: [canonical.currency, account.currency, owner?.baseCurrency] });
-        await tx.importRow.update({
-          where: { id: row.id },
-          data: {
-            disposition: ImportRowDisposition.NEW,
-            dedupKey,
-            transactionId: inserted[0].id,
-            errors: Prisma.DbNull
-          }
+        await updateImportRow(tx, vault, row, {
+          disposition: ImportRowDisposition.NEW,
+          dedupKey,
+          transactionId: inserted.id,
+          errors: null
         });
         continue;
       }
 
-      const winner = await tx.transaction.findUniqueOrThrow({
-        where: {
-          userId_accountId_dedupKey: {
-            userId,
-            accountId: account.id,
-            dedupKey
-          }
-        }
-      });
+      const winner = await findByImportIdentity(tx, vault, account.id, dedupKey);
+      if (!winner) throw new Error("A skipped duplicate has no stored transaction");
       const conflicts = compareEconomicFields(winner, canonical);
       if ((winner.instrumentId ?? null) !== (instrument?.id ?? null)) {
         conflicts.push("instrumentId");
@@ -477,59 +440,37 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
         : ImportRowDisposition.DUPLICATE;
       if (conflicts.length) counts.conflict += 1;
       else counts.duplicate += 1;
-      await tx.importRow.update({
-        where: { id: row.id },
-        data: {
-          disposition,
-          dedupKey,
-          transactionId: winner.id,
-          errors: conflicts.length ? toInputJson(conflicts) : Prisma.DbNull
-        }
+      await updateImportRow(tx, vault, row, {
+        disposition,
+        dedupKey,
+        transactionId: winner.id,
+        errors: conflicts.length ? asJson(conflicts) : null
       });
     }
 
     await recordMarketDataNeeds(tx, needs);
 
-    return tx.importBatch.update({
-      where: { id: importBatchId },
-      data: {
-        status: ImportBatchStatus.COMMITTED,
-        insertedCount: counts.inserted,
-        skippedCount: counts.skipped,
-        duplicateCount: counts.duplicate,
-        conflictCount: counts.conflict,
-        errorCount: counts.error,
-        committedAt: new Date()
-      },
-      include: { rows: { orderBy: { rowNumber: "asc" } } }
+    await markImportCommitted(tx, vault, importBatchId, {
+      insertedCount: counts.inserted,
+      skippedCount: counts.skipped,
+      duplicateCount: counts.duplicate,
+      conflictCount: counts.conflict,
+      errorCount: counts.error
     });
+    const committed = await getImportBatchWithRows(tx, vault, importBatchId);
+    if (!committed) throw new Error("A committed batch could not be read back");
+    return committed;
   });
 }
 
 export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
-  const userId = vault.userId;
   return withSerializableRetry(prisma, async (tx) => {
-    const batch = await tx.importBatch.findFirst({
-      where: { id: importBatchId, userId },
-      include: { transactions: true }
-    });
+    const batch = await getImportBatch(tx, vault, importBatchId);
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status === ImportBatchStatus.ROLLED_BACK) return batch;
 
-    const transactionIds = batch.transactions.map((transaction) => transaction.id);
-    const committedDuplicateReferences = transactionIds.length
-      ? await tx.importRow.count({
-          where: {
-            transactionId: { in: transactionIds },
-            disposition: ImportRowDisposition.DUPLICATE,
-            importBatch: {
-              id: { not: importBatchId },
-              userId,
-              status: ImportBatchStatus.COMMITTED
-            }
-          }
-        })
-      : 0;
+    const transactionIds = await transactionIdsOfBatch(tx, vault, importBatchId);
+    const committedDuplicateReferences = await countConfirmingDuplicates(tx, vault, transactionIds, importBatchId);
     if (committedDuplicateReferences) {
       throw Object.assign(
         new Error(
@@ -539,10 +480,10 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
       );
     }
 
-    await tx.transaction.deleteMany({ where: { importBatchId, userId } });
-    return tx.importBatch.update({
-      where: { id: importBatchId },
-      data: { status: ImportBatchStatus.ROLLED_BACK, rolledBackAt: new Date() }
-    });
+    await deleteTransactionsOfBatch(tx, vault, importBatchId);
+    await markImportRolledBack(tx, vault, importBatchId);
+    const rolledBack = await getImportBatch(tx, vault, importBatchId);
+    if (!rolledBack) throw new Error("A rolled-back batch could not be read back");
+    return rolledBack;
   });
 }

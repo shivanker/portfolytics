@@ -5,6 +5,7 @@
 import type { User } from "@prisma/client";
 import { requireUser, requireVault } from "@/lib/security/auth";
 import type { VaultContext } from "@/lib/vault/context";
+import { countTransactions } from "@/lib/vault/repos/transactions";
 import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -72,7 +73,7 @@ export function accountNames(filters: AnalyticsFilters): Record<string, string> 
 
 /** Ledger-only holdings for the not-built state, as serialisable rows. */
 export async function loadLedgerHoldings(vault: VaultContext): Promise<{ holdings: LedgerHoldingRow[]; hasTransactions: boolean }> {
-  const [{ holdings }, transactions] = await Promise.all([getLedgerHoldings(prisma, vault), prisma.transaction.count({ where: { userId: vault.userId } })]);
+  const [{ holdings }, transactions] = await Promise.all([getLedgerHoldings(prisma, vault), countTransactions(prisma, vault)]);
   return {
     hasTransactions: transactions > 0,
     holdings: holdings.map((h) => ({

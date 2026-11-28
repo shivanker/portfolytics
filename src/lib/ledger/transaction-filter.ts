@@ -5,9 +5,11 @@
  * (UX review item 10). Ids are validated before any query, and every query keeps `userId`, so
  * a foreign or unknown id matches nothing and reveals no name.
  */
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
+import type { Decimal } from "@/lib/decimal";
 import type { VaultContext } from "@/lib/vault/context";
 import { getAccount, getAccounts } from "@/lib/vault/repos/accounts";
+import { getTransaction, hasInstrumentTransaction, listNewestTransactions, type VaultTransaction } from "@/lib/vault/repos/transactions";
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -27,15 +29,6 @@ export function parseTransactionFilter(params: Record<string, ParamValue>): Tran
   return { instrumentId: single(params.instrumentId), accountId: single(params.accountId) };
 }
 
-/** The filter as a Prisma `where`, always scoped to the signed-in user. */
-export function transactionWhere(userId: string, filter: TransactionFilterInput): Prisma.TransactionWhereInput {
-  return {
-    userId,
-    ...(filter.instrumentId ? { instrumentId: filter.instrumentId } : {}),
-    ...(filter.accountId ? { accountId: filter.accountId } : {})
-  };
-}
-
 export type ResolvedTransactionFilter = {
   active: boolean;
   instrument: { id: string; label: string } | null;
@@ -47,14 +40,13 @@ export type ResolvedTransactionFilter = {
  * when the user has a transaction in it, an account only when the user owns it.
  */
 export async function resolveTransactionFilter(prisma: PrismaClient, vault: VaultContext, filter: TransactionFilterInput): Promise<ResolvedTransactionFilter> {
-  const userId = vault.userId;
-  const [instrumentRow, accountRow] = await Promise.all([
-    filter.instrumentId
-      ? prisma.transaction.findFirst({ where: { userId, instrumentId: filter.instrumentId }, select: { instrument: { select: { name: true, symbol: true } } } })
+  const [instrument, accountRow] = await Promise.all([
+    filter.instrumentId && (await hasInstrumentTransaction(prisma, vault, filter.instrumentId))
+      ? prisma.instrument.findUnique({ where: { id: filter.instrumentId }, select: { name: true, symbol: true } })
       : Promise.resolve(null),
     filter.accountId ? getAccount(prisma, vault, filter.accountId) : Promise.resolve(null)
   ]);
-  const instrumentName = instrumentRow?.instrument ? `${instrumentRow.instrument.name}${instrumentRow.instrument.symbol ? ` (${instrumentRow.instrument.symbol})` : ""}` : null;
+  const instrumentName = instrument ? `${instrument.name}${instrument.symbol ? ` (${instrument.symbol})` : ""}` : null;
   return {
     active: filter.instrumentId !== null || filter.accountId !== null,
     instrument: filter.instrumentId ? { id: filter.instrumentId, label: instrumentName ?? "An instrument you have no transactions in" } : null,
@@ -86,9 +78,46 @@ export function parseLedgerEvent(params: Record<string, ParamValue>): string | n
 /** Rows the Transactions page lists: the newest first, at most this many. */
 export const TRANSACTIONS_PAGE_LIMIT = 500;
 
-const ROW_INCLUDE = { instrument: { select: { name: true, symbol: true } } } as const;
+/** One row of the register: the decrypted transaction with its account and instrument names. */
+export type LedgerRow = {
+  id: string;
+  accountId: string;
+  instrumentId: string | null;
+  type: TransactionType;
+  source: TransactionSource;
+  tradeDate: Date;
+  createdAt: Date;
+  currency: string;
+  amount: Decimal;
+  externalId: string | null;
+  account: { name: string };
+  instrument: { name: string; symbol: string | null } | null;
+};
 
-type LedgerRow = Prisma.TransactionGetPayload<{ include: typeof ROW_INCLUDE }> & { account: { name: string } };
+/** Joins account names (the user's accounts) and instrument names (the shared catalogue). */
+async function toLedgerRows(prisma: PrismaClient, vault: VaultContext, rows: VaultTransaction[]): Promise<LedgerRow[]> {
+  const instrumentIds = [...new Set(rows.map((row) => row.instrumentId).filter((id): id is string => id !== null))];
+  const [accounts, instruments] = await Promise.all([
+    getAccounts(prisma, vault, rows.map((row) => row.accountId)),
+    instrumentIds.length ? prisma.instrument.findMany({ where: { id: { in: instrumentIds } }, select: { id: true, name: true, symbol: true } }) : Promise.resolve([])
+  ]);
+  const accountName = new Map(accounts.map((account) => [account.id, account.name]));
+  const instrumentById = new Map(instruments.map((instrument) => [instrument.id, { name: instrument.name, symbol: instrument.symbol }]));
+  return rows.map((row) => ({
+    id: row.id,
+    accountId: row.accountId,
+    instrumentId: row.instrumentId,
+    type: row.type,
+    source: row.source,
+    tradeDate: row.tradeDate,
+    createdAt: row.createdAt,
+    currency: row.currency,
+    amount: row.amount,
+    externalId: row.externalId,
+    account: { name: accountName.get(row.accountId) ?? "" },
+    instrument: row.instrumentId ? instrumentById.get(row.instrumentId) ?? null : null
+  }));
+}
 
 export type TransactionsView = {
   filter: ResolvedTransactionFilter;
@@ -101,28 +130,24 @@ export type TransactionsView = {
   eventMissing: boolean;
 };
 
-/** Everything the Transactions page shows, scoped to `userId`. */
+/**
+ * Everything the Transactions page shows, scoped to the signed-in user. The database pages and
+ * filters on plaintext metadata and the instrument blind index (newest first: trade date,
+ * creation time, id); only the rows listed are decrypted.
+ */
 export async function loadTransactionsView(
   prisma: PrismaClient,
   vault: VaultContext,
   filter: TransactionFilterInput,
   eventId: string | null = null
 ): Promise<TransactionsView> {
-  const userId = vault.userId;
   const [resolved, rows, eventRow] = await Promise.all([
     resolveTransactionFilter(prisma, vault, filter),
-    prisma.transaction.findMany({
-      where: transactionWhere(userId, filter),
-      include: ROW_INCLUDE,
-      orderBy: [{ tradeDate: "desc" }, { createdAt: "desc" }],
-      take: TRANSACTIONS_PAGE_LIMIT
-    }),
-    eventId ? prisma.transaction.findFirst({ where: { id: eventId, userId }, include: ROW_INCLUDE }) : Promise.resolve(null)
+    listNewestTransactions(prisma, vault, { accountId: filter.accountId, instrumentId: filter.instrumentId, take: TRANSACTIONS_PAGE_LIMIT }),
+    eventId ? getTransaction(prisma, vault, eventId) : Promise.resolve(null)
   ]);
-  const accounts = new Map((await getAccounts(prisma, vault, [...rows, ...(eventRow ? [eventRow] : [])].map((row) => row.accountId))).map((account) => [account.id, account]));
-  const withAccount = <T extends { accountId: string }>(row: T) => ({ ...row, account: { name: accounts.get(row.accountId)?.name ?? "" } });
-  const transactions = rows.map(withAccount);
-  const event = eventRow ? withAccount(eventRow) : null;
+  const [transactions, events] = await Promise.all([toLedgerRows(prisma, vault, rows), toLedgerRows(prisma, vault, eventRow ? [eventRow] : [])]);
+  const event = events[0] ?? null;
   return {
     filter: resolved,
     transactions,
@@ -130,4 +155,9 @@ export async function loadTransactionsView(
     eventListed: event !== null && transactions.some((t) => t.id === event.id),
     eventMissing: eventId !== null && event === null
   };
+}
+
+/** The newest rows of the user's ledger with names joined (the transactions API). */
+export async function loadNewestLedgerRows(prisma: PrismaClient, vault: VaultContext, take = TRANSACTIONS_PAGE_LIMIT): Promise<LedgerRow[]> {
+  return toLedgerRows(prisma, vault, await listNewestTransactions(prisma, vault, { take }));
 }

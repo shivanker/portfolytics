@@ -11,6 +11,7 @@ import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { getAccount } from "@/lib/vault/repos/accounts";
 import { failRawPayload } from "@/lib/vault/repos/raw-payloads";
+import { instrumentsWithTransactions } from "@/lib/vault/repos/transactions";
 
 export const MAX_MANUAL_SNAPSHOT_BYTES = 1_000_000;
 export const MAX_MANUAL_SNAPSHOT_FUTURE_MS = 5 * 60 * 1_000;
@@ -192,11 +193,14 @@ export async function ingestManualSnapshot(params: {
       ...new Set((document.positions ?? []).map((position) => position.instrumentId)),
     ];
     if (instrumentIds.length) {
+      // Visible: in the catalogue, and in one of the user's transactions (found through the
+      // instrument blind index) or broker positions.
+      const traded = await instrumentsWithTransactions(prisma, vault, instrumentIds);
       const visibleInstrumentCount = await prisma.instrument.count({
         where: {
           id: { in: instrumentIds },
           OR: [
-            { transactions: { some: { userId } } },
+            { id: { in: [...traded] } },
             {
               positionSnapshots: {
                 some: { snapshotSet: { userId } },

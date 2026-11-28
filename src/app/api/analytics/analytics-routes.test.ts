@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  vault: { id: "user-1", userId: "user-1" },
   requireApiUser: vi.fn(),
+  requireApiVault: vi.fn(),
   getValuationStatus: vi.fn(),
   recomputeValuation: vi.fn(),
   prisma: {
@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   }
 }));
 
-vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser, requireApiVault: mocks.requireApiUser }));
+vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser, requireApiVault: mocks.requireApiVault }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("@/lib/analytics/services", () => ({ getValuationStatus: mocks.getValuationStatus }));
 vi.mock("@/lib/analytics/services/recompute", () => ({ recomputeValuation: mocks.recomputeValuation }));
@@ -26,6 +26,11 @@ import { DELETE, PUT } from "@/app/api/analytics/classifications/[instrumentId]/
 import { POST } from "@/app/api/analytics/recompute/route";
 import { GET as getSettings, PUT as putSettings } from "@/app/api/analytics/settings/route";
 import { GET as getStatus } from "@/app/api/analytics/status/route";
+import { instrumentIndex } from "@/lib/vault/indexes";
+import { testVault } from "@/lib/vault/testing";
+
+/** The signed-in user's vault context, with real keys (instrument lookups use its blind index). */
+const vault = testVault("user-1");
 
 const unauthorized = () => Object.assign(new Error("Unauthorized"), { status: 401 });
 const params = (instrumentId: string) => ({ params: Promise.resolve({ instrumentId }) });
@@ -36,7 +41,8 @@ function jsonRequest(body: unknown, contentType = "application/json") {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.requireApiUser.mockResolvedValue(mocks.vault);
+  mocks.requireApiUser.mockResolvedValue({ id: "user-1" });
+  mocks.requireApiVault.mockResolvedValue(vault);
   mocks.prisma.$transaction.mockImplementation(async (fn: (tx: typeof mocks.prisma) => unknown) => fn(mocks.prisma));
   mocks.prisma.benchmark.findMany.mockResolvedValue([
     { id: "bm_ftse_all_world", code: "FTSE_ALL_WORLD", name: "FTSE All-World (VWRP)", marketSymbolId: "mkt", isDefault: true, sortOrder: 0, marketSymbol: { symbol: "VWRP.L", historyFrom: null } }
@@ -46,6 +52,7 @@ beforeEach(() => {
 describe("analytics routes: authentication", () => {
   it("every route answers 401 without a session and touches nothing", async () => {
     mocks.requireApiUser.mockRejectedValue(unauthorized());
+    mocks.requireApiVault.mockRejectedValue(unauthorized());
     const responses = await Promise.all([
       getStatus(),
       POST(),
@@ -68,7 +75,7 @@ describe("GET /api/analytics/status", () => {
     const response = await getStatus();
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(mocks.getValuationStatus).toHaveBeenCalledWith(mocks.vault);
+    expect(mocks.getValuationStatus).toHaveBeenCalledWith(vault);
     expect(await response.json()).toMatchObject({ state: "CURRENT", runId: "run-1" });
   });
 });
@@ -80,7 +87,7 @@ describe("POST /api/analytics/recompute", () => {
     const response = await POST();
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), mocks.vault);
+    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), vault);
     expect(await response.json()).toEqual(answer);
   });
 
@@ -100,7 +107,7 @@ describe("/api/analytics/classifications/[instrumentId]", () => {
     expect(put.status).toBe(404);
     const del = await DELETE(new Request("http://localhost", { method: "DELETE" }), params("foreign-instrument"));
     expect(del.status).toBe(404);
-    expect(mocks.prisma.transaction.findFirst).toHaveBeenCalledWith({ where: { userId: "user-1", instrumentId: "foreign-instrument" }, select: { id: true } });
+    expect(mocks.prisma.transaction.findFirst).toHaveBeenCalledWith({ where: { userId: "user-1", instrumentIndex: instrumentIndex(vault, "foreign-instrument") }, select: { id: true } });
     expect(mocks.prisma.userInstrumentClassification.upsert).not.toHaveBeenCalled();
     expect(mocks.prisma.userInstrumentClassification.deleteMany).not.toHaveBeenCalled();
   });

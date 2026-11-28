@@ -1,35 +1,41 @@
+/**
+ * The signed-in user's data as JSON, decrypted through the vault (WP5b finishes the export:
+ * broker evidence and reconciliation are still read as stored).
+ */
 import type { PrismaClient } from "@prisma/client";
 import { accountView, withAccounts } from "@/lib/ledger/accounts";
 import { institutionNames } from "@/lib/ledger/institutions";
 import type { VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
+import { listImportBatchesWithRows } from "@/lib/vault/repos/import-batches";
+import { listLedger } from "@/lib/vault/repos/transactions";
 
 export async function buildUserExport(prisma: PrismaClient, vault: VaultContext) {
   const userId = vault.userId;
-  const [
-    user,
-    accounts,
-    transactions,
-    instruments,
-    aliases,
-    importBatches,
-    reconciliationRuns
-  ] = await Promise.all([
+  const [user, accounts, ledger, importBatches, reconciliationRuns] = await Promise.all([
     prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, email: true, baseCurrency: true, role: true, createdAt: true }
     }),
     listAccounts(prisma, vault),
-    prisma.transaction.findMany({ where: { userId }, include: { instrument: true } }).then((rows) => withAccounts(prisma, vault, rows)),
-    prisma.instrument.findMany({ where: { transactions: { some: { userId } } } }),
-    prisma.instrumentAlias.findMany({
-      where: { instrument: { transactions: { some: { userId } } } }
-    }),
-    prisma.importBatch.findMany({ where: { userId }, include: { rows: true } }),
+    listLedger(prisma, vault),
+    listImportBatchesWithRows(prisma, vault),
     prisma.reconciliationRun.findMany({ where: { userId }, include: { items: true } })
   ]);
 
-  const names = await institutionNames(prisma, accounts.map((account) => account.institutionSlug));
+  // The instruments the ledger refers to, from the shared catalogue.
+  const instrumentIds = [...new Set(ledger.map((tx) => tx.instrumentId).filter((id): id is string => id !== null))];
+  const [instruments, aliases, names] = await Promise.all([
+    instrumentIds.length ? prisma.instrument.findMany({ where: { id: { in: instrumentIds } } }) : Promise.resolve([]),
+    instrumentIds.length ? prisma.instrumentAlias.findMany({ where: { instrumentId: { in: instrumentIds } } }) : Promise.resolve([]),
+    institutionNames(prisma, accounts.map((account) => account.institutionSlug))
+  ]);
+  const instrumentById = new Map(instruments.map((instrument) => [instrument.id, instrument]));
+  const transactions = (await withAccounts(prisma, vault, ledger)).map(({ userId: _userId, ...tx }) => {
+    void _userId;
+    return { ...tx, instrument: tx.instrumentId ? instrumentById.get(tx.instrumentId) ?? null : null };
+  });
+
   return {
     exportedAt: new Date().toISOString(),
     user,
@@ -37,7 +43,10 @@ export async function buildUserExport(prisma: PrismaClient, vault: VaultContext)
     transactions,
     instruments,
     aliases,
-    importBatches,
+    importBatches: importBatches.map(({ userId: _userId, ...batch }) => {
+      void _userId;
+      return batch;
+    }),
     reconciliationRuns
   };
 }

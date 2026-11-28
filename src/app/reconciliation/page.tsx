@@ -4,6 +4,7 @@ import { Nav } from "@/components/Nav";
 import { prisma } from "@/lib/prisma";
 import { compareNames } from "@/lib/ledger/accounts";
 import { requireUser, requireVault } from "@/lib/security/auth";
+import { loadTransactions } from "@/lib/ledger/loader";
 import { listAccounts } from "@/lib/vault/repos/accounts";
 import { formatDecimal, formatMoney, formatDate } from "@/lib/ui/format";
 
@@ -40,16 +41,19 @@ export default async function ReconciliationPage() {
       include: { items: { include: { instrument: true } } },
     }),
     listAccounts(prisma, vault),
-    prisma.instrument.findMany({
-      where: {
-        OR: [
-          { transactions: { some: { userId: user.id } } },
-          { positionSnapshots: { some: { snapshotSet: { userId: user.id } } } },
-        ],
-      },
-      orderBy: { name: "asc" },
-      select: { id: true, name: true, symbol: true },
-    }),
+    // Instruments in the user's ledger (decrypted) or broker positions.
+    loadTransactions(prisma, vault).then((ledger) =>
+      prisma.instrument.findMany({
+        where: {
+          OR: [
+            { id: { in: [...new Set(ledger.map((tx) => tx.instrumentId).filter((id): id is string => id !== null))] } },
+            { positionSnapshots: { some: { snapshotSet: { userId: user.id } } } },
+          ],
+        },
+        orderBy: { name: "asc" },
+        select: { id: true, name: true, symbol: true },
+      }),
+    ),
   ]);
   const accountName = new Map(allAccounts.map((account) => [account.id, account.name]));
   const accounts = allAccounts

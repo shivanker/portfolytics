@@ -5,7 +5,6 @@ import {
   parseLedgerEvent,
   parseTransactionFilter,
   transactionsHref,
-  transactionWhere,
   withLedgerEvent
 } from "@/lib/ledger/transaction-filter";
 
@@ -14,11 +13,6 @@ describe("transaction filter", () => {
     expect(parseTransactionFilter({})).toEqual({ instrumentId: null, accountId: null });
     expect(parseTransactionFilter({ instrumentId: "ins_1", accountId: ["acc-1", "acc-2"] })).toEqual({ instrumentId: "ins_1", accountId: "acc-1" });
     expect(parseTransactionFilter({ instrumentId: "x' OR 1=1", accountId: "a".repeat(65) })).toEqual({ instrumentId: null, accountId: null });
-  });
-
-  it("always scopes the query to the signed-in user", () => {
-    expect(transactionWhere("user-1", { instrumentId: null, accountId: null })).toEqual({ userId: "user-1" });
-    expect(transactionWhere("user-1", { instrumentId: "ins-1", accountId: "acc-1" })).toEqual({ userId: "user-1", instrumentId: "ins-1", accountId: "acc-1" });
   });
 
   it("builds the holding detail's link, with the selected event when given", () => {

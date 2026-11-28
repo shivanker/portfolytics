@@ -99,12 +99,9 @@ describe("vault manifest", () => {
     expect(notYetEncryptedModels()).toEqual([
       "BrokerSnapshotSet",
       "CashBalanceSnapshot",
-      "ImportBatch",
-      "ImportRow",
       "PositionSnapshot",
       "ReconciliationItem",
       "ReconciliationRun",
-      "Transaction",
       "UserInstrumentClassification",
       "ValuationSnapshot"
     ]);
