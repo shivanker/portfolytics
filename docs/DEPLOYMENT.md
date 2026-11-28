@@ -1,0 +1,720 @@
+# Deployment Runbook: Vercel and Neon
+
+**State: the configuration is ready; nothing is deployed.** This runbook is for the owner to
+follow step by step. It assumes no prior context. Every name, URL, and secret below is a
+placeholder in angle brackets (`<like-this>`): replace it with your own, and never commit the
+real value.
+
+How to read the labels:
+
+- **[docs]**: checked against the platform's public documentation on 2026-11-28 (the page is
+  linked). Platforms change; if the dashboard disagrees, the dashboard wins. Then correct this
+  file.
+- **[local]**: checked on a development machine. That covers `next start`, a local Postgres,
+  and a local PgBouncer in Neon's pooling mode.
+- **[first deploy]**: cannot be checked without deploying. Check it on the first deployment
+  and record the result in `docs/PLAN.md` under WP7.
+
+Contents:
+
+1. Decide these first
+2. Prerequisites
+3. How the deployment works
+4. Step by step: the first deployment
+5. First-deployment checks
+6. Rate limits on the Hobby plan
+7. Backups and restore
+8. Rotating `AUTH_SECRET` and `CRON_SECRET`
+9. What to watch after launch
+10. Rolling back a bad deploy
+11. When a migration fails
+12. Preview deployments and a Neon branch per preview
+13. Reference: limits checked against the platform
+
+---
+
+## 1. Decide these first
+
+These are the plan's open questions (`docs/PLAN.md` "Open questions for the owner"). Answer
+them before step 4.
+
+- **Sign-up mode.** `closed` (the default: only `scripts/bootstrap-user.ts` creates users),
+  `invite` (a shared code), or `open`. The security review's verdict was that nothing blocks a
+  private deployment. Before public sign-up, the platform rate limits in section 6 must be in
+  place. On the Hobby plan only the sign-in routes can have one (section 6). The recommendation
+  is therefore `closed` at launch.
+- **Vercel's Hobby plan is for personal, non-commercial use** (Vercel's fair-use terms). If
+  other people will use this, decide when it moves to Pro. Pro also lifts several limits below:
+  more firewall rules, cron jobs more often than daily, longer logs, and rollback beyond the
+  previous deployment.
+- **Region.** One Vercel function region and one Neon region, beside each other (step 4.1).
+  Choose the pair nearest to where you will use the app. A Neon project's region cannot be
+  changed later [docs: https://neon.com/docs/introduction/regions].
+- **Domain.** Either the `<project>.vercel.app` address Vercel gives the project, or your own
+  domain (step 4.8).
+- **How deployments reach Vercel.** Either push a Git repository connected to the project (a
+  private GitHub, GitLab, or Bitbucket repository; this repository has no remote today), or
+  deploy from your machine with the Vercel CLI (`vercel deploy` for a preview, `vercel deploy
+  --prod` for production). Neon's automatic branch per preview is driven by Git branches
+  [docs: https://neon.com/docs/guides/vercel-managed-integration]. With CLI deployments, use the
+  manual preview database in section 12.
+
+## 2. Prerequisites
+
+- A Vercel account (Hobby is enough to start) and, if you deploy from Git, a private
+  repository holding this code.
+- On your machine: Node.js 24 with npm, git, and `openssl`. You also need `psql`, `pg_dump`, and
+  `pg_restore` at the same major version as the Neon database or newer; the Neon console shows
+  its Postgres version. Without a local install, run them from the official Docker image of
+  that version, e.g. `docker run --rm -it postgres:<major> pg_dump ...`.
+- A checkout of this repository with `npm ci` run in it, for the operations scripts
+  (`scripts/bootstrap-user.ts` and the others).
+- Optional: the Vercel CLI (`npm i -g vercel`), only if you deploy from your machine.
+
+## 3. How the deployment works
+
+```
+browser ──HTTPS──▶ Vercel CDN ──▶ Vercel Functions (one region, Node.js, Fluid compute)
+                                     │  every page and API route; the proxy (CSP, Origin)
+                                     │
+                                     ├─pooled connection (DATABASE_URL, host "-pooler")──▶ Neon Postgres
+                                     └─outbound: Yahoo (prices), Frankfurter (FX), OpenFIGI (identifiers)
+
+Vercel build ──direct connection (DIRECT_DATABASE_URL or DATABASE_URL_UNPOOLED)──▶ Neon: migrations only
+Vercel cron, daily ──GET /api/cron/market-data (Bearer CRON_SECRET)──▶ shared market data only
+```
+
+There is no worker and no queue. Everything that touches a user's data runs inside that user's
+own signed-in request. `docs/PRIVACY_MODEL.md` says what the hosting platform can and cannot
+see. Plaintext exists only in function memory during a signed-in request, and the platform
+terminates TLS.
+
+### Database connections
+
+- **The application uses the pooled connection** (`DATABASE_URL`, the Neon host whose first
+  label ends in `-pooler`). Neon's pooler is PgBouncer in transaction mode, which supports
+  protocol-level prepared statements, so Prisma needs no `pgbouncer=true`
+  [docs: https://neon.com/docs/connect/connection-pooling]. Transaction mode does not support
+  session `SET`, `LISTEN`, SQL-level `PREPARE`, or session advisory locks. The application uses
+  none of them:
+  - The serializable import commit, rollback, and discard are interactive transactions; the
+    isolation level is set inside the transaction.
+  - The account repository's `SELECT ... FOR UPDATE` locks rows inside a transaction.
+  - The valuation build lease is one `INSERT ... ON CONFLICT ... RETURNING` statement, not a
+    lock.
+  - Raw queries are single statements.
+  - The market-data transactions last up to 120 s; the pooler pins one server connection for
+    that time, and its own limit applies only to waiting for a connection
+    (`query_wait_timeout=120`).
+
+  **[local]** The whole Postgres integration suite (312 tests, including the concurrent-commit
+  tests) passes through PgBouncer 1.26 in transaction mode with Neon's published settings
+  (`max_prepared_statements=1000`, `query_wait_timeout=120`). A local `next start` through that
+  pooler completed sign-in, a 20,000-row upload and commit, recompute, the export, and the
+  cron. **[first deploy]**: the same works against Neon itself.
+- **Migrations use the direct connection**, because `prisma migrate deploy` takes a
+  session-level advisory lock [docs:
+  https://www.prisma.io/docs/orm/v6/prisma-migrate/workflows/development-and-production].
+  `prisma/schema.prisma` names it `directUrl = env("DIRECT_DATABASE_URL")`. The Vercel build
+  also accepts the Neon integration's name for it, `DATABASE_URL_UNPOOLED`.
+- **Cold starts.** Neon's Free plan suspends the database after 5 minutes idle; the next query
+  wakes it, "typically within a few hundred milliseconds" [docs: https://neon.com/pricing].
+  Prisma's default connect timeout is 5 s. If the first request after a quiet spell fails with
+  P1001, add `&connect_timeout=15` to `DATABASE_URL`. **[first deploy]**
+- **The Prisma query engine for Vercel's runtime** (`rhel-openssl-3.0.x`, Amazon Linux 2023)
+  is generated alongside the local one (`binaryTargets` in the schema). **[local]** The
+  production build traces it into every function.
+
+### Migrations on deploy
+
+`vercel.json` sets the build command to `npm run vercel-build`, which runs:
+
+1. `scripts/deploy-migrations.ts check`: decides, touches nothing, and fails the build at once
+   if it is unsafe.
+2. `npm run build` (`prisma generate && next build`).
+3. `scripts/deploy-migrations.ts apply`: runs `prisma migrate deploy` only if the decision was
+   to migrate, and only after the application built.
+
+The decision (`decideMigration`, `src/lib/deploy/migration-gate.ts`):
+
+| Build | Migrates when | Refuses (the build fails) when |
+|---|---|---|
+| Production (`VERCEL_ENV=production`) | the direct connection (`DIRECT_DATABASE_URL`, else `DATABASE_URL_UNPOOLED`) and `DATABASE_URL` are both the host `PRODUCTION_DATABASE_HOST` names | no direct connection; `PRODUCTION_DATABASE_HOST` unset; either URL names another host; the "direct" URL is a `-pooler` host |
+| Preview and any other environment | it has its own database: `DATABASE_URL` and the direct connection name one host, and it is not the production host | either URL is the production host (pooled or direct form); `PRODUCTION_DATABASE_HOST` unset while a database is configured; only a pooled URL; the two URLs name different databases |
+| Preview with no database variables at all | never (it skips) | not applicable |
+| Outside Vercel | never (`npm run build` does not migrate) | not applicable |
+
+Prisma's output in the build log has every host, user, password, and connection string
+replaced by `[redacted]`. **[local]** Every row of this table is covered by unit tests. The
+script was run against local databases for: a fresh preview database (migrated), a preview
+pointed at the production host (refused), and an unreachable production host (failed,
+redacted).
+
+As defence in depth, a running preview whose `DATABASE_URL` is the production database
+refuses to start (`src/lib/env.ts`).
+
+**What happens when a migration fails.** `prisma migrate deploy` fails, the build fails, and
+Vercel creates no deployment, so the current one keeps serving. On Postgres a failed migration
+normally rolls back as a whole, and Prisma records it as failed. Every later deploy then stops
+with P3009 until it is resolved (section 11).
+
+**Rule for future migrations:** a migration runs before the new code is live, so for a short
+time the old code runs on the new schema. It also runs if the deployment step after the build
+fails. Make every migration backward compatible: add columns and tables, then remove them in a
+later deployment ("expand, then contract").
+
+### Function durations
+
+All functions run on Fluid compute. The Hobby limit is 300 s, both the default and the maximum
+[docs: https://vercel.com/docs/functions/limitations]. New projects have Fluid compute on by
+default [docs: https://vercel.com/docs/limits]. **[first deploy]**: confirm it is on (step 4.2);
+without it, Hobby functions are limited to far less, and the commit route can need more.
+
+Each route sets `export const maxDuration`. `src/lib/deploy/__tests__/platform-config.test.ts`
+derives each route's worst case from the code's own limits and checks it fits.
+
+| Route | Seconds | Worst case it covers | Measured locally (20,000-row file) |
+|---|---|---|---|
+| `GET /api/cron/market-data` | 300 | the 210 s refresh budget plus one provider request still running (15 s timeout, a retry after 2 s, 15 s) | the four seeded listings take seconds |
+| `POST /api/imports/[id]/commit` | 300 | four serializable attempts of at most 5 s wait + 30 s each (140 s), the 10 s backfill plus one provider request, and the rebuild | commit 15.7 s; with backfill and rebuild through `next start` 16.4 s |
+| `POST /api/imports/[id]/rollback` | 300 | four serializable attempts (140 s) and the rebuild | not measured; the same kind of transaction |
+| `POST /api/imports/[id]/discard` | 180 | four serializable attempts (140 s) | not measured |
+| `POST /api/imports/preview` | 120 | the staging transaction (35 s) plus parsing and sealing | 7.2 s; 6.4 s through `next start` |
+| `POST /api/analytics/recompute` | 120 | a forced rebuild | 5.4 s (18,000 trades over ten years, 20 instruments) |
+| `POST /api/market-data/prepare` | 120 | one 8 s step, one provider request, then the rebuild | not measured separately |
+| `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
+
+Every other route keeps the platform default of 300 s.
+
+The measured times come from a shared 4-CPU development host at load average 1.5 to 2.7;
+Vercel's CPU is not measured. **[first deploy]**: time a 20,000-row commit (section 5,
+check 10). The commit's own serializable transaction is limited to 30 s. On this host it took
+about 15 to 19 s, and under heavy load (average 7.7 on 4 CPUs) one attempt passed 30 s and was
+refused. A refused commit changes nothing: the transaction rolls back and the batch stays
+staged. If the deployed commit takes more than about 20 s, lower `MAX_STATEMENT_ROWS` in
+`src/lib/import/limits.ts` (20,000 today).
+
+A function stopped at its limit in the middle of a rebuild leaves that user's build lease held
+for up to 15 minutes. Update now then answers "busy" until the lease expires.
+
+### The daily cron
+
+`vercel.json` schedules `GET /api/cron/market-data` at `0 5 * * *` (05:00 UTC). On Hobby a
+cron runs at most once a day, at any time within the scheduled hour (05:00 to 05:59 UTC), and a
+more frequent expression fails the deployment [docs:
+https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing]. Vercel calls it on the
+production deployment only, sends `Authorization: Bearer <CRON_SECRET>` when `CRON_SECRET` is
+set, and does not retry a failed run [docs:
+https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
+
+- **Why 05:00 UTC.** It falls after the previous day's closes on the London and US exchanges
+  and the ECB's daily reference rates, and before European mornings.
+- **One run a day is enough.** The run prunes old fetch bodies, deletes expired session rows,
+  fills missing FX days, and fetches due listings, stalest first. Providers are paced at least
+  1.5 s apart (`MARKET_DATA_MIN_INTERVAL_MS`), so the run's budget was raised from 45 s to
+  210 s: about 135 listings per run, where 45 s covered about 20. A run that hits the budget
+  reports `budgetExhausted`, and what it did not reach stays due for the next run.
+  Instruments new to a user are not left to the cron: their listings and history are found in
+  that user's request after an import (`POST /api/market-data/prepare`).
+- **What a missed run costs.** That day's closes and FX rates arrive with the next run, which
+  fetches from where each listing stopped, so nothing is lost permanently. Meanwhile valuation
+  carries the last close forward; a close more than 5 days old is labelled `MARKET_STALE`.
+  Expired sessions are refused when used and swept at their user's next sign-in, so a missed
+  sweep only leaves dead rows. Those rows hold wrapped keys that only their expired cookies
+  could open.
+- You can always run it by hand: `curl -H "Authorization: Bearer <CRON_SECRET>"
+  https://<your-domain>/api/cron/market-data`.
+- Vercel also offers "Schedules" (beta), which on Hobby can run every 15 minutes [docs:
+  https://vercel.com/docs/schedules/migrate-from-cron-jobs]. It is not used yet.
+
+### Environment checks at start
+
+A production server refuses to start when any of these is true (`productionEnvironmentProblems`
+in `src/lib/env.ts`, run from `src/instrumentation.ts`):
+
+- `AUTH_SECRET` or `CRON_SECRET` is missing, too short, a published default or `.env.example`
+  placeholder, or the two are equal.
+- `DATABASE_URL` or `APP_URL` is unset.
+- `APP_URL` is not https (except on localhost).
+- `ANALYTICS_DEMO_DATA` is on.
+- A non-production deployment's database is the production database.
+
+The message names the variables, never their values. **[local]** `next start` without the
+secrets exits at start with `Refusing to start: AUTH_SECRET is not set. CRON_SECRET is not set.`
+
+## 4. Step by step: the first deployment
+
+### 4.1 Choose the regions
+
+Pick one pair. The Vercel region goes in `vercel.json` `regions`; the Neon region is chosen when
+the database is created (step 4.3).
+
+| Vercel region | Neon region | Location |
+|---|---|---|
+| `iad1` (Vercel's default, and what `vercel.json` has now) | `aws-us-east-1` | Washington, D.C. / N. Virginia |
+| `cle1` | `aws-us-east-2` | Ohio |
+| `pdx1` | `aws-us-west-2` | Oregon |
+| `fra1` | `aws-eu-central-1` | Frankfurt |
+| `lhr1` | `aws-eu-west-2` | London |
+| `sin1` | `aws-ap-southeast-1` | Singapore |
+| `syd1` | `aws-ap-southeast-2` | Sydney |
+| `gru1` | `aws-sa-east-1` | São Paulo |
+
+Sources: [docs: https://vercel.com/docs/functions/configuring-functions/region] (Hobby runs
+functions in a single region; the default is `iad1`) and [docs:
+https://neon.com/docs/introduction/regions]. To use a pair other than `iad1`, change
+`"regions": ["iad1"]` in `vercel.json`, commit, and deploy. The unit test accepts any region in
+this table.
+
+### 4.2 Create the Vercel project
+
+1. In the Vercel dashboard: **Add New → Project**. Import your Git repository, or, deploying from
+   your machine, run `vercel link` in the checkout. Framework preset: **Next.js**. Leave the build
+   command alone: `vercel.json` sets it to `npm run vercel-build`.
+2. An import from Git may start a first deployment at once. It fails at the migration gate
+   ("PRODUCTION_DATABASE_HOST is not set"), which is expected and harmless: nothing was
+   migrated or deployed.
+3. **Settings → Functions:** confirm **Fluid compute** is on. Confirm the function region
+   shows the one from `vercel.json` (it does after the next deployment).
+4. **Settings → Deployment Protection:** Vercel Authentication with Standard Protection is on
+   by default for new projects. It protects every URL except the production domain [docs:
+   https://vercel.com/docs/deployment-protection]. Keep it: preview URLs then answer only you.
+   For scripted checks against a preview (section 5), create a **Protection Bypass for
+   Automation** secret there and send it as the `x-vercel-protection-bypass: <bypass-secret>`
+   header [docs:
+   https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation].
+
+### 4.3 Create the Neon database through the Vercel Marketplace
+
+1. In the project: **Storage → Create Database → Neon** (the Vercel-managed integration).
+   Choose the Neon region paired with your Vercel region, and the Free plan.
+2. Connect it to the project. Select **Production** for the environment. For previews, either
+   tick **Preview** and enable **Create database branch for deployment → Preview** (Git
+   deployments; section 12), or leave Preview unticked and follow section 12's manual option.
+   Do not give previews the production database.
+3. The integration sets `DATABASE_URL` (pooled) and `DATABASE_URL_UNPOOLED` (direct), plus
+   `PGHOST`, `PGHOST_UNPOOLED`, and the other `PG*` and legacy `POSTGRES_*` variables [docs:
+   https://neon.com/docs/guides/vercel-managed-integration]. The application uses only the
+   first two.
+4. In the Neon console (reachable from the Storage tab), open **Connect** and copy two strings
+   for your own use (step 4.7 and section 7). They contain the database password, so keep them
+   in a password manager, never in a file in the repository:
+   - the **direct** connection string, with Connection pooling off: `<neon-direct-url>`
+   - its host, the part after `@` and before `/`, without `-pooler`:
+     `<neon-direct-host>`, which looks like `ep-<words>-<digits>.<region>.aws.neon.tech`.
+
+### 4.4 Set the region in `vercel.json`
+
+If you chose a pair other than `iad1` / `aws-us-east-1`, edit `vercel.json` now, commit, and
+push (or keep it for the CLI deploy).
+
+### 4.5 Set the environment variables
+
+In **Settings → Environment Variables**. Values take effect for deployments built after the
+change, so redeploy after changing one [docs: https://vercel.com/docs/environment-variables].
+
+| Variable | Environments | Value | Notes |
+|---|---|---|---|
+| `DATABASE_URL` | set by the integration | the pooled Neon string | The application's connection. Optionally append `&connect_timeout=15` (section 3). |
+| `DATABASE_URL_UNPOOLED` | set by the integration | the direct Neon string | Used by the build's migrations. |
+| `DIRECT_DATABASE_URL` | optional, Production only | the direct Neon string | Only if you prefer it to `DATABASE_URL_UNPOOLED`; when set it wins. Never set it for Preview. |
+| `PRODUCTION_DATABASE_HOST` | Production **and** Preview | `<neon-direct-host>` | Not a secret: no user or password. Without it every build that has a database refuses. |
+| `AUTH_SECRET` | Production (and a **different** value for Preview) | `openssl rand -base64 48` | Encrypts session cookies. At least 32 characters. Rotating it signs everyone out and loses no data (section 8). |
+| `CRON_SECRET` | Production (and a different value for Preview) | `openssl rand -hex 32` | Vercel sends it to the cron. Letters and digits only (it travels in a header). At least 16 characters, not equal to `AUTH_SECRET`. |
+| `APP_URL` | Production; Preview may use the same value | `https://<your-domain>` | The production origin. Mutating requests must come from it or from the origin they were addressed to, so preview URLs work too. **[first deploy]** (check 7). |
+| `SIGNUP_MODE` | Production, Preview | `closed`, `invite`, or `open` | Section 1. Anything else reads as closed. |
+| `SIGNUP_INVITE_CODE` | only with `invite` | `openssl rand -base64 24` | At least 16 characters; shorter behaves as closed. |
+| `MARKET_DATA_ENABLED` | Production, Preview | `true` | `false` values everything from ledger trade prices (labelled estimates) and sends nothing to providers. |
+| `OPENFIGI_API_KEY` | optional | your OpenFIGI key | Raises OpenFIGI's limits. Sent only as a header. |
+| `YAHOO_CHART_BASE_URL`, `YAHOO_USER_AGENT`, `FRANKFURTER_BASE_URL`, `OPENFIGI_BASE_URL`, `MARKET_DATA_MIN_INTERVAL_MS` | leave unset | built-in defaults | Change only to work around a provider problem. |
+
+Do not set `ANALYTICS_DEMO_DATA` (production refuses it) or `NODE_ENV` (Vercel sets it).
+
+### 4.6 The first production deployment
+
+Push to the production branch, or run `vercel deploy --prod`. In the build log, expect:
+
+```
+deploy-migrations: Production build: migrating the production database over its direct connection. (after the build, from DATABASE_URL_UNPOOLED)
+...
+deploy-migrations: Production build: migrating the production database over its direct connection. (from DATABASE_URL_UNPOOLED)
+Datasource "db": PostgreSQL database "<db>", schema "public" at "[redacted]:5432"
+Applying migration `20261130000000_init`
+All migrations have been successfully applied.
+```
+
+Then open `https://<project>.vercel.app/api/health`. It should answer `{"ok":true,...}`.
+
+### 4.7 Create the first user
+
+From your checkout, against the **direct** connection:
+
+```bash
+DATABASE_URL='<neon-direct-url>' DIRECT_DATABASE_URL='<neon-direct-url>' \
+  npx tsx scripts/bootstrap-user.ts --email <owner-email>
+```
+
+- It asks for the password twice, without echo. To pass it non-interactively, set
+  `PORTFOLYTICS_PASSWORD`, but that leaves it in your shell history.
+- **The recovery code is printed once, in this terminal, and is stored nowhere.** The database
+  keeps only the data key wrapped under it. Write it down offline. Losing both the password and
+  the recovery code loses the data, by design.
+- The role defaults to ADMIN, the only role that can link shared market listings by hand. Add
+  `--base-currency <XXX>` for a base currency other than GBP.
+- Then sign in at `https://<your-domain>/login`. In Settings you can issue a new recovery code
+  later (it asks for your password).
+
+The scripts that read a user's ledger work the same way, and each asks for that user's
+password. Examples: `npx tsx scripts/valuation.ts verify --user <owner-email>` and
+`npx tsx scripts/market-data.ts status`.
+
+### 4.8 Your own domain (optional)
+
+**Settings → Domains → Add** `<your-domain>`, then follow Vercel's DNS instructions. Set
+`APP_URL=https://<your-domain>` and redeploy. The session cookie (`__Host-` prefix) is per host,
+so signing in on the new domain is a fresh sign-in.
+
+## 5. First-deployment checks
+
+These are WP7's checklist from the security review (`docs/PLAN.md` WP7), plus the facts above
+marked **[first deploy]**. Record each result in `docs/PLAN.md` under WP7.
+
+**Where to run them.** The plan asks for the first preview deployment. A preview needs its own
+database (section 12) and preview values of `AUTH_SECRET`, `CRON_SECRET`, `APP_URL`, and
+`PRODUCTION_DATABASE_HOST`. Create a synthetic canary user there with step 4.7 against the
+preview database's direct URL. Its data goes when the preview database is deleted. Send
+`x-vercel-protection-bypass: <bypass-secret>` with every `curl` to a preview URL, or use a
+browser signed in to Vercel. The cron (check 8) runs only on production; there, use
+`curl` by hand with the production `CRON_SECRET`.
+
+In the commands below, `<base>` is the deployment's URL, and `<cookie>` is the value of the
+`__Host-portfolytics_session` cookie, copied from the browser's developer tools after signing
+in as the canary user.
+
+1. **Build log.** The gate's decision line appears, and nothing in the log shows a password,
+   user, connection string, or database host (they read `[redacted]`).
+2. **Health.** `curl -s <base>/api/health` answers `{"ok":true,"service":"portfolytics"}`.
+3. **Session cookie.** Sign in, then look at the cookie in the browser's developer tools.
+   `__Host-portfolytics_session` must be `Secure`, `HttpOnly`, `SameSite=Lax`, path `/`, with
+   no `Domain`. After signing out, run `SELECT count(*) FROM "Session";` with `psql
+   '<direct-url>'`: it is one lower. **[local]**: through `next start` the cookie carried exactly
+   these attributes.
+4. **Caching through the CDN.** Run `curl -s -o /dev/null -D - -H "Cookie:
+   __Host-portfolytics_session=<cookie>" <base>/`. Expect
+   `cache-control: private, no-cache, no-store, max-age=0, must-revalidate`, and no
+   `x-vercel-cache: HIT`. Request the same page as a second user (another browser, another
+   canary): it shows that user's own page. Vercel's CDN does not cache a response that is
+   `private`, `no-store`, or sets a cookie [docs: https://vercel.com/docs/caching/cdn-cache].
+5. **Headers through the CDN.** In the same response, expect `content-security-policy` with a
+   `nonce-...` that differs on every request, plus `x-content-type-options: nosniff`,
+   `referrer-policy: same-origin`, and `x-frame-options: DENY`. Then click through every page
+   in a browser and check the developer console shows no CSP violation.
+6. **API responses.** `curl -s -D - -o /dev/null -H "Cookie: ..." <base>/api/analytics/status`
+   shows `cache-control: private, no-store`.
+7. **Origin check on both kinds of URL.** Sign in, upload a small file, and press Update now on
+   the production domain **and** on a preview URL. Each mutating request is allowed when its
+   `Origin` is the address it was sent to. That depends on the platform passing the original
+   host and protocol to the app, which **[first deploy]** must confirm. A 403 "Cross-origin
+   request refused" means it does not: record it and stop.
+8. **The cron, and Yahoo from Vercel's addresses.** Settings → Cron Jobs lists
+   `/api/cron/market-data`. Run it by hand: `curl -s -H "Authorization: Bearer <CRON_SECRET>"
+   https://<your-domain>/api/cron/market-data`.
+   - Expect `refresh.status` `OK` (or `PARTIAL`) and `listingsFetched` of at least 4 on the
+     first run: the four seeded benchmark listings. Expect `failures` of 0 and `rateLimited`
+     false.
+   - Without the header the route answers 401; with `CRON_SECRET` unset it answers 503.
+   - After the scheduled hour the next day, the Cron Jobs tab shows a successful run. Hobby
+     keeps runtime logs for only 1 hour [docs: https://vercel.com/docs/logs/runtime], so read
+     the run's log line (`market_data.cron_run`) within the hour, or rely on the status data.
+   - **If Yahoo refuses** (`failures` above 0 with `listingsFetched` 0, `rateLimited` true, or
+     listings turning `FAILING` in `npx tsx scripts/market-data.ts status`): set
+     `MARKET_DATA_ENABLED=false` and redeploy. Valuation then uses the ledger's trade prices,
+     labelled as estimates, and nothing else changes. Record the failure: choosing another
+     price source is a decision for then (`docs/PLAN.md` WP7).
+9. **The streamed export above 4.5 MB.** Generate a synthetic file with
+   `npx tsx scripts/synthetic-statement.ts --rows 20000 > synthetic-20000.csv`. Upload it as
+   the canary user on the Imports page (a new account; "Transactions CSV"), commit, then
+   download the export from Settings. It must arrive whole: over 10 MB of JSON that opens in a
+   viewer. The platform's 4.5 MB limit does not apply to streamed responses [docs:
+   https://vercel.com/docs/functions/limitations]. **[local]**: through `next start`, a 49.7 MB
+   export arrived with `Transfer-Encoding: chunked` and no `Content-Length`.
+10. **Commit time at the row cap.** In check 9, note how long the commit took (the browser's
+    network panel, request `.../commit`). Over about 20 s: lower `MAX_STATEMENT_ROWS`
+    (section 3, "Function durations"). Also watch for an out-of-memory failure in the logs
+    (section 13, "Memory").
+11. **Platform logging canary.** The console guard redacts what the application and Next.js
+    print. This check looks at what the platform itself prints. On a throwaway branch that you
+    never merge, add the two files below, deploy that branch as a preview with its own database,
+    and request both paths.
+
+    `src/app/api/platform-canary/route.ts`:
+
+    ```ts
+    export const dynamic = "force-dynamic";
+    export async function GET() {
+      void Promise.reject(new Error("PLATFORM-CANARY-REJECTION-<random>"));
+      throw new Error("PLATFORM-CANARY-ROUTE-<random>");
+    }
+    ```
+
+    `src/app/platform-canary/page.tsx`:
+
+    ```tsx
+    export const dynamic = "force-dynamic";
+    export default function Page(): never {
+      throw new Error("PLATFORM-CANARY-PAGE-<random>");
+    }
+    ```
+
+    Replace `<random>` with a fresh value (`openssl rand -hex 8`). Request
+    `<base>/api/platform-canary` and `<base>/platform-canary` once each. Make the first request
+    after the deployment has been idle, so it is a cold start. Then search the deployment's
+    runtime logs for `PLATFORM-CANARY`. Expect **no match**: only `next.request_failed` lines
+    carrying an error class and location, and the platform's own request lines. Read the cold
+    start's lines too (what the runtime prints before `register()` runs). Then delete the
+    preview deployment, its database branch, and the branch.
+12. **Rate limits.** Configure section 6. Then send more than the limit in a minute:
+    `for i in $(seq 1 15); do curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Origin:
+    <base>" -H "Content-Type: application/json" -d '{"email":"nobody@example.invalid","password":"x"}'
+    <base>/api/auth/login; done`. Expect the last responses to be 429 from the platform.
+
+Afterwards, delete the canary user from a database you keep. Run `DELETE FROM "User" WHERE
+email = '<canary-email>';` over the direct connection. A user's rows go with the user row.
+
+## 6. Rate limits on the Hobby plan
+
+The security review asked for platform rate limits per address on the sign-in, sign-up, and
+recovery routes, and per user on the heavy signed-in routes. The in-process scrypt gate
+(`src/lib/security/scrypt-gate.ts`) protects only one function instance.
+
+What Hobby allows [docs: https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting,
+https://vercel.com/changelog/rate-limiting-now-available-on-hobby-with-higher-included-usage-on-pro,
+https://vercel.com/pricing]:
+
+- **One** rate-limit rule per project.
+- Counting by IP address or JA4 fingerprint only. "Per user" would need a header key, which
+  is Enterprise only.
+- A fixed window of 10 s to 10 minutes.
+- 1,000,000 allowed requests a month included.
+- Up to 3 custom firewall rules.
+
+**[first deploy]**: the Firewall page shows the same allowance.
+
+Configure the one rule for the routes that cost a password derivation without a session:
+
+- **Firewall → Configure → New rule**, action **Rate Limit**.
+- Condition: Request Path equals any of `/api/auth/login`, `/api/auth/signup`,
+  `/api/auth/recover`, `/api/auth/recovery-code`. Method POST.
+- Key: IP. Window: 60 s. Limit: 10 requests. Then: deny with 429.
+
+The heavy signed-in routes (`GET /api/export`, `POST /api/analytics/recompute`,
+`POST /api/imports/preview`, `POST /api/market-data/prepare`) get no platform limit on Hobby:
+the single rule is better spent on unauthenticated routes. They require a signed-in session,
+and with sign-up `closed` only users you created can call them. Before opening sign-up, or on
+Pro (more rules), add a second rule:
+
+- The same paths.
+- Key: IP. Window: 60 s. Limit: 30 requests.
+
+The import form calls `prepare` about every 8 s while it works, so 30 a minute leaves room.
+
+## 7. Backups and restore
+
+The database holds ciphertext for everything a user owns. A dump is therefore a dump of
+ciphertext, plus the plaintext metadata and shared market data `docs/PRIVACY_MODEL.md` lists.
+It is still sensitive (emails, activity pattern, sizes): store it encrypted, for example in an
+encrypted disk image or a password manager's file store.
+
+- **Neon's own history.** The Free plan can restore the database to any point in the last 6
+  hours ("instant restore", up to 1 GB of changes) [docs:
+  https://neon.com/docs/introduction/plans]. Use it for a mistake noticed quickly.
+- **A dump you keep**, over the direct connection; pg_dump fails through the pooler [docs:
+  https://neon.com/docs/manage/backup-pg-dump]:
+
+  ```bash
+  pg_dump -Fc -v -d '<neon-direct-url>' -f portfolytics-$(date +%Y-%m-%d).dump
+  ```
+
+  Weekly is a sensible start, and after every large import. Each dump counts against Neon's
+  5 GB monthly egress on Free.
+- **Restore into a fresh database**, never over the live one while it serves. For example, a
+  new Neon branch, or a new project in the same region:
+
+  ```bash
+  pg_restore -v --no-owner -d '<new-direct-url>' portfolytics-<date>.dump
+  psql '<new-direct-url>' -c 'DELETE FROM "Session";'
+  ```
+
+  Deleting the restored session rows matters. A dump holds the session rows that existed when
+  it was taken, so restoring one would bring back sessions that were signed out since; a
+  cookie from them would work again until it expired. With the rows deleted, everyone signs in
+  again.
+
+  Then point `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, and `PRODUCTION_DATABASE_HOST` at the new
+  database and redeploy. `prisma migrate deploy` sees the restored `_prisma_migrations` table
+  and applies only what is newer.
+- **What a restore means for users.** Each user's data returns to the dump's moment. So do
+  their wrapped keys: the password and recovery code valid at that moment work again, and
+  later ones do not. `AUTH_SECRET` is not in the database, so it needs no restoring. The
+  privacy model's "The data key never rotates" applies: an old dump plus an old password opens
+  that dump's data.
+
+## 8. Rotating `AUTH_SECRET` and `CRON_SECRET`
+
+A deployment keeps the values it was built with. A change takes effect only in a new
+deployment. An Instant Rollback brings back the old deployment with its old values [docs:
+https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
+
+- **`AUTH_SECRET`.** Generate a new value (`openssl rand -base64 48`), replace it for
+  Production, and redeploy.
+  - Every session cookie and every known-device cookie stops opening, so everyone signs in
+    again.
+  - No data is lost or re-encrypted: `AUTH_SECRET` protects cookies only.
+  - Session rows from old cookies stay until they expire and the cron sweeps them; they cannot
+    be opened without their cookie's key. To clear them at once, run `DELETE FROM "Session";`.
+  - Rotate it if it may have leaked, and after restoring a backup.
+- **`CRON_SECRET`.** Generate a new value (`openssl rand -hex 32`), replace it, and redeploy.
+  The new deployment both sends and expects the new value, so there is no gap. After a
+  rollback, the older deployment uses its own older value consistently.
+- **The database password.** Rotate it in the Neon console. The integration resyncs the
+  Vercel variables [docs: https://neon.com/docs/guides/neon-managed-vercel-integration]. Then
+  redeploy, and update your password manager's copy of the direct URL.
+
+## 9. What to watch after launch
+
+- **Database size against the Free plan's 1 GB per project.** Writes are blocked above it, and
+  nothing is deleted [docs: https://neon.com/pricing]. **[local]**: a 20,000-row import takes
+  about 66 MB (24 MB of transactions, 40 MB of import rows, with indexes), about 3.3 KB per
+  imported row. Re-uploading an overlapping statement adds new import rows (duplicates are
+  recorded) but no transactions. Check with `psql '<neon-direct-url>' -c "SELECT
+  pg_size_pretty(pg_database_size(current_database()));"` or in the Neon console.
+- **Neon compute (100 CU-hours a month on Free) and egress (5 GB a month).** Running out
+  suspends the database until the next month [docs: https://neon.com/docs/introduction/plans,
+  https://neon.com/pricing]. Every analytics page reads and decrypts the user's whole ledger,
+  so each page view moves roughly the ledger's stored size from Neon to Vercel. That is an
+  estimate from the 613-byte average sealed transaction measured locally: about 2 MB per page
+  at 2,500 transactions, 15 MB at 20,000. The Neon console's usage page shows both figures.
+- **Function duration and errors.** The Vercel project's Observability tab. A route near its
+  `maxDuration` (section 3) needs attention before it starts failing. Hobby keeps runtime logs
+  for 1 hour.
+- **The cron's result.** The Cron Jobs tab, and `npx tsx scripts/market-data.ts status` against
+  the direct URL (listing statuses, latest price dates, failing listings).
+- **Vercel's Hobby allowances** (1 M function invocations, 4 hours of active CPU, and 360 GB-hours
+  of memory a month [docs: https://vercel.com/pricing]): the Usage tab.
+
+## 10. Rolling back a bad deploy
+
+- **Instant Rollback.** Project overview → **Instant Rollback**. On Hobby you can roll back only
+  to the immediately previous production deployment [docs: https://vercel.com/docs/instant-rollback].
+  The rolled-back deployment keeps its own environment values and cron definition.
+- **The database does not roll back with it.** A deployment whose migration added something is
+  still compatible with the previous code if migrations follow "expand, then contract"
+  (section 3). If a migration must be undone, write a new migration that undoes it, deploy
+  that, and never edit an applied migration.
+- If a deploy damaged data (it should not: ledger corrections are import batches, and imports
+  roll back from the Imports page), restore from Neon's instant restore or a dump (section 7).
+
+## 11. When a migration fails
+
+The build fails and the current deployment keeps serving. To recover:
+
+1. Read the build log: Prisma's error (P3018) names the migration and the SQL error, with the
+   connection details redacted.
+2. Inspect the database over the direct connection: `npx prisma migrate status` with
+   `DATABASE_URL` and `DIRECT_DATABASE_URL` set to `<neon-direct-url>`. On Postgres a failed
+   migration normally rolled back whole. Check that the objects it would create are absent.
+3. Either undo any partial change by hand and mark the migration rolled back:
+   `npx prisma migrate resolve --rolled-back <migration-name>`. Or finish it by hand and mark
+   it applied: `--applied <migration-name>` [docs: https://www.prisma.io/docs/cli/migrate/resolve].
+4. Fix the migration in the repository if it was wrong, then deploy again.
+
+Take a dump (section 7) before step 3 if the database holds anything you would mind losing.
+
+## 12. Preview deployments and a Neon branch per preview
+
+A preview must never use the production database. The build refuses a preview whose database
+is the production host, and a running preview refuses to start on it.
+
+- **Automatic (Git deployments).** In the Neon integration's settings, enable **Create database
+  branch for deployment → Preview**. Each Git branch with a preview deployment gets a Neon
+  branch `preview/<git-branch>`, copied from production at creation. Later previews of that Git
+  branch reuse it. Its `DATABASE_URL` and `DATABASE_URL_UNPOOLED` are injected into that
+  deployment only [docs: https://neon.com/docs/guides/vercel-managed-integration]. The build
+  migrates the branch.
+  - **A preview branch starts as a copy of production data.** That data is ciphertext, but
+    previews run new code against it. Use previews only for code you would deploy.
+  - Neon's Free plan allows 10 branches. Delete old preview branches in the Neon console.
+  - **[first deploy]**: confirm a preview deployment gets its own branch and its build log
+    says "A preview build with its own database: migrating it."
+- **Manual (CLI deployments, or no copy of production).**
+  1. In the Neon console, create a branch (for example `checks`) from production, or an empty
+     database.
+  2. Copy its pooled and direct URLs into **Preview**-scoped `DATABASE_URL` and
+     `DATABASE_URL_UNPOOLED`.
+  3. Deploy with `vercel deploy`.
+- **No preview database.** Previews then have no database variables. The build skips
+  migrating, and the running preview refuses to start (`DATABASE_URL is not set`). That is
+  safe, but such a preview cannot be used for the checks.
+
+Preview builds also need `PRODUCTION_DATABASE_HOST` (the production host, so they can tell they
+are not on it) and their own `AUTH_SECRET` and `CRON_SECRET`.
+
+## 13. Reference: limits checked against the platform
+
+| Limit (Hobby) | Documented | What the code does | Changed in 7a |
+|---|---|---|---|
+| Request body | 4.5 MB [docs: https://vercel.com/docs/functions/limitations] | uploads capped at 4 MiB compressed plus 64 KiB of form (4,259,840 bytes); manual evidence 1,000,000 bytes; other JSON bodies 1 to 4 KiB; all read with a running count | no; next.config's unreachable 8 MB server-action limit removed (no server actions exist) |
+| Response body, buffered | 4.5 MB, except streamed responses [docs: same page] | the export streams; the commit and rollback answers are bounded (about 300 bytes; the commit answered about 20 MB at 20,000 rows before); the preview answer is at most 500 rows plus 500 held-out rows (113 KB measured at the cap); lists are at most 500 rows | export streamed; commit and rollback answer `importBatchOutcome` |
+| Duration | 300 s default and maximum with Fluid compute [docs: same page] | `maxDuration` per route (section 3) | set per route; the cron budget raised from 45 s to 210 s |
+| Memory | 2 GB / 1 vCPU, fixed on Hobby [docs: same page] | see "Memory" below | no |
+| Cron | once a day, within the hour; no retry [docs: https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing] | one daily run (section 3) | `vercel.json` |
+| Regions | one function region on Hobby [docs: https://vercel.com/docs/functions/configuring-functions/region] | one region in `vercel.json` | `vercel.json` |
+| Rate limiting | one rule, IP or JA4 keys, 10 s to 10 min windows [docs: section 6] | section 6 | configuration only |
+| Runtime logs | 1 hour on Hobby [docs: https://vercel.com/docs/logs/runtime] | redacted lines only (`src/lib/log.ts`) | no |
+| Rollback | the immediately previous deployment on Hobby [docs: https://vercel.com/docs/instant-rollback] | section 10 | no |
+| Neon pooler | transaction mode; protocol prepared statements; 120 s connection wait [docs: https://neon.com/docs/connect/connection-pooling] | section 3 | no |
+| Neon Free | 1 GB storage per project, 100 CU-hours, 5 GB egress, 10 branches, scale to zero after 5 min, 6 h restore [docs: https://neon.com/docs/introduction/plans, https://neon.com/pricing] | section 9 | no |
+
+**Memory.** These figures come from a 20,000-row file at the cap, each step in its own process,
+measured locally as peak process memory. They include about 115 to 130 MB of baseline.
+
+| Step | Peak process memory | JS heap growth |
+|---|---|---|
+| Preview | 947 MB | 220 MB |
+| Commit | 703 MB | 353 MB |
+| Forced rebuild | 545 MB | — |
+| Streamed export of 63 MB | 309 MB | about 75 MB |
+| The old buffered export, for comparison | 568 MB | 275 MB |
+
+Most of the preview's memory is outside the JavaScript heap. That is most likely the Prisma
+query engine handling the batch's single 20,000-row insert (not verified). One scrypt
+derivation takes 128 MiB, and the in-process gate allows at most three at once (384 MiB).
+
+One heavy request fits in 2 GB with room to spare. Fluid compute may run several requests in
+one instance, though, so two 20,000-row previews at once in one instance could approach the
+limit. **[first deploy]**: watch for out-of-memory failures. If they appear, lower
+`MAX_STATEMENT_ROWS`, or insert a preview's import rows in chunks (a possible follow-up).
+
+**Scrypt and the session derivation.** Sign-in costs one scrypt derivation (N=2^17, r=8, p=1:
+128 MiB, a few hundred milliseconds), well inside both the memory and the duration limits.
+
+### Facts in this runbook that the first deployment must confirm
+
+1. Prisma works through Neon's pooler for every route, as it does through local PgBouncer in
+   the same mode (sections 3 and 5).
+2. Fluid compute is on, and `maxDuration` up to 300 s applies to each route (functions
+   manifest). The commit at 20,000 rows stays under about 20 s on Vercel's CPU, with no
+   out-of-memory failure (checks 9 and 10).
+3. The `Origin` check allows the production domain and preview URLs, which depends on the host
+   and protocol the platform passes to Next.js (check 7).
+4. Yahoo's chart API answers from Vercel's addresses (check 8).
+5. The streamed export above 4.5 MB arrives whole through the platform (check 9).
+6. `Cache-Control`, the security headers, and the session cookie arrive through the CDN
+   unchanged, and no private page is cached (checks 3 to 6).
+7. The platform's own logs show no canary, on a cold start too (check 11).
+8. The Hobby firewall allows the rate-limit rule in section 6, and it answers 429 (check 12).
+9. Neon's branch per preview gets its own database and the build migrates it (section 12).
+10. A cold Neon database answers within Prisma's connect timeout; otherwise add
+    `connect_timeout=15` (section 3).
+11. The cron runs once a day in its hour and its run completes within the budget (check 8,
+    section 9).
