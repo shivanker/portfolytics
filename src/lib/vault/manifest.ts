@@ -72,6 +72,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       wrappedPrivateKey: { class: "private", reason: "the X25519 private key wrapped under a data-key subkey" },
       sessionEpoch: metadata("signs out every session when bumped"),
       debugUntil: metadata("the user's time-boxed debug window"),
+      debugTag: index("debug-window tag over the user id and the window's end: a window the user's key did not make is not honoured"),
       signInFailures: metadata("sign-in throttling"),
       signInBlockedUntil: metadata("sign-in throttling"),
       knownDeviceSignInFailures: metadata("sign-in throttling"),

@@ -36,38 +36,42 @@ function unauthorized(): Error {
   return Object.assign(new Error("Unauthorized"), { status: 401 });
 }
 
-/** Who is signed in: identity and preferences (metadata), never key material. */
+/**
+ * Who is signed in: identity and preferences (metadata), never key material. `debugUntil` is
+ * the end of the debug window only when the window is honoured (its tag verified), else null.
+ */
 export type SessionUser = Pick<User, "id" | "email" | "role" | "baseCurrency" | "debugUntil">;
 
-function identityOf(user: User): SessionUser {
-  return { id: user.id, email: user.email, role: user.role, baseCurrency: user.baseCurrency, debugUntil: user.debugUntil };
+function identityOf(session: Extract<ResolvedSession, { ok: true }>): SessionUser {
+  const { user, context } = session;
+  return { id: user.id, email: user.email, role: user.role, baseCurrency: user.baseCurrency, debugUntil: context.debug ? user.debugUntil : null };
 }
 
 /** The signed-in user, or null. */
 export async function getCurrentUser(): Promise<SessionUser | null> {
   const session = await currentSession();
-  return session.ok ? identityOf(session.user) : null;
+  return session.ok ? identityOf(session) : null;
 }
 
 /** The signed-in identity for a page that reads no private rows; redirects to /login without a session. */
 export async function requireUser(): Promise<SessionUser> {
   const session = await currentSession();
   if (!session.ok) redirect("/login");
-  return identityOf(session.user);
+  return identityOf(session);
 }
 
 /** The signed-in identity for a route that reads no private rows; throws a 401 error without a session. */
 export async function requireApiUser(): Promise<SessionUser> {
   const session = await currentSession();
   if (!session.ok) throw unauthorized();
-  return identityOf(session.user);
+  return identityOf(session);
 }
 
 /** The identity and the vault context of this page request; redirects to /login without a session. */
 export async function requirePageSession(): Promise<{ user: SessionUser; vault: VaultContext }> {
   const session = await currentSession();
   if (!session.ok) redirect("/login");
-  return { user: identityOf(session.user), vault: session.context };
+  return { user: identityOf(session), vault: session.context };
 }
 
 /** The vault context of this page request; redirects to /login without a valid session. */

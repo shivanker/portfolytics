@@ -109,6 +109,9 @@ model User {
   sessionEpoch              Int                            @default(0)
   /// Verbose logging for this user's requests until this time (set only by the user).
   debugUntil                DateTime?
+  /// Keyed tag (blind index "debug-window") over the user id and `debugUntil`; the window is
+  /// honoured only when it verifies, so a database writer cannot open it.
+  debugTag                  String?
   /// Per-account sign-in back-off, one counter for unrecognised browsers and one for
   /// browsers that signed in to this account before (src/lib/security/throttle.ts).
   signInFailures            Int                            @default(0)

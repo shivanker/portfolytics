@@ -20,7 +20,9 @@ import {
   unlockWithRecoveryCode,
   verifyDataKey
 } from "@/lib/security/ceremony";
-import { secretsEqual, type DataKey, type RecoveryCode } from "@/lib/vault/crypto";
+import { secretsEqual, type DataKey, type IndexKey, type RecoveryCode } from "@/lib/vault/crypto";
+import type { VaultContext } from "@/lib/vault/context";
+import { debugWindowTag } from "@/lib/vault/indexes";
 import type { SignUpPolicy } from "@/lib/security/config";
 import type { KnownDeviceClaims } from "@/lib/security/session-token";
 import { CLEARED_THROTTLE, claimSignInAttempt, clearSignInFailures, type ThrottleLane } from "@/lib/security/throttle";
@@ -243,14 +245,26 @@ export const DEBUG_MAX_MINUTES = 120;
 /**
  * Opens (for `minutes`, default 30, at most 120) or closes (`null`) this user's debug window.
  * Only the signed-in user calls this, for themselves; there is no global or operator switch.
+ * The window is stored with a keyed tag over the user id and its end
+ * (`debugWindowTag`, under the user's index key), so a window a database writer sets is not
+ * honoured (`debugActive`).
  */
-export async function setDebugWindow(db: Db, userId: string, minutes: number | null, now = new Date()): Promise<Date | null> {
+export async function setDebugWindow(db: Db, vault: VaultContext, minutes: number | null, now = new Date()): Promise<Date | null> {
   const until = minutes === null ? null : new Date(now.getTime() + Math.min(Math.max(1, Math.floor(minutes)), DEBUG_MAX_MINUTES) * 60_000);
-  await db.user.update({ where: { id: userId }, data: { debugUntil: until } });
+  const debugTag = until === null ? null : debugWindowTag(vault.keys.indexKey, vault.userId, until);
+  await db.user.update({ where: { id: vault.userId }, data: { debugUntil: until, debugTag } });
   return until;
 }
 
-/** Whether the debug window is open at `now`. */
-export function debugActive(debugUntil: Date | null, now = new Date()): boolean {
-  return debugUntil !== null && debugUntil.getTime() > now.getTime();
+/**
+ * Whether the debug window is open at `now`: it ends in the future, no more than 120 minutes
+ * ahead, and its tag is the one this user's index key gives for that end. A window without a
+ * tag, with a tag made for another user or end, or reaching further ahead is closed.
+ */
+export function debugActive(user: Pick<User, "id" | "debugUntil" | "debugTag">, indexKey: IndexKey, now = new Date()): boolean {
+  const until = user.debugUntil;
+  if (until === null || user.debugTag === null) return false;
+  const remaining = until.getTime() - now.getTime();
+  if (remaining <= 0 || remaining > DEBUG_MAX_MINUTES * 60_000) return false;
+  return secretsEqual(user.debugTag, debugWindowTag(indexKey, user.id, until));
 }

@@ -212,7 +212,8 @@ describe("regression vectors (stored data depends on these formats never changin
       ["import-identity", "acct:2024-01-02:BUY:10", "dYaJ77VNPtLOeQUGIKXLcg"],
       ["account-identity", "synthetic-broker:ACC-0001", "BPYEgf6lAJWiTInZ73eIqQ"],
       ["content-identity", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "vSvIni67CGP1_xomjWilTg"],
-      ["valuation-fingerprint", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "uf2KktIikH9u0fgR8W8ACg"]
+      ["valuation-fingerprint", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "uf2KktIikH9u0fgR8W8ACg"],
+      ["debug-window", "user_test_1|2026-01-02T03:04:05.000Z", "dQ_v_tRmhWO_8-WPpXzbqg"]
     ];
     for (const [domain, value, expected] of cases) expect(blindIndex(FIXED_VAULT_KEYS.indexKey, domain, value)).toBe(expected);
     expect(blindIndex(FIXED_VAULT_KEYS.indexKey, "content-identity", Buffer.from("instr_test_1"))).toBe("2POf-2GkP4mfHmG9noiVKQ");

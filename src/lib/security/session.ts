@@ -11,7 +11,8 @@
  *   4. derive the subkeys from the cookie's data key and prove them by unwrapping the user's
  *      private key (`verifyDataKey`), so a cookie minted with AUTH_SECRET but without the real
  *      data key fails;
- *   5. build the `VaultContext` with `debug` from the user's `debugUntil`.
+ *   5. build the `VaultContext` with `debug` from the user's `debugUntil`, honoured only when
+ *      its keyed tag verifies under the user's index key and it ends at most 120 minutes ahead.
  */
 import type { NextResponse } from "next/server";
 import type { PrismaClient, User } from "@prisma/client";
@@ -45,7 +46,7 @@ export async function resolveSessionToken(db: PrismaClient, token: string | unde
     if (user.sessionEpoch !== claims.epoch) return reject("stale_epoch", user.id);
     const keys = verifyDataKey(user, claims.dataKey);
     if (!keys) return reject("key_mismatch", user.id);
-    return { ok: true, user, context: new VaultContext({ userId: user.id, role: user.role, keys, debug: debugActive(user.debugUntil, now) }) };
+    return { ok: true, user, context: new VaultContext({ userId: user.id, role: user.role, keys, debug: debugActive(user, keys.indexKey, now) }) };
   } finally {
     claims.dataKey.fill(0);
   }

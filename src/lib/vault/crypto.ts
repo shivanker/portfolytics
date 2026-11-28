@@ -752,14 +752,21 @@ export function open(payloadKey: PayloadKey | PreparedPayloadKey, sealed: Uint8A
 // ---------------------------------------------------------------------------------------
 
 /** The closed set of blind-index domains (see `docs/PRIVACY_MODEL.md` "Blind indexes"). */
-export type BlindIndexDomain = "instrument" | "import-identity" | "account-identity" | "content-identity" | "valuation-fingerprint";
+export type BlindIndexDomain =
+  | "instrument"
+  | "import-identity"
+  | "account-identity"
+  | "content-identity"
+  | "valuation-fingerprint"
+  | "debug-window";
 
 const BLIND_INDEX_DOMAINS: ReadonlySet<string> = new Set<BlindIndexDomain>([
   "instrument",
   "import-identity",
   "account-identity",
   "content-identity",
-  "valuation-fingerprint"
+  "valuation-fingerprint",
+  "debug-window"
 ]);
 const BLIND_INDEX_BYTES = 16;
 

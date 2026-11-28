@@ -23,6 +23,7 @@ import { sealSessionToken } from "@/lib/security/session-token";
 import { FREE_ATTEMPTS } from "@/lib/security/throttle";
 import { derivePasswordKeys, generateDataKey, generateSalt, open, payloadAad, seal, serverSecretKey, wrapKey, type VaultKeys } from "@/lib/vault/crypto";
 import { FAST_KDF, TINY_KDF } from "@/lib/security/__tests__/fast-kdf";
+import { debugWindowTag } from "@/lib/vault/indexes";
 
 vi.mock("@/lib/vault/crypto", async (importOriginal) => (await import("@/lib/security/__tests__/fast-kdf")).fastKdfCryptoMock(importOriginal as never));
 
@@ -470,6 +471,45 @@ describe("debug window", () => {
     expect(closed.ok && closed.context.debug).toBe(false);
 
     expect((await debugRoute(post("/api/auth/debug", { enabled: true, minutes: 500 }))).status).toBe(400);
+  });
+
+  it("a window a database writer sets, extends, or moves to another user is not honoured (review finding 8)", async () => {
+    const { user } = await signUpUser("victor");
+    const { user: other } = await signUpUser("wendy");
+    const token = sessionOf(await login("victor", PASSWORD));
+    jar.session = token;
+    const debugOf = async (now?: Date) => {
+      const resolved = await contextFor(token, now);
+      if (!resolved.ok) throw new Error("setup");
+      return resolved.context.debug;
+    };
+
+    // The operator opens a window with one UPDATE: no tag, so closed.
+    await prisma.user.update({ where: { id: user.id }, data: { debugUntil: new Date(Date.now() + 10 * 60_000) } });
+    expect(await debugOf()).toBe(false);
+    expect((await requireUser()).debugUntil).toBeNull();
+
+    // The user opens one; the operator then pushes its end out, or copies its tag to another
+    // user: the tag no longer matches.
+    await debugRoute(post("/api/auth/debug", { enabled: true, minutes: 20 }));
+    expect(await debugOf()).toBe(true);
+    const row = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    expect(row.debugTag).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    await prisma.user.update({ where: { id: user.id }, data: { debugUntil: new Date(row.debugUntil!.getTime() + 60_000) } });
+    expect(await debugOf()).toBe(false);
+    await prisma.user.update({ where: { id: user.id }, data: { debugUntil: row.debugUntil } });
+    expect(await debugOf()).toBe(true);
+    await prisma.user.update({ where: { id: other.id }, data: { debugUntil: row.debugUntil, debugTag: row.debugTag } });
+    const otherToken = sessionOf(await login("wendy", PASSWORD));
+    const otherSession = await contextFor(otherToken);
+    expect(otherSession.ok && otherSession.context.debug).toBe(false);
+
+    // Even with a valid tag, a window ending more than 120 minutes ahead is refused.
+    const keys = (await contextFor(token)) as Extract<Awaited<ReturnType<typeof contextFor>>, { ok: true }>;
+    const far = new Date(Date.now() + 121 * 60_000);
+    await prisma.user.update({ where: { id: user.id }, data: { debugUntil: far, debugTag: debugWindowTag(keys.context.keys.indexKey, user.id, far) } });
+    expect(await debugOf()).toBe(false);
+    expect(await debugOf(new Date(Date.now() + 2 * 60_000))).toBe(true);
   });
 
   it("in production, log.debug writes only for a context whose window is open", async () => {
