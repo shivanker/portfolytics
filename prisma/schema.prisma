@@ -558,32 +558,33 @@ model UserAnalyticsSettings {
 
 /// One user's valuation cache (docs/ARCHITECTURE.md "Valuation Snapshot"): the engine's output
 /// as three compressed blobs encoded with the vault payload codec, plus the build lease. Derived
-/// and disposable; rebuilt in-request; never evidence. Plaintext until WP5 seals the blobs.
+/// and disposable; rebuilt in-request; never evidence. Plaintext: the build id, engine version,
+/// times, the lease, and the keyed fingerprint; the date range and the blobs are sealed, bound
+/// to the build id (src/lib/valuation/snapshot-store.ts).
 model ValuationSnapshot {
-  userId          String    @id
+  userId         String    @id
   /// Changes on every successful build; the "run id" pages and routes report.
-  buildId         String?
-  engineVersion   Int?
-  inputsHash      String?
-  baseCurrency    String?
-  timeZone        String?
-  fromDate        DateTime? @db.Date
-  toDate          DateTime? @db.Date // valuation date (today in the user's zone)
-  latestPriceDate DateTime? @db.Date
-  buildStartedAt  DateTime?
-  builtAt         DateTime?
-  durationMs      Int?
-  computeMs       Int?
-  /// Stats and issues.
-  summary         Bytes?
-  /// One series per account and calendar day.
-  accountDays     Bytes?
-  /// Position-days grouped by position, each group compressed on its own (lazy decoding).
-  positionDays    Bytes?
+  buildId        String?
+  engineVersion  Int?
+  /// The inputs fingerprint as a keyed hash (blind index), so it is not a stable digest.
+  inputsHash     String?
+  /// Sealed: base currency, time zone, first day, valuation date, latest close used, and a
+  /// copy of the engine version.
+  meta           Bytes?
+  buildStartedAt DateTime?
+  builtAt        DateTime?
+  durationMs     Int?
+  computeMs      Int?
+  /// Sealed: stats and issues.
+  summary        Bytes?
+  /// Sealed: one series per account and calendar day.
+  accountDays    Bytes?
+  /// Sealed: position-days grouped by position, each group compressed on its own (lazy decoding).
+  positionDays   Bytes?
   /// The build lease: at most one build per user; a lease older than 15 minutes is abandoned.
-  pendingBuildId  String?
-  buildingSince   DateTime?
+  pendingBuildId String?
+  buildingSince  DateTime?
   /// The last build that failed after the current content was built (cleared by a success).
-  lastFailedAt    DateTime?
-  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lastFailedAt   DateTime?
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 }

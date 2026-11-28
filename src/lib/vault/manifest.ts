@@ -231,14 +231,27 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       updatedAt: metadata("timestamp: the version an editor sends back, so a stale save is refused")
     }
   },
-
-  // ---------------------------------------------------------------------------------------
-  // Private models WP5b converts
-  // ---------------------------------------------------------------------------------------
-  ValuationSnapshot: pendingModel([
-    "userId", "buildId", "engineVersion", "inputsHash", "baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "buildStartedAt",
-    "builtAt", "durationMs", "computeMs", "summary", "accountDays", "positionDays", "pendingBuildId", "buildingSince", "lastFailedAt"
-  ]),
+  ValuationSnapshot: {
+    kind: "private",
+    reason: "one user's derived valuation cache and its build lease (src/lib/vault/repos/valuation-snapshots.ts)",
+    fields: {
+      userId: metadata("owning user and row id: one snapshot per user"),
+      buildId: metadata("build id: the run id routes report, and the binding of every sealed column of the build"),
+      engineVersion: metadata("engine version: a build from another engine version is not current"),
+      inputsHash: index("valuation-fingerprint of the inputs' SHA-256: tells a current build from a stale one"),
+      meta: sealedColumn("baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "engineVersion (authenticated copy)"),
+      buildStartedAt: metadata("timestamp: when the stored build started"),
+      builtAt: metadata("timestamp: when the stored build finished"),
+      durationMs: metadata("duration"),
+      computeMs: metadata("duration"),
+      summary: sealedColumn("stats and issues (compressed by the snapshot encoder)"),
+      accountDays: sealedColumn("one series per account and day (compressed by the snapshot encoder)"),
+      positionDays: sealedColumn("position index and one series per position (each compressed by the snapshot encoder)"),
+      pendingBuildId: metadata("the build lease: at most one build per user"),
+      buildingSince: metadata("the build lease: an old lease is abandoned"),
+      lastFailedAt: metadata("status: a build failed after the stored one")
+    }
+  },
 
   // ---------------------------------------------------------------------------------------
   // Shared reference data (no user id)

@@ -11,13 +11,14 @@ import type { Decimal } from "@/lib/decimal";
 import { prisma as defaultPrisma } from "@/lib/prisma";
 import { getValuationState, type ValuationState } from "@/lib/valuation/persist";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
+import type { VaultContext } from "@/lib/vault/context";
 
 export type ValuationStateSnapshot = ValuationState;
 
 /** Daily, calendar-filled close of a listing converted to `base`. */
 export type BaseCurrencyClose = { date: LocalDate; close: Decimal; stale: boolean };
 
-export type GetValuationState = (prisma: PrismaClient, userId: string) => Promise<ValuationStateSnapshot>;
+export type GetValuationState = (prisma: PrismaClient, vault: VaultContext) => Promise<ValuationStateSnapshot>;
 export type LoadBaseCurrencySeries = (
   prisma: PrismaClient,
   marketSymbolId: string,

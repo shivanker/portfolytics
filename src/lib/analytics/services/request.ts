@@ -10,7 +10,7 @@ import { loadAccounts, loadClassificationOverrides, loadTransactions } from "@/l
 import { openSnapshot } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
 
-export const requestSnapshot = cache((prisma: PrismaClient, userId: string, buildId: string) => openSnapshot(prisma, userId, buildId));
+export const requestSnapshot = cache((prisma: PrismaClient, vault: VaultContext, buildId: string) => openSnapshot(prisma, vault, buildId));
 export const requestTransactions = cache((prisma: PrismaClient, vault: VaultContext) => loadTransactions(prisma, vault));
 export const requestAccounts = cache((prisma: PrismaClient, vault: VaultContext) => loadAccounts(prisma, vault));
 export const requestClassifications = cache((prisma: PrismaClient, vault: VaultContext) => loadClassificationOverrides(prisma, vault));

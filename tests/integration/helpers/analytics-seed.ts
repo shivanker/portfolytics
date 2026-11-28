@@ -12,7 +12,7 @@ import { D } from "@/lib/decimal";
 import type { PortfolioDayRow, PositionDayRow } from "@/lib/valuation/engine";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
 import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
-import { bytes } from "@/lib/valuation/snapshot-store";
+import { claimBuildLease, storeBuild } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedTransactions, type TransactionSeed } from "./ledger-seed";
 import { createVaultUser } from "./vault-user";
@@ -62,6 +62,7 @@ export const dbDate = (d: string) => new Date(`${d}T00:00:00.000Z`);
 
 type SeededBuild = {
   userId: string;
+  vault: VaultContext;
   fromDate: string;
   toDate: string;
   latestPriceDate: string | null;
@@ -87,7 +88,9 @@ async function writeSnapshot(prisma: PrismaClient, runId: string) {
     issues: build.issues,
     stats: {} as never
   });
-  const content = {
+  // Stored through the snapshot store, sealed exactly as a build stores it.
+  if (!(await claimBuildLease(prisma, build.userId, runId))) throw new Error("seeded snapshot: the build lease is held");
+  const stored = await storeBuild(prisma, build.vault, {
     buildId: runId,
     engineVersion: 1,
     inputsHash: `hash-${build.userId}`,
@@ -100,11 +103,9 @@ async function writeSnapshot(prisma: PrismaClient, runId: string) {
     builtAt: new Date("2026-01-01T06:00:05.000Z"),
     durationMs: 5000,
     computeMs: 1,
-    summary: bytes(blobs.summary),
-    accountDays: bytes(blobs.accountDays),
-    positionDays: bytes(blobs.positionDays)
-  };
-  await prisma.valuationSnapshot.upsert({ where: { userId: build.userId }, create: { userId: build.userId, ...content }, update: content });
+    blobs
+  });
+  if (!stored) throw new Error("seeded snapshot: not stored");
 }
 
 const dec = (value: string) => D(value);
@@ -117,9 +118,9 @@ export async function insertIssues(prisma: PrismaClient, runId: string, issues: 
 }
 
 /** Starts a seeded build for the user; `activate: false` keeps it out of the user's snapshot. */
-export async function createRun(prisma: PrismaClient, userId: string, opts: { fromDate: string; toDate: string; latestPriceDate?: string; activate?: boolean; timeZone?: string }) {
+export async function createRun(prisma: PrismaClient, vault: VaultContext, opts: { fromDate: string; toDate: string; latestPriceDate?: string; activate?: boolean; timeZone?: string }) {
   const run = { id: randomUUID() };
-  seeded.set(run.id, { userId, fromDate: opts.fromDate, toDate: opts.toDate, latestPriceDate: opts.latestPriceDate ?? null, timeZone: opts.timeZone ?? "Europe/London", active: opts.activate !== false, portfolioDays: [], positionDays: [], issues: [] });
+  seeded.set(run.id, { userId: vault.userId, vault, fromDate: opts.fromDate, toDate: opts.toDate, latestPriceDate: opts.latestPriceDate ?? null, timeZone: opts.timeZone ?? "Europe/London", active: opts.activate !== false, portfolioDays: [], positionDays: [], issues: [] });
   await writeSnapshot(prisma, run.id);
   return run;
 }
@@ -276,7 +277,7 @@ export async function seedLatencyPortfolio(prisma: PrismaClient) {
   const instruments = await Promise.all(
     Array.from({ length: INSTRUMENTS }, (_, i) => prisma.instrument.create({ data: { name: `Latency Instrument ${i}`, symbol: `LAT${i}.L`, currency: "GBP" } }))
   );
-  const run = await createRun(prisma, user.id, { fromDate: LATENCY_START, toDate: LATENCY_END, latestPriceDate: LATENCY_END });
+  const run = await createRun(prisma, vault, { fromDate: LATENCY_START, toDate: LATENCY_END, latestPriceDate: LATENCY_END });
   let sampleAccount = "";
   const days = dayList(LATENCY_START, LATENCY_END);
   const portfolioRows: Array<{ accountId: string; date: Date; unpricedPositions: number } & Record<"holdingsValue" | "cashValue" | "totalValue" | "deposits" | "withdrawals" | "externalFlow" | "dividends" | "interest" | "fees" | "fxEffect" | "realisedGain" | "costBasis" | "marketPricedValue", string> & { runId: string; userId: string }> = [];

@@ -27,6 +27,7 @@ import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
 import { claimBuildLease, readSnapshotState, releaseFailedBuild, storeBuild, type SnapshotMeta } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import type { VaultContext } from "@/lib/vault/context";
+import { fingerprintIndex } from "@/lib/vault/indexes";
 
 export type RebuildStatus = "SKIPPED_UNCHANGED" | "BUILT" | "BUSY";
 /** `runId` is the stored build's id (the "run" of the route and DTO contracts). */
@@ -47,10 +48,11 @@ export async function rebuildValuation(
   const userId = vault.userId;
   const { baseCurrency, timeZone } = await loadValuationSettings(prisma, userId);
   const valuationDate = todayIn(timeZone, opts?.now ?? new Date());
-  const inputsHash = await computeValuationInputsHash(prisma, userId, valuationDate);
+  // Stored keyed (docs/ARCHITECTURE.md "Valuation Snapshot"); compared in the same form.
+  const inputsHash = fingerprintIndex(vault, await computeValuationInputsHash(prisma, userId, valuationDate));
 
   if (!opts?.force) {
-    const { snapshot } = await readSnapshotState(prisma, userId);
+    const { snapshot } = await readSnapshotState(prisma, vault);
     if (snapshot && snapshot.inputsHash === inputsHash) return { status: "SKIPPED_UNCHANGED", runId: snapshot.id };
   }
 
@@ -65,7 +67,7 @@ export async function rebuildValuation(
     const computeMs = Date.now() - computeStarted;
     const blobs = encodeValuationSnapshot(result);
     await opts?.hooks?.beforeStore?.(buildId);
-    const stored = await storeBuild(prisma, userId, {
+    const stored = await storeBuild(prisma, vault, {
       buildId,
       engineVersion: VALUATION_ENGINE_VERSION,
       inputsHash,
@@ -96,6 +98,7 @@ export async function rebuildValuation(
 export type ValuationState = {
   /** The stored build, or null when the user has none yet. */
   snapshot: SnapshotMeta | null;
+  /** The SHA-256 fingerprint of the current inputs (the stored build keeps only its keyed form). */
   currentHash: string;
   /** The stored build was made from the current inputs. */
   isCurrent: boolean;
@@ -105,14 +108,15 @@ export type ValuationState = {
   lastFailedAt: Date | null;
 };
 
-export async function getValuationState(prisma: PrismaClient, userId: string, opts?: { now?: Date }): Promise<ValuationState> {
+export async function getValuationState(prisma: PrismaClient, vault: VaultContext, opts?: { now?: Date }): Promise<ValuationState> {
+  const userId = vault.userId;
   const { timeZone } = await loadValuationSettings(prisma, userId);
   const valuationDate = todayIn(timeZone, opts?.now ?? new Date());
-  const [state, currentHash] = await Promise.all([readSnapshotState(prisma, userId), computeValuationInputsHash(prisma, userId, valuationDate)]);
+  const [state, currentHash] = await Promise.all([readSnapshotState(prisma, vault), computeValuationInputsHash(prisma, userId, valuationDate)]);
   return {
     snapshot: state.snapshot,
     currentHash,
-    isCurrent: Boolean(state.snapshot && state.snapshot.inputsHash === currentHash),
+    isCurrent: Boolean(state.snapshot && state.snapshot.inputsHash === fingerprintIndex(vault, currentHash)),
     running: state.building,
     lastFailedAt: state.lastFailedAt
   };

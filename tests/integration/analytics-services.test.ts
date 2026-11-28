@@ -144,7 +144,7 @@ async function seed(): Promise<Ids> {
   await insertTransactions(prisma, userC.vault, [{ accountId: cAcc.id, type: "DEPOSIT", date: "2025-01-01", amount: "100" }]);
 
   // User A's run.
-  const run = await createRun(prisma, userA.id, { fromDate: "2025-01-01", toDate: END, latestPriceDate: END });
+  const run = await createRun(prisma, userA.vault, { fromDate: "2025-01-01", toDate: END, latestPriceDate: END });
   const tDays = dayList("2025-01-01", END);
   const alphRows = tDays.map((d) => {
     const qty = d < "2025-03-10" ? 10 : 5;
@@ -209,7 +209,7 @@ async function seed(): Promise<Ids> {
   ]);
 
   // User B's run: same ALPH instrument, a different portfolio.
-  const runB = await createRun(prisma, userB.id, { fromDate: "2025-01-01", toDate: END });
+  const runB = await createRun(prisma, userB.vault, { fromDate: "2025-01-01", toDate: END });
   const bDays = dayList("2025-01-01", END);
   await insertPositionDays(prisma, runB.id, userB.id, bAcc.id, alph.id, bDays.map((d) => ({ date: d, quantity: "50", price: String(alphPrice(d)), value: String(50 * alphPrice(d)), costBasis: "2500", ...(d === "2025-01-01" ? { tradeCash: "-2500" } : {}) })));
   await insertPositionDays(prisma, runB.id, userB.id, bAcc.id, bOnly.id, bDays.map((d) => ({ date: d, quantity: "10", price: "10", value: "100", costBasis: "100", ...(d === "2025-01-01" ? { tradeCash: "-100" } : {}) })));
@@ -240,8 +240,8 @@ beforeAll(async () => {
   setAnalyticsDeps({
     prisma,
     // A seeded snapshot has no real inputs fingerprint, so treat any stored build as current.
-    getValuationState: async (db, userId) => {
-      const { snapshot } = await readSnapshotState(db, userId);
+    getValuationState: async (db, vault) => {
+      const { snapshot } = await readSnapshotState(db, vault);
       return { snapshot, currentHash: snapshot?.inputsHash ?? "", isCurrent: snapshot !== null, running: false, lastFailedAt: null };
     },
     loadBaseCurrencySeries: async (_prisma, marketSymbolId, _base, from, to) =>
@@ -637,7 +637,7 @@ describe("coverage at the closing date being analysed (review item 3)", () => {
       { accountId: account.id, type: "DEPOSIT", date: "2025-01-01", amount: "1000" },
       { accountId: account.id, type: "BUY", date: "2025-01-01", amount: "-500", instrumentId: eps.id, quantity: "10", price: "50" }
     ]);
-    const run = await createRun(prisma, user.id, { fromDate: "2025-01-01", toDate: END, latestPriceDate: END });
+    const run = await createRun(prisma, user.vault, { fromDate: "2025-01-01", toDate: END, latestPriceDate: END });
     const days = dayList("2025-01-01", END);
     const priced = (d: string) => d >= "2025-02-15";
     await insertPositionDays(
@@ -738,7 +738,7 @@ describe("display identities with fractional pennies", () => {
       { accountId: account.id, type: "DEPOSIT", date: "2025-01-01", amount: "1000.005" },
       { accountId: account.id, type: "BUY", date: "2025-01-01", amount: "-500.001", instrumentId: frac.id, quantity: "3", price: "166.667" }
     ]);
-    const run = await createRun(prisma, user.id, { fromDate: "2025-01-01", toDate: END });
+    const run = await createRun(prisma, user.vault, { fromDate: "2025-01-01", toDate: END });
     const days = dayList("2025-01-01", END);
     let cash = new Decimal("500.004");
     const positionRows: Array<{ date: string } & PositionValues> = [];

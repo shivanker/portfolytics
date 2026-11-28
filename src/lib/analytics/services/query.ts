@@ -120,7 +120,7 @@ const requestContextReads = cache((prisma: PrismaClient, vault: VaultContext, ge
   Promise.all([
     prisma.user.findUnique({ where: { id: vault.userId }, select: { baseCurrency: true } }),
     loadBenchmarks(prisma),
-    getState(prisma, vault.userId),
+    getState(prisma, vault),
     prisma.userAnalyticsSettings.findUnique({ where: { userId: vault.userId } }),
     loadRawAccounts(prisma, vault)
   ])

@@ -59,7 +59,7 @@ async function seed() {
     { accountId: account.id, type: "BUY", date: "2025-02-10", amount: "-200", instrumentId: rtrp.id, quantity: "10", price: "20" },
     { accountId: account.id, type: "SELL", date: "2025-02-10", amount: "195", instrumentId: rtrp.id, quantity: "-10", price: "19.5" }
   ]);
-  const run = await createRun(prisma, user.id, { fromDate: START, toDate: END, latestPriceDate: END });
+  const run = await createRun(prisma, vault, { fromDate: START, toDate: END, latestPriceDate: END });
   const days = dayList(START, END);
   await insertPositionDays(
     prisma,
@@ -120,8 +120,8 @@ beforeAll(async () => {
   setAnalyticsDeps({
     prisma,
     // A seeded snapshot has no real inputs fingerprint, so treat any stored build as current.
-    getValuationState: async (db, userId) => {
-      const { snapshot } = await readSnapshotState(db, userId);
+    getValuationState: async (db, vault) => {
+      const { snapshot } = await readSnapshotState(db, vault);
       return { snapshot, currentHash: snapshot?.inputsHash ?? "", isCurrent: snapshot !== null, running: false, lastFailedAt: null };
     },
     loadBaseCurrencySeries: async () => []

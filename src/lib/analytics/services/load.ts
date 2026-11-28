@@ -31,7 +31,7 @@ const dec = (v: string | null | undefined): Decimal => (v === null || v === unde
 export function loadSnapshotView(ctx: AnalyticsContext): Promise<ValuationSnapshotView> {
   const run = ctx.run;
   if (!run) return Promise.reject(new Error("No stored valuation"));
-  return memo(ctx, `snapshot|${run.id}`, () => requestSnapshot(ctx.prisma, ctx.userId, run.id));
+  return memo(ctx, `snapshot|${run.id}`, () => requestSnapshot(ctx.prisma, ctx.vault, run.id));
 }
 
 function scopeKey(ctx: AnalyticsContext, name: string, ...extra: string[]): string {

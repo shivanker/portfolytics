@@ -96,9 +96,7 @@ describe("vault manifest", () => {
   });
 
   it("documents the models still stored in plaintext (the gap WP5b closes)", () => {
-    expect(notYetEncryptedModels()).toEqual([
-      "ValuationSnapshot"
-    ]);
+    expect(notYetEncryptedModels()).toEqual([]);
   });
 
   it("names the shared catalogue tables", () => {

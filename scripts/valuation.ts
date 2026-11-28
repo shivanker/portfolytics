@@ -30,7 +30,7 @@ import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { decodeAllRows, decodeSummary, encodeValuationSnapshot, PRICE_ROUNDING, SNAPSHOT_MONEY_DECIMALS } from "@/lib/valuation/snapshot";
 import { readSnapshotBlobs } from "@/lib/valuation/snapshot-store";
-import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
+import { SCRIPT_UNLOCK_USAGE, unlockScriptVault, type VaultContext } from "@/lib/vault/context";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -57,11 +57,11 @@ async function rebuild(email: string | undefined) {
   const started = Date.now();
   const result = await rebuildValuation(prisma, user.vault, { force: process.argv.includes("--force") });
   console.log(`rebuild: ${result.status}${result.runId ? ` run ${result.runId}` : ""} in ${Date.now() - started} ms`);
-  if (result.status === "BUILT") await printRun(user.id);
+  if (result.status === "BUILT") await printRun(user.vault);
 }
 
-async function printRun(userId: string) {
-  const state = await getValuationState(prisma, userId);
+async function printRun(vault: VaultContext) {
+  const state = await getValuationState(prisma, vault);
   const run = state.snapshot;
   if (!run) {
     console.log(`No stored valuation.${state.lastFailedAt ? ` The last build failed at ${state.lastFailedAt.toISOString()}.` : ""}`);
@@ -75,7 +75,7 @@ async function printRun(userId: string) {
     `Built ${run.builtAt.toISOString()} in ${run.durationMs ?? "-"} ms (compute ${run.computeMs ?? "-"} ms); current: ${state.isCurrent ? "yes" : "NO (inputs changed)"}; ` +
       `a build is running: ${state.running ? "yes" : "no"}${state.lastFailedAt ? `; a later build failed at ${state.lastFailedAt.toISOString()}` : ""}`
   );
-  const blobs = await readSnapshotBlobs(prisma, userId, run.id);
+  const blobs = await readSnapshotBlobs(prisma, vault, run.id);
   if (!blobs) return null;
   console.log(`Blob sizes: summary ${blobs.summary.length} B, account-days ${blobs.accountDays.length} B, position-days ${blobs.positionDays.length} B`);
   const summary = decodeSummary(blobs.summary);
@@ -93,7 +93,7 @@ async function printRun(userId: string) {
 
 async function status(email: string | undefined) {
   const user = await userByEmail(email);
-  const summary = await printRun(user.id);
+  const summary = await printRun(user.vault);
   if (!summary) return;
   const issues = [...summary.issues].sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : (a.date ?? "") < (b.date ?? "") ? -1 : (a.date ?? "") > (b.date ?? "") ? 1 : 0));
   const grouped = new Map<string, typeof issues>();
@@ -148,8 +148,8 @@ async function explain(email: string | undefined) {
     if (!rate && majorCurrency(explanation.result.currency) !== inputs.baseCurrency) console.log("  no rate: the position counts as UNPRICED");
   }
 
-  const { snapshot } = await getValuationState(prisma, user.id);
-  const blobs = snapshot ? await readSnapshotBlobs(prisma, user.id, snapshot.id) : null;
+  const { snapshot } = await getValuationState(prisma, user.vault);
+  const blobs = snapshot ? await readSnapshotBlobs(prisma, user.vault, snapshot.id) : null;
   if (snapshot && blobs) {
     const account = arg("account");
     const rows = decodeAllRows(blobs).positionDays.filter((row) => row.instrumentId === instrumentId && row.date === date && (!account || row.accountId === account));
@@ -195,14 +195,14 @@ async function verify(email: string | undefined) {
   );
   for (const problem of closing.slice(0, 20)) console.log(`  - ${problem}`);
 
-  const state = await getValuationState(prisma, user.id);
+  const state = await getValuationState(prisma, user.vault);
   let stored: "identical" | "different" | "none" = "none";
   if (!state.snapshot) {
     console.log("No stored valuation to compare.");
   } else if (!state.isCurrent) {
     console.log(`Stored build ${state.snapshot.id} is not current (inputs changed); rebuild before comparing it.`);
   } else {
-    const blobs = await readSnapshotBlobs(prisma, user.id, state.snapshot.id);
+    const blobs = await readSnapshotBlobs(prisma, user.vault, state.snapshot.id);
     if (!blobs) throw new Error("The stored build changed while it was being read; run verify again");
     // The recomputation, encoded exactly as a build stores it. Encoding is deterministic, so
     // equal bytes mean equal content; a row-by-row comparison names any difference.

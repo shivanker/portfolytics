@@ -10,6 +10,10 @@
  * | import-identity | today's dedupe key (`computeDedupKey` in `src/lib/ledger/dedup.ts`)     |
  * | account-identity| the ledger account key `<institution slug>:<durable key>`               |
  * | content-identity| the SHA-256 hex digest of the uploaded content                          |
+ * | valuation-fingerprint | the SHA-256 hex of a valuation's inputs (`src/lib/valuation/fingerprint.ts`) |
+ *
+ * The valuation fingerprint is not used for lookups: it is stored keyed so that the stored
+ * fingerprint is not a stable, unkeyed digest of the user's metadata.
  *
  * The import identity hashes the dedupe key itself, so it is derived from exactly the facts
  * the dedupe key is: the same file imported twice by one user still collides on the unique
@@ -36,4 +40,8 @@ export function accountIdentityIndex(vault: VaultContext, ledgerAccountKey: stri
 
 export function contentIdentityIndex(vault: VaultContext, sha256Hex: string): string {
   return blindIndex(vault.preparedKeys.indexKey, "content-identity", sha256Hex);
+}
+
+export function fingerprintIndex(vault: VaultContext, sha256Hex: string): string {
+  return blindIndex(vault.preparedKeys.indexKey, "valuation-fingerprint", sha256Hex);
 }

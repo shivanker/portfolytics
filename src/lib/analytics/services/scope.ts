@@ -108,7 +108,7 @@ export async function assertOwnAccount(prisma: PrismaClient, vault: VaultContext
 export async function isInstrumentVisible(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<boolean> {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(instrumentId)) return false;
   if (await hasInstrumentTransactions(prisma, vault, instrumentId)) return true;
-  return snapshotHasInstrument(prisma, vault.userId, instrumentId);
+  return snapshotHasInstrument(prisma, vault, instrumentId);
 }
 
 export async function assertVisibleInstrument(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<void> {
