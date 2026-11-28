@@ -30,6 +30,32 @@ migrating data from the predecessor.
 | Valuation cache | One encrypted snapshot per user, rebuilt in-request, read in memory. |
 | History | Fresh migrations (no deployed database exists). Squash to one `init` migration before the first deploy. |
 
+## Principles every package preserves
+
+The re-architecture changes where data lives and who can read it. It does not change what
+makes the numbers trustworthy. These carry over unchanged, and a package that would weaken
+one of them stops and reports instead.
+
+- **Correctness.** The ledger is the only source of holdings, cash, and returns. Money and
+  quantities are exact decimals end to end. The valuation's daily identity (change in value
+  equals flows plus income minus fees plus FX effect plus market movement) and its match
+  with ledger holdings stay provable by `scripts/valuation.ts verify`. Encrypting a row must
+  round-trip every value exactly.
+- **Replayability.** Every upload is kept verbatim (now encrypted) before any normalized
+  write, and each import batch owns exactly one raw payload. Imports stay idempotent: the
+  same file imported twice adds nothing. Rollback and re-import keep working. Derived data
+  (valuation snapshot, reconciliation runs) can be dropped and rebuilt from the ledger and
+  shared reference data at any time.
+- **Transparency.** Every figure a page shows can be traced to ledger rows, and every ledger
+  row to its import batch, raw payload, and source row. Economic fields are never silently
+  overwritten: differences surface as reviewable conflicts, corrections are their own
+  batches, and rows a parser could not support are reported with reasons. Each valued
+  position keeps its price source, so pages can keep stating how much of a figure rests on
+  market data and how much on estimates. Every market-data request stays audited.
+
+Encryption adds one constraint: replay and audit happen inside the owning user's session or
+an unlocked script, never by an operator alone.
+
 ## Status
 
 | Package | What | State |

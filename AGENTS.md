@@ -35,6 +35,20 @@ that identifies a real person or their accounts.
 - Real broker files used for manual testing live in the git-ignored `exports/` directory and
   are never committed, quoted, or summarised with their figures.
 
+## Principles
+
+Three properties make the numbers trustworthy, and they outrank convenience:
+
+- **Correctness.** The ledger is the truth; holdings, cash, and returns are derived from it
+  with exact decimals and checkable identities.
+- **Replayability.** Raw inputs are kept verbatim before anything is normalized. Imports are
+  idempotent, reversible, and re-runnable; derived data can always be rebuilt.
+- **Transparency.** Every figure traces to ledger rows, and every row to its batch, raw
+  payload, and source line. Nothing economic is silently changed, and estimates are labelled
+  as estimates.
+
+`docs/PLAN.md` "Principles every package preserves" spells these out.
+
 ## Important Invariants
 
 Ledger:
