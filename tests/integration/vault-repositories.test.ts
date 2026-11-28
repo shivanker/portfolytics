@@ -6,7 +6,7 @@
  * `numeric(36,12)` column stored (Postgres does the reference rounding), and that an import can
  * be replayed from its stored raw payload. All values are synthetic.
  */
-import { AccountType, ImportRowDisposition, PrismaClient, RawPayloadKind, TransactionSource, TransactionType } from "@prisma/client";
+import { AccountType, ImportRowDisposition, PrismaClient, RawPayloadKind, ReconciliationItemKind, ReconciliationStatus, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Decimal } from "@/lib/decimal";
 import { parseTransactionsCsv } from "@/lib/import/csv";
@@ -16,6 +16,7 @@ import { getAccount, upsertImportedAccount } from "@/lib/vault/repos/accounts";
 import { createImportBatch, getImportBatchWithRows, updateImportRow, type NewImportRow } from "@/lib/vault/repos/import-batches";
 import type { JsonValue } from "@/lib/vault/repos/json";
 import { getSnapshotSet, insertSnapshotSet } from "@/lib/vault/repos/broker-evidence";
+import { createReconciliationRun, listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
@@ -261,6 +262,41 @@ describe("broker snapshot sets round-trip exactly", () => {
       }
       expect(read.cashBalances.map((c) => c.currency)).toEqual(cashBalances.map((c) => c.currency));
       for (const [k, cash] of read.cashBalances.entries()) sameDecimal(cash.balance, cashBalances[k].balance);
+    }
+  });
+});
+
+describe("reconciliation runs round-trip exactly", () => {
+  it("random items with and without evidence, every nullable field", async () => {
+    const r = rng(31);
+    const instrument = await prisma.instrument.create({ data: { name: "Reconciliation round trip", currency: "GBP" } });
+    for (let i = 0; i < 5; i += 1) {
+      const items = Array.from({ length: int(r, 12) }, () => ({
+        accountId,
+        brokerSnapshotSetId: nullable(r, () => `set-${digits(r, 6)}`),
+        instrumentId: nullable(r, () => instrument.id),
+        kind: pick(r, Object.values(ReconciliationItemKind)),
+        currency: nullable(r, () => pick(r, ["GBP", "USD"])),
+        ledgerQuantity: nullable(r, () => exactDecimal(r)),
+        brokerQuantity: nullable(r, () => exactDecimal(r)),
+        ledgerAmount: nullable(r, () => exactDecimal(r)),
+        brokerAmount: nullable(r, () => exactDecimal(r)),
+        deltaQuantity: nullable(r, () => exactDecimal(r)),
+        deltaAmount: nullable(r, () => exactDecimal(r)),
+        status: pick(r, Object.values(ReconciliationStatus))
+      }));
+      const status = pick(r, Object.values(ReconciliationStatus));
+      const tolerance = { quantity: "0.000001", cash: "0.01", note: text(r) };
+      const created = await createReconciliationRun(prisma, vault, { status, tolerance, items });
+      const read = (await listReconciliationRuns(prisma, vault)).find((run) => run.id === created.id)!;
+      expect(read).toEqual(created);
+      expect(read).toMatchObject({ status, tolerance });
+      expect(read.items.map(({ accountId: a, brokerSnapshotSetId, instrumentId, kind, currency, status: st }) => ({ accountId: a, brokerSnapshotSetId, instrumentId, kind, currency, status: st }))).toEqual(
+        items.map(({ accountId: a, brokerSnapshotSetId, instrumentId, kind, currency, status: st }) => ({ accountId: a, brokerSnapshotSetId, instrumentId, kind, currency, status: st }))
+      );
+      for (const [k, item] of read.items.entries()) {
+        for (const field of ["ledgerQuantity", "brokerQuantity", "ledgerAmount", "brokerAmount", "deltaQuantity", "deltaAmount"] as const) sameDecimal(item[field], items[k][field]);
+      }
     }
   });
 });

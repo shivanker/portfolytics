@@ -6,7 +6,9 @@ import {
   TransactionType,
 } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { runReconciliation } from "@/lib/ledger/reconciliation";
+import { latestPresentedRun, runReconciliation } from "@/lib/ledger/reconciliation";
+import { deleteAccountIfEmpty } from "@/lib/vault/repos/accounts";
+import { listReconciliationRuns, RECONCILIATION_RUNS_KEPT } from "@/lib/vault/repos/reconciliation-runs";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { seedSnapshotSet } from "./helpers/evidence-seed";
@@ -446,3 +448,49 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     expect(run.items.every((item) => item.status === "MATCHED")).toBe(true);
   });
 });
+
+describe.sequential("stored reconciliation runs", () => {
+  it("keeps the newest runs per user and presents the newest with names", async () => {
+    const { user, account } = await createContext("kept-runs@example.com");
+    const other = await createContext("kept-runs-other@example.com");
+    const instrument = await createInstrument("KEPT");
+    await addLedgerPosition({ vault: user.vault, accountId: account.id, instrumentId: instrument.id, quantity: "1", key: "kept-position" });
+    await runReconciliation(prisma, other.user.vault);
+    const ids: string[] = [];
+    for (let i = 0; i < RECONCILIATION_RUNS_KEPT + 3; i += 1) ids.push((await runReconciliation(prisma, user.vault)).id);
+    const stored = await listReconciliationRuns(prisma, user.vault);
+    expect(stored.map((run) => run.id)).toEqual(ids.slice(-RECONCILIATION_RUNS_KEPT).reverse());
+    expect(await listReconciliationRuns(prisma, other.user.vault)).toHaveLength(1);
+    const latest = await latestPresentedRun(prisma, user.vault);
+    expect(latest?.id).toBe(ids.at(-1));
+    expect(latest?.items).toEqual([
+      expect.objectContaining({ accountId: account.id, instrumentId: instrument.id, status: "STALE", account: expect.objectContaining({ name: "Reconciliation account" }), instrument: expect.objectContaining({ symbol: "KEPT" }) })
+    ]);
+  });
+
+  it("deleting an empty account removes its results without evidence, and refuses one compared against evidence", async () => {
+    const { user, account } = await createContext("delete-account@example.com");
+    const empty = await seedAccount(prisma, user.vault, { institutionSlug: "reconciliation-test", name: "Empty", durableKey: "reconciliation-test:empty" });
+    const instrument = await createInstrument("DEL");
+    await addLedgerPosition({ vault: user.vault, accountId: account.id, instrumentId: instrument.id, quantity: "1", key: "kept" });
+    await addLedgerPosition({ vault: user.vault, accountId: empty.id, instrumentId: instrument.id, quantity: "2", key: "later-removed" });
+    // The empty account's only row is removed below; first record a STALE result for it.
+    const before = await runReconciliation(prisma, user.vault);
+    expect(before.items.map((item) => item.accountId).sort()).toEqual([account.id, empty.id].sort());
+    await prisma.transaction.deleteMany({ where: { accountId: empty.id } });
+
+    expect(await deleteAccountIfEmpty(prisma, user.vault, empty.id)).toBe(true);
+    const [run] = await listReconciliationRuns(prisma, user.vault);
+    expect(run).toMatchObject({ id: before.id, status: before.status });
+    expect(run.items.map((item) => item.accountId)).toEqual([account.id]);
+
+    const evidenced = await seedAccount(prisma, user.vault, { institutionSlug: "reconciliation-test", name: "Evidenced", durableKey: "reconciliation-test:evidenced" });
+    const set = await seedSnapshotSet(prisma, user.vault, { accountId: evidenced.id, asOf: new Date("2026-08-13T00:00:00.000Z"), positionsComplete: false, cashComplete: true, cashBalances: [{ currency: "GBP", balance: "0" }] });
+    expect((await runReconciliation(prisma, user.vault)).items).toContainEqual(expect.objectContaining({ accountId: evidenced.id, brokerSnapshotSetId: set.id }));
+    await runReconciliation(prisma, user.vault);
+    await prisma.brokerSnapshotSet.delete({ where: { id: set.id } });
+    expect(await deleteAccountIfEmpty(prisma, user.vault, evidenced.id)).toBe(false);
+    expect(await prisma.account.count({ where: { id: evidenced.id } })).toBe(1);
+  });
+});
+

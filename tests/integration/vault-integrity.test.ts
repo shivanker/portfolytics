@@ -22,6 +22,7 @@ import { VaultCryptoError } from "@/lib/vault/crypto";
 import { getAccount, getAccounts, listAccounts, ACCOUNT_PAYLOAD } from "@/lib/vault/repos/accounts";
 import { getSnapshotSet, listSnapshotSets, SNAPSHOT_SET_PAYLOAD } from "@/lib/vault/repos/broker-evidence";
 import { getImportBatchWithRows, listImportBatches } from "@/lib/vault/repos/import-batches";
+import { createReconciliationRun, latestReconciliationRun, listReconciliationRuns, RECONCILIATION_RUN_PAYLOAD } from "@/lib/vault/repos/reconciliation-runs";
 import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, listLedger, TRANSACTION_PAYLOAD } from "@/lib/vault/repos/transactions";
 import { openColumn, VaultIntegrityError } from "@/lib/vault/rows";
@@ -262,5 +263,38 @@ describe("broker evidence", () => {
     }
     // An explicit empty report stays distinct from a missing domain.
     expect(await getSnapshotSet(prisma, alice.vault, second.id)).toMatchObject({ positionsComplete: false, cashComplete: true, positions: [], cashBalances: [] });
+  });
+});
+
+describe("reconciliation runs", () => {
+  async function runsFor(user: User) {
+    const account = await seedAccount(prisma, user.vault, { institutionSlug: "integrity-broker", name: "Runs", durableKey: "integrity-broker:runs" });
+    const item = { accountId: account.id, brokerSnapshotSetId: "set-1", kind: "CASH" as const, currency: "GBP", ledgerAmount: "10", brokerAmount: "9", deltaAmount: "1", status: "MISMATCHED" as const };
+    const first = await createReconciliationRun(prisma, user.vault, { status: "MISMATCHED", tolerance: { cash: "0.01" }, items: [item], asOf: new Date("2024-02-01T00:00:00.000Z") });
+    const second = await createReconciliationRun(prisma, user.vault, { status: "MATCHED", tolerance: { cash: "0.01" }, items: [], asOf: new Date("2024-02-02T00:00:00.000Z") });
+    return { first, second };
+  }
+
+  it("another user can neither list nor open a run", async () => {
+    const { first } = await runsFor(alice);
+    expect(await latestReconciliationRun(prisma, bob.vault)).toBeNull();
+    expect(await listReconciliationRuns(prisma, bob.vault)).toEqual([]);
+    const stored = await prisma.reconciliationRun.findUniqueOrThrow({ where: { id: first.id }, select: { payload: true } });
+    expect(() => openColumn(bob.vault, RECONCILIATION_RUN_PAYLOAD, { table: "ReconciliationRun", column: "payload", rowId: first.id }, stored.payload)).toThrow(VaultCryptoError);
+  });
+
+  it("a payload moved to another run fails to open", async () => {
+    const { first, second } = await runsFor(alice);
+    const stored = await prisma.reconciliationRun.findUniqueOrThrow({ where: { id: first.id }, select: { payload: true } });
+    await prisma.reconciliationRun.update({ where: { id: second.id }, data: { payload: stored.payload } });
+    await expectCrypto(latestReconciliationRun(prisma, alice.vault));
+  });
+
+  it("a changed status or as-of time is detected", async () => {
+    const { second } = await runsFor(alice);
+    await prisma.reconciliationRun.update({ where: { id: second.id }, data: { status: "MISMATCHED" } });
+    await expectIntegrity(latestReconciliationRun(prisma, alice.vault), "status");
+    await prisma.reconciliationRun.update({ where: { id: second.id }, data: { status: "MATCHED", asOf: new Date("2024-02-03T00:00:00.000Z") } });
+    await expectIntegrity(latestReconciliationRun(prisma, alice.vault), "asOf");
   });
 });
