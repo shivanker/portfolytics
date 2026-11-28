@@ -1,17 +1,16 @@
 /**
  * The ledger loader: the one module through which valuation, analytics, and the market-data
  * callers read a user's private rows (accounts, transactions, broker snapshot sets,
- * reconciliation results, and classification overrides). WP5 changes only this module's
- * source, from plaintext Prisma rows to decrypted vault rows, so its callers never touch a
+ * reconciliation results, and classification overrides), so its callers never touch a
  * private table themselves.
  *
  * Every function takes the signed-in user's vault context (docs/PRIVACY_MODEL.md "Session")
- * and reads only that user's rows, decrypting through the repositories in
- * `src/lib/vault/repos/`. Money and quantities
- * come back as the project's `Decimal` (`src/lib/decimal.ts`, 40 significant digits), copied
- * exactly from the stored value, so the valuation engine and the analytics compute with one
- * arithmetic, the same one vault payloads decode to (see docs/ARCHITECTURE.md "Ledger
- * Loader").
+ * and reads only that user's rows. Accounts and transactions are decrypted through the
+ * repositories in `src/lib/vault/repos/`; broker evidence, reconciliation, and classification
+ * overrides are still plaintext until WP5b converts them. Money and quantities come back as
+ * the project's `Decimal` (`src/lib/decimal.ts`, 40 significant digits), copied exactly from
+ * the stored value, so the valuation engine and the analytics compute with one arithmetic, the
+ * same one vault payloads decode to (see docs/ARCHITECTURE.md "Ledger Loader").
  */
 import { Decimal } from "@/lib/decimal";
 import { Prisma, type AccountType, type PrismaClient, type ReconciliationStatus, type TransactionSource, type TransactionType } from "@prisma/client";
