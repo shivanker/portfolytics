@@ -3,6 +3,7 @@
 import { useEffect, useId, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PASSWORD_MIN_LENGTH, postAuth } from "@/components/auth/auth-api";
+import { RecoveryCodeNotice } from "@/components/auth/RecoveryCodeNotice";
 
 type Status = { kind: "idle" } | { kind: "pending" } | { kind: "done"; text: string } | { kind: "error"; text: string };
 
@@ -13,14 +14,16 @@ function StatusLine({ status }: { status: Status }) {
 }
 
 /**
- * Settings > Security: change password, sign out everywhere, and the time-boxed debug
- * switch (docs/PRIVACY_MODEL.md "Debug mode"). `debugUntil` is the ISO time the user's debug
+ * Settings > Security: change password, a new recovery code, sign out everywhere, and the
+ * time-boxed debug switch (docs/PRIVACY_MODEL.md "Debug mode"). `debugUntil` is the ISO time the user's debug
  * window closes, or null.
  */
 export function SecuritySettings({ debugUntil, fetchImpl }: { debugUntil: string | null; fetchImpl?: typeof fetch }) {
   const router = useRouter();
   const ids = useId();
   const [password, setPassword] = useState<Status>({ kind: "idle" });
+  const [recovery, setRecovery] = useState<Status>({ kind: "idle" });
+  const [newCode, setNewCode] = useState<string | null>(null);
   const [everywhere, setEverywhere] = useState<Status>({ kind: "idle" });
   const [debug, setDebug] = useState<Status>({ kind: "idle" });
   const [until, setUntil] = useState<string | null>(debugUntil);
@@ -47,6 +50,19 @@ export function SecuritySettings({ debugUntil, fetchImpl }: { debugUntil: string
     if (!result.ok) return setPassword({ kind: "error", text: result.message });
     formElement.reset();
     setPassword({ kind: "done", text: "Password changed. Other browsers have been signed out; your recovery code still works." });
+  }
+
+  async function issueRecoveryCode(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const currentPassword = String(new FormData(formElement).get("currentPassword") ?? "");
+    if (!currentPassword) return setRecovery({ kind: "error", text: "Enter your current password." });
+    setRecovery({ kind: "pending" });
+    const result = await postAuth<{ recoveryCode: string }>("/api/auth/recovery-code", { currentPassword }, fetchImpl);
+    if (!result.ok) return setRecovery({ kind: "error", text: result.message });
+    formElement.reset();
+    setRecovery({ kind: "idle" });
+    setNewCode(result.data.recoveryCode);
   }
 
   async function signOutEverywhere() {
@@ -99,6 +115,37 @@ export function SecuritySettings({ debugUntil, fetchImpl }: { debugUntil: string
           </button>
           <StatusLine status={password} />
         </form>
+
+        {newCode ? (
+          <div className="lg:col-span-3">
+            <RecoveryCodeNotice
+              recoveryCode={newCode}
+              heading="Save your new recovery code"
+              onDone={() => {
+                setNewCode(null);
+                setRecovery({ kind: "done", text: "New recovery code saved. The old one no longer works." });
+              }}
+            />
+          </div>
+        ) : (
+          <form onSubmit={issueRecoveryCode} noValidate aria-labelledby={`${ids}-recovery`}>
+            <h3 id={`${ids}-recovery`} className="font-semibold">
+              New recovery code
+            </h3>
+            <p className="mt-1 text-xs text-muted">
+              Issues a new code and stops the old one working. Use it if you lost your code or never saw it. Your password and sessions stay as they
+              are.
+            </p>
+            <label className="mt-3 block text-sm font-medium">
+              Current password
+              <input className="field mt-1 w-full" name="currentPassword" type="password" autoComplete="current-password" required />
+            </label>
+            <button className="btn btn-solid mt-3" type="submit" disabled={recovery.kind === "pending"}>
+              {recovery.kind === "pending" ? "Issuing..." : "Issue a new code"}
+            </button>
+            <StatusLine status={recovery} />
+          </form>
+        )}
 
         <div>
           <h3 className="font-semibold">Sign out everywhere</h3>

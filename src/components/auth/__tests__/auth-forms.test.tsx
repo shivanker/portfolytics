@@ -28,16 +28,30 @@ describe("RecoveryCodeNotice", () => {
     expect(screen.getByText(/shown only once/)).toBeInTheDocument();
   });
 
-  it("will not continue until the user confirms they saved the code", () => {
+  // Review finding 3: a click is not enough; the user types the code's last two groups back.
+  it("will not continue until the user types the end of the code back", () => {
     render(<RecoveryCodeNotice recoveryCode={CODE} />);
     const proceed = screen.getByRole("button", { name: "Continue" });
+    const check = screen.getByLabelText(/type the last two groups of the code/);
     expect(proceed).toBeDisabled();
     fireEvent.click(proceed);
     expect(push).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("checkbox", { name: /I have saved my recovery code/ }));
+    fireEvent.change(check, { target: { value: "2345-6788" } });
+    expect(proceed).toBeDisabled();
+    expect(screen.getByText(/does not match the end of the code/)).toBeInTheDocument();
+    fireEvent.change(check, { target: { value: "2345 6789" } });
     expect(proceed).toBeEnabled();
     fireEvent.click(proceed);
     expect(push).toHaveBeenCalledWith("/");
+  });
+
+  it("reads look-alikes and case as the server does, and calls onDone when given", () => {
+    const onDone = vi.fn();
+    render(<RecoveryCodeNotice recoveryCode="0000-1111-2222-3333-4444-5555-1O1O-0I0L" onDone={onDone} />);
+    fireEvent.change(screen.getByLabelText(/type the last two groups of the code/), { target: { value: "lolo-oioi" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(push).not.toHaveBeenCalled();
   });
 });
 

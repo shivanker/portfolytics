@@ -12,6 +12,7 @@ import { POST as logoutEverywhereRoute } from "@/app/api/auth/logout-everywhere/
 import { POST as logoutRoute } from "@/app/api/auth/logout/route";
 import { POST as passwordRoute } from "@/app/api/auth/password/route";
 import { POST as recoverRoute } from "@/app/api/auth/recover/route";
+import { POST as recoveryCodeRoute } from "@/app/api/auth/recovery-code/route";
 import { POST as signupRoute } from "@/app/api/auth/signup/route";
 import { log, setLogSink } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
@@ -481,6 +482,63 @@ describe("recovery", () => {
       expect(await response.json()).toEqual({ error: "That email and recovery code do not match." });
     }
     expect((await login("peggy", PASSWORD)).status).toBe(200);
+  });
+});
+
+describe("a new recovery code while signed in (review finding 3)", () => {
+  it("re-checks the password, replaces the code, and leaves the password and sessions alone", async () => {
+    const { user, recoveryCode: first } = await signUpUser("yolanda");
+    const token = sessionOf(await login("yolanda", PASSWORD));
+    const before = await contextFor(token);
+    if (!before.ok) throw new Error("setup");
+    const sample = sealSample(before.context.keys, user.id);
+    jar.session = token;
+
+    const wrong = await recoveryCodeRoute(post("/api/auth/recovery-code", { currentPassword: "synthetic wrong passphrase" }));
+    expect(wrong.status).toBe(400);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: user.id } })).knownDeviceSignInFailures).toBe(1);
+
+    const issued = await recoveryCodeRoute(post("/api/auth/recovery-code", { currentPassword: PASSWORD }));
+    expect(issued.status).toBe(200);
+    expect(issued.headers.get("cache-control")).toBe("private, no-store");
+    const { recoveryCode: second } = (await issued.json()) as { recoveryCode: string };
+    expect(second).toMatch(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){7}$/);
+    expect(second).not.toBe(first);
+    const row = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    expect(row.knownDeviceSignInFailures).toBe(0);
+    expect(row.sessionEpoch).toBe(before.user.sessionEpoch);
+
+    // This session and the password still work; the old code is dead, the new one opens the same key.
+    expect((await contextFor(token)).ok).toBe(true);
+    expect((await login("yolanda", PASSWORD)).status).toBe(200);
+    expect((await recoverRoute(post("/api/auth/recover", { email: email("yolanda"), recoveryCode: first, newPassword: NEW_PASSWORD }))).status).toBe(401);
+    const recovered = await recoverRoute(post("/api/auth/recover", { email: email("yolanda"), recoveryCode: second, newPassword: NEW_PASSWORD }));
+    expect(recovered.status).toBe(200);
+    const viaSecond = await contextFor(sessionOf(recovered));
+    expect(viaSecond.ok && opens(viaSecond.context.keys, sample)).toBe(true);
+  });
+
+  it("recovers from a recovery response that never arrived: sign in with the new password and issue another code", async () => {
+    const { user, recoveryCode } = await signUpUser("zack");
+    // The response carrying the rotated code is lost: the user knows only their new password.
+    const lost = await recoverRoute(post("/api/auth/recover", { email: email("zack"), recoveryCode, newPassword: NEW_PASSWORD }));
+    expect(lost.status).toBe(200);
+    jar.session = sessionOf(await login("zack", NEW_PASSWORD));
+    const issued = await recoveryCodeRoute(post("/api/auth/recovery-code", { currentPassword: NEW_PASSWORD }));
+    const { recoveryCode: replacement } = (await issued.json()) as { recoveryCode: string };
+    jar.session = undefined;
+    const recovered = await recoverRoute(post("/api/auth/recover", { email: email("zack"), recoveryCode: replacement, newPassword: PASSWORD }));
+    expect(recovered.status).toBe(200);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: user.id } })).id).toBe(user.id);
+  });
+
+  it("needs a session, and refuses after the session ended", async () => {
+    jar.session = undefined;
+    expect((await recoveryCodeRoute(post("/api/auth/recovery-code", { currentPassword: PASSWORD }))).status).toBe(401);
+    await signUpUser("amber");
+    jar.session = sessionOf(await login("amber", PASSWORD));
+    await logoutEverywhereRoute();
+    expect((await recoveryCodeRoute(post("/api/auth/recovery-code", { currentPassword: PASSWORD }))).status).toBe(401);
   });
 });
 

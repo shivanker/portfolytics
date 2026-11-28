@@ -3,15 +3,33 @@
 import { useId, useState } from "react";
 import { useRouter } from "next/navigation";
 
+/** Upper case, no separators, and Crockford's look-alikes read as the server reads them. */
+export function normalizeRecoveryCode(text: string): string {
+  return text.toUpperCase().replace(/[^0-9A-Z]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+}
+
+/** How many characters of the code the user types back (its last two groups). */
+export const TYPE_BACK_LENGTH = 8;
+
 /**
- * The one-time recovery code screen (sign-up and recovery). The code is held only in this
- * component's state; it is never stored by the server. Continuing requires confirming that
- * the code has been saved.
+ * The one-time recovery code screen (sign-up, recovery, and a new code from Settings). The code
+ * is held only in this component's state; it is never stored by the server. Continuing requires
+ * typing the code's last two groups back (review finding 3), so a code is not lost to a click.
+ * `onDone` replaces the default (go to the overview).
  */
-export function RecoveryCodeNotice({ recoveryCode, heading = "Save your recovery code" }: { recoveryCode: string; heading?: string }) {
+export function RecoveryCodeNotice({
+  recoveryCode,
+  heading = "Save your recovery code",
+  onDone
+}: {
+  recoveryCode: string;
+  heading?: string;
+  onDone?: () => void;
+}) {
   const router = useRouter();
   const ids = useId();
-  const [saved, setSaved] = useState(false);
+  const [typed, setTyped] = useState("");
+  const saved = normalizeRecoveryCode(typed) === normalizeRecoveryCode(recoveryCode).slice(-TYPE_BACK_LENGTH);
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
 
   async function copy() {
@@ -24,6 +42,8 @@ export function RecoveryCodeNotice({ recoveryCode, heading = "Save your recovery
   }
 
   function done() {
+    if (!saved) return;
+    if (onDone) return onDone();
     router.push("/");
     router.refresh();
   }
@@ -54,9 +74,22 @@ export function RecoveryCodeNotice({ recoveryCode, heading = "Save your recovery
         <strong className="font-semibold">This code is shown only once.</strong> Store it apart from your password, for example in a password manager
         or on paper. If you lose both your password and this code, your data cannot be recovered, by you or by us.
       </p>
-      <label className="flex items-start gap-2 text-sm font-medium">
-        <input type="checkbox" className="mt-[3px] rounded border-line" checked={saved} onChange={(event) => setSaved(event.target.checked)} />
-        I have saved my recovery code somewhere safe.
+      <label className="block text-sm font-medium">
+        To show you have saved it, type the last two groups of the code
+        <input
+          className="mt-1 w-full rounded border-line font-mono uppercase tracking-[0.08em]"
+          name="recoveryCodeCheck"
+          type="text"
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={16}
+          value={typed}
+          onChange={(event) => setTyped(event.target.value)}
+          aria-describedby={`${ids}-check-help`}
+        />
+        <span id={`${ids}-check-help`} className="mt-1 block text-xs font-normal text-muted" aria-live="polite">
+          {typed && !saved ? "That does not match the end of the code yet." : "For example XXXX-XXXX. Case and hyphens do not matter."}
+        </span>
       </label>
       <button type="button" className="focus-ring w-full rounded bg-teal px-4 py-2 font-medium text-white disabled:opacity-60" disabled={!saved} onClick={done}>
         Continue

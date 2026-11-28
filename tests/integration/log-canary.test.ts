@@ -476,6 +476,12 @@ async function run() {
   expect((await route("api/auth/login/route.ts", "POST", { json: { email: EMAIL, password: `${PASSWORD} wrong` } })).status).toBe(401);
   expect((await route("api/auth/login/route.ts", "POST", { json: { email: EMAIL, password: PASSWORD } })).status).toBe(200);
   expect((await route("api/auth/me/route.ts", "GET")).status).toBe(200);
+  // A new recovery code from Settings (wrong password first); the first code stops working.
+  expect((await route("api/auth/recovery-code/route.ts", "POST", { json: { currentPassword: `${PASSWORD} wrong` } })).status).toBe(400);
+  const reissued = await route("api/auth/recovery-code/route.ts", "POST", { json: { currentPassword: PASSWORD } });
+  expect(reissued.status).toBe(200);
+  const reissuedRecovery = String((await json(reissued)).recoveryCode);
+  secrets.add(reissuedRecovery);
   // The debug switch, on and straight off again: the run below is the always-on logging.
   expect((await route("api/auth/debug/route.ts", "POST", { json: { enabled: true, minutes: 30 } })).status).toBe(200);
   expect((await route("api/auth/debug/route.ts", "POST", { json: { enabled: false } })).status).toBe(200);
@@ -660,7 +666,8 @@ async function run() {
   expect((await route("api/auth/logout-everywhere/route.ts", "POST")).status).toBe(200);
   H.jar.delete(sessionCookieName());
   expect((await route("api/auth/recover/route.ts", "POST", { json: { email: EMAIL, recoveryCode: `${firstRecovery}X`, newPassword: RECOVERED_PASSWORD } })).status).toBeGreaterThanOrEqual(400);
-  const recovered = await route("api/auth/recover/route.ts", "POST", { json: { email: EMAIL, recoveryCode: firstRecovery, newPassword: RECOVERED_PASSWORD } });
+  expect((await route("api/auth/recover/route.ts", "POST", { json: { email: EMAIL, recoveryCode: firstRecovery, newPassword: RECOVERED_PASSWORD } })).status).toBe(401);
+  const recovered = await route("api/auth/recover/route.ts", "POST", { json: { email: EMAIL, recoveryCode: reissuedRecovery, newPassword: RECOVERED_PASSWORD } });
   expect(recovered.status).toBe(200);
   secrets.add(String((await json(recovered)).recoveryCode));
   expect((await route("api/auth/logout/route.ts", "POST")).status).toBe(303);

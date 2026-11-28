@@ -1,6 +1,6 @@
 /**
  * The account operations behind the auth routes and the bootstrap script: sign-up, sign-in,
- * password change, recovery, sign-out everywhere, and the debug switch. Each takes the
+ * password change, a new recovery code, recovery, sign-out everywhere, and the debug switch. Each takes the
  * Prisma client so tests can run it against the test database.
  *
  * The key work is in `ceremony.ts`; this module adds the reads, the conditional writes that
@@ -220,6 +220,56 @@ export async function changePassword(
   if (updated.count !== 1) return { kind: "conflict" };
   const fresh = await db.user.findUniqueOrThrow({ where: { id: user.id } });
   return { kind: "ok", user: fresh, dataKey: unlocked.dataKey };
+}
+
+// ---------------------------------------------------------------------------------------
+// A new recovery code for a signed-in user
+// ---------------------------------------------------------------------------------------
+
+export type ReissueRecoveryCodeOutcome =
+  | { kind: "ok"; recoveryCode: RecoveryCode }
+  | { kind: "signed_out" }
+  | { kind: "invalid" }
+  | { kind: "throttled"; retryAfterSeconds: number }
+  | { kind: "conflict" }
+  | BusyOutcome;
+
+/**
+ * A new recovery code while signed in (review finding 3: a code whose response was lost could
+ * never be replaced). Re-checks the current password in the password-change throttle lane
+ * (known-device), re-wraps the same data key under a new code with an update conditional on the
+ * old recovery wrapping (so a concurrent recovery or reissue is never overwritten), and returns
+ * the code once. The old code stops working; the password and every session are unchanged.
+ */
+export async function reissueRecoveryCode(
+  db: Db,
+  session: { userId: string; epoch: number },
+  input: { currentPassword: string },
+  now = new Date()
+): Promise<ReissueRecoveryCodeOutcome> {
+  const user = await db.user.findUnique({ where: { id: session.userId } });
+  if (!user || user.sessionEpoch !== session.epoch) return { kind: "signed_out" };
+  const checked = await gated("trusted", async () => {
+    const claim = await claimSignInAttempt(db, user.id, "known-device", now);
+    if (!claim.ok) return { kind: "throttled", retryAfterSeconds: claim.retryAfterSeconds } as const;
+    const unlocked = await unlockWithPassword(user, input.currentPassword);
+    if (!unlocked.ok) return { kind: "invalid" } as const;
+    if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
+    await clearSignInFailures(db, user.id, "known-device");
+    return { kind: "unlocked", dataKey: unlocked.dataKey } as const;
+  });
+  if (checked.kind !== "unlocked") return checked;
+  try {
+    const recovery = recoveryColumns(user.id, checked.dataKey);
+    const updated = await db.user.updateMany({
+      where: { id: user.id, sessionEpoch: user.sessionEpoch, recoveryWrappedDataKey: { equals: user.recoveryWrappedDataKey } },
+      data: recovery.columns
+    });
+    if (updated.count !== 1) return { kind: "conflict" };
+    return { kind: "ok", recoveryCode: recovery.recoveryCode };
+  } finally {
+    checked.dataKey.fill(0);
+  }
 }
 
 // ---------------------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountWrapperList, type WrapperAccount } from "@/components/settings/AccountWrapperList";
 import { AnalyticsSettingsForm } from "@/components/settings/AnalyticsSettingsForm";
 import { draftFor, linkAction, MarketDataPanel } from "@/components/settings/MarketDataPanel";
+import { SecuritySettings } from "@/components/settings/SecuritySettings";
 import { normaliseLinks, parseThresholdPercent, settingsBody, thresholdToPercent, validateListingSymbol } from "@/components/settings/settings-api";
 
 const nav = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
@@ -310,5 +311,43 @@ describe("settings helpers", () => {
     ]);
     expect(validateListingSymbol("^FTSE")).toEqual({ ok: true, symbol: "^FTSE" });
     expect(validateListingSymbol("GBPUSD=X").ok).toBe(true);
+  });
+});
+
+// Review finding 3: Settings issues a new recovery code, shown once, confirmed by typing it back.
+describe("security settings: a new recovery code", () => {
+  const CODE = "ABCD-EFGH-JKMN-PQRS-TVWX-YZ01-2345-6789";
+
+  it("re-checks the password, shows the code once, and closes only after it is typed back", async () => {
+    const fetchImpl = vi.fn(async () => json(200, { recoveryCode: CODE }));
+    render(<SecuritySettings debugUntil={null} fetchImpl={fetchImpl as unknown as typeof fetch} />);
+    const form = screen.getByRole("form", { name: "New recovery code" });
+    fireEvent.change(within(form).getByLabelText("Current password"), { target: { value: "synthetic passphrase alpha" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Issue a new code" }));
+    expect(await screen.findByLabelText("Recovery code")).toHaveTextContent(CODE);
+    const [url, init] = call(fetchImpl);
+    expect(url).toBe("/api/auth/recovery-code");
+    expect(JSON.parse(String(init.body))).toEqual({ currentPassword: "synthetic passphrase alpha" });
+
+    const proceed = screen.getByRole("button", { name: "Continue" });
+    expect(proceed).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/type the last two groups of the code/), { target: { value: "2345-6789" } });
+    fireEvent.click(proceed);
+    expect(await screen.findByText(/New recovery code saved. The old one no longer works./)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Recovery code")).toBeNull();
+    expect(nav.push).not.toHaveBeenCalled();
+  });
+
+  it("shows a wrong password and sends nothing without one", async () => {
+    const fetchImpl = vi.fn(async () => json(400, { error: "Your current password is not correct." }));
+    render(<SecuritySettings debugUntil={null} fetchImpl={fetchImpl as unknown as typeof fetch} />);
+    const form = screen.getByRole("form", { name: "New recovery code" });
+    fireEvent.click(within(form).getByRole("button", { name: "Issue a new code" }));
+    expect(await within(form).findByRole("alert")).toHaveTextContent("Enter your current password.");
+    expect(fetchImpl).not.toHaveBeenCalled();
+    fireEvent.change(within(form).getByLabelText("Current password"), { target: { value: "synthetic wrong passphrase" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Issue a new code" }));
+    expect(await within(form).findByText("Your current password is not correct.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Recovery code")).toBeNull();
   });
 });
