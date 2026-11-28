@@ -18,7 +18,10 @@ What that gives a user:
 - Stolen server secrets do not decrypt the database without the user's password, recovery
   code, or a live session: a session cookie together with its session row. Ending a session
   (sign-out, sign-out everywhere, password change, recovery, expiry) deletes its row, after
-  which that cookie opens nothing, even with `AUTH_SECRET`.
+  which that cookie opens nothing in the live database, even with `AUTH_SECRET`. A sign-in that
+  overlaps one of those endings cannot leave a row behind (the row is created only while the
+  user's epoch is the cookie's). A deleted row still lives on in whatever history the database
+  keeps (see "What it does not give").
 
 What it does not give:
 
@@ -33,10 +36,17 @@ What it does not give:
   password or recovery code that was valid then, nor someone who captured a live cookie and its
   session row together. Rotating the data key at recovery would close the first; it costs a
   re-encryption of everything the user owns and is not built.
+- A deleted session row lives on in the database's own history: point-in-time restore, the
+  write-ahead log, backups, and pages not yet vacuumed. Someone who has that history, a cookie
+  the row belonged to, and `AUTH_SECRET` recovers the data key until the history's retention
+  ends. The provider's history retention is therefore set with that in mind (`docs/PLAN.md` WP7
+  checklist; `docs/DEPLOYMENT.md`).
 - Someone with write access to the database can deny service or lock a user out without
   reading anything: delete rows, change the account row's role, epoch, or throttle counters,
   replace the wrapped keys, or substitute the public key (which sign-in then refuses, failing
-  closed).
+  closed). In the session table they can sign users out by deleting rows, and restore a row
+  they saved earlier to undo a sign-out for whoever still holds that cookie (until the cookie
+  expires).
 
 User-facing wording must match this: "encrypted with your key; we cannot read it while you
 are signed out", never "we can never see your data".
@@ -81,9 +91,16 @@ Sign-in verifies the password, unwraps the data key, and starts a session:
   epoch, proves the key against the user's wrapped private key, derives the subkeys, and builds a
   request-scoped vault context. The context is passed explicitly; it is never stored in module
   state.
+- A session row is created in a transaction that first locks the user row (`FOR SHARE`) and
+  refuses when the epoch is not the one going into the cookie. Sign-out everywhere, password
+  change, and recovery update the user row (bumping the epoch) before deleting rows, so a
+  sign-in that overlaps one of them either sees the new epoch and creates nothing, or commits
+  first and has its row deleted with the rest. A user keeps at most twenty live rows; a new
+  sign-in beyond that deletes the oldest.
 - Sign-out deletes that session's row. Sign-out everywhere, password change, and recovery delete
-  all of the user's rows and bump the epoch, in one transaction. Sign-in sweeps the user's
-  expired rows, and the daily cron deletes every expired row by its expiry alone, reading no row.
+  all of the user's rows and bump the epoch, in one transaction. A request refused for a stale
+  epoch deletes its row. Sign-in sweeps the user's expired rows, and the daily cron deletes every
+  expired row by its expiry alone, reading no row.
 - Decrypting a user's data therefore needs the database plus the password, the recovery code,
   or a live session: a cookie whose row still exists, together with `AUTH_SECRET` to open the
   cookie. `AUTH_SECRET` alone signs nobody in: a forged cookie names no row, or a row its
@@ -96,6 +113,14 @@ Sign-in verifies the password, unwraps the data key, and starts a session:
 catalogue and its aliases, listings, daily closes, splits, FX rates, market links,
 benchmarks, and the audit of market-data fetches.
 
+- An instrument's symbol, ISIN, and name come from the first importer's file, and other users
+  whose files resolve to that instrument see them. Every format checks them at its boundary and
+  holds the row out otherwise: a symbol of a ticker's shape, an ISIN of twelve characters with a
+  check digit that agrees, a name of at most 120 printable characters; a description column is
+  never read as a name. The catalogue refuses such text from any other caller
+  (`src/lib/ledger/identifiers.ts`). Once resolution has the identifier provider's answer, the
+  catalogue row takes the provider's name instead of the file's. Only a symbol and an identifier
+  of those shapes are sent to a provider and stored in the fetch audit.
 - Institutions come only from the seeded catalogue. An import never creates one: a broker the
   user names that is not in the catalogue exists only as the slug sealed in the account's
   payload, and broker-scoped instrument aliases are kept only for catalogue brokers.
@@ -201,8 +226,10 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 - **Catalogue timing.** The instrument catalogue and the market-data fetch audit are shared
   and plaintext. With few users, a new catalogue row or fetch that coincides with a user's
   import reveals that the user holds that instrument. Catalogue rows (instruments, aliases,
-  market links, institutions) carry only day-granular dates and no user id: no update time,
-  a link's check and retry dates as days. The fetch audit (`MarketDataFetch.startedAt`) and the
+  market links, institutions) carry only day-granular dates and no user id (no update time,
+  a link's check and retry dates as days), with one exception: a manual link's
+  `InstrumentMarketLink.manualByUserId` names the admin who set it, and with a non-null
+  `priceCheckPassed` it says that admin has priced trades in the instrument. The fetch audit (`MarketDataFetch.startedAt`) and the
   listing rows (`MarketSymbol` times) stay exact, so a listing's first fetch can still be matched
   to the import that caused it.
 - **History depth.** Each market link records how far back prices are needed, rounded down
@@ -210,6 +237,16 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   currencies that need exchange rates (`FxCurrencyNeed`) does the same for currencies. Price
   and exchange-rate requests, and their audit, start at that need less a fixed 30-day lead,
   never at a trade's own date.
+- **The catalogue across users.** The leaks above are what someone reading the database learns.
+  Another signed-in user learns from the catalogue too: a file naming an identifier that is
+  already there resolves to the existing row and shows its name (the identifier provider's once
+  resolved, else the first importer's); a bare ticker already held by another instrument no
+  longer refuses anything (a new identifier gets a new instrument), but a catalogue broker's own
+  alias for another instrument (a Trading 212 ticker, an Interactive Brokers contract id) still
+  refuses the commit as a conflict to review, which tells the user someone imported that alias
+  with another identifier. An `ADMIN` sees the whole catalogue through the market-link route,
+  which with few users approaches "what the others hold": "no admin view of another user's
+  portfolio" holds per user, not for the union.
 - **Pass or fail.** A market link's `priceCheckPassed` and candidate outcomes say whether the
   resolving user's (or admin's) trades agreed with a listing, and whether that user's ledger had
   priced trades at all. No figure is kept.
@@ -218,8 +255,9 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 - **URLs.** Pages and routes name an instrument by the user's own instrument token (their
   instrument blind index), never by its catalogue id, so the hosting platform's access log does
   not say which instruments a client holds. The admin's catalogue-wide market-link route takes
-  the instrument in the request body. Account, batch, and event ids, which resolve to nothing,
-  still appear in paths and queries.
+  the instrument in the request body. Account, batch, upload, and event ids, which resolve to
+  nothing, still appear in paths and queries. The Holdings search text stays in the page's
+  state and the tab's session storage and never reaches a URL.
 
 ## Rules for code
 
@@ -235,7 +273,9 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
    `accountId`, `buildId`, `rawPayloadId`) with UUID- or cuid-shaped values are loggable, and no
    key ending in `Id` outside that list.
 4. Outbound requests carry tickers, FIGI or ISIN identifiers, currency codes, and date
-   ranges only.
+   ranges only, and a ticker or identifier only of its shape (`src/lib/ledger/identifiers.ts`):
+   a format holds out a row whose symbol, ISIN, or name is not, and resolution requests nothing
+   else.
 5. Logging goes through `src/lib/log.ts`. `console.*` is forbidden elsewhere in `src/`.
    A production log line carries only an event name, ids, counts, durations, statuses, and
    an error's class, code, and stack location. Never a raw error object or message from an
@@ -247,7 +287,9 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
    escaped a page, with its message) is reduced to the same redacted form. Not covered: a module
    that captured a console method before the guard ran, direct `process.stdout.write`, and the
    hosting platform's own request handling and logging (checked on a deployment; see
-   `docs/PLAN.md` WP7 and `docs/DEPLOYMENT.md` section 5, check 11).
+   `docs/PLAN.md` WP7 and `docs/DEPLOYMENT.md` section 5, check 11). The import routes (preview,
+   commit, rollback, discard, upload delete) log one such line, with the user id, for a 5xx
+   outcome of their own, and nothing for a 4xx (whose message the user already has).
 6. Background jobs (cron) have no user key. They may touch shared reference data only.
    Anything that needs a user's data runs inside that user's request.
 7. Operations scripts that touch user data unlock with the user's password or recovery code.
@@ -262,7 +304,8 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 - The window is stored with a keyed tag over the user id and its end (a blind index under the
   user's key) and is honoured only when the tag verifies and the window ends at most 120
   minutes ahead. A database writer can set the column but cannot make a window that opens
-  logging. No `log.debug` call exists in `src/` yet, so nothing is logged in detail today.
+  logging; they can restore a window (column and tag) they saved earlier after the user closed
+  it early, until its original end. No `log.debug` call exists in `src/` yet, so nothing is logged in detail today.
 - The always-on diagnostics in rule 5 are meant to be enough to reproduce most problems with
   a user's own export.
 
