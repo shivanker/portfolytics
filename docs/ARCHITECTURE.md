@@ -147,9 +147,14 @@ subset of its rows, or null when the file states no totals.
 ## Statement Upload
 
 `POST /api/imports/preview` → `previewStatementUpload` (`src/lib/import/statements.ts`), then
-`POST /api/imports/[id]/commit` and `POST /api/imports/[id]/rollback`
-(`src/lib/ledger/ingestion.ts`). The Imports page explains, per broker, which export to
-download and what happens to it, and lists recent imports with rollback.
+`POST /api/imports/[id]/commit`, `POST /api/imports/[id]/rollback`, and
+`POST /api/imports/[id]/discard` (`src/lib/ledger/ingestion.ts`). The Imports page explains, per
+broker, which export to download and what happens to it, and lists recent imports with rollback
+for a committed one and discard for a staged one. Discarding a staged import
+(`discardStagedImportBatch`, after a confirmation) deletes its rows, the batch with its
+statement summary and staged evidence, and its raw payload when nothing else references it; the
+ledger is unchanged, so nothing is rebuilt. A committed or rolled-back batch is refused with 409
+(rollback is the operation for those). Nothing expires on its own.
 
 - **Sizes** (`src/lib/import/limits.ts`, enforced in `upload.ts`). The browser gzips the file
   with `CompressionStream` (the platform refuses bodies above 4.5 MB) and refuses a file above
@@ -229,11 +234,24 @@ ledger account key is `<institution slug>:<durable key>`, unique per user throug
 account-identity blind index; a later import of the same account updates its descriptive
 fields and never re-keys it (and never resets a wrapper label with an import that carries
 none). The key itself, like every descriptive field, is sealed in the account's payload; an
-institution's display name comes from the shared catalogue by slug.
+institution's display name comes from the shared catalogue by slug, and for a broker outside the
+catalogue it is the slug made readable. The catalogue (`INSTITUTION_CATALOGUE` in
+`src/lib/ledger/institutions.ts`) is seeded by a migration; an import never adds to it, so a
+broker the user names exists only in the sealed account payload. Settlement rules read the
+account's sealed slug.
 
 Instruments use aliases from day one so symbols, ISINs, CUSIPs, FIGIs, broker-specific
 symbols, and exchange variants can converge onto one canonical instrument, through the same
-serializable instrument resolution as commits.
+serializable instrument resolution as commits. A broker-scoped alias is kept only for a
+catalogue broker (aliases are shared rows).
+
+Pages and routes name an instrument by the user's **instrument token**, their instrument blind
+index (`src/lib/ledger/instrument-token.ts`), never by its catalogue id, which would name a
+holding in the hosting platform's access log. Services put `instrumentToken` on the rows links
+are built from; `/holdings/[instrumentToken]`, `/api/analytics/classifications/[instrumentToken]`,
+`/transactions?instrument=<token>`, and the diversification editor's `?edit=` resolve it in the
+request from the user's own rows (a transaction in the instrument, else their classification
+override). A token that names nothing of the user's answers exactly as an unknown id did.
 
 ## Multi-user Isolation
 
@@ -246,8 +264,9 @@ live connections").
 
 `src/lib/ledger/loader.ts` is the one module through which valuation, analytics, and the
 market-data callers read a user's private rows: accounts, transactions (the whole ledger in
-stepper order: trade date, creation time, id), broker position evidence and newest complete
-evidence per account, the newest reconciliation run, classification overrides, first trade
+stepper order: trade date, then id; ids are made in creation order and bound to each row's
+ciphertext, so a writer cannot reorder same-instant rows through the plaintext `createdAt`),
+broker position evidence and newest complete evidence per account, the newest reconciliation run, classification overrides, first trade
 date per account, and the cheap aggregates the fingerprint uses. Every function takes the
 request's `VaultContext`, and every row comes decrypted from the vault repositories. The only
 other valuation code that reads a private table is the snapshot store
@@ -275,7 +294,8 @@ vectors in its tests pin each format, because changing one breaks stored data.
   wrapping key. The wrapping key unwraps the 32-byte random data key. HKDF-SHA256 turns the
   data key into a payload key, an index key, and a key that wraps the user's X25519 private
   key. A recovery code (160 random bits) goes through HKDF to a second key that wraps the
-  same data key.
+  same data key. Each live session wraps it once more, under that session's random key
+  (`data-key:session`), in its `Session` row; the session key exists only in the cookie.
 - **Envelope.** One header byte (format and a compression flag), a random 96-bit nonce, the
   AES-256-GCM ciphertext, and the tag. The additional authenticated data is the header plus
   length-prefixed fields: for a payload, the table, column, row id, and user id. A
@@ -310,7 +330,7 @@ client or transaction; callers never see ciphertext.
 | `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
 | `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence (`payload`) | | status, asOf |
 | `UserInstrumentClassification` (`classifications.ts`) | id, userId, updatedAt (the editor's version) | instrument id and the five override fields (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
-| `ValuationSnapshot` (`valuation-snapshots.ts`) | userId, buildId, engineVersion, build and compute times, the build lease, lastFailedAt | base currency, time zone, date range (`meta`); the three blobs (`summary`, `accountDays`, `positionDays`), each its own column, bound to the build id | `inputsHash`: the keyed inputs fingerprint | engineVersion (in `meta`) |
+| `ValuationSnapshot` (`valuation-snapshots.ts`) | userId, buildId, engineVersion, build and compute times, the build lease, lastFailedAt | base currency, time zone, date range (`meta`); the three blobs (`summary`, `accountDays`, `positionDays`), each its own column, bound to the build id | `inputsHash`: the keyed inputs fingerprint | engineVersion and inputsHash (in `meta`; a build without the inputsHash copy reads as stale) |
 
 - **Conventions** (`src/lib/vault/rows.ts`). Row ids are monotonic UUID v7s made in code before
   the insert (`newRowId`; ledger order breaks ties on id). `sealColumn` / `openColumn` build
@@ -327,7 +347,7 @@ client or transaction; callers never see ciphertext.
   key>`), content identity (the SHA-256 hex of the upload).
 - **Queries on encrypted fields.** Filters, ordering, and paging run in the database on
   plaintext metadata and blind indexes wherever they can (the transactions register pages on
-  trade date, creation time, and id, filters on account and the instrument index, and decrypts
+  trade date and id, filters on account and the instrument index (or an instrument token), and decrypts
   only the rows it lists). Account names, now sealed, are ordered in code by UTF-16 code unit.
 - **Folded child tables.** A snapshot set's positions and cash balances and a reconciliation
   run's items live inside the parent's payload (the former child tables went), so neither the
@@ -360,13 +380,16 @@ client or transaction; callers never see ciphertext.
 `src/lib/log.ts` is the only logger in `src/` (`no-console` is a lint error). A line carries an
 event name and fields whose types are restricted by key, so a value or an error message cannot
 be logged by accident; `safeError` keeps an error's class (its `name`, which survives
-minification), code, and stack location only. `log.debug` writes unrestricted detail outside
-production, and in production only for a user who switched debugging on.
+minification), a code only in known shapes, and stack location only. Id fields are an allow-list
+(`userId`, `sessionId`, `runId`, `batchId`, `accountId`, `buildId`, `rawPayloadId`) whose values
+must be UUIDs or cuids; any other key ending in `Id` is refused. `log.debug` writes unrestricted
+detail outside production, and in production only for a user whose debug window verifies.
 
 - **Console guard.** Code outside `src/` still prints through `console`: Next.js prints an
   error that escapes a page or route with its message, and libraries print warnings. In
-  production `src/instrumentation.ts` calls `installConsoleGuard()` at server start, so every
-  console call becomes one `console.redacted` line (method, argument count, `safeError` of the
+  production `src/instrumentation.ts` calls `installConsoleGuard()` at server start, which
+  replaces every function-valued property of the console (`dir`, `dirxml`, `table`, and
+  `assert` included), so every console call becomes one `console.redacted` line (method, argument count, `safeError` of the
   first error); `onRequestError` adds `next.request_failed` with the route type. Outside
   development Prisma's own error log is an event logged without its message (`db.client_error`).
 - **Always-on events** carry ids, counts, durations, and statuses: authentication outcomes,
@@ -375,13 +398,15 @@ production, and in production only for a user who switched debugging on.
   `market_data.cron_refused`, `analytics.page_failed` and `analytics.section_failed`.
 - **Log canary** (`tests/integration/log-canary.test.ts`). In production mode with the guard
   installed, one canary-laden user is driven through every API route method and page loader in
-  `src/app` (the list comes from the tree, so a new route fails the test until it is driven)
+  `src/app` (the list comes from the tree, each route's methods from its module's exports, so a
+  new route or handler fails the test until it is driven)
   and through forced failures: malformed, uncompressed, non-text, oversized, and bomb uploads, a
   several-account statement, a malformed commit body, and malformed evidence, Prisma and real Postgres errors
   whose messages embed canaries, a Decimal error, a decrypt failure, and an integrity failure.
   stdout, stderr, console, and every outbound request (a recording `fetch`; `http`/`https` are
   tripwires) are captured; no canary, key, cookie, recovery code, or server secret may appear,
-  every line must be a structured log line, and every API response must be private, no-store.
+  every line must be a structured log line, every API response must be private, no-store, and
+  no catalogue instrument id may appear in any request path, query string, or rendered link.
   The test's header explains how to add a route.
 
 ## Authentication And Sessions
@@ -400,16 +425,31 @@ production, and in production only for a user who switched debugging on.
 - **Accounts** (`accounts.ts`). The database side: user ids are generated before the keys
   (every wrapped key is bound to its user id), writes that replace keys are conditional on
   the old verifier or wrapped key so concurrent operations cannot overwrite each other, and
-  password change, recovery, and sign-out everywhere bump `sessionEpoch`. An unknown email
-  runs the same scrypt derivation as a wrong password. Stored parameters weaker than the
-  default are re-wrapped at the next sign-in.
-- **Session cookie** (`session-token.ts`, `session.ts`). A JWE (`dir`, `A256GCM`) with the
-  user id, role, epoch, and data key, keyed by HKDF of `AUTH_SECRET`; `HttpOnly`,
-  `SameSite=Lax`, seven days, `Secure` and `__Host-` prefixed in production. Each request
-  opens it, loads the user, requires the epoch to match, and proves the data key by unwrapping
-  the user's private key, so a cookie forged with `AUTH_SECRET` alone does not authenticate.
-  The role used is the row's. `AUTH_SECRET` protects cookies only: rotating it signs everyone
-  out and loses nothing.
+  password change, recovery, and sign-out everywhere bump `sessionEpoch` and delete every
+  session row in the same transaction. An unknown email runs the same scrypt derivation as a
+  wrong password. Stored parameters weaker than the default are re-wrapped at the next
+  sign-in. Sign-in and recovery refuse a stored public key the private key does not give
+  (`PublicKeyMismatchError`). `reissueRecoveryCode` (Settings, `POST /api/auth/recovery-code`)
+  re-checks the password in the known-device throttle lane and re-wraps the data key under a new
+  code, conditional on the old recovery wrapping; the one-time code screen continues only after
+  the user types the code's last two groups back.
+- **scrypt gate** (`scrypt-gate.ts`). At most two password derivations run at once for
+  anonymous work (unknown-browser sign-in, the unknown-address decoy, sign-up), plus one slot
+  for callers who proved something (a known-device sign-in, the signed-in re-checks, recovery
+  after the code verified). A caller waits at most 250 ms with at most eight waiting, else gets
+  429 with `Retry-After: 1`, before any throttle counter changes. Per process; the platform's
+  per-address limits are a WP7 item.
+- **Sessions** (`session-token.ts`, `session-store.ts`, `session.ts`). Sign-in creates a
+  `Session` row holding the data key wrapped under a random session key (`data-key:session`)
+  and sets a JWE cookie (`dir`, `A256GCM`, keyed by HKDF of `AUTH_SECRET`; `HttpOnly`,
+  `SameSite=Lax`, seven days, `Secure` and `__Host-` prefixed in production) with the user id,
+  session id, epoch, and session key. Each request opens the cookie, loads the row (refusing a
+  missing one and refusing and deleting an expired one), unwraps the data key, checks the epoch,
+  and proves the key by unwrapping the user's private key. Sign-out deletes the row; sign-in
+  sweeps the user's expired rows; the daily cron deletes all expired rows by expiry alone. A
+  cookie forged with `AUTH_SECRET` alone names no row or a row it cannot unwrap. The role used is
+  the row's. `AUTH_SECRET` protects cookies only: rotating it signs everyone out and loses
+  nothing.
 - **Vault context** (`src/lib/vault/context.ts`). `requireVault()` (pages) and
   `requireApiVault()` (routes) in `src/lib/security/auth.ts` return a frozen `VaultContext`
   `{ userId, role, keys, debug }`, memoised per request only. Its keys live in a private
@@ -435,16 +475,28 @@ production, and in production only for a user who switched debugging on.
   `SIGNUP_INVITE_CODE`, compared in constant time), or `open`. `scripts/bootstrap-user.ts`
   runs the same ceremony regardless and prints the recovery code once.
 - **Debug switch.** `User.debugUntil`, set only by the user from Settings (30 minutes by
-  default, at most 120), becomes the context's `debug` flag, which `log.debug` reads.
+  default, at most 120), with `User.debugTag`, a keyed tag over the user id and the end (blind
+  index `debug-window`), becomes the context's `debug` flag only when the tag verifies and the
+  window ends at most 120 minutes ahead.
 - **Cross-site requests.** `src/proxy.ts` (Next.js 16's middleware) refuses every
   POST, PUT, PATCH, or DELETE under `/api/` whose `Origin` is missing or is not the
-  deployment's own origin (`src/lib/security/origin.ts`).
+  deployment's own origin (`src/lib/security/origin.ts`). The export (`GET /api/export`) answers
+  only when `Sec-Fetch-Site` is `same-origin`, so a link elsewhere cannot make a signed-in browser
+  save it.
+- **Security headers** (`src/lib/security/headers.ts`). The proxy runs on every page and API
+  request and sets the Content-Security-Policy: pages get a per-request nonce with
+  `'strict-dynamic'` (Next.js reads the nonce from the request's CSP header and puts it on its
+  inline scripts; the root layout awaits `connection()` so every page renders per request), and
+  `style-src 'unsafe-inline'` for React's style attributes; API responses get a policy that loads
+  nothing. `next.config.mjs` adds `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: same-origin`, and `X-Frame-Options: DENY` to every response.
 
 ## Inline Jobs And The Cron Route
 
 There is no background worker or job queue. Everything that touches a user's data runs inside that
 user's request (or an operations script); the only scheduled work is the shared market-data
-refresh, and it reads no user's rows.
+refresh, and it reads no user's rows. The cron route also deletes expired session rows
+(`sweepExpiredSessions`): a delete by expiry time alone, needing no key and reading no row.
 
 - **Market data** (`src/lib/market-data/jobs.ts`). `runScheduledMarketData` prunes retained
   fetch bodies, fills FX gaps, and fetches due listings. It resolves no symbols: resolution
@@ -528,9 +580,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   EUR-based), and identifier lookups from OpenFIGI. Only tickers, FIGI or ISIN identifiers,
   and date ranges leave the host; nothing about users, accounts, quantities, or amounts does.
   `MARKET_DATA_ENABLED=false` stops all outbound requests.
-- Symbol resolution tries the ledger symbol, then exchange-suffix rewrites, then OpenFIGI. A
-  candidate listing is accepted only when the ledger's own trade prices fall inside that
-  day's low-high range from the provider (median deviation at most 5%, 70% within 15%). The
+- Symbol resolution tries OpenFIGI's listings for the instrument's FIGI (else its ISIN), then
+  the ledger symbol, then exchange-suffix rewrites. A candidate listing is accepted only when the
+  resolving user's trade prices fall inside that day's low-high range from the provider (median
+  deviation at most 5%, 70% within 15%; `src/lib/market-data/cross-check.ts`). The
   check catches a wrong listing, a pence/pound mix-up, and a split error. A link is
   `RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL` (set by an admin), `PRICE_CHECK_FAILED`,
   `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying).
@@ -540,6 +593,20 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   private table. The cross-check therefore uses only that user's trades. An admin's manual link
   is cross-checked against the admin's own trades in the instrument, or, with none, fetched from
   the link's recorded need and stored unverified.
+- **A link stores the outcome, not the figures.** The shared row keeps status, method, listing,
+  provider hints, `priceCheckPassed`, and candidate details that are fixed text or what the
+  provider said (`sharedCandidateRecord`); anchor counts, ratios, deviations, ledger dates, and
+  trade currencies go back in the request's response (the resolution report, the manual link
+  result) only. The cross-check's FX request starts at the instrument's need less the 30-day
+  lead. Link times are days (`checkedAt`, `nextAttemptAt` rounded up), and links and instruments
+  have no update time; the valuation fingerprint digests each link's instrument, status, and
+  listing instead.
+- **Every user is checked against their own trades.** `loadValuationInputs` runs the
+  cross-check for each market link against the valued user's priced BUY and SELL rows and the
+  listing's stored closes (no session range, so it is never more lenient than resolution). A
+  failure makes the link `PRICE_CHECK_FAILED` for that user only (`userPriceCheck: "FAILED"`):
+  the position is valued from ledger prices with a `PRICE_CHECK_FAILED` issue whose reason is
+  `USER_PRICE_CHECK_FAILED`. Engine version 4.
 - **Shared needs** (`src/lib/market-data/needs.ts`). Each market link records `neededFrom`: 1
   January of the earliest trade year any user imported for the instrument. `FxCurrencyNeed`
   records each currency some ledger moves cash in (transaction, account, and base currencies)
@@ -665,7 +732,8 @@ records the time, keeps the previous build, and rethrows.
 that stay plaintext under encryption: the engine version, the valuation date, the user's base
 currency and time zone, count and newest `updatedAt` of the user's transactions and accounts,
 count and newest `createdAt` of the user's broker snapshot sets (from the ledger loader), and a
-global market-data version (count and newest `updatedAt` of market links; for every listing its
+global market-data version (count and a digest of every market link's instrument, status, and
+listing; for every listing its
 quote currency, `lastChangedAt`, newest close date, and split count; newest `fetchedAt` and
 count of FX rows). The stored build keeps it only as a keyed hash (above), so comparing needs
 the user's index key. It changes wherever the previous per-row fingerprint did, and also when
@@ -720,7 +788,7 @@ is the seam where v2 look-through weights will replace that.
 ### Analytics Access
 
 - Pages are server components: `/` (Overview), `/performance`, `/diversification`,
-  `/holdings`, and `/holdings/[instrumentId]`. They call the service functions in
+  `/holdings`, and `/holdings/[instrumentToken]`. They call the service functions in
   `src/lib/analytics/services/` with the signed-in user's vault context and pass serialised DTOs
   (`src/lib/analytics/types.ts`) to client chart components.
 - Account scope, period, and benchmark travel in the URL (`accounts`, `period`, `from`, `to`,
@@ -740,9 +808,9 @@ is the seam where v2 look-through weights will replace that.
   routes exist only for mutations and polling:
   `/api/analytics/status`, `/api/analytics/recompute`, `/api/cron/market-data` (shared data
   only, bearer secret),
-  `/api/analytics/classifications/[instrumentId]`, `/api/analytics/settings`,
+  `/api/analytics/classifications/[instrumentToken]`, `/api/analytics/settings`,
   `PATCH /api/accounts/[accountId]` (wrapper label only), and the ADMIN-only
-  `/api/market-data/links` routes. Instruments and their market links are shared between
+  `/api/market-data/links` (`GET`, and `PUT` with the instrument in the body). Instruments and their market links are shared between
   users, so only an admin may change a link; classification overrides are per user.
 - Shared UI primitives and the rules pages follow are documented in
   `src/components/analytics/README.md`.
