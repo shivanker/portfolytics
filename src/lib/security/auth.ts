@@ -3,11 +3,14 @@
  * (`session.ts`).
  *
  * - `requireVault()` (pages) and `requireApiVault()` (routes) return the request-scoped
- *   `VaultContext` `{ userId, role, keys, debug }`. New code uses these; WP5 moves the
- *   remaining call sites over as it converts them.
- * - `requireUser()` and `requireApiUser()` keep their old signatures for existing call sites
- *   and verify the same cookie the same way (epoch and data-key proof included), returning
- *   the user row.
+ *   `VaultContext` `{ userId, role, keys, debug }`. Everything that reads or writes a user's
+ *   private rows takes it.
+ * - `requirePageSession()` returns the context together with the signed-in identity, for pages
+ *   that also show the navigation bar or settings.
+ * - `requireUser()` and `requireApiUser()` return the identity only (`SessionUser`: id, email,
+ *   role, base currency, debug window), for pages and routes that touch no private rows (the
+ *   not-found page, `/api/auth/me`, and the ADMIN check on shared market links). They verify
+ *   the same cookie the same way (epoch and data-key proof included).
  *
  * Pages redirect to /login when there is no valid session; routes throw a 401 error that
  * `jsonError` turns into a response. Resolution is memoised per request with React's
@@ -33,22 +36,38 @@ function unauthorized(): Error {
   return Object.assign(new Error("Unauthorized"), { status: 401 });
 }
 
-/** The signed-in user, or null. */
-export async function getCurrentUser(): Promise<User | null> {
-  const session = await currentSession();
-  return session.ok ? session.user : null;
+/** Who is signed in: identity and preferences (metadata), never key material. */
+export type SessionUser = Pick<User, "id" | "email" | "role" | "baseCurrency" | "debugUntil">;
+
+function identityOf(user: User): SessionUser {
+  return { id: user.id, email: user.email, role: user.role, baseCurrency: user.baseCurrency, debugUntil: user.debugUntil };
 }
 
-export async function requireUser(): Promise<User> {
+/** The signed-in user, or null. */
+export async function getCurrentUser(): Promise<SessionUser | null> {
+  const session = await currentSession();
+  return session.ok ? identityOf(session.user) : null;
+}
+
+/** The signed-in identity for a page that reads no private rows; redirects to /login without a session. */
+export async function requireUser(): Promise<SessionUser> {
   const session = await currentSession();
   if (!session.ok) redirect("/login");
-  return session.user;
+  return identityOf(session.user);
 }
 
-export async function requireApiUser(): Promise<User> {
+/** The signed-in identity for a route that reads no private rows; throws a 401 error without a session. */
+export async function requireApiUser(): Promise<SessionUser> {
   const session = await currentSession();
   if (!session.ok) throw unauthorized();
-  return session.user;
+  return identityOf(session.user);
+}
+
+/** The identity and the vault context of this page request; redirects to /login without a session. */
+export async function requirePageSession(): Promise<{ user: SessionUser; vault: VaultContext }> {
+  const session = await currentSession();
+  if (!session.ok) redirect("/login");
+  return { user: identityOf(session.user), vault: session.context };
 }
 
 /** The vault context of this page request; redirects to /login without a valid session. */

@@ -1,4 +1,4 @@
-import { jsonError } from "@/lib/api/response";
+import { jsonError, PRIVATE_NO_STORE } from "@/lib/api/response";
 import { buildUserExport } from "@/lib/export/user-export";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
@@ -11,7 +11,7 @@ export async function GET() {
       headers: {
         "Content-Type": "application/json",
         "Content-Disposition": `attachment; filename="portfolytics-export-${vault.userId}.json"`,
-        "Cache-Control": "no-store"
+        "Cache-Control": PRIVATE_NO_STORE
       }
     });
   } catch (error) {

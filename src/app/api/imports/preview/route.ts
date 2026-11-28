@@ -4,7 +4,7 @@ import { parseTransactionsCsv } from "@/lib/import/csv";
 import { createImportPreview } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { storeRawPayload } from "@/lib/raw-payloads";
-import { requireApiUser, requireApiVault } from "@/lib/security/auth";
+import { requireApiSession } from "@/lib/security/auth";
 
 function accountType(value: FormDataEntryValue | null): AccountType | undefined {
   const raw = String(value ?? "").toUpperCase();
@@ -13,8 +13,7 @@ function accountType(value: FormDataEntryValue | null): AccountType | undefined 
 
 export async function POST(request: Request) {
   try {
-    const vault = await requireApiVault();
-    const user = await requireApiUser();
+    const { user, context: vault } = await requireApiSession();
     const form = await request.formData();
     const file = form.get("file");
     if (!(file instanceof File)) {

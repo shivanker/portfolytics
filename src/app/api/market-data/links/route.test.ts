@@ -53,7 +53,7 @@ describe("GET /api/market-data/links", () => {
     mocks.listMarketLinks.mockResolvedValue([{ instrumentId: "inst-1" }]);
     const response = await GET();
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     await expect(response.json()).resolves.toEqual({ links: [{ instrumentId: "inst-1" }] });
   });
 });

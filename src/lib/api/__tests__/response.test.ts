@@ -34,6 +34,6 @@ describe("API responses", () => {
     const response = noStoreJson({ ok: true }, { status: 201 });
 
     expect(response.status).toBe(201);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
 });

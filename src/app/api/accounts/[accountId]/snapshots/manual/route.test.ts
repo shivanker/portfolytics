@@ -71,7 +71,7 @@ describe("manual snapshot route", () => {
       content,
     });
     expect(response.status).toBe(201);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     await expect(response.json()).resolves.toMatchObject({
       rawPayloadId: "raw-1",
       snapshotSetId: "set-1",

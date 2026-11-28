@@ -7,7 +7,7 @@ import { thresholdToPercent } from "@/components/settings/settings-api";
 import { prisma } from "@/lib/prisma";
 import { compareNames } from "@/lib/ledger/accounts";
 import { loadAccounts } from "@/lib/ledger/loader";
-import { requireUser, requireVault } from "@/lib/security/auth";
+import { requirePageSession } from "@/lib/security/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -23,8 +23,7 @@ function supportedTimeZones(): string[] {
 }
 
 export default async function SettingsPage() {
-  const vault = await requireVault();
-  const user = await requireUser();
+  const { user, vault } = await requirePageSession();
 
   const [loadedAccounts, benchmarks, settings] = await Promise.all([
     loadAccounts(prisma, vault),
@@ -32,7 +31,7 @@ export default async function SettingsPage() {
       select: { id: true, code: true, name: true, isDefault: true, marketSymbol: { select: { symbol: true } } },
       orderBy: [{ sortOrder: "asc" }, { code: "asc" }]
     }),
-    prisma.userAnalyticsSettings.findUnique({ where: { userId: user.id } })
+    prisma.userAnalyticsSettings.findUnique({ where: { userId: vault.userId } })
   ]);
 
   // Active first, then by name, then id (names are encrypted, so ordered here).

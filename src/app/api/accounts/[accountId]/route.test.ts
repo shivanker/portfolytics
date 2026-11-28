@@ -42,7 +42,7 @@ describe("PATCH /api/accounts/[accountId]", () => {
   it("updates only the wrapper of the signed-in user's own account", async () => {
     const response = await PATCH(request(JSON.stringify({ accountType: "ISA" }), "application/json; charset=utf-8"), ctx());
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     await expect(response.json()).resolves.toEqual({ account: { id: "account-1", accountType: "ISA" } });
     expect(mocks.setAccountType).toHaveBeenCalledTimes(1);
     expect(mocks.setAccountType).toHaveBeenCalledWith(expect.anything(), mocks.vault, "account-1", "ISA");

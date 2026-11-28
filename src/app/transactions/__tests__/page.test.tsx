@@ -15,8 +15,7 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/security/auth", () => ({
-  requireUser: async () => ({ id: "user-1", email: "dev@example.test", baseCurrency: "GBP" }),
-  requireVault: async () => db.vault
+  requirePageSession: async () => ({ user: { id: "user-1", email: "dev@example.test", baseCurrency: "GBP" }, vault: db.vault })
 }));
 vi.mock("@/components/Nav", () => ({ Nav: () => <nav>nav</nav> }));
 vi.mock("@/lib/prisma", () => ({ prisma: { marker: "prisma" } }));

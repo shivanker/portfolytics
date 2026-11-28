@@ -3,7 +3,7 @@
  * (it reads the session and the environment).
  */
 import type { User } from "@prisma/client";
-import { requireUser, requireVault } from "@/lib/security/auth";
+import { requirePageSession, type SessionUser } from "@/lib/security/auth";
 import type { VaultContext } from "@/lib/vault/context";
 import { countTransactions } from "@/lib/vault/repos/transactions";
 import { env } from "@/lib/env";
@@ -15,7 +15,7 @@ import { hrefWith, pickGlobalParams } from "@/components/analytics/shell/url-sta
 import type { LedgerHoldingRow } from "@/components/analytics/shared/ValuationStates";
 
 export type AnalyticsPageContext = {
-  user: User;
+  user: SessionUser;
   /** The signed-in user's vault context: pass it to the services; never to a client component. */
   vault: VaultContext;
   /** Only the email and base currency go to client components. */
@@ -40,8 +40,7 @@ export function recordToParams(record: SearchParamsRecord): URLSearchParams {
 }
 
 export async function loadAnalyticsContext(searchParams: Promise<SearchParamsRecord> | SearchParamsRecord): Promise<AnalyticsPageContext> {
-  const vault = await requireVault();
-  const user = await requireUser();
+  const { user, vault } = await requirePageSession();
   const record = await searchParams;
   const params = recordToParams(record);
   return {

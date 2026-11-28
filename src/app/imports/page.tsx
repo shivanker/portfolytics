@@ -1,13 +1,15 @@
 import { ImportForm } from "@/components/ImportForm";
 import { Nav } from "@/components/Nav";
 import { prisma } from "@/lib/prisma";
-import { requireUser, requireVault } from "@/lib/security/auth";
+import { requirePageSession } from "@/lib/security/auth";
 import { listImportBatches } from "@/lib/vault/repos/import-batches";
 import { formatDate } from "@/lib/ui/format";
 
+/** Private: rendered per request, never cached (docs/PRIVACY_MODEL.md "Rules for code" 2). */
+export const dynamic = "force-dynamic";
+
 export default async function ImportsPage() {
-  const vault = await requireVault();
-  const user = await requireUser();
+  const { user, vault } = await requirePageSession();
   const batches = await listImportBatches(prisma, vault, { take: 20 });
 
   return (

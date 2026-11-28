@@ -3,12 +3,15 @@ import { ManualSnapshotForm } from "@/components/ManualSnapshotForm";
 import { Nav } from "@/components/Nav";
 import { prisma } from "@/lib/prisma";
 import { compareNames } from "@/lib/ledger/accounts";
-import { requireUser, requireVault } from "@/lib/security/auth";
+import { requirePageSession } from "@/lib/security/auth";
 import { loadTransactions } from "@/lib/ledger/loader";
 import { latestPresentedRun } from "@/lib/ledger/reconciliation";
 import { listAccounts } from "@/lib/vault/repos/accounts";
 import { evidenceInstrumentIds } from "@/lib/vault/repos/broker-evidence";
 import { formatDecimal, formatMoney, formatDate } from "@/lib/ui/format";
+
+/** Private: rendered per request, never cached (docs/PRIVACY_MODEL.md "Rules for code" 2). */
+export const dynamic = "force-dynamic";
 
 const statusPresentation = {
   MATCHED: {
@@ -34,8 +37,7 @@ function formatOptionalMoney(value: unknown, currency?: string | null) {
 }
 
 export default async function ReconciliationPage() {
-  const vault = await requireVault();
-  const user = await requireUser();
+  const { user, vault } = await requirePageSession();
   const [latestRun, allAccounts, instruments] = await Promise.all([
     latestPresentedRun(prisma, vault),
     listAccounts(prisma, vault),

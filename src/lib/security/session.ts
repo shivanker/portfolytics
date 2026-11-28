@@ -15,6 +15,7 @@
  */
 import type { NextResponse } from "next/server";
 import type { PrismaClient, User } from "@prisma/client";
+import { PRIVATE_NO_STORE } from "@/lib/api/response";
 import { log } from "@/lib/log";
 import { debugActive } from "@/lib/security/accounts";
 import { verifyDataKey } from "@/lib/security/ceremony";
@@ -107,6 +108,6 @@ export function clearSession(response: NextResponse): void {
 
 /** Responses that carry session state must never be cached. */
 export function noStore(response: NextResponse): NextResponse {
-  response.headers.set("Cache-Control", "private, no-store");
+  response.headers.set("Cache-Control", PRIVATE_NO_STORE);
   return response;
 }

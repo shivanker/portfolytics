@@ -76,7 +76,7 @@ describe("GET /api/analytics/status", () => {
     mocks.getValuationStatus.mockResolvedValue({ state: "CURRENT", runId: "run-1", builtAt: null, valuationDate: "2026-11-20", latestPriceDate: null });
     const response = await getStatus();
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(mocks.getValuationStatus).toHaveBeenCalledWith(vault);
     expect(await response.json()).toMatchObject({ state: "CURRENT", runId: "run-1" });
   });
@@ -88,7 +88,7 @@ describe("POST /api/analytics/recompute", () => {
     mocks.recomputeValuation.mockResolvedValue(answer);
     const response = await POST();
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), vault);
     expect(await response.json()).toEqual(answer);
   });
