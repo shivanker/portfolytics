@@ -42,6 +42,8 @@ export type TransactionSeed = {
   currency: string;
   quantity?: string | null;
   price?: string | null;
+  /** The currency `price` is quoted in when it is not `currency` (a Trading 212 foreign share). */
+  priceCurrency?: string | null;
   amount: string;
   fees?: string;
   taxes?: string;

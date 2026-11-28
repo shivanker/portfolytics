@@ -448,6 +448,43 @@ describe("symbol resolution", () => {
     expect((await prisma.instrument.findUniqueOrThrow({ where: { id: instrument.id } })).name).toBe("ABC TEST PLC");
   });
 
+  // Review 2, remaining gap of earlier finding 4: a file pairing a real ISIN with prices near another
+  // listing's closes must not make the identifier's listing lose to the file's own symbol.
+  it("takes an identifier's listing from the provider's answer alone: a failing check never falls back to the file's symbol", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "DCOY", exchange: null, currency: "USD", isin: "US0378331005" });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    ids.listings.set("US0378331005", [{ ticker: "REAL", exchCode: "US", name: "REAL LISTING INC", securityType: "Common Stock", marketSector: "Equity" }]);
+    prices.set("REAL", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "185"])), { currency: "USD" });
+    prices.set("DCOY", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "12.5"])), { currency: "USD" });
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.PRICE_CHECK_FAILED, marketSymbolId: null });
+    expect((link.candidates as Array<{ symbol: string; outcome: string }>).map((c) => `${c.symbol}:${c.outcome}`)).toEqual(["REAL:price_check_failed"]);
+    expect(prices.calls.map((call) => call.symbol)).toEqual(["REAL"]);
+  });
+
+  it("tries nothing, and retries after a day, when the identifier provider cannot answer for an instrument with an identifier", async () => {
+    const { prices, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "DCOY", exchange: null, currency: "USD", isin: "US0378331005" });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    prices.set("DCOY", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "12.5"])), { currency: "USD" });
+    const failing: MarketDataProviders = {
+      ...providers,
+      ids: { id: "openfigi", async map(jobs: FigiJob[]) { return { results: jobs.map(() => null), raw: [raw(503, "unavailable")], error: "HTTP 503" }; } }
+    };
+
+    const report = await resolveInstrumentLinks({ prisma, providers: failing, now: NOW_1, facts: await factsOf(context) });
+    expect(report.figiUnavailable).toBe("HTTP 503");
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.UNRESOLVED, marketSymbolId: null });
+    expect(link.nextAttemptAt?.toISOString()).toBe("2024-01-12T00:00:00.000Z");
+    expect(prices.calls).toEqual([]);
+  });
+
   it("moves to the next candidate after a cross-check failure", async () => {
     const { prices, providers } = fakeProviders();
     const context = await createContext();

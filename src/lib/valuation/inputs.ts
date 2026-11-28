@@ -40,9 +40,11 @@ export type ValuationLink = {
   /**
    * Set when this user's own priced trades disagree with the listing a shared link names (the
    * link's status is then reported as PRICE_CHECK_FAILED for this user only, so the position is
-   * valued from ledger prices, an estimate, with an issue). See `applyUserPriceChecks`.
+   * valued from ledger prices, an estimate, with an issue). `NOT_CHECKED` when this user has no
+   * trade price the listing can be compared with: the position is still valued from the link, with
+   * an information-level issue saying so. See `applyUserPriceChecks`.
    */
-  userPriceCheck?: "FAILED";
+  userPriceCheck?: "FAILED" | "NOT_CHECKED";
 };
 
 export type ValuationInputs = {
@@ -286,8 +288,11 @@ export async function loadValuationInputs(
  * valuation runs the same cross-check against this user's own priced trades (BUY and SELL with
  * a positive price) and the listing's stored closes, in this user's request. When the check
  * fails, the link counts as PRICE_CHECK_FAILED for this user: the position is valued from ledger
- * prices (an estimate) with an issue, never from the listing's closes. A user whose trades agree,
- * or who has no priced trades to compare, is valued from the link as before.
+ * prices (an estimate) with an issue, never from the listing's closes. A user whose trades agree
+ * is valued from the link as before. A user with no trade price the listing can be compared with
+ * (no priced trade, or none on a day the listing has a close) is valued from the link too, but
+ * the link is marked `NOT_CHECKED` for them, so the valuation says so in an information-level
+ * issue (remaining gap of review finding 4).
  *
  * Stored closes carry no session range, so each trade's deviation is its distance from the close
  * (the resolution check, with a provider's range, can only be more lenient).
@@ -297,16 +302,25 @@ export function applyUserPriceChecks(params: {
   prices: Map<string, Array<{ date: LocalDate; close: Decimal }>>;
   exchangeTimeZones: Map<string, string | null>;
   fxRows: Array<{ date: LocalDate; quote: string; rate: Decimal }>;
-  transactions: ReadonlyArray<{ instrumentId: string | null; type: string; tradeDate: Date; price: Decimal | null; currency: string }>;
+  transactions: ReadonlyArray<{ instrumentId: string | null; type: string; tradeDate: Date; price: Decimal | null; currency: string; priceQuote?: { price: Decimal; currency: string } | null }>;
 }): void {
   const trades = new Map<string, PricedTrade[]>();
   for (const tx of params.transactions) {
-    if (!tx.instrumentId || (tx.type !== "BUY" && tx.type !== "SELL") || !tx.price || !tx.price.gt(0)) continue;
+    if (!tx.instrumentId || (tx.type !== "BUY" && tx.type !== "SELL")) continue;
+    // The price as quoted, in its own currency (a foreign share in a sterling account is checked in its currency).
+    const quote = tx.priceQuote !== undefined ? tx.priceQuote : tx.price ? { price: tx.price, currency: tx.currency } : null;
+    if (!quote || !quote.price.gt(0)) continue;
     const link = params.links.get(tx.instrumentId);
     if (!isMarketLink(link)) continue;
     let list = trades.get(tx.instrumentId);
     if (!list) trades.set(tx.instrumentId, (list = []));
-    list.push({ tradeDate: tx.tradeDate, price: tx.price.toString(), currency: tx.currency });
+    list.push({ tradeDate: tx.tradeDate, price: quote.price.toString(), currency: quote.currency });
+  }
+  // Instruments of this user's that a market link values but no trade of theirs can check.
+  for (const tx of params.transactions) {
+    if (!tx.instrumentId || trades.has(tx.instrumentId)) continue;
+    const link = params.links.get(tx.instrumentId);
+    if (isMarketLink(link) && !link.userPriceCheck) params.links.set(tx.instrumentId, { ...link, userPriceCheck: "NOT_CHECKED" });
   }
   if (trades.size === 0) return;
   let fx: ReturnType<typeof createEcbLookup> | null = null;
@@ -314,7 +328,7 @@ export function applyUserPriceChecks(params: {
     const link = params.links.get(instrumentId);
     if (!isMarketLink(link) || !link.quoteCurrency) continue;
     const closes = params.prices.get(link.marketSymbolId);
-    if (!closes?.length) continue;
+    if (!closes?.length) continue; // valued from ledger prices anyway (no closes), with its own issue
     const check = crossCheckTrades({
       trades: list,
       closes,
@@ -323,5 +337,6 @@ export function applyUserPriceChecks(params: {
       fx: (fx ??= createEcbLookup(params.fxRows))
     });
     if (check.passed === false) params.links.set(instrumentId, { ...link, status: "PRICE_CHECK_FAILED", userPriceCheck: "FAILED" });
+    else if (check.anchors === 0) params.links.set(instrumentId, { ...link, userPriceCheck: "NOT_CHECKED" });
   }
 }

@@ -36,6 +36,13 @@ const transactionPayload = z
     currency: z.string(),
     quantity: zFiniteDecimal.nullable(),
     price: zFiniteDecimal.nullable(),
+    /**
+     * The currency `price` is quoted in, present only when it is not `currency` (a Trading 212
+     * row's quoted price for a share priced in another currency than its cash). Absent on every
+     * other row, so their payloads are unchanged. Only price anchors and the cross-check read a
+     * price in another currency (the ledger loader gives every other reader no price for such a row).
+     */
+    priceCurrency: z.string().optional(),
     amount: zFiniteDecimal,
     fees: zFiniteDecimal,
     taxes: zFiniteDecimal,
@@ -52,6 +59,9 @@ type TransactionPayload = z.infer<typeof transactionPayload>;
 export const TRANSACTION_PAYLOAD_SCHEMA = transactionPayload;
 
 const TRANSACTION_KEYS: ReadonlySet<string> = new Set(Object.keys(transactionPayload.shape));
+/** Keys a payload may omit. */
+const OPTIONAL_TRANSACTION_KEYS: ReadonlySet<string> = new Set(["priceCurrency"]);
+const REQUIRED_TRANSACTION_KEY_COUNT = TRANSACTION_KEYS.size - OPTIONAL_TRANSACTION_KEYS.size;
 const TRANSACTION_TYPES: ReadonlySet<unknown> = new Set(Object.values(TransactionType));
 const TRANSACTION_SOURCES: ReadonlySet<unknown> = new Set(Object.values(TransactionSource));
 
@@ -72,8 +82,13 @@ export function isTransactionPayload(value: unknown): value is TransactionPayloa
   if (proto !== Object.prototype && proto !== null) return false;
   const v = value as Record<string, unknown>;
   const keys = Object.keys(v);
-  if (keys.length !== TRANSACTION_KEYS.size) return false;
-  for (const key of keys) if (!TRANSACTION_KEYS.has(key)) return false;
+  let optional = 0;
+  for (const key of keys) {
+    if (!TRANSACTION_KEYS.has(key)) return false;
+    if (OPTIONAL_TRANSACTION_KEYS.has(key)) optional += 1;
+  }
+  if (keys.length - optional !== REQUIRED_TRANSACTION_KEY_COUNT) return false;
+  if ("priceCurrency" in v && !isString(v.priceCurrency)) return false;
   return (
     isString(v.accountId) &&
     TRANSACTION_TYPES.has(v.type) &&
@@ -113,6 +128,8 @@ export type VaultTransaction = {
   currency: string;
   quantity: Decimal | null;
   price: Decimal | null;
+  /** The currency `price` is quoted in when it is not `currency`; null otherwise. */
+  priceCurrency: string | null;
   amount: Decimal;
   fees: Decimal;
   taxes: Decimal;
@@ -136,6 +153,8 @@ export type NewTransaction = {
   instrumentId?: string | null;
   quantity?: Decimal.Value | null;
   price?: Decimal.Value | null;
+  /** The currency `price` is quoted in, when it is not `currency`. */
+  priceCurrency?: string | null;
   amount: Decimal.Value;
   fees?: Decimal.Value | null;
   taxes?: Decimal.Value | null;
@@ -200,6 +219,7 @@ function decode(vault: VaultContext, row: StoredTransaction, instrumentIndexes?:
     currency: payload.currency,
     quantity: payload.quantity,
     price: payload.price,
+    priceCurrency: payload.priceCurrency ?? null,
     amount: payload.amount,
     fees: payload.fees,
     taxes: payload.taxes,
@@ -223,6 +243,7 @@ function rowData(vault: VaultContext, input: NewTransaction): Prisma.Transaction
     currency: input.currency,
     quantity: storedNumericOrNull(input.quantity, "quantity"),
     price: storedNumericOrNull(input.price, "price"),
+    ...(input.priceCurrency && input.priceCurrency !== input.currency ? { priceCurrency: input.priceCurrency } : {}),
     amount: storedNumeric(input.amount, "amount"),
     fees: storedNumeric(input.fees ?? 0, "fees"),
     taxes: storedNumeric(input.taxes ?? 0, "taxes"),

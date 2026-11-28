@@ -826,11 +826,19 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     } else if (isMarketLink(link) && (!link.quoteCurrency || !(inputs.prices.get(link.marketSymbolId)?.length))) {
       kind = "UNRESOLVED_SYMBOL";
       reason = link.quoteCurrency ? "LISTING_HAS_NO_CLOSES" : "LISTING_HAS_NO_CURRENCY";
+    } else if (isMarketLink(link) && link.userPriceCheck === "NOT_CHECKED") {
+      // Valued from the link, but no trade price of this user's could check it (review 2,
+      // remaining gap of earlier finding 4): said, not hidden.
+      kind = "PRICE_NOT_CHECKED";
+      severity = "info";
+      reason = "NOT_CHECKED_AGAINST_YOUR_TRADES";
     }
     if (!kind) continue;
     const label = instrumentLabel(instrumentId);
     const message =
-      reason === "USER_PRICE_CHECK_FAILED"
+      reason === "NOT_CHECKED_AGAINST_YOUR_TRADES"
+        ? `${label} is valued from its market listing, which has not been checked against your own trade prices: your ledger has no trade price it can be compared with.`
+        : reason === "USER_PRICE_CHECK_FAILED"
         ? `${label}: the market listing it is linked to disagrees with your own trade prices, so it is valued from ledger prices (an estimate).`
         : kind === "PRICE_CHECK_FAILED"
         ? `${label}: the candidate market listing disagrees with the ledger's trade prices, so it is valued from ledger prices.`

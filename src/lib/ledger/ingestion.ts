@@ -56,6 +56,11 @@ function nullableDecimalKey(value: unknown) {
   return D(value as never).toString();
 }
 
+/** A price currency as compared: empty when it is the row's own currency (or absent). */
+function priceCurrencyKey(priceCurrency: string | null | undefined, currency: string) {
+  return priceCurrency && priceCurrency !== currency ? priceCurrency : "";
+}
+
 function compareEconomicFields(
   existing: VaultTransaction,
   tx: CanonicalTransaction,
@@ -68,6 +73,7 @@ function compareEconomicFields(
  * with both values as text (decimals exact, dates ISO), for the reviewer of a conflict.
  */
 export type EconomicFields = Pick<VaultTransaction, "type" | "tradeDate" | "settleDate" | "currency"> & {
+  priceCurrency?: string | null;
   quantity: unknown;
   price: unknown;
   amount: unknown;
@@ -88,6 +94,7 @@ export function economicDifferences(
     ["currency", existing.currency, tx.currency],
     ["quantity", nullableDecimalKey(existing.quantity), nullableDecimalKey(tx.quantity)],
     ["price", nullableDecimalKey(existing.price), nullableDecimalKey(tx.price)],
+    ["priceCurrency", priceCurrencyKey(existing.priceCurrency, existing.currency), priceCurrencyKey(tx.priceCurrency, tx.currency)],
     ["amount", nullableDecimalKey(existing.amount), nullableDecimalKey(tx.amount)],
     ["fees", nullableDecimalKey(existing.fees), nullableDecimalKey(tx.fees ?? 0)],
     ["taxes", nullableDecimalKey(existing.taxes), nullableDecimalKey(tx.taxes ?? 0)],
@@ -273,6 +280,7 @@ function storedView(tx: CanonicalTransaction): EconomicFields {
     currency: tx.currency,
     quantity: tx.quantity ?? null,
     price: tx.price ?? null,
+    priceCurrency: tx.priceCurrency ?? null,
     amount: tx.amount,
     fees: tx.fees ?? 0,
     taxes: tx.taxes ?? 0,
@@ -652,6 +660,7 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
           currency: canonical.currency,
           quantity: canonical.quantity === undefined || canonical.quantity === null ? null : D(canonical.quantity),
           price: canonical.price === undefined || canonical.price === null ? null : D(canonical.price),
+          priceCurrency: canonical.priceCurrency ?? null,
           amount: D(requireAmount(canonical)),
           fees: D(canonical.fees ?? 0),
           taxes: D(canonical.taxes ?? 0),

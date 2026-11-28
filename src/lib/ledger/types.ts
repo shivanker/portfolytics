@@ -32,6 +32,12 @@ export type CanonicalTransaction = {
   currency: string;
   quantity?: Decimal | string | number | null;
   price?: Decimal | string | number | null;
+  /**
+   * The currency `price` is quoted in, set only when it is not `currency` (Trading 212: a share
+   * priced in another currency than the cash that moved). Never used for cash or cost; only price
+   * anchors and the cross-check read such a price.
+   */
+  priceCurrency?: string;
   amount: Decimal | string | number | null;
   fees?: Decimal | string | number | null;
   taxes?: Decimal | string | number | null;

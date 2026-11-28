@@ -193,6 +193,8 @@ export type PreviewRow = {
   instrument: string | null;
   quantity: string | null;
   price: string | null;
+  /** The currency `price` is quoted in when it is not `currency` (a Trading 212 foreign share); null otherwise. */
+  priceCurrency: string | null;
   amount: string | null;
   currency: string;
   description: string | null;
@@ -496,6 +498,7 @@ async function presentPreview(
       instrument: instrumentLabel(tx.instrument),
       quantity: text(tx.quantity),
       price: text(tx.price),
+      priceCurrency: tx.priceCurrency ?? null,
       amount: text(tx.amount),
       currency: tx.currency,
       description: tx.description ?? null,

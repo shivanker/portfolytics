@@ -49,16 +49,18 @@ describe("Trading 212 history exports", () => {
     const parsed = parse();
     expect(parsed.transactions.map(row)).toEqual([
       ["2025-01-02T09:00:00.000Z", TransactionType.DEPOSIT, "2000", "GBP", null, null, "0", "0"],
-      // A US share: the price is in USD, not the cash currency, so no price is recorded.
-      ["2025-01-03T14:31:05.120Z", TransactionType.BUY, "-720.45", "GBP", "4.5", null, "0.45", "0"],
+      // A US share: the price is quoted in USD, not the cash currency, so it is kept with its own
+      // currency (priceCurrency, below) for the price anchors and cross-check only.
+      ["2025-01-03T14:31:05.120Z", TransactionType.BUY, "-720.45", "GBP", "4.5", "200", "0.45", "0"],
       // A London share priced in pence: 2500 GBX is 25 GBP; stamp duty is the tax breakdown.
       ["2025-01-06T08:15:00.000Z", TransactionType.BUY, "-2505", "GBP", "100", "25", "0", "5"],
       // The dividend as paid; its withholding tax is in USD, so it is kept in metadata only.
       ["2025-02-14T12:00:00.000Z", TransactionType.DIVIDEND, "1.53", "GBP", null, null, "0", "0"],
       ["2025-03-01T00:05:00.000Z", TransactionType.INTEREST, "1.11", "GBP", null, null, "0", "0"],
-      ["2025-03-10T15:00:00.000Z", TransactionType.SELL, "261.75", "GBP", "-1.5", null, "0.15", "0"],
+      ["2025-03-10T15:00:00.000Z", TransactionType.SELL, "261.75", "GBP", "-1.5", "220", "0.15", "0"],
       ["2025-03-20T10:00:00.000Z", TransactionType.WITHDRAWAL, "-100", "GBP", null, null, "0", "0"]
     ]);
+    expect(parsed.transactions.map((tx) => tx.priceCurrency ?? null)).toEqual([null, "USD", null, null, null, "USD", null]);
     expect(parsed.transactions.every((tx) => tx.source === TransactionSource.CSV && tx.account === t212Account)).toBe(true);
     expect(parsed.check).toBeNull();
     expect(parsed.evidence).toEqual([]);

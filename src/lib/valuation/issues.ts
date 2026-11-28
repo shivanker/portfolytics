@@ -47,7 +47,8 @@ export const DEFAULT_ISSUE_SEVERITY: Record<ValuationIssueKind, ValuationIssueSe
   NEGATIVE_QUANTITY: "warn",
   UNKNOWN_TRANSACTION: "warn",
   VALUE_JUMP: "warn",
-  SHADOW_CLAMPED: "info"
+  SHADOW_CLAMPED: "info",
+  PRICE_NOT_CHECKED: "info"
 };
 
 /**

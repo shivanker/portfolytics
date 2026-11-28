@@ -21,7 +21,7 @@ const PREVIEW: StatementPreview = {
   accounts: [{ name: "Test account", institution: "Interactive Brokers", accountType: "GIA", currency: "GBP", status: "existing", accountId: "acc-1" }],
   counts: { rows: 2, new: 1, duplicate: 1, conflict: 0, invalid: 0, heldOut: 1 },
   rows: [
-    { rowNumber: 1, disposition: "NEW", date: "2025-04-02T04:00:00.000Z", type: "DEPOSIT", account: "Test account", instrument: null, quantity: null, price: null, amount: "1000.000000000001", currency: "GBP", description: "Transfer", messages: [] }
+    { rowNumber: 1, disposition: "NEW", date: "2025-04-02T04:00:00.000Z", type: "DEPOSIT", account: "Test account", instrument: null, quantity: null, price: null, priceCurrency: null, amount: "1000.000000000001", currency: "GBP", description: "Transfer", messages: [] }
   ],
   heldOut: [{ location: "Cash Report (a total for the whole period)", reason: "Overlaps a statement already imported.", text: "Sales Tax: -1 GBP" }],
   selfCheck: {

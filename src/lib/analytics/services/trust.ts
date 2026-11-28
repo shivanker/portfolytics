@@ -43,7 +43,8 @@ const ISSUE_MESSAGES: Record<ValuationIssueKind, string> = {
   NEGATIVE_QUANTITY: "The ledger holds a negative quantity for this position.",
   UNKNOWN_TRANSACTION: "A transaction of unknown type changed cash; it lands in market gain.",
   VALUE_JUMP: "The value moved more than 50% in a day with no trade, split, or transfer.",
-  SHADOW_CLAMPED: "A withdrawal was larger than the shadow portfolio's value."
+  SHADOW_CLAMPED: "A withdrawal was larger than the shadow portfolio's value.",
+  PRICE_NOT_CHECKED: "Valued from a market listing that has not been checked against your own trade prices."
 };
 
 const SEVERITY_RANK: Record<ValuationIssueSeverity, number> = { info: 0, warn: 1, error: 2 };

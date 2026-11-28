@@ -13,6 +13,7 @@ import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
 import { decodeAllRows } from "@/lib/valuation/snapshot";
+import { listLedger } from "@/lib/vault/repos/transactions";
 import { readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
@@ -90,6 +91,7 @@ async function addTransaction(params: {
   currency?: string;
   quantity?: string | null;
   price?: string | null;
+  priceCurrency?: string | null;
   amount: string;
   fxRate?: string | null;
   importBatchId?: string;
@@ -105,6 +107,7 @@ async function addTransaction(params: {
       currency: params.currency ?? "GBP",
       quantity: params.quantity ?? null,
       price: params.price ?? null,
+      priceCurrency: params.priceCurrency ?? null,
       amount: params.amount,
       fxRate: params.fxRate ?? null,
       dedupKey: `wp2-${dedup}`
@@ -244,6 +247,54 @@ describe.sequential("valuation against Postgres", () => {
     // With no priced trade to compare (shares transferred in), the link is used as before.
     const transferred = await buyer("shared-transferred@example.com", null, "TRANSFER_IN");
     expect(transferred.positions.find((row) => row.date === "2024-01-09")).toMatchObject({ priceSource: "MARKET" });
+    // ... and the valuation says so (review 2, remaining gap of earlier finding 4); the user whose
+    // trades were checked gets no such notice.
+    expect(transferred.issues.filter((entry) => entry.kind === "PRICE_NOT_CHECKED")).toEqual([
+      expect.objectContaining({ severity: "info", instrumentId: shared.id, detail: expect.objectContaining({ reason: "NOT_CHECKED_AGAINST_YOUR_TRADES" }) })
+    ]);
+    expect(agrees.issues.filter((entry) => entry.kind === "PRICE_NOT_CHECKED")).toEqual([]);
+  });
+
+  // Review 2, remaining gap of earlier finding 4: a Trading 212 row keeps the price quoted in the
+  // share's own currency, so the cross-check can compare it; nothing else reads that price.
+  it("checks a foreign share bought in a sterling account in its own currency, and changes no cash, cost, or value", async () => {
+    const foreign = await createInstrument("FRGN", "USD");
+    await createListing("test-wp10-mkt-FRGN", "FRGN", "USD", { "2024-01-02": "100", "2024-01-03": "101", "2024-01-04": "102", "2024-01-05": "103", "2024-01-08": "104", "2024-01-09": "105" });
+    await linkInstrument(foreign.id, "test-wp10-mkt-FRGN");
+    await addFx({ "2024-01-02": { GBP: "0.86", USD: "1.10" }, "2024-01-09": { GBP: "0.86", USD: "1.10" } });
+    const buyer = async (email: string, price: string | null, priceCurrency: string | null) => {
+      const user = await createUser(email);
+      const account = await createT212Account(user.vault);
+      const base = { vault: user.vault, accountId: account.id };
+      await addTransaction({ ...base, type: "DEPOSIT", date: "2024-01-02", amount: "5000" });
+      await addTransaction({ ...base, instrumentId: foreign.id, type: "BUY", date: "2024-01-03", currency: "GBP", quantity: "10", price, priceCurrency, amount: "-801.27", fxRate: "1.2605" });
+      const result = await rebuildValuation(prisma, user.vault, { now: NOW });
+      return { user, rows: (await storedRows(user.vault, result.runId))!, holdings: await getLedgerHoldings(prisma, user.vault) };
+    };
+
+    // Before WP10 the quoted USD price was not kept at all: no anchor, nothing checked.
+    const unpriced = await buyer("foreign-unpriced@example.com", null, null);
+    const agrees = await buyer("foreign-agrees@example.com", "101.2", "USD");
+    const disagrees = await buyer("foreign-disagrees@example.com", "252.5", "USD");
+
+    // The row stores the quoted price with its currency; readers other than the cross-check see none.
+    const [stored] = (await listLedger(prisma, agrees.user.vault)).filter((tx) => tx.type === "BUY");
+    expect([stored.price?.toFixed(), stored.priceCurrency, stored.currency]).toEqual(["101.2", "USD", "GBP"]);
+
+    // Cash, cost, holdings, and every valuation figure are those of the row without the price.
+    // Each user's own row ids aside (accounts and transactions are per user), everything is compared.
+    const plain = (value: unknown) => JSON.parse(JSON.stringify(value, (key, v: unknown) => (key === "accountId" || key === "transactionId" || key === "transactionIds" ? undefined : v))) as unknown;
+    expect(plain(agrees.holdings)).toEqual(plain(unpriced.holdings));
+    expect(plain(agrees.rows.days)).toEqual(plain(unpriced.rows.days));
+    expect(plain(agrees.rows.positions)).toEqual(plain(unpriced.rows.positions));
+
+    // What changes: the check now runs. Agreeing prices raise no notice; the unpriced row says it was not checked.
+    expect(agrees.rows.issues.map((issue) => issue.kind)).not.toContain("PRICE_NOT_CHECKED");
+    expect(unpriced.rows.issues.map((issue) => issue.kind)).toContain("PRICE_NOT_CHECKED");
+    // A quoted price that disagrees: valued from ledger prices instead (an estimate), with the warning.
+    expect(disagrees.rows.issues.find((issue) => issue.kind === "PRICE_CHECK_FAILED")).toMatchObject({ severity: "warn", detail: expect.objectContaining({ reason: "USER_PRICE_CHECK_FAILED" }) });
+    expect(disagrees.rows.positions.find((row) => row.date === "2024-01-09")!.priceSource).not.toBe("MARKET");
+    expect(plain(disagrees.holdings)).toEqual(plain(unpriced.holdings));
   });
 
   it("builds the golden portfolio through rebuildValuation and stores the unit expectations", async () => {

@@ -109,6 +109,13 @@ export function candidateSymbols(
       for (const symbol of figiCandidates(listingsMatchingInstrument(figiListings, instrument), instrument)) push(symbol, "openfigi_isin");
     }
   }
+  // For an instrument with a strong identifier, the listing comes from the identifier provider's
+  // answer alone when it gave any candidate: the file's symbol is not tried, so no user's prices
+  // can make an identifier's listing lose to it (review 2, remaining gap of earlier finding 4).
+  if (out.length > 0) return out;
+  // An identifier the provider could not answer for (an error, not "unknown"): nothing is tried,
+  // and the resolution is retried as after any transient failure.
+  if (figiJobFor(instrument) && figiListings === null) return out;
   // A file's symbol is requested only when it has a ticker's shape (review 2, finding 3).
   if (instrument.symbol && isTickerSymbol(instrument.symbol.trim())) {
     push(instrument.symbol, "ledger_symbol");
@@ -601,7 +608,8 @@ export async function resolveInstrumentLinks(p: {
     const sharedRecords: CandidateRecord[] = [];
     let accepted: Extract<CandidateEvaluation, { accepted: true }> | null = null;
     let firstFailedCheck: PriceCheck | null = null;
-    let sawTransient = false;
+    // The identifier provider gave no usable answer for an instrument with a strong identifier.
+    let sawTransient = candidates.length === 0 && figiJobFor(instrument) !== null && figiListings === null;
     let yahooInstrumentType: string | null = null;
     try {
       for (const candidate of candidates) {

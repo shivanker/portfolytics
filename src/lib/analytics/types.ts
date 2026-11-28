@@ -266,7 +266,8 @@ export type ValuationIssueKind =
   | "NEGATIVE_QUANTITY"
   | "UNKNOWN_TRANSACTION"
   | "VALUE_JUMP"
-  | "SHADOW_CLAMPED";
+  | "SHADOW_CLAMPED"
+  | "PRICE_NOT_CHECKED";
 export const VALUATION_ISSUE_KINDS = [
   "UNRESOLVED_SYMBOL",
   "PRICE_CHECK_FAILED",
@@ -280,7 +281,8 @@ export const VALUATION_ISSUE_KINDS = [
   "NEGATIVE_QUANTITY",
   "UNKNOWN_TRANSACTION",
   "VALUE_JUMP",
-  "SHADOW_CLAMPED"
+  "SHADOW_CLAMPED",
+  "PRICE_NOT_CHECKED"
 ] as const satisfies readonly ValuationIssueKind[];
 export type ValuationIssueSeverity = "info" | "warn" | "error";
 

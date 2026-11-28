@@ -29,7 +29,8 @@ const ISSUE_LABELS: Record<ValuationIssueKind, string> = {
   NEGATIVE_QUANTITY: "Negative quantity in the ledger",
   UNKNOWN_TRANSACTION: "Unrecognised transaction",
   VALUE_JUMP: "Unusual change in value",
-  SHADOW_CLAMPED: "Benchmark withdrawal limited to its value"
+  SHADOW_CLAMPED: "Benchmark withdrawal limited to its value",
+  PRICE_NOT_CHECKED: "Market price not checked against your trades"
 };
 
 const TONE_CLASS: Record<EvidenceItem["tone"], string> = { gain: "text-gain-ink", loss: "text-loss-ink font-[600]", warn: "text-estimated", neutral: "" };

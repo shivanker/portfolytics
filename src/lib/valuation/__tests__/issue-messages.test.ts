@@ -81,6 +81,17 @@ function scenarios(): ValuationIssueRow[] {
       ],
       valuationDate: "2024-04-02",
       links: new Map([[LDN.id, link("mkt-LDN", "GBX", "PRICE_CHECK_FAILED")]])
+    }),
+    // A listing this user's trades could not check (PRICE_NOT_CHECKED).
+    buildInputs({
+      transactions: [
+        tx({ date: "2024-04-01", type: "DEPOSIT", amount: "1000" }),
+        tx({ date: "2024-04-01", type: "BUY", instrument: XYZ, currency: "USD", quantity: "1", amount: "-100", fxRate: "1.25" })
+      ],
+      valuationDate: "2024-04-02",
+      links: new Map([[XYZ.id, { ...link("mkt-XYZ", "USD"), userPriceCheck: "NOT_CHECKED" as const }]]),
+      prices: new Map([["mkt-XYZ", closes({ "2024-04-01": "100", "2024-04-02": "101" })]]),
+      fxRows: fxRows({ "2024-04-01": { GBP: "1", USD: "1.25" } })
     })
   ];
   return runs.flatMap((inputs) => computeValuation(inputs).issues);

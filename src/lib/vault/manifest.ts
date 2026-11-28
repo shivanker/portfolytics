@@ -212,7 +212,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       importIdentity: index("import-identity of the dedupe key: a repeated import adds nothing (unique per user and account)"),
       instrumentIndex: index("instrument: filter a user's rows by instrument"),
       payload: sealedColumn(
-        "instrumentId", "currency", "quantity", "price", "amount", "fees", "taxes", "fxRate", "settleDate", "externalId", "description", "metadata",
+        "instrumentId", "currency", "quantity", "price", "priceCurrency (only when not currency)", "amount", "fees", "taxes", "fxRate", "settleDate", "externalId", "description", "metadata",
         "dedupKey", "accountId, type, tradeDate, source (authenticated copies)"
       ),
       createdAt: CREATED,

@@ -34,7 +34,16 @@ export type FactsTransaction = {
   tradeDate: Date;
   price: { toString(): string; isZero(): boolean; isNegative(): boolean } | null;
   currency: string;
+  /** The price as quoted with its own currency (`LoadedTransaction.priceQuote`); when given, the cross-check uses it instead of `price` in `currency`. */
+  priceQuote?: { price: { toString(): string; isZero(): boolean; isNegative(): boolean }; currency: string } | null;
 };
+
+/** The price a trade is cross-checked at, with its currency. */
+export function tradeQuote(tx: Pick<FactsTransaction, "price" | "currency" | "priceQuote">): { price: string; currency: string } | null {
+  const quote = tx.priceQuote !== undefined ? tx.priceQuote : tx.price ? { price: tx.price, currency: tx.currency } : null;
+  if (!quote || quote.price.isZero() || quote.price.isNegative()) return null;
+  return { price: quote.price.toString(), currency: quote.currency };
+}
 
 /**
  * Facts for every instrument in `transactions` (ascending by trade date) that the catalogue
@@ -61,9 +70,8 @@ export function buildInstrumentFacts(
       facts.neededFrom = neededFromDate(tx.tradeDate);
     }
     if (tx.tradeDate > facts.lastTransaction) facts.lastTransaction = tx.tradeDate;
-    if ((tx.type === TransactionType.BUY || tx.type === TransactionType.SELL) && tx.price && !tx.price.isZero() && !tx.price.isNegative()) {
-      facts.trades.push({ tradeDate: tx.tradeDate, price: tx.price.toString(), currency: tx.currency });
-    }
+    const quote = tx.type === TransactionType.BUY || tx.type === TransactionType.SELL ? tradeQuote(tx) : null;
+    if (quote) facts.trades.push({ tradeDate: tx.tradeDate, price: quote.price, currency: quote.currency });
   }
   for (const facts of out.values()) facts.trades.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
   return out;

@@ -44,7 +44,18 @@ export type LoadedTransaction = {
   createdAt: Date;
   currency: string;
   quantity: Decimal | null;
+  /**
+   * The trade price in `currency`, or null. A row whose price is quoted in another currency
+   * (`priceQuote.currency` is not `currency`) has none here, exactly as before such prices were
+   * kept: cash, cost, and every ledger-price estimate stay as they were.
+   */
   price: Decimal | null;
+  /**
+   * The price as the statement quoted it, in its own currency: the price anchors and the
+   * cross-check read this (a foreign share bought in a sterling account is checked in its own
+   * currency). Equal to `price` in `currency` for every other priced row; null without a price.
+   */
+  priceQuote: { price: Decimal; currency: string } | null;
   amount: Decimal;
   fees: Decimal;
   taxes: Decimal;
@@ -84,7 +95,8 @@ export async function loadTransactions(db: Db, vault: VaultContext): Promise<Loa
     createdAt: tx.createdAt,
     currency: tx.currency,
     quantity: tx.quantity,
-    price: tx.price,
+    price: tx.priceCurrency && tx.priceCurrency !== tx.currency ? null : tx.price,
+    priceQuote: tx.price === null ? null : { price: tx.price, currency: tx.priceCurrency ?? tx.currency },
     amount: tx.amount,
     fees: tx.fees,
     taxes: tx.taxes,

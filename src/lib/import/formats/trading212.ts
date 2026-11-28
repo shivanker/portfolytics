@@ -232,8 +232,15 @@ export const trading212Csv: StatementFormat = {
         const quotedPrice = cellDecimal(cell("Price / share"), "Price / share");
         const priceCurrency = currencyCell(cell("Currency (Price / share)"));
         let price: Decimal | null = null;
+        // A price quoted in another currency than the cash is kept with that currency, for the
+        // price anchors and the cross-check only (never for cash or cost).
+        let foreignPriceCurrency: string | undefined;
         if (trade && quotedPrice !== null) {
           if (priceCurrency === currency || priceCurrency === "") price = quotedPrice;
+          else if (/^[A-Z]{3}$/.test(priceCurrency) && !(priceCurrency === "GBX" && currency === "GBP")) {
+            price = quotedPrice;
+            foreignPriceCurrency = priceCurrency;
+          }
           else if (priceCurrency === "GBX" && currency === "GBP") {
             price = quotedPrice.div(100);
             if (price.decimalPlaces() > STORED_DECIMAL_PLACES) {
@@ -284,6 +291,7 @@ export const trading212Csv: StatementFormat = {
           currency,
           quantity: trade ? decimalString(signedQuantity!) : null,
           price: price === null ? null : decimalString(price),
+          ...(foreignPriceCurrency ? { priceCurrency: foreignPriceCurrency } : {}),
           amount: decimalString(amount),
           fees: decimalString(feeBreakdown.sum),
           taxes: decimalString(taxBreakdown.sum),
