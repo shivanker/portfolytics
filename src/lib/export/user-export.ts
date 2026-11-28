@@ -15,7 +15,8 @@
  * - `rawPayloads`: every stored upload and evidence document with its content exactly as
  *   received, its SHA-256, provider, source reference, metadata, and processing status.
  * - `importBatches`: every batch with its rows (canonical row, disposition, errors or conflict
- *   fields, dedupe key, linked transaction).
+ *   fields, dedupe key, linked transaction) and, for an uploaded statement, its statement
+ *   summary (format and options, held-out rows with reasons, self-check, evidence outcomes).
  * - `brokerEvidence`: every snapshot set with its positions and cash balances.
  * - `reconciliationRuns`: the stored runs (the newest 20), each item naming its evidence set.
  * - `classificationOverrides`: the user's per-instrument overrides.

@@ -55,6 +55,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
   const [accountMode, setAccountMode] = useState<"existing" | "new">(accounts.length ? "existing" : "new");
   const [acknowledged, setAcknowledged] = useState(false);
   const [committed, setCommitted] = useState<CommitResult | null>(null);
+  const [file, setFile] = useState<File | null>(null);
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -63,8 +64,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
     setCommitted(null);
     setAcknowledged(false);
     const form = new FormData(event.currentTarget);
-    const file = form.get("statement");
-    if (!(file instanceof File) || file.size === 0) {
+    if (!file || file.size === 0) {
       setError("Choose a file to upload.");
       return;
     }
@@ -165,7 +165,14 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
       <form className="mt-5 grid gap-4 md:grid-cols-2" onSubmit={submit}>
         <label className="text-sm font-medium md:col-span-2">
           File
-          <input className="mt-1 w-full rounded border border-line p-2" name="statement" type="file" accept=".csv,text/csv" required />
+          <input
+            className="mt-1 w-full rounded border border-line p-2"
+            name="statement"
+            type="file"
+            accept=".csv,text/csv"
+            required
+            onChange={(event) => setFile(event.currentTarget.files?.[0] ?? null)}
+          />
         </label>
         <label className="text-sm font-medium">
           Format
