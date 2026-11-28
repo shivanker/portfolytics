@@ -18,8 +18,9 @@ export function asJson(value: unknown): JsonValue {
 
 /**
  * True when `value` is plain JSON that `zJson` accepts unchanged: strings, finite numbers,
- * booleans, null, dense arrays, and plain objects (no class instances) of those. Stricter
- * than `zJson` where they differ; used by fast payload checks, which fall back to the schema.
+ * booleans, null, dense arrays, and plain objects (no class instances, no own `__proto__`
+ * key) of those. Stricter than `zJson` where they differ; used by fast payload checks, which
+ * fall back to the schema.
  */
 export function isPlainJson(value: unknown, depth = 0): value is JsonValue {
   if (depth > 64) return false;
@@ -37,7 +38,12 @@ export function isPlainJson(value: unknown, depth = 0): value is JsonValue {
       }
       const proto = Object.getPrototypeOf(value);
       if (proto !== Object.prototype && proto !== null) return false;
-      for (const key of Object.keys(value)) if (!isPlainJson((value as Record<string, unknown>)[key], depth + 1)) return false;
+      for (const key of Object.keys(value)) {
+        // An own "__proto__" key (JSON.parse makes one) is dropped by zod, so it is not
+        // accepted unchanged; refuse it and let the schema decide.
+        if (key === "__proto__") return false;
+        if (!isPlainJson((value as Record<string, unknown>)[key], depth + 1)) return false;
+      }
       return true;
     }
     default:

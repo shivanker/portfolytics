@@ -103,6 +103,15 @@ describe("isTransactionPayload agrees with the transaction schema", () => {
     for (const value of [null, [], "x", 1, new Date(0), Object.assign(Object.create({ inherited: 1 }), validPayload(r))]) expect(isTransactionPayload(value)).toBe(false);
   });
 
+  it("refuses a metadata object with its own __proto__ key, which zod would drop (review finding 13)", () => {
+    const payload = validPayload(rng(11));
+    payload.metadata = JSON.parse('{"note":"synthetic","__proto__":{"polluted":true}}') as unknown;
+    expect(Object.prototype.hasOwnProperty.call(payload.metadata, "__proto__")).toBe(true);
+    expect(isTransactionPayload(payload)).toBe(false);
+    payload.metadata = JSON.parse('{"nested":[{"__proto__":1}]}') as unknown;
+    expect(isTransactionPayload(payload)).toBe(false);
+  });
+
   it("a corruption the check refuses still fails through the schema with the usual error", () => {
     const payload = { ...validPayload(rng(5)), amount: "12.5" };
     expect(() => TRANSACTION_PAYLOAD.decode(encodeValue(payload))).toThrow(CodecError);

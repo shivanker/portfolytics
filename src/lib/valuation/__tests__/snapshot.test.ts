@@ -157,6 +157,24 @@ describe("exact sums of stored money", () => {
     expect(() => scaledOf("1.0000000000001")).toThrow(SnapshotFormatError);
   });
 
+  // Review finding 13: both modes accept exactly -?\d+(\.\d{1,12})?.
+  const malformed = ["", "-", "+1", " 1", "1 ", "1.", ".5", "-.5", "0x10", "1e3", "--1", "1.2.3", "١"];
+
+  it("scaledOf refuses anything but plain decimal text", () => {
+    for (const text of malformed) expect(() => scaledOf(text), JSON.stringify(text)).toThrow(SnapshotFormatError);
+  });
+
+  it("ExactSum refuses malformed text in the fast mode and in the BigInt mode alike", () => {
+    for (const text of malformed) {
+      expect(() => new ExactSum().add(text), `fast ${JSON.stringify(text)}`).toThrow(SnapshotFormatError);
+      const big = new ExactSum();
+      big.add("123456789012345678.5");
+      expect(() => big.add(text), `big ${JSON.stringify(text)}`).toThrow(SnapshotFormatError);
+      const range = new ExactSum();
+      expect(() => range.addRange(`[${text}]`, 1, 1 + text.length), `range ${JSON.stringify(text)}`).toThrow(SnapshotFormatError);
+    }
+  });
+
   it("ExactSum equals the Decimal sum, including past the fast range", () => {
     const sum = new ExactSum();
     let expected = new Decimal(0);

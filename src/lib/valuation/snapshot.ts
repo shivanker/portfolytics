@@ -342,12 +342,20 @@ const ISSUE_KIND_SET = new Set<string>(VALUATION_ISSUE_KINDS);
  */
 export function scaledOf(text: string): bigint {
   if (text === "0") return BigInt(0);
+  if (!STORED_MONEY_PATTERN.test(text)) {
+    throw new SnapshotFormatError(/^-?\d+\.\d{13,}$/.test(text) ? "A money value has more than 12 places" : "A money value is not decimal text");
+  }
   const point = text.indexOf(".");
   if (point < 0) return BigInt(text + "000000000000");
   const fraction = text.slice(point + 1);
-  if (fraction.length > SNAPSHOT_MONEY_DECIMALS) throw new SnapshotFormatError("A money value has more than 12 places");
   return BigInt(text.slice(0, point) + fraction.padEnd(SNAPSHOT_MONEY_DECIMALS, "0"));
 }
+
+/**
+ * The only stored money text either mode of `ExactSum` accepts (the encoder writes `toFixed()`
+ * text). `BigInt` alone would also take "", "-", "+1", " 1", and "0x10".
+ */
+const STORED_MONEY_PATTERN = /^-?\d+(?:\.\d{1,12})?$/;
 
 /** The Decimal for a `scaledOf` integer. */
 export function decimalOfScaled(value: bigint): Decimal {
@@ -396,7 +404,8 @@ export class ExactSum {
       whole = whole * 10 + (code - 48);
       wholeDigits += 1;
     }
-    if (wholeDigits === 0 || wholeDigits > 14) {
+    if (wholeDigits === 0) throw new SnapshotFormatError("A money value is not decimal text");
+    if (wholeDigits > 14) {
       this.big = this.scaled() + scaledOf(text.slice(start, end));
       return;
     }
