@@ -13,7 +13,7 @@ import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, y
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { RateLimitedAbort } from "@/lib/market-data/http";
-import { heldInstrumentIds, loadInstrumentFacts, type InstrumentFacts, type PricedTrade } from "@/lib/market-data/ledger-facts";
+import type { InstrumentFacts, PricedTrade } from "@/lib/market-data/facts";
 import type { DailyBarsResult, FigiJob, FigiListing, MarketDataProviders } from "@/lib/market-data/providers/types";
 import {
   YAHOO,
@@ -221,9 +221,13 @@ export function figiHints(listings: FigiListing[] | null | undefined, instrument
   };
 }
 
-/** The window a candidate is fetched for: 30 days before the first transaction to today. */
-export function candidateRange(facts: Pick<InstrumentFacts, "firstTransaction">, now: Date): { from: LocalDate; to: LocalDate } {
-  return { from: addDays(todayIn("UTC", facts.firstTransaction), -BACKFILL_LEAD_DAYS), to: todayIn("UTC", now) };
+/**
+ * The window a candidate is fetched for: 30 days before the instrument's need (1 January of
+ * the earliest trade year) to today, so an accepted listing's history already covers what the
+ * refresh plans for it.
+ */
+export function candidateRange(facts: Pick<InstrumentFacts, "neededFrom">, now: Date): { from: LocalDate; to: LocalDate } {
+  return { from: addDays(todayIn("UTC", facts.neededFrom), -BACKFILL_LEAD_DAYS), to: todayIn("UTC", now) };
 }
 
 type CachedFetch = { range: { from: LocalDate; to: LocalDate }; result: DailyBarsResult; fetchId: string | null };
@@ -556,9 +560,12 @@ export type LinkResolutionReport = {
 const USABLE: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.RESOLVED_UNVERIFIED, MarketLinkStatus.MANUAL];
 
 /**
- * Resolves links for instruments with none, plus UNRESOLVED and PRICE_CHECK_FAILED links due
- * for their weekly retry. `instrumentIds` or `all` also re-check RESOLVED links. MANUAL and
- * NO_MARKET_DATA links are never touched. `dryRun` fetches but writes nothing.
+ * Resolves links for the instruments in `facts` (one user's ledger, loaded in that user's
+ * request) that have none, plus their UNRESOLVED and PRICE_CHECK_FAILED links due for the
+ * weekly retry. `instrumentIds` or `all` also re-check RESOLVED links. MANUAL and
+ * NO_MARKET_DATA links are never touched. `dryRun` fetches but writes nothing. Candidates are
+ * cross-checked against that user's trades only, and a written link's need (`neededFrom`) is
+ * lowered to cover that user's first trade year.
  */
 export async function resolveInstrumentLinks(p: {
   prisma: PrismaClient;
@@ -567,7 +574,8 @@ export async function resolveInstrumentLinks(p: {
   dryRun?: boolean;
   instrumentIds?: string[];
   all?: boolean;
-  held?: Set<string>;
+  /** The requesting user's instrument facts (`src/lib/ledger/instrument-facts.ts`). */
+  facts: Map<string, InstrumentFacts>;
   /**
    * Stops before the next instrument once the budget runs out (see `budget.ts`). With a
    * budget, instruments never checked before go first, so a new import is priced first.
@@ -592,11 +600,17 @@ export async function resolveInstrumentLinks(p: {
     deferred: 0
   };
 
-  const held = p.held ?? (await heldInstrumentIds(prisma));
-  const facts = await loadInstrumentFacts(prisma, { instrumentIds: p.instrumentIds, held });
+  const wanted = p.instrumentIds ? new Set(p.instrumentIds) : null;
   const links = new Map(
-    (await prisma.instrumentMarketLink.findMany({ where: { instrumentId: { in: [...facts.keys()] } } })).map((link) => [link.instrumentId, link])
+    (await prisma.instrumentMarketLink.findMany({ where: { instrumentId: { in: [...p.facts.keys()].filter((id) => !wanted || wanted.has(id)) } } })).map((link) => [link.instrumentId, link])
   );
+  // Each instrument's need covers this user's first trade year and any earlier one recorded.
+  const facts = new Map<string, InstrumentFacts>();
+  for (const [id, entry] of p.facts) {
+    if (wanted && !wanted.has(id)) continue;
+    const recorded = links.get(id)?.neededFrom ?? null;
+    facts.set(id, recorded && recorded < entry.neededFrom ? { ...entry, neededFrom: recorded } : entry);
+  }
   const explicit = p.all === true || (p.instrumentIds?.length ?? 0) > 0;
   const due = [...facts.values()]
     .filter((entry) => {
@@ -738,7 +752,8 @@ export async function resolveInstrumentLinks(p: {
           priceCheck: (result.priceCheck ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
           providerHints: hints as Prisma.InputJsonValue,
           checkedAt: now,
-          nextAttemptAt: accepted ? null : new Date(now.getTime() + retryDays * 86_400_000)
+          nextAttemptAt: accepted ? null : new Date(now.getTime() + retryDays * 86_400_000),
+          neededFrom: entry.neededFrom
         };
         await tx.instrumentMarketLink.upsert({
           where: { instrumentId: instrument.id },

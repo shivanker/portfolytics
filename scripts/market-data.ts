@@ -1,22 +1,28 @@
 /**
  * Market-data operations (docs/analytics/TECH_PLAN.md section 2.8).
  *
- *   npx tsx scripts/market-data.ts status [--all]
- *   npx tsx scripts/market-data.ts resolve [--dry-run] [--all] [--instrument <id|symbol>]...
- *   npx tsx scripts/market-data.ts refresh [--full] [--symbol <yahooSymbol>]... [--no-resolve]
+ *   npx tsx scripts/market-data.ts status [--all] [--user <email>]
+ *   npx tsx scripts/market-data.ts resolve --user <email> [--dry-run] [--all] [--instrument <id|symbol>]...
+ *   npx tsx scripts/market-data.ts refresh [--full] [--symbol <yahooSymbol>]... [--user <email>]
  *   npx tsx scripts/market-data.ts link <instrumentId|symbol> <yahooSymbol> [--note <text>] [--force] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts no-market-data <instrumentId|symbol>... [--note <text>] [--as <adminEmail>]
- *   npx tsx scripts/market-data.ts no-market-data --unresolved-closed [--dry-run] [--note <text>] [--as <adminEmail>]
+ *   npx tsx scripts/market-data.ts no-market-data --unresolved-closed --user <email> [--dry-run] [--note <text>] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts prune
  *
  * Network commands (resolve, refresh, link) need MARKET_DATA_ENABLED=true. Requests carry
  * tickers, identifiers, and date ranges only. Output never includes quantities, amounts, or
  * trade prices. `refresh` runs without a time budget and rebuilds no valuation; changed
- * listings make the affected valuations stale, and each user's next rebuild picks them up.
+ * listings make valuations stale, and each user's next rebuild picks them up.
+ *
+ * Shared data needs no user. Anything that needs a user's ledger (resolution's trade-price
+ * cross-check, which instruments are held) names that user with --user and reads only that
+ * user's rows (WP5 unlocks them with the user's password): `resolve` and `refresh --user`
+ * resolve that user's instruments, `status --user` marks that user's open positions, and
+ * `link` cross-checks against the acting admin's own trades.
  */
 import { MarketLinkStatus, UserRole } from "@prisma/client";
 import { env } from "@/lib/env";
-import { heldInstrumentIds } from "@/lib/market-data/ledger-facts";
+import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { listMarketLinks, MarketLinkError, setManualMarketLink } from "@/lib/market-data/links";
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
@@ -27,7 +33,7 @@ import { prisma } from "@/lib/prisma";
 
 type Args = { positional: string[]; flags: Set<string>; values: Map<string, string[]> };
 
-const VALUE_FLAGS = new Set(["note", "as", "instrument", "symbol"]);
+const VALUE_FLAGS = new Set(["note", "as", "instrument", "symbol", "user"]);
 
 function parseArgs(argv: string[]): Args {
   const args: Args = { positional: [], flags: new Set(), values: new Map() };
@@ -48,6 +54,18 @@ function parseArgs(argv: string[]): Args {
     }
   }
   return args;
+}
+
+/** The --user's instrument facts, or null without --user. */
+async function userFacts(args: Args, required: boolean) {
+  const email = args.values.get("user")?.[0];
+  if (!email) {
+    if (required) throw new Error("This command reads one user's ledger: pass --user <email>");
+    return null;
+  }
+  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+  if (!user) throw new Error(`No user with email ${email}`);
+  return loadUserInstrumentFacts(prisma, user.id);
 }
 
 function providers() {
@@ -116,7 +134,8 @@ function printResolution(results: LinkResolutionResult[]) {
 
 async function commandStatus(args: Args) {
   const rows = await listMarketLinks(prisma);
-  const held = await heldInstrumentIds(prisma);
+  const facts = await userFacts(args, false);
+  const held = new Set([...(facts?.values() ?? [])].filter((entry) => entry.held).map((entry) => entry.instrument.id));
   const header = ["SYMBOL", "HELD", "LINK", "METHOD", "LISTING", "CCY", "LISTING STATUS", "HISTORY", "LAST ERROR / CHECK"];
   const out = [header];
   for (const row of rows) {
@@ -124,7 +143,7 @@ async function commandStatus(args: Args) {
     const check = (row.link?.priceCheck ?? null) as PriceCheck | null;
     out.push([
       row.symbol ?? row.name,
-      held.has(row.instrumentId) ? "open" : "closed",
+      !facts ? "-" : held.has(row.instrumentId) ? "open" : facts.has(row.instrumentId) ? "closed" : "-",
       row.link?.status ?? "NONE",
       row.link?.method ?? "-",
       row.listing?.symbol ?? "-",
@@ -186,7 +205,8 @@ async function commandResolve(args: Args) {
   const instrumentIds = references.length ? (await Promise.all(references.map(findInstrumentIds))).flat() : undefined;
   const dryRun = args.flags.has("dry-run");
   const started = Date.now();
-  const report = await resolveInstrumentLinks({ prisma, providers: providers(), now: new Date(), dryRun, instrumentIds, all: args.flags.has("all") });
+  const facts = (await userFacts(args, true))!;
+  const report = await resolveInstrumentLinks({ prisma, providers: providers(), now: new Date(), dryRun, instrumentIds, all: args.flags.has("all"), facts });
   printResolution(report.results);
   console.log(
     `\n${dryRun ? "DRY RUN (nothing written): " : ""}considered ${report.considered}; resolved ${report.resolved}; unverified ${report.unverified}; ` +
@@ -205,7 +225,7 @@ async function commandRefresh(args: Args) {
     now: new Date(),
     full: args.flags.has("full"),
     symbols: args.values.get("symbol"),
-    resolve: !args.flags.has("no-resolve")
+    resolveFor: (await userFacts(args, false)) ?? undefined
   });
   console.log(summarizeRefresh(report));
   if (report.fx) {
@@ -214,7 +234,7 @@ async function commandRefresh(args: Args) {
         `${report.fx.full ? " full" : ""}; rows ${report.fx.rowsWritten}${report.fx.missing.length ? `; not published by ECB: ${report.fx.missing.join(",")}` : ""}`
     );
   }
-  console.log(`Users whose valuations are affected: ${report.affectedUserIds.length}; ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  console.log(`Listings changed: ${report.changedMarketSymbolIds.length}; ${((Date.now() - started) / 1000).toFixed(1)} s`);
 }
 
 async function commandLink(args: Args) {
@@ -229,7 +249,9 @@ async function commandLink(args: Args) {
       actor,
       instrumentId,
       input: { symbol, force: args.flags.has("force") },
-      note: args.values.get("note")?.[0]
+      note: args.values.get("note")?.[0],
+      // The cross-check uses the acting admin's own trades in the instrument, if any.
+      facts: (await loadUserInstrumentFacts(prisma, actor.id)).get(instrumentId)
     });
     console.log(`${reference} → ${result.symbol}: ${result.status}${result.forced ? " (forced)" : ""}; cross-check: ${checkText(result.priceCheck)}`);
   } catch (error) {
@@ -248,12 +270,13 @@ async function commandNoMarketData(args: Args) {
   const note = args.values.get("note")?.[0];
   let instrumentIds: string[];
   if (args.flags.has("unresolved-closed")) {
-    const held = await heldInstrumentIds(prisma);
+    const facts = (await userFacts(args, true))!;
+    const held = new Set([...facts.values()].filter((entry) => entry.held).map((entry) => entry.instrument.id));
     const links = await prisma.instrumentMarketLink.findMany({
       where: { status: { in: [MarketLinkStatus.UNRESOLVED, MarketLinkStatus.PRICE_CHECK_FAILED] } },
       include: { instrument: { select: { symbol: true, name: true } } }
     });
-    const closed = links.filter((link) => !held.has(link.instrumentId));
+    const closed = links.filter((link) => facts.has(link.instrumentId) && !held.has(link.instrumentId));
     console.log(`${closed.length} unresolved links on closed positions: ${closed.map((link) => link.instrument.symbol ?? link.instrument.name).join(", ")}`);
     const skippedOpen = links.length - closed.length;
     if (skippedOpen) console.log(`${skippedOpen} unresolved link(s) on open positions left alone`);

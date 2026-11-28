@@ -4,7 +4,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { addDays, eachDay, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
+import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { refreshFx } from "@/lib/market-data/fx";
+import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import { MarketLinkError, setManualMarketLink } from "@/lib/market-data/links";
 import type {
   DailyBarsResult,
@@ -177,10 +179,23 @@ async function createInstrument(data: { symbol: string; exchange?: string | null
   });
 }
 
+/** What an import commit records for a row it inserts (the shared market-data needs). */
+async function recordNeeds(row: { instrumentId: string | null; tradeDate: Date; currency: string }) {
+  const needs = emptyNeeds();
+  addNeeds(needs, { instrumentId: row.instrumentId, tradeDate: row.tradeDate, currencies: [row.currency, "GBP", "GBP"] });
+  await recordMarketDataNeeds(prisma, needs);
+}
+
+/** The user's instrument facts, as the user's own request loads them. */
+function factsOf(context: { user: { id: string } }) {
+  return loadUserInstrumentFacts(prisma, context.user.id);
+}
+
 let tradeCounter = 0;
 async function trade(context: { user: { id: string }; account: { id: string } }, instrumentId: string, date: LocalDate, side: "BUY" | "SELL", quantity: string, price: string, currency = "USD") {
   tradeCounter += 1;
   const signed = side === "BUY" ? D(quantity) : D(quantity).neg();
+  await recordNeeds({ instrumentId, tradeDate: new Date(`${date}T15:00:00Z`), currency });
   await prisma.transaction.create({
     data: {
       userId: context.user.id,
@@ -239,8 +254,8 @@ afterAll(async () => {
 describe("market-data refresh", () => {
   it("backfill stores un-adjusted closes, splits, and a gzipped fetch body, and bumps lastChangedAt", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
-    const report = await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context, instrument } = await setupXyz(prices);
+    const report = await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
 
     expect(report.linksResolved).toBe(1);
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
@@ -269,13 +284,14 @@ describe("market-data refresh", () => {
     const benchmarks = await prisma.marketSymbol.findMany({ where: { id: { in: SEEDED_BENCHMARKS.map((benchmark) => benchmark.marketSymbolId) } } });
     expect(benchmarks.every((row) => row.quoteCurrency === "GBX" && row.historyTo !== null)).toBe(true);
     expect(report.fx?.rowsWritten).toBeGreaterThan(0);
-    expect(report.affectedUserIds).toHaveLength(1);
+    // The link records how far back this user's trades need prices.
+    expect(fromDbDate(link.neededFrom!)).toBe("2024-01-01");
   });
 
   it("an incremental refresh appends without touching history", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context, instrument } = await setupXyz(prices);
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const listing = (await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } })).marketSymbol!;
     const before = await storedCloses(listing.id);
 
@@ -301,8 +317,8 @@ describe("market-data refresh", () => {
 
   it("an overlap mismatch triggers a full refetch and is reported", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context, instrument } = await setupXyz(prices);
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const listing = (await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } })).marketSymbol!;
 
     const revised = xyzCloses();
@@ -313,7 +329,9 @@ describe("market-data refresh", () => {
     const report = await refreshMarketData({ prisma, providers, now: now2 });
 
     expect(report.fullRefetches).toEqual(["XYZ"]);
-    expect(prices.calls.filter((call) => call.symbol === "XYZ").map((call) => call.from)).toEqual(["2023-12-31", "2023-12-04"]);
+    // Incremental from 10 days before the newest close, then the full history from 30 days
+    // before 1 January of the earliest needed year.
+    expect(prices.calls.filter((call) => call.symbol === "XYZ").map((call) => call.from)).toEqual(["2023-12-31", "2023-12-02"]);
     expect((await storedCloses(listing.id)).get("2024-01-05")?.close).toBe("103");
     const fetches = await prisma.marketDataFetch.findMany({ where: { marketSymbolId: listing.id, startedAt: { gte: new Date(0) } }, orderBy: { startedAt: "asc" } });
     const revision = fetches.find((fetch) => (fetch.report as { action?: string } | null)?.action === "history revised; full refetch");
@@ -331,7 +349,7 @@ describe("market-data refresh", () => {
     const closes = new Map(weekdays("2023-12-01", "2024-01-10").map((date) => [date, date < "2024-01-08" ? "100" : "50"]));
     // First the provider has no event (the raw tape is served unadjusted), then it adds one.
     prices.set("LAG", closes);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     prices.set("LAG", closes, { splits: [{ exDate: "2024-01-08", numerator: "2", denominator: "1" }] });
     const report = await refreshMarketData({ prisma, providers, now: new Date("2024-01-11T23:00:00Z") });
     expect(report.fullRefetches).toEqual(["LAG"]);
@@ -342,8 +360,8 @@ describe("market-data refresh", () => {
 
   it("an unchanged refresh does not bump lastChangedAt", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context, instrument } = await setupXyz(prices);
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const listingId = (await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).marketSymbolId!;
     const later = new Date("2024-01-10T23:30:00Z");
     const report = await refreshMarketData({ prisma, providers, now: later });
@@ -360,29 +378,30 @@ describe("market-data refresh", () => {
     const dead = await createInstrument({ symbol: "DEADQ", exchange: "OTCM" });
     await trade(context, dead.id, "2023-12-15", "BUY", "5", "3");
     await trade(context, dead.id, "2024-01-04", "SELL", "5", "2");
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: dead.id } });
     expect(link).toMatchObject({ status: MarketLinkStatus.UNRESOLVED, marketSymbolId: null });
     expect(link.nextAttemptAt?.getTime()).toBe(NOW_1.getTime() + 7 * 86_400_000);
     expect(link.candidates).toEqual([{ symbol: "DEADQ", method: "ledger_symbol", outcome: "not_found", detail: "provider has no data for this symbol" }]);
 
+    // The retry runs in the user's own request (the cron resolves nothing).
     prices.calls.length = 0;
-    await refreshMarketData({ prisma, providers, now: new Date("2024-01-12T23:00:00Z") });
+    await refreshMarketData({ prisma, providers, now: new Date("2024-01-12T23:00:00Z"), resolveFor: await factsOf(context) });
     expect(prices.calls.map((call) => call.symbol)).not.toContain("DEADQ");
     prices.calls.length = 0;
-    await refreshMarketData({ prisma, providers, now: new Date("2024-01-18T00:00:00Z") });
+    await refreshMarketData({ prisma, providers, now: new Date("2024-01-18T00:00:00Z"), resolveFor: await factsOf(context) });
     expect(prices.calls.map((call) => call.symbol)).toContain("DEADQ");
   });
 
   it("aborts the rest of the run when the provider keeps rate limiting", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context, instrument } = await setupXyz(prices);
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     prices.rateLimitSymbols.add("CNX1.L");
     prices.calls.length = 0;
     const report = await refreshMarketData({ prisma, providers, now: new Date("2024-01-11T23:00:00Z") });
     expect(report.rateLimited).toBe(true);
-    // Listings are fetched alphabetically after benchmarks and held ones; CNX1.L is the first.
+    // Benchmarks go first, then the stalest listings; among equally stale benchmarks CNX1.L is first.
     expect(prices.calls.map((call) => call.symbol)).toEqual(["CNX1.L"]);
     expect(await prisma.marketDataFetch.count({ where: { outcome: MarketDataFetchOutcome.RATE_LIMITED } })).toBe(1);
     expect((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).status).toBe(MarketLinkStatus.RESOLVED);
@@ -390,8 +409,8 @@ describe("market-data refresh", () => {
 
   it("marks a listing NOT_FOUND with back-off when it disappears", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context, instrument } = await setupXyz(prices);
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     prices.series.delete("XYZ");
     const now2 = new Date("2024-01-11T23:00:00Z");
     const report = await refreshMarketData({ prisma, providers, now: now2 });
@@ -413,7 +432,7 @@ describe("symbol resolution", () => {
     ids.listings.set("BBG00TESTABC", [{ ticker: "ABCD", exchCode: "LN", name: "ABC TEST PLC", securityType: "ETP", marketSector: "Equity" }]);
     prices.set("ABCD.L", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "1230"])), { currency: "GBp", timeZone: "Europe/London" });
 
-    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1 });
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
     expect(report).toMatchObject({ considered: 1, resolved: 1 });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_figi" });
@@ -438,7 +457,7 @@ describe("symbol resolution", () => {
     prices.set("WRG", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "12.5"])), { currency: "USD" });
     prices.set("WRG.L", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "502"])), { currency: "GBp", timeZone: "Europe/London" });
 
-    await resolveInstrumentLinks({ prisma, providers, now: NOW_1 });
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "exchange_suffix" });
     expect(link.marketSymbol?.symbol).toBe("WRG.L");
@@ -457,7 +476,7 @@ describe("symbol resolution", () => {
     const instrument = await createInstrument({ symbol: "MIS", exchange: "NASDAQ" });
     await trade(context, instrument.id, "2024-01-03", "BUY", "10", "40");
     prices.set("MIS", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "4000"])));
-    await resolveInstrumentLinks({ prisma, providers, now: NOW_1 });
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } });
     expect(link).toMatchObject({ status: MarketLinkStatus.PRICE_CHECK_FAILED, marketSymbolId: null });
     expect(link.priceCheck).toMatchObject({ anchors: 1, withinBand: 0, passed: false });
@@ -470,16 +489,16 @@ describe("symbol resolution", () => {
     const instrument = await createInstrument({ symbol: "NUL", exchange: "NASDAQ" });
     await trade(context, instrument.id, "2024-01-03", "BUY", "10", "20");
     prices.set("NUL", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "20.1"])), { currency: null });
-    await resolveInstrumentLinks({ prisma, providers, now: NOW_1 });
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
     const listing = await prisma.marketSymbol.findFirstOrThrow({ where: { symbol: "NUL" } });
     expect(listing).toMatchObject({ quoteCurrency: "USD", providerCurrencyRaw: null, currencyInferred: true });
   });
 
   it("a dry run fetches but writes nothing", async () => {
     const { prices, providers } = fakeProviders();
-    await setupXyz(prices);
+    const { context } = await setupXyz(prices);
     const before = await prisma.marketDataFetch.count();
-    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, dryRun: true });
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, dryRun: true, facts: await factsOf(context) });
     expect(report.results).toEqual([expect.objectContaining({ ledgerSymbol: "XYZ", status: MarketLinkStatus.RESOLVED, symbol: "XYZ", held: true, written: false })]);
     expect(prices.calls.map((call) => call.symbol)).toEqual(["XYZ"]);
     expect(await prisma.instrumentMarketLink.count()).toBe(0);
@@ -499,7 +518,9 @@ describe("manual links", () => {
       setManualMarketLink({ prisma, providers, actor: context.user, instrumentId: instrument.id, input: { symbol: "XYZ.ALT" }, now: NOW_1 })
     ).rejects.toMatchObject({ status: 403 });
 
-    const result = await setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "XYZ.ALT" }, note: "primary listing", now: NOW_1 });
+    // The lib takes the cross-check's trades as an argument (the route passes the admin's own).
+    const facts = (await factsOf(context)).get(instrument.id);
+    const result = await setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "XYZ.ALT" }, note: "primary listing", now: NOW_1, facts });
     expect(result).toMatchObject({ status: MarketLinkStatus.MANUAL, symbol: "XYZ.ALT", forced: false });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.MANUAL, method: "manual", manualByUserId: admin.id, note: "primary listing" });
@@ -508,25 +529,26 @@ describe("manual links", () => {
     expect(await prisma.marketPrice.count({ where: { marketSymbolId: link.marketSymbolId! } })).toBeGreaterThan(20);
 
     // MANUAL links are never re-resolved automatically.
-    const report = await resolveInstrumentLinks({ prisma, providers, now: new Date("2024-02-01T00:00:00Z") });
+    const report = await resolveInstrumentLinks({ prisma, providers, now: new Date("2024-02-01T00:00:00Z"), facts: await factsOf(context) });
     expect(report.considered).toBe(0);
   });
 
   it("refuse a failing cross-check unless forced, and mark NO_MARKET_DATA", async () => {
     const { prices, providers } = fakeProviders();
-    const { instrument } = await setupXyz(prices);
+    const { context, instrument } = await setupXyz(prices);
     const admin = (await createContext("admin@example.test", UserRole.ADMIN)).user;
     prices.set("OTHER", Object.fromEntries(weekdays("2023-12-01", "2024-01-10").map((date) => [date, "7"])));
+    const facts = (await factsOf(context)).get(instrument.id);
 
-    const refusal = await setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "OTHER" }, now: NOW_1 }).catch((error) => error);
+    const refusal = await setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "OTHER" }, now: NOW_1, facts }).catch((error) => error);
     expect(refusal).toBeInstanceOf(MarketLinkError);
     expect(refusal).toMatchObject({ status: 422, priceCheck: { passed: false } });
     expect(await prisma.instrumentMarketLink.count()).toBe(0);
 
-    const forced = await setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "OTHER", force: true }, now: NOW_1 });
+    const forced = await setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "OTHER", force: true }, now: NOW_1, facts });
     expect(forced).toMatchObject({ status: MarketLinkStatus.MANUAL, forced: true, priceCheck: { passed: false } });
 
-    await expect(setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "NOPE" }, now: NOW_1 })).rejects.toMatchObject({ status: 422 });
+    await expect(setManualMarketLink({ prisma, providers, actor: admin, instrumentId: instrument.id, input: { symbol: "NOPE" }, now: NOW_1, facts })).rejects.toMatchObject({ status: 422 });
 
     const none = await setManualMarketLink({ prisma, actor: admin, instrumentId: instrument.id, input: { noMarketData: true }, note: "delisted", now: NOW_1 });
     expect(none.status).toBe(MarketLinkStatus.NO_MARKET_DATA);
@@ -549,7 +571,8 @@ describe("FX", () => {
     await trade(context, instrument.id, "2024-01-03", "BUY", "1", "10");
 
     const first = await refreshFx(prisma, fx, NOW_1);
-    expect(first).toMatchObject({ currencies: ["GBP", "USD"], full: true, range: { from: "2023-12-04", to: "2024-01-10" } });
+    // The first fill starts 30 days before 1 January of the earliest needed year.
+    expect(first).toMatchObject({ currencies: ["GBP", "USD"], full: true, range: { from: "2023-12-02", to: "2024-01-10" } });
     const count = await prisma.fxRate.count();
     expect(count).toBe(first.rowsWritten);
     expect(count).toBe(weekdays("2023-12-04", "2024-01-10").length * 2);
@@ -564,6 +587,7 @@ describe("FX", () => {
 
     // A new currency triggers one full-range fill; an unpublished one is recorded and not chased.
     const chf = await prisma.instrument.create({ data: { name: "CHF test", symbol: "CHFT", currency: "CHF" } });
+    await recordNeeds({ instrumentId: chf.id, tradeDate: new Date("2024-01-05T12:00:00Z"), currency: "ARS" });
     await prisma.transaction.create({
       data: { userId: context.user.id, accountId: context.account.id, instrumentId: chf.id, source: TransactionSource.MANUAL, type: TransactionType.DIVIDEND, tradeDate: new Date("2024-01-05T12:00:00Z"), currency: "ARS", amount: "1", dedupKey: "ars-1" }
     });
@@ -626,29 +650,42 @@ function steppingClock(prices: FakeYahoo, msPerFetch: number) {
 }
 
 describe("market-data jobs", () => {
-  it("the scheduled run prunes, refreshes everything due, and reports the affected users", async () => {
+  it("the scheduled run prunes and refreshes shared data only: it resolves nothing", async () => {
     const { prices, providers } = fakeProviders();
     const { context } = await setupXyz(prices);
     const result = await runScheduledMarketData({ prisma, providers, now: () => NOW_1, clock: () => 0 });
     expect(result.pruned).toBe(0);
     expect(result.refresh.status).toBe("COMPLETE");
     if (!("report" in result.refresh)) throw new Error("expected a report");
-    expect(result.refresh.report).toMatchObject({ linksResolved: 1, budgetExhausted: false, listingsDeferred: 0 });
-    expect(result.refresh.report.affectedUserIds).toEqual([context.user.id]);
+    // XYZ has no link yet: resolving it needs the user's trades, so only the user's request can.
+    expect(result.refresh.report).toMatchObject({ linksResolved: 0, resolution: null, budgetExhausted: false, listingsDeferred: 0 });
+    expect(await prisma.instrumentMarketLink.count()).toBe(0);
+    expect(new Set(prices.calls.map((call) => call.symbol))).toEqual(new Set(SEEDED_BENCHMARKS.map((b) => b.symbol)));
+
+    // Once the user's request has resolved it, the scheduled run keeps it fresh.
+    await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context));
+    prices.calls.length = 0;
+    const later = new Date("2024-01-11T23:00:00Z");
+    const next = await runScheduledMarketData({ prisma, providers, now: () => later, clock: () => 0 });
+    expect(next.refresh.status).toBe("COMPLETE");
     expect(new Set(prices.calls.map((call) => call.symbol))).toEqual(new Set(["XYZ", ...SEEDED_BENCHMARKS.map((b) => b.symbol)]));
   });
 
   it("stops cleanly when its budget is spent, and a repeated call continues instead of starting over", async () => {
     const { prices, providers } = fakeProviders();
-    await setupXyz(prices);
+    const { context } = await setupXyz(prices);
+    // The user's request resolves XYZ (and stores its history) a day earlier.
+    await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context));
+    prices.calls.length = 0;
     const clock = steppingClock(prices, 20_000);
-    const deps = { prisma, providers, now: () => NOW_1, clock };
+    const later = new Date("2024-01-11T23:00:00Z");
+    const deps = { prisma, providers, now: () => later, clock };
 
-    // 45 s budget, 4 s reserve, 20 s per fetch: resolving XYZ and two benchmark listings fit.
+    // 45 s budget, 4 s reserve, 20 s per fetch: three of the five due listings fit.
     const first = await runScheduledMarketData(deps, { budgetMs: 45_000 });
     expect(first.refresh.status).toBe("PARTIAL");
     if (!("report" in first.refresh)) throw new Error("expected a report");
-    expect(first.refresh.report).toMatchObject({ linksResolved: 1, listingsFetched: 2, listingsDeferred: 2, budgetExhausted: true });
+    expect(first.refresh.report).toMatchObject({ linksResolved: 0, listingsFetched: 3, listingsDeferred: 2, budgetExhausted: true });
     const firstSymbols = prices.calls.map((call) => call.symbol);
     expect(firstSymbols).toHaveLength(3);
 
@@ -673,7 +710,7 @@ describe("market-data jobs", () => {
     const result = await runScheduledMarketData({ prisma, providers, now: () => NOW_1, clock: () => 0 }, { budgetMs: BUDGET_RESERVE_MS });
     expect(result.refresh.status).toBe("PARTIAL");
     if (!("report" in result.refresh)) throw new Error("expected a report");
-    expect(result.refresh.report.resolution).toMatchObject({ considered: 1, deferred: 1, budgetExhausted: true });
+    expect(result.refresh.report).toMatchObject({ resolution: null, budgetExhausted: true });
     expect(prices.calls).toEqual([]);
     expect(fx.calls).toEqual([]);
     expect(await prisma.instrumentMarketLink.count()).toBe(0);
@@ -682,14 +719,14 @@ describe("market-data jobs", () => {
   it("the post-import backfill resolves and backfills a new instrument, then has nothing to do", async () => {
     const { prices, providers } = fakeProviders();
     const { context, instrument } = await setupXyz(prices);
-    const result = await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, context.user.id);
+    const result = await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context));
     expect(result.status).toBe("COMPLETE");
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link.status).toBe(MarketLinkStatus.RESOLVED);
     expect((await storedCloses(link.marketSymbolId!)).get("2024-01-08")?.close).toBe("50");
 
     const calls = prices.calls.length;
-    expect(await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, context.user.id)).toEqual({ status: "NOTHING_TO_DO" });
+    expect(await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context))).toEqual({ status: "NOTHING_TO_DO" });
     expect(prices.calls).toHaveLength(calls);
   });
 
@@ -697,7 +734,7 @@ describe("market-data jobs", () => {
     const { prices, providers } = fakeProviders();
     const { context, instrument } = await setupXyz(prices);
     const clock = steppingClock(prices, 20_000);
-    const result = await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock }, context.user.id, { budgetMs: 10_000 });
+    const result = await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock }, await factsOf(context), { budgetMs: 10_000 });
     expect(result.status).toBe("PARTIAL");
     // The new instrument was resolved (its history comes with the accepted candidate); FX and
     // the benchmark backfills did not start.
@@ -709,14 +746,33 @@ describe("market-data jobs", () => {
     expect(new Set(prices.calls.slice(1).map((call) => call.symbol))).toEqual(new Set(SEEDED_BENCHMARKS.map((b) => b.symbol)));
   });
 
-  it("a backfill range starts 30 days before the earliest trade", async () => {
+  it("a backfill range starts 30 days before 1 January of the earliest trade year", async () => {
     const { prices, providers } = fakeProviders();
-    await setupXyz(prices);
-    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const { context } = await setupXyz(prices);
+    await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const call = prices.calls.find((entry) => entry.symbol === "XYZ")!;
-    expect(call.from).toBe(addDays("2024-01-03", -30));
+    expect(call.from).toBe(addDays("2024-01-01", -30));
     const benchmarkCall = prices.calls.find((entry) => entry.symbol === "VWRP.L")!;
-    expect(benchmarkCall.from).toBe(addDays("2024-01-03", -30));
+    expect(benchmarkCall.from).toBe(addDays("2024-01-01", -30));
     expect(toDbDate(call.to).getTime()).toBe(toDbDate("2024-01-10").getTime());
+  });
+
+  it("an import commit records shared needs, never raising them", async () => {
+    const { prices, providers } = fakeProviders();
+    const { context, instrument } = await setupXyz(prices);
+    await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context));
+    const neededFrom = async () => fromDbDate((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).neededFrom!);
+    expect(await neededFrom()).toBe("2024-01-01");
+    // A later year changes nothing; an earlier one lowers the need to its 1 January.
+    await recordNeeds({ instrumentId: instrument.id, tradeDate: new Date("2025-06-01T12:00:00Z"), currency: "USD" });
+    expect(await neededFrom()).toBe("2024-01-01");
+    await recordNeeds({ instrumentId: instrument.id, tradeDate: new Date("2021-07-15T12:00:00Z"), currency: "CHF" });
+    expect(await neededFrom()).toBe("2021-01-01");
+    const currencies = await prisma.fxCurrencyNeed.findMany({ orderBy: { currency: "asc" } });
+    expect(currencies.map((row) => [row.currency, fromDbDate(row.neededFrom)])).toEqual([
+      ["CHF", "2021-01-01"],
+      ["GBP", "2021-01-01"],
+      ["USD", "2024-01-01"]
+    ]);
   });
 });

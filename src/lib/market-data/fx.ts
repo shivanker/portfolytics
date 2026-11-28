@@ -8,6 +8,7 @@ import { addDays, fromDbDate, todayIn, toDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency } from "@/lib/market-data/currency";
+import { earliestNeededFrom } from "@/lib/market-data/needs";
 import type { FxProvider } from "@/lib/market-data/providers/types";
 import { fetchOutcome, recordFetch, TRANSACTION_OPTIONS, type Db } from "@/lib/market-data/store";
 
@@ -15,7 +16,7 @@ export const FX_SOURCE = "frankfurter-ecb";
 export const FX_BASE = "EUR";
 /** Days re-fetched before the newest stored rate on an incremental run. */
 export const FX_OVERLAP_DAYS = 5;
-/** Days before the earliest transaction that a first fill starts. */
+/** Days before the earliest need that a first fill starts. */
 export const BACKFILL_LEAD_DAYS = 30;
 /** A rate older than this is not used by the resolution cross-check. */
 export const FX_MAX_CARRY_DAYS = 7;
@@ -31,21 +32,18 @@ export type FxRefreshReport = {
   error: string | null;
 };
 
-/** Major currencies the stored data needs, EUR excluded (it is the base). */
+/**
+ * Major currencies the stored data needs, EUR excluded (it is the base): the listings' quote
+ * currencies and the currencies import commits recorded (`FxCurrencyNeed`: transaction,
+ * account, and base currencies). Shared data only; no user's rows are read.
+ */
 export async function neededFxCurrencies(db: Db): Promise<string[]> {
-  const [listings, transactions, accounts, users] = await Promise.all([
+  const [listings, needs] = await Promise.all([
     db.marketSymbol.findMany({ where: { quoteCurrency: { not: null } }, select: { quoteCurrency: true }, distinct: ["quoteCurrency"] }),
-    db.transaction.findMany({ select: { currency: true }, distinct: ["currency"] }),
-    db.account.findMany({ where: { currency: { not: null } }, select: { currency: true }, distinct: ["currency"] }),
-    db.user.findMany({ select: { baseCurrency: true }, distinct: ["baseCurrency"] })
+    db.fxCurrencyNeed.findMany({ select: { currency: true } })
   ]);
   const codes = new Set<string>(["GBP"]);
-  for (const value of [
-    ...listings.map((row) => row.quoteCurrency),
-    ...transactions.map((row) => row.currency),
-    ...accounts.map((row) => row.currency),
-    ...users.map((row) => row.baseCurrency)
-  ]) {
+  for (const value of [...listings.map((row) => row.quoteCurrency), ...needs.map((row) => row.currency)]) {
     if (!value || !value.trim()) continue;
     codes.add(majorCurrency(value.trim()));
   }
@@ -96,14 +94,15 @@ export async function writeFxRates(
 }
 
 /**
- * Fills FX gaps: the full range (earliest transaction − 30 days to today) when a needed
- * currency has no rows yet, otherwise from the newest stored date − 5 days. One request.
+ * Fills FX gaps: the full range (earliest need − 30 days to today) when a needed currency has
+ * no rows yet, otherwise from the newest stored date − 5 days. One request. The earliest need
+ * is the earliest `neededFrom` of any market link or recorded currency.
  */
 export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date): Promise<FxRefreshReport> {
   const currencies = await neededFxCurrencies(prisma);
   const report: FxRefreshReport = { currencies, missing: [], range: null, full: false, rowsWritten: 0, changed: false, rateLimited: false, error: null };
-  const earliest = await prisma.transaction.aggregate({ _min: { tradeDate: true } });
-  if (!earliest._min.tradeDate || currencies.length === 0) return report;
+  const earliest = await earliestNeededFrom(prisma);
+  if (!earliest || currencies.length === 0) return report;
 
   const latest = await prisma.fxRate.groupBy({
     by: ["quote"],
@@ -114,7 +113,7 @@ export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date)
   const unsupported = await recentlyMissing(prisma, now);
   const unfilled = currencies.filter((code) => !latestByQuote.get(code) && !unsupported.has(code));
   const today = todayIn("UTC", now);
-  const fullFrom = addDays(todayIn("UTC", earliest._min.tradeDate), -BACKFILL_LEAD_DAYS);
+  const fullFrom = addDays(todayIn("UTC", earliest), -BACKFILL_LEAD_DAYS);
   let from: LocalDate;
   if (unfilled.length > 0 || latestByQuote.size === 0) {
     from = fullFrom;

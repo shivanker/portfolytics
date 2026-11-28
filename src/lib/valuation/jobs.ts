@@ -1,13 +1,14 @@
 /**
  * Valuation jobs as plain functions (no queue). `rebuildValuation` (persist.ts) is the rebuild
- * itself: an inputs-hash check, then a whole-user rebuild with an atomic swap, guarded by a
- * one-RUNNING-per-user index (a concurrent build returns BUSY). This module adds what used to
+ * itself: a fingerprint check, then a whole-user build stored in one statement, guarded by a
+ * per-user build lease (a concurrent build returns BUSY). This module adds what used to
  * happen around it in the worker, for callers that change the ledger in a request.
  *
  * Callers: the import commit and rollback routes (`rebuildAfterLedgerChange`), the Update-now
  * route (`src/lib/analytics/services/recompute.ts`), and `scripts/valuation.ts` (directly).
  */
 import type { PrismaClient } from "@prisma/client";
+import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { backfillNewInstruments, summarizeRun, type MarketDataJobDeps, type MarketDataRunSummary } from "@/lib/market-data/jobs";
 import { rebuildValuation, type RebuildStatus } from "@/lib/valuation/persist";
 
@@ -32,9 +33,12 @@ export async function rebuildAfterLedgerChange(
   let marketData: LedgerChangeOutcome["marketData"] = null;
   if (options.backfill) {
     try {
+      // The user's instrument facts, read in this request through the ledger loader: the
+      // resolution cross-check uses this user's trades only.
+      const facts = await loadUserInstrumentFacts(prisma, userId);
       const result = await backfillNewInstruments(
         { prisma, providers: options.providers, now: options.now, clock: options.clock },
-        userId,
+        facts,
         { budgetMs: options.backfillBudgetMs }
       );
       marketData = summarizeRun(result);
@@ -48,7 +52,7 @@ export async function rebuildAfterLedgerChange(
     const result = await rebuildValuation(prisma, userId, { now: options.now?.() });
     valuation = result.runId ? { status: result.status, runId: result.runId } : { status: result.status };
   } catch {
-    // rebuildValuation has already marked its run FAILED; the trust strip shows it.
+    // rebuildValuation has already recorded the failure; the trust strip shows it.
     valuation = { status: "FAILED" };
   }
   return { marketData, valuation };

@@ -470,6 +470,9 @@ model InstrumentMarketLink {
   note           String?
   checkedAt      DateTime
   nextAttemptAt  DateTime? // for UNRESOLVED
+  /// How far back prices are needed: 1 January of the earliest trade year any user imported.
+  /// Lowered by import commits and resolution; the refresh plans from it (never raised).
+  neededFrom     DateTime?        @db.Date
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
   instrument     Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
@@ -477,6 +480,13 @@ model InstrumentMarketLink {
 
   @@index([status, nextAttemptAt])
   @@index([marketSymbolId])
+}
+
+/// A currency some user's ledger needs ECB rates for, and from when (1 January of the
+/// earliest year). Recorded by import commits so the FX refresh reads no user's rows.
+model FxCurrencyNeed {
+  currency   String   @id // major ISO code, never EUR (the base)
+  neededFrom DateTime @db.Date
 }
 
 model Benchmark {

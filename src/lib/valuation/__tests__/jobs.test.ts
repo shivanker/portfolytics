@@ -1,19 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ backfillNewInstruments: vi.fn(), rebuildValuation: vi.fn() }));
+const mocks = vi.hoisted(() => ({ backfillNewInstruments: vi.fn(), rebuildValuation: vi.fn(), loadUserInstrumentFacts: vi.fn() }));
 
 vi.mock("@/lib/market-data/jobs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/market-data/jobs")>()),
   backfillNewInstruments: mocks.backfillNewInstruments
 }));
 vi.mock("@/lib/valuation/persist", () => ({ rebuildValuation: mocks.rebuildValuation }));
+vi.mock("@/lib/ledger/instrument-facts", () => ({ loadUserInstrumentFacts: mocks.loadUserInstrumentFacts }));
 
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 const prisma = { marker: "prisma" } as never;
 const now = new Date("2026-11-21T09:30:00Z");
+const facts = new Map([["ins-1", { marker: "facts" }]]);
 
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.loadUserInstrumentFacts.mockResolvedValue(facts);
+});
 
 describe("rebuild after a ledger change", () => {
   it("backfills before rebuilding, so the build can use the new closes", async () => {
@@ -22,7 +27,9 @@ describe("rebuild after a ledger change", () => {
     mocks.rebuildValuation.mockImplementation(async () => (order.push("rebuild"), { status: "BUILT", runId: "run-1" }));
     const outcome = await rebuildAfterLedgerChange(prisma, "user-1", { backfill: true, now: () => now });
     expect(order).toEqual(["backfill", "rebuild"]);
-    expect(mocks.backfillNewInstruments).toHaveBeenCalledWith(expect.objectContaining({ prisma }), "user-1", { budgetMs: undefined });
+    // The backfill gets the user's own instrument facts, read in this request.
+    expect(mocks.loadUserInstrumentFacts).toHaveBeenCalledWith(prisma, "user-1");
+    expect(mocks.backfillNewInstruments).toHaveBeenCalledWith(expect.objectContaining({ prisma }), facts, { budgetMs: undefined });
     expect(mocks.rebuildValuation).toHaveBeenCalledWith(prisma, "user-1", { now });
     expect(outcome).toEqual({ marketData: expect.objectContaining({ status: "NOTHING_TO_DO" }), valuation: { status: "BUILT", runId: "run-1" } });
   });

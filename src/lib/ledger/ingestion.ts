@@ -10,6 +10,7 @@ import {
 import { D } from "@/lib/decimal";
 import { computeDedupKey } from "@/lib/ledger/dedup";
 import { resolveAccount } from "@/lib/ledger/accounts";
+import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import {
   findInstrumentByIdentity,
   isRetryableInstrumentResolutionError,
@@ -358,6 +359,10 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
     }
 
     const counts: IngestionCounts = { inserted: 0, skipped: 0, duplicate: 0, conflict: 0, error: 0 };
+    // Shared market-data needs of the inserted rows (instrument and currency, by year), so the
+    // market-data refresh can plan without reading anyone's ledger.
+    const needs = emptyNeeds();
+    const owner = await tx.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } });
 
     for (const row of batch.rows.sort((a, b) => a.rowNumber - b.rowNumber)) {
       if (row.disposition === ImportRowDisposition.INVALID) {
@@ -449,6 +454,7 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
 
       if (inserted[0]) {
         counts.inserted += 1;
+        addNeeds(needs, { instrumentId: instrument?.id ?? null, tradeDate: canonical.tradeDate, currencies: [canonical.currency, account.currency, owner?.baseCurrency] });
         await tx.importRow.update({
           where: { id: row.id },
           data: {
@@ -489,6 +495,8 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
         }
       });
     }
+
+    await recordMarketDataNeeds(tx, needs);
 
     return tx.importBatch.update({
       where: { id: importBatchId },

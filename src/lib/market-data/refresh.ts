@@ -1,20 +1,26 @@
 /**
- * One market-data refresh (TECH_PLAN 2.5 and 2.7): resolve due links, fill FX gaps, then fetch
- * each due listing. Incremental fetches re-read the last 10 days; a revised overlap or a newly
- * reported past split triggers a full refetch in the same run.
+ * One market-data refresh (TECH_PLAN 2.5 and 2.7): resolve due links (only for the facts of a
+ * signed-in user's request), fill FX gaps, then fetch each due listing. Incremental fetches
+ * re-read the last 10 days; a revised overlap or a newly reported past split triggers a full
+ * refetch in the same run.
+ *
+ * The plan comes from shared data only: each usable link's `neededFrom`, the listings'
+ * staleness, and the benchmarks (which cover from the earliest need). Nothing here reads a
+ * user's rows, so the cron route can run it without any user's key.
  *
  * Request-scoped callers pass a time budget (`budget.ts`): the run then stops before the next
  * instrument, FX pass, or listing once the budget is spent and reports what it deferred.
- * Listings are fetched most important first (benchmarks and held listings), then stalest
- * first, so repeated budgeted runs work through the whole set instead of refetching its head.
+ * Listings are fetched benchmarks first, then stalest first, so repeated budgeted runs work
+ * through the whole set instead of refetching its head.
  */
 import { MarketDataFetchOutcome, MarketLinkStatus, MarketSymbolStatus, Prisma, type MarketSymbol, type PrismaClient } from "@prisma/client";
 import { addDays, fromDbDate, todayIn } from "@/lib/analytics/dates";
+import type { InstrumentFacts } from "@/lib/market-data/facts";
+import { earliestNeededFrom } from "@/lib/market-data/needs";
 import type { LocalDate } from "@/lib/analytics/types";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, refreshFx, type FxRefreshReport } from "@/lib/market-data/fx";
 import { RateLimitedAbort } from "@/lib/market-data/http";
-import { heldInstrumentIds, usersOfInstruments } from "@/lib/market-data/ledger-facts";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import { resolveInstrumentLinks, type LinkResolutionReport } from "@/lib/market-data/resolution";
 import {
@@ -40,7 +46,6 @@ export type MarketDataRefreshReport = {
   fullRefetches: string[];
   rateLimited: boolean;
   changedMarketSymbolIds: string[];
-  affectedUserIds: string[];
   /** Additions over TECH_PLAN section 9, for logs and the CLI. */
   resolution: Omit<LinkResolutionReport, "results"> | null;
   fx: FxRefreshReport | null;
@@ -53,8 +58,6 @@ export type MarketDataRefreshReport = {
 };
 
 const USABLE_LINKS: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.RESOLVED_UNVERIFIED, MarketLinkStatus.MANUAL];
-/** A listing nobody holds is re-checked this often. */
-export const UNHELD_RECHECK_DAYS = 30;
 
 type ListingPlan = {
   listing: MarketSymbol;
@@ -63,42 +66,35 @@ type ListingPlan = {
   important: boolean;
 };
 
-/** Listings due for a fetch, most important first (benchmarks and held listings). */
+/** Listings due for a fetch, benchmarks first, then the stalest. */
 async function planListings(
   prisma: PrismaClient,
-  held: Set<string>,
   now: Date,
   options: { full: boolean; symbols: string[] | null; newOnly: boolean; skipFetchedWithinMs: number | null }
 ): Promise<{ plans: ListingPlan[]; skipped: number }> {
   const listings = await prisma.marketSymbol.findMany({
     where: { provider: YAHOO },
     include: {
-      links: { where: { status: { in: USABLE_LINKS } }, select: { instrumentId: true } },
+      links: { where: { status: { in: USABLE_LINKS } }, select: { instrumentId: true, neededFrom: true } },
       benchmarks: { select: { id: true } }
     },
     orderBy: { symbol: "asc" }
   });
-  const linkedIds = [...new Set(listings.flatMap((listing) => listing.links.map((link) => link.instrumentId)))];
-  const spans = linkedIds.length
-    ? await prisma.transaction.groupBy({ by: ["instrumentId"], where: { instrumentId: { in: linkedIds } }, _min: { tradeDate: true } })
-    : [];
-  const firstByInstrument = new Map(spans.map((row) => [row.instrumentId, row._min.tradeDate]));
-  const earliestAny = (await prisma.transaction.aggregate({ _min: { tradeDate: true } }))._min.tradeDate;
+  const earliestNeed = await earliestNeededFrom(prisma);
   const wanted = options.symbols ? new Set(options.symbols.map((symbol) => symbol.toUpperCase())) : null;
 
   const plans: ListingPlan[] = [];
   let skipped = 0;
   for (const listing of listings) {
     const isBenchmark = listing.benchmarks.length > 0;
-    const linked = listing.links.map((link) => link.instrumentId);
-    if (!isBenchmark && linked.length === 0) continue;
+    if (!isBenchmark && listing.links.length === 0) continue;
     if (wanted && !wanted.has(listing.symbol.toUpperCase())) continue;
     if (listing.status === MarketSymbolStatus.DISABLED) {
       skipped += 1;
       continue;
     }
-    const starts = linked.map((id) => firstByInstrument.get(id)).filter((value): value is Date => !!value);
-    if (isBenchmark && earliestAny) starts.push(earliestAny);
+    const starts = listing.links.map((link) => link.neededFrom).filter((value): value is Date => !!value);
+    if (isBenchmark && earliestNeed) starts.push(earliestNeed);
     if (starts.length === 0) {
       skipped += 1;
       continue;
@@ -122,7 +118,6 @@ async function planListings(
       continue;
     }
     const full = options.full || !backfilled;
-    const heldNow = linked.some((id) => held.has(id));
     if (options.newOnly && !full && !explicit) {
       skipped += 1;
       continue;
@@ -138,14 +133,7 @@ async function planListings(
       skipped += 1;
       continue;
     }
-    if (!full && !explicit && !isBenchmark && !heldNow) {
-      const recent = listing.lastFetchedAt && listing.lastFetchedAt.getTime() > now.getTime() - UNHELD_RECHECK_DAYS * 86_400_000;
-      if (recent) {
-        skipped += 1;
-        continue;
-      }
-    }
-    plans.push({ listing, desiredFrom, full, important: isBenchmark || heldNow });
+    plans.push({ listing, desiredFrom, full, important: isBenchmark });
   }
   plans.sort(
     (a, b) =>
@@ -260,8 +248,11 @@ export async function refreshMarketData(p: {
   now: Date;
   full?: boolean;
   symbols?: string[];
-  /** Defaults true. */
-  resolve?: boolean;
+  /**
+   * The signed-in user's instrument facts: resolve their due links first, cross-checked
+   * against that user's trades. Without facts nothing is resolved (the cron path).
+   */
+  resolveFor?: Map<string, InstrumentFacts>;
   fx?: boolean;
   /** Only listings that still need a backfill (the post-import new-instruments refresh). */
   newOnly?: boolean;
@@ -279,7 +270,6 @@ export async function refreshMarketData(p: {
     fullRefetches: [],
     rateLimited: false,
     changedMarketSymbolIds: [],
-    affectedUserIds: [],
     resolution: null,
     fx: null,
     failures: [],
@@ -287,11 +277,9 @@ export async function refreshMarketData(p: {
     budgetExhausted: false,
     listingsDeferred: 0
   };
-  const held = await heldInstrumentIds(prisma);
-
   let resolution: LinkResolutionReport | null = null;
-  if (p.resolve !== false) {
-    resolution = await resolveInstrumentLinks({ prisma, providers, now, held, budget: p.budget });
+  if (p.resolveFor) {
+    resolution = await resolveInstrumentLinks({ prisma, providers, now, facts: p.resolveFor, budget: p.budget });
     const { results, ...summary } = resolution;
     void results;
     report.resolution = summary;
@@ -308,7 +296,7 @@ export async function refreshMarketData(p: {
 
   const state: RunState = { prisma, providers, now, report, changed: new Set(resolution?.changedMarketSymbolIds ?? []) };
   if (!report.rateLimited) {
-    const { plans, skipped } = await planListings(prisma, held, now, {
+    const { plans, skipped } = await planListings(prisma, now, {
       full: p.full === true,
       symbols: p.symbols?.length ? p.symbols : null,
       newOnly: p.newOnly === true,
@@ -335,17 +323,5 @@ export async function refreshMarketData(p: {
   }
 
   report.changedMarketSymbolIds = [...state.changed].sort();
-  const changedLinks = report.changedMarketSymbolIds.length
-    ? await prisma.instrumentMarketLink.findMany({ where: { marketSymbolId: { in: report.changedMarketSymbolIds } }, select: { instrumentId: true } })
-    : [];
-  const instrumentIds = [...new Set([...changedLinks.map((link) => link.instrumentId), ...(resolution?.changedInstrumentIds ?? [])])];
-  const benchmarkChanged = report.changedMarketSymbolIds.length
-    ? (await prisma.benchmark.count({ where: { marketSymbolId: { in: report.changedMarketSymbolIds } } })) > 0
-    : false;
-  if (benchmarkChanged || report.fx?.changed) {
-    report.affectedUserIds = (await prisma.user.findMany({ select: { id: true }, orderBy: { id: "asc" } })).map((user) => user.id);
-  } else {
-    report.affectedUserIds = await usersOfInstruments(prisma, instrumentIds);
-  }
   return report;
 }

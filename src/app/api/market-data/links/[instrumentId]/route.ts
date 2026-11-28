@@ -3,6 +3,7 @@ import { z } from "zod";
 import { readTextBody, requireJsonContentType } from "@/lib/api/request-body";
 import { jsonError, noStoreJson } from "@/lib/api/response";
 import { env } from "@/lib/env";
+import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { MarketLinkError, setManualMarketLink, YAHOO_SYMBOL_PATTERN } from "@/lib/market-data/links";
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
@@ -28,8 +29,9 @@ function badRequest(message: string) {
 
 /**
  * Sets an instrument's market link (ADMIN only): `{ symbol, force? }` links a provider symbol
- * after the trade-price cross-check (a failing check is refused unless forced), and
- * `{ noMarketData: true }` stops price lookups so valuation uses fallback prices.
+ * after the trade-price cross-check against the admin's own trades in the instrument (a
+ * failing check is refused unless forced), and `{ noMarketData: true }` stops price lookups so
+ * valuation uses fallback prices. No other user's ledger is read.
  */
 export async function PUT(request: Request, { params }: { params: Promise<{ instrumentId: string }> }) {
   try {
@@ -50,7 +52,8 @@ export async function PUT(request: Request, { params }: { params: Promise<{ inst
     const { instrumentId } = await params;
     const { note, ...input } = parsed.data;
     const providers = "symbol" in input ? createDefaultMarketDataProviders(env, { policy: INTERACTIVE_HTTP_POLICY }) : undefined;
-    const result = await setManualMarketLink({ prisma, providers, actor: user, instrumentId, input, note });
+    const facts = "symbol" in input ? { facts: (await loadUserInstrumentFacts(prisma, user.id)).get(instrumentId) } : {};
+    const result = await setManualMarketLink({ prisma, providers, actor: user, instrumentId, input, note, ...facts });
     return noStoreJson(result);
   } catch (error) {
     if (error instanceof MarketLinkError && (error.priceCheck || error.candidate)) {

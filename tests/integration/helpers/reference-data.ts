@@ -19,6 +19,7 @@ export async function clearMarketData(prisma: PrismaClient) {
   await prisma.marketDataFetch.deleteMany();
   await prisma.marketSymbol.deleteMany();
   await prisma.fxRate.deleteMany();
+  await prisma.fxCurrencyNeed.deleteMany();
 }
 
 /** Re-inserts the seeded benchmark listings and benchmarks (idempotent). */

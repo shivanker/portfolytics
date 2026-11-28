@@ -1,12 +1,15 @@
 /**
  * Manual market links (TECH_PLAN 2.4 candidate 5, 2.8, 7.4). Instruments and links are global,
  * so only an ADMIN may set them. A manual symbol is fetched and cross-checked like any
- * candidate; a failing check is refused unless forced, and the result is recorded either way.
+ * candidate, against the acting admin's own trades in the instrument (no other user's ledger
+ * is read); a failing check is refused unless forced, and the result is recorded either way.
+ * Without such trades the symbol is fetched from the link's recorded need and linked
+ * unverified.
  */
 import { MarketLinkStatus, Prisma, UserRole, type PrismaClient, type User } from "@prisma/client";
 import type { ProviderHints } from "@/lib/analytics/types";
 import { RateLimitedAbort } from "@/lib/market-data/http";
-import { heldInstrumentIds, loadInstrumentFacts } from "@/lib/market-data/ledger-facts";
+import type { InstrumentFacts } from "@/lib/market-data/facts";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import {
   createResolutionContext,
@@ -51,11 +54,16 @@ export async function setManualMarketLink(p: {
   input: ManualLinkInput;
   note?: string;
   now?: Date;
+  /** The acting admin's facts for this instrument (`src/lib/ledger/instrument-facts.ts`), if any. */
+  facts?: InstrumentFacts;
 }): Promise<ManualLinkResult> {
   const { prisma } = p;
   const now = p.now ?? new Date();
   if (p.actor.role !== UserRole.ADMIN) throw new MarketLinkError("Only an admin can change market links", 403);
-  const instrument = await prisma.instrument.findUnique({ where: { id: p.instrumentId }, select: { id: true } });
+  const instrument = await prisma.instrument.findUnique({
+    where: { id: p.instrumentId },
+    select: { id: true, name: true, symbol: true, exchange: true, currency: true, figi: true, isin: true }
+  });
   if (!instrument) throw new MarketLinkError("Instrument not found", 404);
   const existing = await prisma.instrumentMarketLink.findUnique({ where: { instrumentId: instrument.id } });
   const note = p.note?.trim() ? p.note.trim().slice(0, 500) : existing?.note ?? null;
@@ -82,8 +90,15 @@ export async function setManualMarketLink(p: {
   const symbol = p.input.symbol.trim();
   if (!YAHOO_SYMBOL_PATTERN.test(symbol)) throw new MarketLinkError("Not a valid provider symbol", 400);
   if (!p.providers) throw new MarketLinkError("Market data is not available", 503);
-  const facts = (await loadInstrumentFacts(prisma, { instrumentIds: [instrument.id], held: await heldInstrumentIds(prisma) })).get(instrument.id);
-  if (!facts) throw new MarketLinkError("The instrument has no transactions to price", 422);
+  const recorded = existing?.neededFrom ?? null;
+  let facts: InstrumentFacts;
+  if (p.facts && p.facts.instrument.id === instrument.id) {
+    facts = recorded && recorded < p.facts.neededFrom ? { ...p.facts, neededFrom: recorded } : p.facts;
+  } else if (recorded) {
+    facts = { instrument, firstTransaction: recorded, lastTransaction: now, neededFrom: recorded, trades: [], held: true };
+  } else {
+    throw new MarketLinkError("The instrument has no transactions to price", 422);
+  }
 
   const ctx = createResolutionContext({ prisma, providers: p.providers, now });
   let evaluation;
@@ -136,7 +151,8 @@ export async function setManualMarketLink(p: {
       manualByUserId: p.actor.id,
       note,
       checkedAt: now,
-      nextAttemptAt: null
+      nextAttemptAt: null,
+      neededFrom: facts.neededFrom
     };
     await tx.instrumentMarketLink.upsert({ where: { instrumentId: instrument.id }, update: data, create: { instrumentId: instrument.id, ...data } });
   }, TRANSACTION_OPTIONS);
@@ -179,13 +195,9 @@ export type MarketLinkRow = {
   } | null;
 };
 
-/** Link and listing status for every instrument that appears in a transaction. No user data. */
+/** Link and listing status for every instrument in the shared catalogue. No user data. */
 export async function listMarketLinks(prisma: PrismaClient): Promise<MarketLinkRow[]> {
-  const ids = (await prisma.transaction.findMany({ where: { instrumentId: { not: null } }, select: { instrumentId: true }, distinct: ["instrumentId"] }))
-    .map((row) => row.instrumentId)
-    .filter((id): id is string => !!id);
   const instruments = await prisma.instrument.findMany({
-    where: { id: { in: ids } },
     select: {
       id: true,
       name: true,

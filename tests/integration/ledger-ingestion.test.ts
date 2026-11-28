@@ -185,6 +185,29 @@ describe.sequential("ledger ingestion against Postgres", () => {
     });
   });
 
+  it("records shared market-data needs at commit, lowering and never raising them", async () => {
+    await prisma.fxCurrencyNeed.deleteMany();
+    const user = await createUser("needs@example.com");
+    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id })).id);
+    const needs = async () => (await prisma.fxCurrencyNeed.findMany({ orderBy: { currency: "asc" } })).map((row) => [row.currency, row.neededFrom.toISOString().slice(0, 10)]);
+    expect(await needs()).toEqual([["GBP", "2024-01-01"]]);
+    // The new instrument had no market link to record on; resolution creates it with a need.
+    const instrument = await prisma.instrument.findFirstOrThrow({ where: { symbol: "VWRP" } });
+    expect(await prisma.instrumentMarketLink.count()).toBe(0);
+    await prisma.instrumentMarketLink.create({
+      data: { instrumentId: instrument.id, status: "UNRESOLVED", candidates: [], checkedAt: new Date(), neededFrom: new Date("2024-01-01T00:00:00Z") }
+    });
+    const header = fixture.split("\n")[0];
+    const earlier = `${header}\nMarket buy,2022-06-15T10:00:00Z,IE00BK5BQT80,VWRP,Vanguard FTSE All-World UCITS ETF,1,80,USD,80,USD,t212-early\n`;
+    const later = `${header}\nMarket buy,2026-03-02T10:00:00Z,IE00BK5BQT80,VWRP,Vanguard FTSE All-World UCITS ETF,1,99,GBP,99,GBP,t212-late\n`;
+    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id, content: later, filename: "later.csv" })).id);
+    const link = async () => (await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).neededFrom!.toISOString().slice(0, 10);
+    expect(await link()).toBe("2024-01-01");
+    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id, content: earlier, filename: "earlier.csv" })).id);
+    expect(await link()).toBe("2022-01-01");
+    expect(await needs()).toEqual([["GBP", "2022-01-01"], ["USD", "2022-01-01"]]);
+  });
+
   it("keeps an account's type when a later import does not carry one", async () => {
     const user = await createUser("account-type@example.com");
     const first = await stageImport({ userId: user.id });

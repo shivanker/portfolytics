@@ -1,8 +1,9 @@
 /**
  * Market-data jobs as plain functions (no queue). They replace the predecessor's background
- * worker: the cron route (`GET /api/cron/market-data`) runs `runScheduledMarketData`, an import
- * commit runs `backfillNewInstruments` in-request, and `scripts/market-data.ts` calls the
- * refresh directly.
+ * worker: the cron route (`GET /api/cron/market-data`) runs `runScheduledMarketData`, which
+ * refreshes shared data only and resolves nothing; an import commit and the prepare route run
+ * `backfillNewInstruments` in the signed-in user's request with that user's instrument facts;
+ * and `scripts/market-data.ts` calls the refresh directly. Nothing here reads a user's rows.
  *
  * Request-scoped callers always run under a time budget and with the interactive HTTP policy
  * (no minute-long 429 back-off), so a slow provider cannot hold a request open: whatever does
@@ -16,6 +17,7 @@ import { timeBudget } from "@/lib/market-data/budget";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
+import type { InstrumentFacts } from "@/lib/market-data/facts";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
 
@@ -113,9 +115,10 @@ export async function runMarketDataPrune(deps: Pick<MarketDataJobDeps, "prisma" 
 }
 
 /**
- * The scheduled refresh behind the cron route: prune, then resolve due links, fill FX, and
- * fetch due listings under `budgetMs`. Safe to call repeatedly: resolution only retries links
- * whose retry date has passed, FX fetches only missing days, and listings fetched within
+ * The scheduled refresh behind the cron route: prune, then fill FX and fetch due listings
+ * under `budgetMs`. It touches shared reference data only: it resolves no symbols (that needs
+ * a user's trades and runs in that user's request) and reads no user's rows. Safe to call
+ * repeatedly: FX fetches only missing days, and listings fetched within
  * `CRON_REFETCH_AFTER_MS` are skipped, so a second call continues where the first stopped.
  */
 export async function runScheduledMarketData(
@@ -138,25 +141,36 @@ export async function runScheduledMarketData(
 }
 
 /**
- * The in-request backfill after an import commit: when the user's ledger references an
- * instrument with no market link yet, resolve links and backfill the new listings' history
- * within a small budget. The cron picks up whatever does not finish. Without such an
- * instrument it makes no request at all.
+ * The in-request backfill for one signed-in user, after an import commit and from the prepare
+ * route: when the user's ledger (`facts`, loaded through the ledger loader) references an
+ * instrument with no market link, or one whose weekly retry is due, resolve those links
+ * against the user's trades and backfill listings that still need their history, within a
+ * small budget. A later call continues; the cron keeps resolved listings fresh. Without such
+ * an instrument it makes no request at all.
  */
 export async function backfillNewInstruments(
   deps: MarketDataJobDeps,
-  userId: string,
+  facts: Map<string, InstrumentFacts>,
   options: { budgetMs?: number } = {}
 ): Promise<MarketDataRunResult> {
   const now = deps.now?.() ?? new Date();
   const budget = timeBudget(options.budgetMs ?? POST_IMPORT_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS, now: deps.clock });
   const providers = interactiveProviders(deps);
   if (!providers) return { status: "DISABLED" };
-  const unlinked = await deps.prisma.transaction.findFirst({
-    where: { userId, instrumentId: { not: null }, instrument: { marketLink: null } },
-    select: { id: true }
-  });
-  if (!unlinked) return { status: "NOTHING_TO_DO" };
-  const report = await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true });
+  if ((await pendingInstruments(deps.prisma, facts, now)) === 0) return { status: "NOTHING_TO_DO" };
+  const report = await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts });
   return outcome(report);
+}
+
+/** How many of the user's instruments have no link, or an unresolved link whose retry is due. */
+export async function pendingInstruments(prisma: PrismaClient, facts: Map<string, InstrumentFacts>, now: Date): Promise<number> {
+  const ids = [...facts.keys()];
+  if (ids.length === 0) return 0;
+  const links = await prisma.instrumentMarketLink.findMany({ where: { instrumentId: { in: ids } }, select: { instrumentId: true, status: true, nextAttemptAt: true } });
+  const byId = new Map(links.map((link) => [link.instrumentId, link]));
+  return ids.filter((id) => {
+    const link = byId.get(id);
+    if (!link) return true;
+    return (link.status === "UNRESOLVED" || link.status === "PRICE_CHECK_FAILED") && (!link.nextAttemptAt || link.nextAttemptAt <= now);
+  }).length;
 }

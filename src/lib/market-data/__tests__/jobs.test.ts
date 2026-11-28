@@ -16,8 +16,12 @@ import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { backfillNewInstruments, CRON_REFETCH_AFTER_MS, runScheduledMarketData, summarizeRefresh, summarizeRun } from "@/lib/market-data/jobs";
 
 const now = new Date("2026-11-21T06:00:00Z");
-const findFirst = vi.fn();
-const prisma = { transaction: { findFirst } } as never;
+const findMany = vi.fn();
+const prisma = { instrumentMarketLink: { findMany } } as never;
+/** One user's instrument facts (synthetic). */
+const facts = new Map([
+  ["ins-1", { instrument: { id: "ins-1", name: "Synthetic plc", symbol: "SYN", exchange: null, currency: "GBP", figi: null, isin: null }, firstTransaction: now, lastTransaction: now, neededFrom: now, trades: [], held: true }]
+]);
 const providers = { marker: "providers" } as never;
 
 function report(overrides: Record<string, unknown> = {}) {
@@ -29,7 +33,6 @@ function report(overrides: Record<string, unknown> = {}) {
     fullRefetches: [],
     rateLimited: false,
     changedMarketSymbolIds: ["m1"],
-    affectedUserIds: ["u1"],
     resolution: null,
     fx: null,
     failures: [],
@@ -64,6 +67,8 @@ describe("scheduled market data", () => {
     expect(mocks.refreshMarketData).toHaveBeenCalledWith(
       expect.objectContaining({ prisma, providers, now, skipFetchedWithinMs: CRON_REFETCH_AFTER_MS, budget: expect.objectContaining({ deadline: 30_000 }) })
     );
+    // The cron resolves no symbols: that needs a user's trades.
+    expect(mocks.refreshMarketData.mock.calls[0][0].resolveFor).toBeUndefined();
     expect(result.refresh.status).toBe("COMPLETE");
   });
 
@@ -75,23 +80,32 @@ describe("scheduled market data", () => {
 });
 
 describe("post-import backfill", () => {
-  it("makes no request when the user's ledger has no unlinked instrument", async () => {
-    findFirst.mockResolvedValue(null);
-    expect(await backfillNewInstruments({ prisma, providers, now: () => now }, "user-1")).toEqual({ status: "NOTHING_TO_DO" });
-    expect(findFirst).toHaveBeenCalledWith({ where: { userId: "user-1", instrumentId: { not: null }, instrument: { marketLink: null } }, select: { id: true } });
+  it("makes no request when every instrument in the user's ledger is linked", async () => {
+    findMany.mockResolvedValue([{ instrumentId: "ins-1", status: "RESOLVED", nextAttemptAt: null }]);
+    expect(await backfillNewInstruments({ prisma, providers, now: () => now }, facts)).toEqual({ status: "NOTHING_TO_DO" });
+    expect(findMany).toHaveBeenCalledWith({ where: { instrumentId: { in: ["ins-1"] } }, select: { instrumentId: true, status: true, nextAttemptAt: true } });
+    expect(await backfillNewInstruments({ prisma, providers, now: () => now }, new Map())).toEqual({ status: "NOTHING_TO_DO" });
     expect(mocks.refreshMarketData).not.toHaveBeenCalled();
   });
 
-  it("refreshes only listings that still need a backfill, under its small budget", async () => {
-    findFirst.mockResolvedValue({ id: "tx-1" });
+  it("resolves against the user's facts and refreshes only listings that still need a backfill, under its small budget", async () => {
+    findMany.mockResolvedValue([]);
     mocks.refreshMarketData.mockResolvedValue(report());
-    await backfillNewInstruments({ prisma, providers, now: () => now, clock: () => 0 }, "user-1");
-    expect(mocks.refreshMarketData).toHaveBeenCalledWith(expect.objectContaining({ newOnly: true, budget: expect.objectContaining({ deadline: 10_000 }) }));
+    await backfillNewInstruments({ prisma, providers, now: () => now, clock: () => 0 }, facts);
+    expect(mocks.refreshMarketData).toHaveBeenCalledWith(expect.objectContaining({ newOnly: true, resolveFor: facts, budget: expect.objectContaining({ deadline: 10_000 }) }));
+  });
+
+  it("retries an unresolved link whose retry is due", async () => {
+    findMany.mockResolvedValue([{ instrumentId: "ins-1", status: "UNRESOLVED", nextAttemptAt: new Date(now.getTime() - 1) }]);
+    mocks.refreshMarketData.mockResolvedValue(report());
+    expect((await backfillNewInstruments({ prisma, providers, now: () => now, clock: () => 0 }, facts)).status).toBe("COMPLETE");
+    findMany.mockResolvedValue([{ instrumentId: "ins-1", status: "UNRESOLVED", nextAttemptAt: new Date(now.getTime() + 1) }]);
+    expect(await backfillNewInstruments({ prisma, providers, now: () => now }, facts)).toEqual({ status: "NOTHING_TO_DO" });
   });
 
   it("is skipped when market data is disabled", async () => {
-    expect(await backfillNewInstruments({ prisma, now: () => now }, "user-1")).toEqual({ status: "DISABLED" });
-    expect(findFirst).not.toHaveBeenCalled();
+    expect(await backfillNewInstruments({ prisma, now: () => now }, facts)).toEqual({ status: "DISABLED" });
+    expect(findMany).not.toHaveBeenCalled();
   });
 });
 

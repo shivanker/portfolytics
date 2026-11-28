@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
+vi.mock("@/lib/ledger/instrument-facts", () => ({ loadUserInstrumentFacts: async () => new Map() }));
 vi.mock("@/lib/market-data/providers", () => ({ createDefaultMarketDataProviders: mocks.createDefaultMarketDataProviders }));
 vi.mock("@/lib/market-data/links", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/market-data/links")>()),
