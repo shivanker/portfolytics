@@ -17,6 +17,7 @@ const PREVIEW: StatementPreview = {
   fileName: "statement.csv",
   format: { id: "ibkr-activity-statement", label: "Interactive Brokers activity statement (CSV)", reason: "test" },
   period: { from: "2025-02-01", to: "2025-06-30" },
+  timeZone: "America/New_York",
   accounts: [{ name: "Test account", institution: "Interactive Brokers", accountType: "GIA", currency: "GBP", status: "existing", accountId: "acc-1" }],
   counts: { rows: 2, new: 1, duplicate: 1, conflict: 0, invalid: 0, heldOut: 1 },
   rows: [
@@ -87,6 +88,13 @@ describe("ImportForm", () => {
     // Decimal strings are shown as given, never through a float.
     expect(screen.getByText(/1000\.000000000001/)).toBeInTheDocument();
     expect(screen.getByText("Overlaps a statement already imported.")).toBeInTheDocument();
+  });
+
+  it("sends the statement's time zone and shows the zone the preview used (review 2, finding 10)", async () => {
+    await preview();
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.body as FormData).get("timeZone")).toBe("America/New_York");
+    expect(screen.getByText("Times read in America/New_York.")).toBeInTheDocument();
   });
 
   it("commits a failed self-check only after the user confirms, and says so in the request", async () => {

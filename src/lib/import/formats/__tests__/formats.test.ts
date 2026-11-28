@@ -330,6 +330,99 @@ describe("generic transactions CSV", () => {
   });
 });
 
+describe("parser assumptions a self-check cannot notice (review 2, finding 10)", () => {
+  const generic = (content: string, account = genericAccount) => getFormat("generic-csv")!.parse(content, { account });
+  const t212 = (content: string) => getFormat("trading212-csv")!.parse(content, { account: t212Account });
+  const ibkr = getFormat("ibkr-activity-statement")!;
+
+  it("refuses a file whose slash dates are written month first, instead of reading the others with day and month swapped", () => {
+    const content = ["Date,Action,Amount,Currency", "02/01/2025,Deposit,10,GBP", "01/13/2025,Deposit,10,GBP"].join("\n");
+    expect(() => generic(content)).toThrow(StatementFormatError);
+    expect(() => generic(content)).toThrow("01/13/2025 can only be read month first");
+    // Day first, as the importer reads it, stays readable; a date impossible either way only holds its row out.
+    const fine = generic(["Date,Action,Amount,Currency", "02/01/2025,Deposit,10,GBP", "13/01/2025,Deposit,10,GBP", "32/13/2025,Deposit,10,GBP"].join("\n"));
+    expect(fine.transactions.map((tx) => tx.tradeDate.toISOString().slice(0, 10))).toEqual(["2025-01-02", "2025-01-13"]);
+    expect(fine.heldOut).toHaveLength(1);
+  });
+
+  it("holds out a row whose cell count differs from the header's", () => {
+    const parsed = generic(["Date,Action,Amount,Currency,Reference", "2025-01-02,Deposit,1,000.00,GBP,R-1", "2025-01-03,Deposit,10,GBP,R-2", "2025-01-04,Deposit,12"].join("\n"));
+    expect(parsed.transactions.map((tx) => tx.externalId)).toEqual(["R-2"]);
+    expect(parsed.heldOut.map((r) => [r.location, r.reason])).toEqual([
+      ["line 2", "The row has 6 cells but the header has 5, so its values may sit under the wrong columns (an unquoted comma) or be cut short; the row is not imported."],
+      ["line 4", "The row has 3 cells but the header has 5, so its values may sit under the wrong columns (an unquoted comma) or be cut short; the row is not imported."]
+    ]);
+    const header = T212.split("\n")[0];
+    const cut = t212([header, "Deposit,2025-01-02 09:00:00,,,,,DEP-X,,,,,,,20"].join("\n"));
+    expect(cut.transactions).toEqual([]);
+    expect(cut.heldOut[0].reason).toContain("The row has 14 cells but the header has 21");
+  });
+
+  it("never takes an amount's currency from the price's: the account's, or the row is held out when they differ", () => {
+    const parsed = generic(
+      ["Date,Action,Symbol,Quantity,Price,Price currency,Amount", "2025-01-02,Buy,ABC,1,10,GBP,10", "2025-01-03,Buy,XYZ,1,12,USD,10", "2025-01-04,Deposit,,,,,100"].join("\n")
+    );
+    expect(parsed.transactions.map((tx) => [tx.type, tx.currency, tx.price ?? null])).toEqual([
+      [TransactionType.BUY, "GBP", "10"],
+      [TransactionType.DEPOSIT, "GBP", null]
+    ]);
+    expect(parsed.heldOut.map((r) => r.reason)).toEqual([
+      "The price is in USD and the file gives no currency for the amount, which may then be in USD or in the account's GBP; add an amount currency column. The row is not imported."
+    ]);
+    expect(() => generic("Date,Action,Amount\n2025-01-04,Deposit,100\n", { ...genericAccount, currency: undefined })).not.toThrow();
+    expect(generic("Date,Action,Amount\n2025-01-04,Deposit,100\n", { ...genericAccount, currency: undefined }).heldOut[0].reason).toBe(
+      "The file gives no currency for the amount and the account has none; add an amount currency column. The row is not imported."
+    );
+  });
+
+  it("reads GBp as pence, never as pounds", () => {
+    const parsed = generic(["Date,Action,Symbol,Quantity,Price,Price currency,Amount,Amount currency", "2025-01-02,Buy,ABC,10,250.5,GBp,25.05,GBP", "2025-01-03,Dividend,ABC,,,,120,GBp"].join("\n"));
+    expect(parsed.transactions.map((tx) => [tx.type, tx.currency, tx.price ?? null, tx.amount])).toEqual([
+      [TransactionType.BUY, "GBP", "2.505", "-25.05"],
+      [TransactionType.DIVIDEND, "GBX", null, "120"]
+    ]);
+    expect(parsed.transactions[0].instrument?.currency).toBe("GBX");
+  });
+
+  it("refuses a file with two columns for one field instead of falling back from one to the other", () => {
+    expect(() => generic("Date,Action,Total,Value,Currency\n2025-01-02,Deposit,,10,GBP\n")).toThrow(
+      "The file has more than one column for the amount (Total, Value). Remove all but one, so the importer never has to choose between them."
+    );
+  });
+
+  it("holds out a quantity or price with more than twelve decimal places instead of rounding it", () => {
+    const parsed = generic(["Date,Action,Symbol,Quantity,Price,Amount,Currency", "2025-01-02,Buy,ABC,0.1234567890123,10,1.23,GBP", "2025-01-03,Buy,ABC,1,10.0000000000001,10,GBP", "2025-01-04,Buy,ABC,1,10.000000000001,10,GBP"].join("\n"));
+    expect(parsed.transactions.map((tx) => tx.price)).toEqual(["10.000000000001"]);
+    expect(parsed.heldOut.map((r) => r.reason)).toEqual([
+      'Quantity "0.1234567890123" has more than 12 decimal places, which the ledger cannot store exactly; the row is not imported.',
+      'Price "10.0000000000001" has more than 12 decimal places, which the ledger cannot store exactly; the row is not imported.'
+    ]);
+    const header = T212.split("\n")[0];
+    const pence = t212([header, "Market buy,2025-01-06 08:15:00,GB00SAMPLE09,SMPL,Sample,,ORD-P,1,2500.00000000001,GBX,1,,,25.00,GBP,,,,,,"].join("\n"));
+    expect(pence.heldOut[0].reason).toBe("Price / share in pounds (2500.00000000001 GBX divided by 100) has more than 12 decimal places, which the ledger cannot store exactly; the row is not imported.");
+  });
+
+  it("reads Interactive Brokers times in the zone it is given, and refuses a zone it does not know", () => {
+    const eastern = ibkr.parse(IBKR_Q1, {});
+    const london = ibkr.parse(IBKR_Q1, { timeZone: "Europe/London" });
+    const trade = (parsed: typeof eastern) => parsed.transactions.find((tx) => tx.type === TransactionType.BUY)!;
+    expect(trade(london).tradeDate.getTime() - trade(eastern).tradeDate.getTime()).toBe(-5 * 3600 * 1000);
+    expect(trade(london).externalId).toBe(trade(eastern).externalId);
+    expect(london.evidence[0].asOf.toISOString()).toBe("2025-03-31T22:59:59.000Z");
+    expect(() => ibkr.parse(IBKR_Q1, { timeZone: "Mars/Olympus" })).toThrow('"Mars/Olympus" is not a time zone');
+    expect(ibkr.defaultTimeZone).toBe("America/New_York");
+    expect(getFormat("generic-csv")!.defaultTimeZone).toBeNull();
+  });
+
+  it("holds out an Interactive Brokers row whose cell count differs from its section's header", () => {
+    const content = IBKR_Q1.replace(/^(Interest,Data,GBP,[^\n]*)$/m, "$1,extra");
+    const parsed = ibkr.parse(content, {});
+    expect(parsed.heldOut.map((r) => r.location)).toContain("Interest, row 1");
+    expect(parsed.heldOut.find((r) => r.location === "Interest, row 1")?.reason).toContain("cells but the section's header has");
+    expect(parsed.check!(parsed.transactions).passed).toBe(false);
+  });
+});
+
 describe("Interactive Brokers activity statements through the registry", () => {
   const format = getFormat("ibkr-activity-statement")!;
 

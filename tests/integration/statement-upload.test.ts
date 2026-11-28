@@ -262,6 +262,27 @@ describe("uploading an activity statement", () => {
     expect(await countTransactions(prisma, vault)).toBe(0);
   });
 
+  it("reads the statement's times in the zone chosen, states it, records it for replay, and warns when the account's earlier statements used another", async () => {
+    const eastern = await upload(Q1, "q1.csv");
+    expect(eastern.timeZone).toBe("America/New_York");
+    expect((await summaryOf(eastern.id)).options.timeZone).toBe("America/New_York");
+    await commitImportBatch(prisma, vault, eastern.id);
+
+    const london = await upload(Q1, "q1-london.csv", { timeZone: "Europe/London" });
+    expect(london.timeZone).toBe("Europe/London");
+    expect(london.warnings).toContain(
+      "This statement's times are read in Europe/London, but earlier statements of this account were read in America/New_York. A trade read in two zones can fall on different days and show as a conflict; use the zone the account's statements are written in."
+    );
+    // Same identities (built from the statement's text), different instants: the trades are conflicts, not new rows.
+    expect(london.counts).toMatchObject({ new: 0 });
+    expect(london.counts.conflict).toBeGreaterThan(0);
+    const batch = (await getImportBatchWithRows(prisma, vault, london.id))!;
+    const raw = (await getRawPayloadWithContent(prisma, vault, batch.rawPayloadId))!;
+    expect(replayStoredUpload(raw.content, (await summaryOf(london.id)), batch.rows.map((row) => row.canonical as JsonValue)).matches).toBe(true);
+
+    await expect(upload(Q1, "q1.csv", { timeZone: "Nowhere/Special" })).rejects.toMatchObject({ status: 400 });
+  });
+
   it("replays a stored upload from its raw payload to exactly the staged rows", async () => {
     await commitImportBatch(prisma, vault, (await upload(Q1, "q1.csv")).id);
     const later = await upload(FEB_JUN, "later.csv");

@@ -41,12 +41,37 @@ export function csvHeader(content: string): string[] | null {
   }
 }
 
-/** An exact decimal from a cell: digits, an optional sign, and an optional fraction. Null for an empty cell; throws a readable message otherwise. */
+/** The decimal places the ledger stores exactly (`numeric(36,12)`; `storedNumeric` would round beyond). */
+export const STORED_DECIMAL_PLACES = 12;
+
+/**
+ * An exact decimal from a cell: digits, an optional sign, and an optional fraction of at most
+ * twelve places. Null for an empty cell; throws a readable message otherwise. A value with more
+ * places holds its row out rather than being rounded when stored (review 2, finding 10).
+ */
 export function cellDecimal(value: string | undefined, column: string): Decimal | null {
   const text = (value ?? "").trim();
   if (text === "") return null;
   if (!/^[-+]?\d+(\.\d+)?$/.test(text)) throw new CellError(`${column} "${text}" is not a number`);
-  return new Decimal(text);
+  const decimal = new Decimal(text);
+  if (decimal.decimalPlaces() > STORED_DECIMAL_PLACES) throw new CellError(`${column} "${text}" has more than ${STORED_DECIMAL_PLACES} decimal places, which the ledger cannot store exactly`);
+  return decimal;
+}
+
+/**
+ * A currency code from a cell, upper-cased, except that `GBp` (and `GBX` in any case) is pence,
+ * `GBX`: upper-casing `GBp` would read a pence figure as pounds (review 2, finding 10). Empty for
+ * an empty cell; the caller checks the result is a three-letter code.
+ */
+export function currencyCell(value: string | undefined): string {
+  const text = (value ?? "").trim();
+  if (text === "GBp" || text.toUpperCase() === "GBX") return "GBX";
+  return text.toUpperCase();
+}
+
+/** The reason a row whose cell count differs from its header's is held out. */
+export function cellCountReason(cells: number, header: number, what = "the header"): string {
+  return `The row has ${cells} cells but ${what} has ${header}, so its values may sit under the wrong columns (an unquoted comma) or be cut short; the row is not imported.`;
 }
 
 /** Exact decimal text for storage and the API (no exponent, no float). */

@@ -22,7 +22,9 @@ export const maxDuration = 120;
  * - `accountMode` = `existing` with `accountId`, or `new` with `institutionSlug` (when the
  *   format does not fix it), `accountName`, `accountCurrency`, and optionally `accountType` and
  *   `accountNumber`: the account for a file that does not name one;
- * - `identifiedAccountType` (optional): the wrapper label for a new account the file itself names.
+ * - `identifiedAccountType` (optional): the wrapper label for a new account the file itself names;
+ * - `timeZone` (optional): for an Interactive Brokers statement, the zone its times are written in
+ *   (US Eastern when absent).
  *
  * Sizes are enforced on the body, the compressed file, and the inflated text
  * (src/lib/import/upload.ts). Every refusal is a 4xx with a message about the file's size or
@@ -71,7 +73,8 @@ export async function POST(request: Request) {
       fileName: field(form, "fileName") || (file instanceof File ? file.name : ""),
       formatId: field(form, "format").trim() || undefined,
       account: accountRequest(form),
-      accountType: accountType(field(form, "identifiedAccountType"))
+      accountType: accountType(field(form, "identifiedAccountType")),
+      timeZone: field(form, "timeZone").trim() || undefined
     });
     return noStoreJson(preview);
   } catch (error) {

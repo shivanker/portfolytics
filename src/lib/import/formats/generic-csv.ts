@@ -25,7 +25,7 @@ import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { fieldAliases, inferType } from "@/lib/import/csv";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
-import { CellError, RowHeldOut, cellDecimal, heldOutReason, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
+import { CellError, RowHeldOut, cellCountReason, cellDecimal, currencyCell, heldOutReason, STORED_DECIMAL_PLACES, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
 
 export const GENERIC_CSV_PROVIDER = "generic-csv";
@@ -104,12 +104,68 @@ function readDate(value: string, column: string): Date {
   return value.includes("/") ? ukDate(value, column) : utcTime(value, column);
 }
 
+/** Field names as a user knows them, for refusals. */
+const FIELD_LABEL: Record<Field, string> = {
+  action: "the action",
+  date: "the date",
+  id: "the reference",
+  isin: "the ISIN",
+  symbol: "the symbol",
+  name: "the name",
+  quantity: "the quantity",
+  price: "the price",
+  priceCurrency: "the price's currency",
+  total: "the amount",
+  totalCurrency: "the amount's currency",
+  fees: "fees",
+  taxes: "taxes"
+};
+
+/**
+ * Refuses a file with two columns for one field (`Total` and `Value`, say): reading the second
+ * when the first is empty would mix two figures without saying so (review 2, finding 10).
+ */
+function refuseRepeatedFields(header: string[], columns: Partial<Record<Field, number[]>>) {
+  for (const [field, indexes] of Object.entries(columns) as Array<[Field, number[]]>) {
+    if (indexes.length > 1) {
+      throw new StatementFormatError(
+        `The file has more than one column for ${FIELD_LABEL[field]} (${indexes.map((index) => header[index]).join(", ")}). Remove all but one, so the importer never has to choose between them.`
+      );
+    }
+  }
+}
+
+const SLASH_DATE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+const realDate = (y: number, m: number, d: number) => {
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+};
+
+/**
+ * Slash dates are read day first (`DD/MM/YYYY`). A file in which any slash date can only be read
+ * month first is refused: its other dates would be read with day and month swapped wherever the
+ * day is twelve or less, and nothing would notice (review 2, finding 10).
+ */
+function refuseMonthFirstDates(dates: Array<string | undefined>) {
+  for (const text of dates) {
+    const match = SLASH_DATE.exec((text ?? "").trim());
+    if (!match) continue;
+    const [first, second, year] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    if (!realDate(year, second, first) && realDate(year, first, second)) {
+      throw new StatementFormatError(
+        `The date ${text!.trim()} can only be read month first, but the importer reads slash dates day first (DD/MM/YYYY) and cannot tell which order the file's other dates use. Export the file with dates written YYYY-MM-DD, or day first.`
+      );
+    }
+  }
+}
+
 export const genericCsv: StatementFormat = {
   id: "generic-csv",
   label: "Generic transactions CSV",
   provider: GENERIC_CSV_PROVIDER,
   identifiesAccount: false,
   institutionSlug: null,
+  defaultTimeZone: null,
 
   detect(content) {
     const header = csvHeader(content);
@@ -123,6 +179,7 @@ export const genericCsv: StatementFormat = {
     const { header, rows } = readCsv(content);
     const columns = columnIndexes(header);
     if (!hasCore(columns)) throw new StatementFormatError("The file needs a date, an action (or type), and an amount column.");
+    refuseRepeatedFields(header, columns);
     const used = new Set(Object.values(columns).flat());
     const notes = header.filter((name, index) => name && !used.has(index)).map((name) => `Column not read: ${name}.`);
 
@@ -130,12 +187,11 @@ export const genericCsv: StatementFormat = {
     const heldOut: HeldOutRow[] = [];
     const ids = occurrenceCounter();
     const getter = (cells: string[]) => (field: Field): string | undefined => {
-      for (const index of columns[field] ?? []) {
-        const value = (cells[index] ?? "").trim();
-        if (value !== "") return value;
-      }
-      return undefined;
+      const index = columns[field]?.[0];
+      const value = index === undefined ? "" : (cells[index] ?? "").trim();
+      return value === "" ? undefined : value;
     };
+    refuseMonthFirstDates(rows.map(({ cells }) => getter(cells)("date")));
     // How the file writes cash out: when any outflow row is negative, every outflow must be.
     let outflowsNegative = false;
     let outflowsPositive = false;
@@ -152,6 +208,10 @@ export const genericCsv: StatementFormat = {
       const get = getter(cells);
       const label = (field: Field) => header[(columns[field] ?? [0])[0]] ?? field;
       const hold = (reason: string) => heldOut.push({ location: `line ${line}`, reason, text: cells.join(", ") });
+      if (cells.length !== header.length) {
+        hold(cellCountReason(cells.length, header.length));
+        continue;
+      }
       try {
         const action = get("action");
         if (action && REVERSAL.test(action)) {
@@ -172,7 +232,19 @@ export const genericCsv: StatementFormat = {
         const tradeDate = readDate(dateText, label("date"));
         const total = cellDecimal(get("total"), label("total"));
         if (total === null) throw new CellError("The amount is empty");
-        const currency = (get("totalCurrency") ?? get("priceCurrency") ?? account.currency ?? "").toUpperCase();
+        const priceCurrency = currencyCell(get("priceCurrency"));
+        // The amount's currency is its own column's, else the account's; never the price's (review 2, finding 10).
+        let currency = currencyCell(get("totalCurrency"));
+        if (!currency) {
+          const accountCurrency = currencyCell(account.currency);
+          if (priceCurrency && priceCurrency !== accountCurrency && !(priceCurrency === "GBX" && accountCurrency === "GBP")) {
+            throw new RowHeldOut(
+              `The price is in ${priceCurrency} and the file gives no currency for the amount, which may then be in ${priceCurrency} or in the account's ${accountCurrency || "currency"}; add an amount currency column. The row is not imported.`
+            );
+          }
+          if (!accountCurrency) throw new RowHeldOut("The file gives no currency for the amount and the account has none; add an amount currency column. The row is not imported.");
+          currency = accountCurrency;
+        }
         if (!/^[A-Z]{3}$/.test(currency)) throw new CellError(`The currency "${currency}" is not a currency code`);
         const trade = type === TransactionType.BUY || type === TransactionType.SELL;
         const symbol = get("symbol");
@@ -183,8 +255,17 @@ export const genericCsv: StatementFormat = {
         const quantity = cellDecimal(get("quantity"), label("quantity"));
         if (trade && (quantity === null || !quantity.gt(0))) throw new CellError("A trade needs a positive quantity");
         const quotedPrice = cellDecimal(get("price"), label("price"));
-        const priceCurrency = (get("priceCurrency") ?? "").toUpperCase();
-        const price = trade && quotedPrice !== null && (priceCurrency === "" || priceCurrency === currency) ? quotedPrice : null;
+        let price: Decimal | null = null;
+        if (trade && quotedPrice !== null) {
+          if (priceCurrency === "" || priceCurrency === currency) price = quotedPrice;
+          else if (priceCurrency === "GBX" && currency === "GBP") {
+            // Pence of a pounds amount: dividing by 100 is definitional.
+            price = quotedPrice.div(100);
+            if (price.decimalPlaces() > STORED_DECIMAL_PLACES) {
+              throw new CellError(`${label("price")} in pounds (${get("price")} GBX divided by 100) has more than ${STORED_DECIMAL_PLACES} decimal places, which the ledger cannot store exactly`);
+            }
+          }
+        }
         const fees = cellDecimal(get("fees"), label("fees"))?.abs() ?? new Decimal(0);
         const taxes = cellDecimal(get("taxes"), label("taxes"))?.abs() ?? new Decimal(0);
         const amount = directedAmount(type, total, get("total") ?? "", label("total"), outflowsNegative);

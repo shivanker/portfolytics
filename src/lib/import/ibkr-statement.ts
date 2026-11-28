@@ -176,7 +176,8 @@ const ZERO = new Decimal(0);
 const CASH_TOLERANCE = "0.000001";
 
 type Row = Record<string, string>;
-type Section = { rows: Array<{ row: Row; cells: string[] }>; columns: Set<string> };
+/** A section's data rows, each with its cells and the width of the header it was read under. */
+type Section = { rows: Array<{ row: Row; cells: string[]; width: number }>; columns: Set<string> };
 
 /** A cell this parser cannot read: the row is held out with this message. */
 class RowError extends Error {}
@@ -202,7 +203,7 @@ function readSections(content: string): Map<string, Section> {
       const column = header[index];
       if (column) row[column] = cell.trim();
     });
-    section.rows.push({ row, cells });
+    section.rows.push({ row, cells, width: header.length });
   }
   return sections;
 }
@@ -211,7 +212,10 @@ function decimal(value: string | undefined, what: string): Decimal {
   const text = (value ?? "").replaceAll(",", "").trim();
   if (text === "" || text === "--") return ZERO;
   if (!/^-?\d+(\.\d+)?$/.test(text)) throw new RowError(`${what}: "${value}" is not a number`);
-  return new Decimal(text);
+  const decimal = new Decimal(text);
+  // More places than the ledger stores would be rounded silently (review 2, finding 10).
+  if (decimal.decimalPlaces() > 12) throw new RowError(`${what}: "${value}" has more than 12 decimal places, which the ledger cannot store exactly`);
+  return decimal;
 }
 
 function isoDate(value: string | undefined, what: string): string {
@@ -267,8 +271,23 @@ function statementMetadata(tx: CanonicalTransaction): StatementMetadata | undefi
   return (tx.metadata as { ibkrStatement?: StatementMetadata } | undefined)?.ibkrStatement;
 }
 
+/** The zone Interactive Brokers writes statement times in unless the account is set to another. */
+export const IBKR_DEFAULT_TIME_ZONE = "America/New_York";
+
+/** Whether the runtime knows `zone` as an IANA time zone. */
+export function isTimeZone(zone: string): boolean {
+  if (!/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){0,2}$/.test(zone) && zone !== "UTC") return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function parseIbkrStatement(content: string, options: IbkrStatementOptions): IbkrStatementResult {
-  const timeZone = options.timeZone ?? "America/New_York";
+  const timeZone = options.timeZone ?? IBKR_DEFAULT_TIME_ZONE;
+  if (!isTimeZone(timeZone)) throw new Error(`"${timeZone}" is not a time zone this importer knows. Choose the zone the statement's times are written in.`);
   const sections = readSections(content);
   const rows = (name: string) => sections.get(name)?.rows.map((entry) => entry.row) ?? [];
   const problems: string[] = [];
@@ -306,9 +325,17 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     section.rows.forEach((entry, index) => heldOut.push({ section: name, row: index + 1, reason, text: entry.cells.join(", ") }));
   }
 
+  /** Why a row is held out when its cell count differs from its section's header (review 2, finding 10). */
+  const widthReason = (entry: { cells: string[]; width: number }) =>
+    `The row has ${entry.cells.length} cells but the section's header has ${entry.width}, so its values may sit under the wrong columns or be cut short; the row is not imported.`;
+
   /** Runs one row; a cell it cannot read holds the row out instead of failing the statement. */
   function eachRow(section: string, body: (row: Row, index: number) => void) {
     (sections.get(section)?.rows ?? []).forEach((entry, index) => {
+      if (entry.cells.length !== entry.width) {
+        heldOut.push({ section, row: index + 1, reason: widthReason(entry), text: entry.cells.join(", ") });
+        return;
+      }
       try {
         body(entry.row, index);
       } catch (error) {
@@ -320,7 +347,12 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   const holdOut = (section: string, index: number, reason: string) =>
     heldOut.push({ section, row: index + 1, reason, text: sections.get(section)!.rows[index].cells.join(", ") });
 
-  const instruments: IbkrStatementInstrument[] = rows("Financial Instrument Information").map((row) => ({
+  const instrumentRows = (sections.get("Financial Instrument Information")?.rows ?? []).filter((entry, index) => {
+    if (entry.cells.length === entry.width) return true;
+    heldOut.push({ section: "Financial Instrument Information", row: index + 1, reason: widthReason(entry), text: entry.cells.join(", ") });
+    return false;
+  });
+  const instruments: IbkrStatementInstrument[] = instrumentRows.map(({ row }) => ({
     symbol: row.Symbol,
     description: row.Description,
     conid: row.Conid,

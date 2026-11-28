@@ -11,9 +11,13 @@
  *   currency, and opening quantities plus the staged trades against Open Positions.
  * - Evidence: the Open Positions summary rows (stocks) and the Cash Report's ending cash, as of
  *   the end of the statement's last day in the statement's zone.
+ * - Time zone: the statement writes trade times on a wall clock without naming the zone. They are
+ *   read in `options.timeZone`, by default US Eastern (Interactive Brokers' default); the user can
+ *   choose another, the preview states the zone used, and the batch records it. A trade's id is
+ *   built from the statement's own text, so a different zone changes its instant, not its identity.
  */
 import { decimalString } from "@/lib/import/formats/values";
-import { IBKR_STATEMENT_PROVIDER, parseIbkrStatement } from "@/lib/import/ibkr-statement";
+import { IBKR_DEFAULT_TIME_ZONE, IBKR_STATEMENT_PROVIDER, isTimeZone, parseIbkrStatement } from "@/lib/import/ibkr-statement";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import type { CanonicalAccount } from "@/lib/ledger/types";
 import { StatementFormatError, type FormatOptions, type ParsedStatement, type SelfCheck, type StatementFormat } from "./types";
@@ -32,6 +36,7 @@ export const ibkrActivityStatement: StatementFormat = {
   provider: IBKR_STATEMENT_PROVIDER,
   identifiesAccount: true,
   institutionSlug: IBKR_INSTITUTION,
+  defaultTimeZone: IBKR_DEFAULT_TIME_ZONE,
 
   detect(content) {
     if (firstRecord(content) !== "Statement,Header,Field Name,Field Value") return null;
@@ -49,9 +54,11 @@ export const ibkrActivityStatement: StatementFormat = {
       accountType: options.accountType,
       brokerAccountRef: accountNumber
     };
+    const timeZone = options.timeZone ?? IBKR_DEFAULT_TIME_ZONE;
+    if (!isTimeZone(timeZone)) throw new StatementFormatError(`"${timeZone}" is not a time zone this importer knows. Choose the zone the statement's times are written in.`);
     let result;
     try {
-      result = parseIbkrStatement(content, { account });
+      result = parseIbkrStatement(content, { account, timeZone });
     } catch (error) {
       throw new StatementFormatError(error instanceof Error ? error.message : "The statement could not be read.");
     }

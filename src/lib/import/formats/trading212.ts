@@ -35,7 +35,7 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
-import { CellError, RowHeldOut, cellDecimal, heldOutReason, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, utcTime } from "./values";
+import { CellError, RowHeldOut, cellCountReason, cellDecimal, currencyCell, heldOutReason, STORED_DECIMAL_PLACES, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
 
 export const TRADING212_INSTITUTION = "trading212";
@@ -121,6 +121,7 @@ export const trading212Csv: StatementFormat = {
   provider: TRADING212_PROVIDER,
   identifiesAccount: false,
   institutionSlug: TRADING212_INSTITUTION,
+  defaultTimeZone: null,
 
   detect(content) {
     const header = csvHeader(content);
@@ -167,9 +168,13 @@ export const trading212Csv: StatementFormat = {
       };
       const currencyOf = (column: Column): string => {
         const value = column.currency === null ? "" : column.currency.startsWith("col:") ? (cells[Number(column.currency.slice(4))] ?? "").trim() : column.currency;
-        return value.toUpperCase();
+        return currencyCell(value);
       };
       const hold = (reason: string) => heldOut.push({ location: `line ${line}`, reason, text: cells.join(", ") });
+      if (cells.length !== header.length) {
+        hold(cellCountReason(cells.length, header.length));
+        continue;
+      }
       try {
         const action = cell("Action");
         if (!action) {
@@ -224,11 +229,16 @@ export const trading212Csv: StatementFormat = {
         const quantity = cellDecimal(cell("No. of shares"), "No. of shares");
         if (trade && (quantity === null || !quantity.gt(0))) throw new CellError("No. of shares must be a positive number on a trade");
         const quotedPrice = cellDecimal(cell("Price / share"), "Price / share");
-        const priceCurrency = cell("Currency (Price / share)").toUpperCase();
+        const priceCurrency = currencyCell(cell("Currency (Price / share)"));
         let price: Decimal | null = null;
         if (trade && quotedPrice !== null) {
           if (priceCurrency === currency || priceCurrency === "") price = quotedPrice;
-          else if (priceCurrency === "GBX" && currency === "GBP") price = quotedPrice.div(100);
+          else if (priceCurrency === "GBX" && currency === "GBP") {
+            price = quotedPrice.div(100);
+            if (price.decimalPlaces() > STORED_DECIMAL_PLACES) {
+              throw new CellError(`Price / share in pounds (${cell("Price / share")} GBX divided by 100) has more than ${STORED_DECIMAL_PLACES} decimal places, which the ledger cannot store exactly`);
+            }
+          }
         }
 
         const breakdown = (columns: Array<[string, Column]>, extra: Array<[string, Column | null]> = []) => {

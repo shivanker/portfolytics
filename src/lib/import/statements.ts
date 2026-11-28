@@ -36,6 +36,7 @@ import {
   type StagedEvidence,
   type StatementSummary
 } from "@/lib/import/statement-summary";
+import { isTimeZone } from "@/lib/import/ibkr-statement";
 import { MAX_STATEMENT_ROWS, UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeDedupKey } from "@/lib/ledger/dedup";
@@ -63,6 +64,8 @@ export type StatementUpload = {
   account?: AccountRequest | null;
   /** The wrapper label for a new account that the file itself names. */
   accountType?: AccountType;
+  /** For a format with a default time zone (Interactive Brokers): the zone the file's times are written in. */
+  timeZone?: string;
 };
 
 /** At most this many rows and held-out rows are listed in a preview (all are counted and staged). */
@@ -156,7 +159,8 @@ function accountJson(account: CanonicalAccount): CanonicalAccountJson {
 export function parseWithOptions(format: StatementFormat, content: string, options: StatementSummary["options"]): ParsedStatement {
   return format.parse(content, {
     account: options.account ? ({ ...options.account } as CanonicalAccount) : undefined,
-    accountType: (options.accountType ?? undefined) as AccountType | undefined
+    accountType: (options.accountType ?? undefined) as AccountType | undefined,
+    ...(options.timeZone ? { timeZone: options.timeZone } : {})
   });
 }
 
@@ -201,6 +205,8 @@ export type StatementPreview = {
   fileName: string;
   format: { id: string; label: string; reason: string };
   period: { from: string; to: string } | null;
+  /** The zone the file's times were read in, for a format whose times carry no zone (Interactive Brokers); null otherwise. */
+  timeZone: string | null;
   accounts: Array<{ name: string; institution: string; accountType: string | null; currency: string | null; status: "existing" | "new"; accountId: string | null }>;
   counts: { rows: number; new: number; duplicate: number; conflict: number; invalid: number; heldOut: number };
   rows: PreviewRow[];
@@ -242,7 +248,16 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
   } else {
     chosen = await accountForChoice(prisma, vault, format, upload.account);
   }
-  const options: StatementSummary["options"] = { account: chosen ? accountJson(chosen) : null, accountType: format.identifiesAccount ? (upload.accountType ?? null) : null };
+  let timeZone: string | null = null;
+  if (format.defaultTimeZone) {
+    timeZone = upload.timeZone?.trim() || format.defaultTimeZone;
+    if (!isTimeZone(timeZone)) throw bad(`"${timeZone.slice(0, 64)}" is not a time zone this importer knows. Choose the zone the statement's times are written in.`);
+  }
+  const options: StatementSummary["options"] = {
+    account: chosen ? accountJson(chosen) : null,
+    accountType: format.identifiesAccount ? (upload.accountType ?? null) : null,
+    ...(timeZone ? { timeZone } : {})
+  };
   if (chosen) await refuseEarlierIdentityRules(prisma, vault, format, chosen);
 
   const raw = await createRawPayload(prisma, vault, {
@@ -316,6 +331,25 @@ async function stageParsed(
           text: `${tx.description ?? tx.type}: ${D(tx.amount as Decimal.Value).toFixed()} ${tx.currency}`
         });
       }
+    }
+  }
+
+  // An earlier statement of the same account read in another zone: trades near midnight would fall on other days.
+  if (format.defaultTimeZone) {
+    const zone = options.timeZone ?? format.defaultTimeZone;
+    const keys = new Set(parsed.accounts.map(ledgerAccountKey));
+    const others = new Set<string>();
+    for (const batch of await listImportBatches(prisma, vault)) {
+      if (batch.status !== ImportBatchStatus.COMMITTED) continue;
+      const summary = readStatementSummary(batch.statement);
+      if (!summary || summary.format !== format.id || !summary.accounts.some((account) => keys.has(account.accountKey))) continue;
+      const earlier = summary.options.timeZone ?? format.defaultTimeZone;
+      if (earlier !== zone) others.add(earlier);
+    }
+    if (others.size) {
+      warnings.push(
+        `This statement's times are read in ${zone}, but earlier statements of this account were read in ${[...others].sort().join(", ")}. A trade read in two zones can fall on different days and show as a conflict; use the zone the account's statements are written in.`
+      );
     }
   }
 
@@ -464,6 +498,7 @@ async function presentPreview(
     fileName: batch.filename ?? "",
     format: { id: summary.format, label: extra.label, reason: extra.reason },
     period: summary.period,
+    timeZone: summary.options.timeZone ?? null,
     accounts: summary.accounts.map((account) => {
       const stored = account.existingAccountId ? existing.get(account.existingAccountId) : undefined;
       const staged = summary.options.account;

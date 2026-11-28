@@ -72,6 +72,8 @@ export type FormatOptions = {
   account?: AccountChoice;
   /** For formats that identify their account: the wrapper label a new account gets (an existing one keeps its own). */
   accountType?: AccountType;
+  /** For formats with a `defaultTimeZone`: the IANA zone the file's wall-clock times are written in. */
+  timeZone?: string;
 };
 
 export type ParsedStatement = {
@@ -110,6 +112,12 @@ export type StatementFormat = {
   identifiesAccount: boolean;
   /** The institution a file of this format always belongs to, or null when the user names it. */
   institutionSlug: string | null;
+  /**
+   * For a format whose times are wall-clock times in a zone the file does not state: the zone
+   * assumed unless the user chooses another (`FormatOptions.timeZone`). Null for formats whose
+   * times are UTC or dates only. The preview states the zone used, and the batch records it.
+   */
+  defaultTimeZone: string | null;
   detect(content: string, fileName: string): Detection | null;
   parse(content: string, options: FormatOptions): ParsedStatement;
 };

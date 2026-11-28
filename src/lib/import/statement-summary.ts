@@ -78,7 +78,14 @@ export const statementSummarySchema = z
     version: z.union([z.literal(1), z.literal(2)]),
     format: z.string(),
     /** The options the format ran with, exactly (replaying the raw payload with them gives the same rows). */
-    options: z.object({ account: canonicalAccount.nullable(), accountType: z.string().nullable() }).strict(),
+    options: z
+      .object({
+        account: canonicalAccount.nullable(),
+        accountType: z.string().nullable(),
+        /** The zone the file's wall-clock times were read in, for a format that has one (absent before WP10: its default). */
+        timeZone: z.string().nullable().optional()
+      })
+      .strict(),
     period: z.object({ from: z.string(), to: z.string() }).strict().nullable(),
     accounts: z.array(z.object({ accountKey: z.string(), name: z.string(), institutionSlug: z.string(), existingAccountId: z.string().nullable() }).strict()),
     heldOut: z.array(heldOutRow),

@@ -25,6 +25,21 @@ const FORMAT_CHOICES = [
   { id: "generic-csv", label: "Generic transactions CSV" }
 ];
 
+/**
+ * Zones an Interactive Brokers statement's times may be written in. The statement does not name
+ * its zone; Interactive Brokers writes US Eastern unless the account is set otherwise.
+ */
+const STATEMENT_TIME_ZONES = [
+  ["America/New_York", "US Eastern (Interactive Brokers' default)"],
+  ["Europe/London", "UK (London)"],
+  ["Europe/Zurich", "Central Europe (Zurich)"],
+  ["America/Chicago", "US Central (Chicago)"],
+  ["Asia/Hong_Kong", "Hong Kong"],
+  ["Asia/Tokyo", "Japan (Tokyo)"],
+  ["Australia/Sydney", "Australia (Sydney)"],
+  ["UTC", "UTC"]
+] as const;
+
 const ACCOUNT_TYPES = [
   ["ISA", "ISA"],
   ["GIA", "General investment account"],
@@ -82,7 +97,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
       const body = new FormData();
       body.set("file", gz, "upload.gz");
       body.set("fileName", file.name);
-      for (const name of ["format", "accountMode", "accountId", "institutionSlug", "accountName", "accountCurrency", "accountType", "accountNumber", "identifiedAccountType"]) {
+      for (const name of ["format", "accountMode", "accountId", "institutionSlug", "accountName", "accountCurrency", "accountType", "accountNumber", "identifiedAccountType", "timeZone"]) {
         const value = form.get(name);
         if (typeof value === "string" && value !== "") body.set(name, value);
       }
@@ -190,6 +205,19 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
             ))}
           </select>
           <span className="mt-1 block text-xs font-normal text-muted">Used only when the file names its own account (Interactive Brokers) and that account is new.</span>
+        </label>
+        <label className="text-sm font-medium md:col-span-2">
+          Time zone of an Interactive Brokers statement
+          <select className="mt-1 w-full rounded border-line" name="timeZone" defaultValue="America/New_York">
+            {STATEMENT_TIME_ZONES.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <span className="mt-1 block text-xs font-normal text-muted">
+            The statement writes trade times without naming a zone. Interactive Brokers uses US Eastern unless your account is set to another zone; a wrong zone can move a trade to the next or previous day. Other formats ignore this.
+          </span>
         </label>
 
         <fieldset className="rounded border border-line p-4 md:col-span-2">
@@ -312,6 +340,7 @@ function PreviewPanel({ preview }: { preview: StatementPreview }) {
           {preview.fileName}
           {preview.period ? ` · ${preview.period.from} to ${preview.period.to}` : ""} · {preview.format.reason}
         </p>
+        {preview.timeZone ? <p className="text-muted">Times read in {preview.timeZone}.</p> : null}
       </div>
 
       <ul className="space-y-1">
