@@ -47,6 +47,15 @@
  *
  * One JSON object per line through a single sink. The default sink writes info and debug to
  * stdout and warn and error to stderr. Tests replace it with `setLogSink`.
+ *
+ * ## `installConsoleGuard`: nothing else reaches the logs in production
+ *
+ * Code outside `src/` still writes through `console`: Next.js prints an error that escapes a
+ * page or route (message included), React and libraries print warnings. In production,
+ * `src/instrumentation.ts` calls `installConsoleGuard()` at server start, which replaces the
+ * console methods so that every such call becomes one redacted line: the method, the number
+ * of arguments, and `safeError` of the first error among them. Strings and objects are
+ * dropped unread. Outside production it does nothing.
  */
 
 import Decimal from "decimal.js";
@@ -58,15 +67,19 @@ import Decimal from "decimal.js";
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type LogSink = (line: string, level: LogLevel) => void;
 
+// The console as it was when this module loaded, before `installConsoleGuard` replaced it.
+const originalConsoleError = console.error.bind(console);
+const originalConsoleLog = console.log.bind(console);
+
 const defaultSink: LogSink = (line, level) => {
   const stream = typeof process !== "undefined" ? (level === "warn" || level === "error" ? process.stderr : process.stdout) : undefined;
   if (stream && typeof stream.write === "function") {
     stream.write(`${line}\n`);
   } else if (level === "warn" || level === "error") {
     // Runtimes without process streams (Edge).
-    console.error(line);
+    originalConsoleError(line);
   } else {
-    console.log(line);
+    originalConsoleLog(line);
   }
 };
 
@@ -362,6 +375,43 @@ function writeEvent(level: Exclude<LogLevel, "debug">, name: string, fields: unk
   } catch {
     // Logging must never break the caller.
   }
+}
+
+const CONSOLE_METHODS = ["log", "info", "debug", "trace", "warn", "error"] as const;
+type ConsoleMethod = (typeof CONSOLE_METHODS)[number];
+const CONSOLE_LEVELS: Readonly<Record<ConsoleMethod, Exclude<LogLevel, "debug">>> = {
+  log: "info",
+  info: "info",
+  debug: "info",
+  trace: "error",
+  warn: "warn",
+  error: "error"
+};
+
+/**
+ * In production, replaces the console's methods so anything written through `console` (by
+ * Next.js, React, Prisma, or any other library) becomes one redacted line: `console.redacted`
+ * with the method, the argument count, and `safeError` of the first error argument. Strings
+ * and other objects are never read. Returns a function that restores the console. Outside
+ * production it changes nothing.
+ */
+export function installConsoleGuard(target: Console = console): () => void {
+  if (!isProduction()) return () => undefined;
+  const originals = new Map<ConsoleMethod, Console[ConsoleMethod]>();
+  for (const method of CONSOLE_METHODS) {
+    originals.set(method, target[method]);
+    target[method] = (...args: unknown[]) => {
+      const firstError = args.find((arg) => arg instanceof Error);
+      writeEvent(CONSOLE_LEVELS[method], "console.redacted", {
+        method,
+        argCount: args.length,
+        error: firstError === undefined ? null : safeError(firstError)
+      });
+    };
+  }
+  return () => {
+    for (const [method, original] of originals) target[method] = original;
+  };
 }
 
 export const log = Object.freeze({
