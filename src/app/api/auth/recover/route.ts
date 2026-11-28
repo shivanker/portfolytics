@@ -28,7 +28,7 @@ export async function POST(request: Request) {
     switch (outcome.kind) {
       case "ok": {
         const response = noStore(NextResponse.json({ recoveryCode: outcome.recoveryCode }));
-        await issueSession(response, outcome.user, outcome.dataKey);
+        await issueSession(prisma, response, outcome.user, outcome.dataKey);
         outcome.dataKey.fill(0);
         log.event("auth.recovered", { outcome: "ok", userId: outcome.user.id });
         return response;

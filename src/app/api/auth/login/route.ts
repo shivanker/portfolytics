@@ -23,7 +23,7 @@ export async function POST(request: Request) {
     switch (outcome.kind) {
       case "ok": {
         const response = noStore(NextResponse.json({ ok: true }));
-        await issueSession(response, outcome.user, outcome.dataKey);
+        await issueSession(prisma, response, outcome.user, outcome.dataKey);
         outcome.dataKey.fill(0);
         log.event("auth.sign_in", {
           outcome: "ok",

@@ -3,9 +3,10 @@
  * `alg: "dir"` and `enc: "A256GCM"` from `jose`. Each has its own key, derived from
  * AUTH_SECRET by `serverSecretKey` with a fixed HKDF label, and its own audience claim.
  *
- * - **Session token**: user id, role, session epoch, and the user's data key; seven days.
- *   The cookie is the only place outside the database (where it is wrapped) that the data key
- *   exists between requests.
+ * - **Session token**: user id, session id, session epoch, and the session's random key; seven
+ *   days. The data key is not in the cookie: it is in the session's row, wrapped under the
+ *   session key (`session-store.ts`). Deleting the row ends the session for good, because the
+ *   cookie (even opened with AUTH_SECRET) then yields a key that wraps nothing.
  * - **Known-device token**: user id and session epoch only; one year. It marks a browser that
  *   has signed in to that account before, so sign-in throttling can treat it separately from
  *   unknown browsers (see `throttle.ts`). It carries no key and grants no access.
@@ -23,8 +24,7 @@
  */
 import { EncryptJWT, jwtDecrypt } from "jose";
 import { z } from "zod";
-import type { UserRole } from "@prisma/client";
-import { asDataKey, type DataKey, type ServerSecretKey } from "@/lib/vault/crypto";
+import { asSessionKey, type ServerSecretKey, type SessionKey } from "@/lib/vault/crypto";
 
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 export const KNOWN_DEVICE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
@@ -38,9 +38,11 @@ const ALGORITHMS = { keyManagementAlgorithms: ["dir"], contentEncryptionAlgorith
 
 export interface SessionClaims {
   readonly userId: string;
-  readonly role: UserRole;
+  /** The session row's id. */
+  readonly sessionId: string;
   readonly epoch: number;
-  readonly dataKey: DataKey;
+  /** Unwraps the data key stored in the session row; exists nowhere else. */
+  readonly sessionKey: SessionKey;
 }
 
 export interface KnownDeviceClaims {
@@ -53,9 +55,9 @@ const epochSchema = z.number().int().min(0);
 
 const sessionPayloadSchema = z.object({
   sub: userIdSchema,
-  role: z.enum(["ADMIN", "USER"]),
+  sid: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
   epoch: epochSchema,
-  dk: z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+  sk: z.string().regex(/^[A-Za-z0-9_-]{43}$/)
 });
 
 const knownDevicePayloadSchema = z.object({ sub: userIdSchema, epoch: epochSchema });
@@ -93,8 +95,8 @@ async function decrypt(token: string | undefined | null, audience: string, key: 
 }
 
 export async function sealSessionToken(claims: SessionClaims, key: ServerSecretKey, now = new Date()): Promise<string> {
-  const dk = Buffer.from(claims.dataKey).toString("base64url");
-  return encrypt({ role: claims.role, epoch: claims.epoch, dk }, claims.userId, SESSION_AUDIENCE, SESSION_MAX_AGE_SECONDS, key, now);
+  const sk = Buffer.from(claims.sessionKey).toString("base64url");
+  return encrypt({ sid: claims.sessionId, epoch: claims.epoch, sk }, claims.userId, SESSION_AUDIENCE, SESSION_MAX_AGE_SECONDS, key, now);
 }
 
 export async function openSessionToken(token: string | undefined | null, key: ServerSecretKey, now = new Date()): Promise<SessionClaims | null> {
@@ -102,11 +104,11 @@ export async function openSessionToken(token: string | undefined | null, key: Se
   if (!payload) return null;
   const parsed = sessionPayloadSchema.safeParse(payload);
   if (!parsed.success) return null;
-  const raw = Buffer.from(parsed.data.dk, "base64url");
+  const raw = Buffer.from(parsed.data.sk, "base64url");
   if (raw.byteLength !== 32) return null;
-  const dataKey = asDataKey(raw);
+  const sessionKey = asSessionKey(raw);
   raw.fill(0);
-  return { userId: parsed.data.sub, role: parsed.data.role, epoch: parsed.data.epoch, dataKey };
+  return { userId: parsed.data.sub, sessionId: parsed.data.sid, epoch: parsed.data.epoch, sessionKey };
 }
 
 export async function sealKnownDeviceToken(claims: KnownDeviceClaims, key: ServerSecretKey, now = new Date()): Promise<string> {

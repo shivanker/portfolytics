@@ -37,7 +37,8 @@
  * two different field lists encode to the same bytes:
  *
  *   payload:     "portfolytics/payload/v1", table, column, rowId, userId
- *   wrapped key: "portfolytics/key-wrap/v1", purpose, userId
+ *   wrapped key: "portfolytics/key-wrap/v1", purpose, userId  (purposes: data-key:password,
+ *                data-key:recovery, user-private-key, data-key:session)
  *   sealed box:  "portfolytics/sealed-box/v1", purpose, userId
  *
  * HKDF-SHA256 labels (the `info` input), each producing 32 bytes:
@@ -172,6 +173,8 @@ export type PrivateKeyWrappingKey = Key<"PrivateKeyWrappingKey">;
 export type UserPrivateKey = Key<"UserPrivateKey">;
 /** A key derived from a server secret (AUTH_SECRET) for one cookie purpose. */
 export type ServerSecretKey = Key<"ServerSecretKey">;
+/** 32 random bytes made per session, held only in the session cookie; wraps the data key in the session row. */
+export type SessionKey = Key<"SessionKey">;
 
 const KEY_BYTES = 32;
 const SALT_BYTES = 16;
@@ -207,6 +210,16 @@ function brand<K extends string>(bytes: Buffer): Key<K> {
  */
 export function asDataKey(bytes: Uint8Array): DataKey {
   return brand<"DataKey">(Buffer.from(requireKey(bytes)));
+}
+
+/** Accepts a session key read back from the session cookie (copied, like `asDataKey`). */
+export function asSessionKey(bytes: Uint8Array): SessionKey {
+  return brand<"SessionKey">(Buffer.from(requireKey(bytes)));
+}
+
+/** A new session key: 32 random bytes, placed in the session cookie only. */
+export function generateSessionKey(): SessionKey {
+  return brand<"SessionKey">(randomBytes(KEY_BYTES));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -393,6 +406,8 @@ export interface WrapPurposes {
   "data-key:password": { wrappingKey: PasswordWrappingKey; key: DataKey };
   "data-key:recovery": { wrappingKey: RecoveryKey; key: DataKey };
   "user-private-key": { wrappingKey: PrivateKeyWrappingKey; key: UserPrivateKey };
+  /** The data key in a session row, under that session's random key (the cookie holds it). */
+  "data-key:session": { wrappingKey: SessionKey; key: DataKey };
 }
 export type WrapPurpose = keyof WrapPurposes;
 
@@ -404,7 +419,8 @@ export interface WrapBinding<P extends WrapPurpose> {
 const WRAP_PURPOSES: ReadonlySet<string> = new Set<WrapPurpose>([
   "data-key:password",
   "data-key:recovery",
-  "user-private-key"
+  "user-private-key",
+  "data-key:session"
 ]);
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;

@@ -104,6 +104,17 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       knownDeviceBlockedUntil: metadata("sign-in throttling")
     }
   },
+  Session: {
+    kind: "private",
+    reason: "one signed-in session: a wrapped key that opens nothing without the session cookie's key (src/lib/security/session-store.ts)",
+    fields: {
+      id: metadata("session id: the cookie names its row"),
+      userId: OWNER,
+      wrappedDataKey: { class: "private", reason: "the data key wrapped under the session key, which only the session cookie holds" },
+      createdAt: CREATED,
+      expiresAt: metadata("expiry: an expired row is refused, and swept at sign-in and by the daily cron")
+    }
+  },
   UserAnalyticsSettings: {
     kind: "private",
     reason: "display preferences, metadata under the privacy model",

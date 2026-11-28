@@ -43,6 +43,8 @@ import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
 import { listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
 import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { createVaultUser } from "./helpers/vault-user";
+import { createSession } from "@/lib/security/session-store";
+import { generateDataKey } from "@/lib/vault/crypto";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
@@ -142,6 +144,8 @@ let vault: VaultContext;
 /** Canaries derived by the application (evidence, reconciliation, valuation), found by decrypting. */
 const derived: Record<string, string> = {};
 let issueText = "";
+/** The session's data key and session key, as text, which must appear nowhere at rest. */
+const sessionSecrets: string[] = [];
 
 beforeAll(async () => {
   await prisma.user.deleteMany({ where: { email: EMAIL } });
@@ -211,6 +215,12 @@ beforeAll(async () => {
   for (const [name, value] of Object.entries(derived)) expect(distinctive(value), `${name} = ${value}`).toBe(true);
   issueText = JSON.stringify(rows.summary.issues);
 
+  // A signed-in session (review finding 9): its row holds the data key wrapped under a session
+  // key that exists only in the cookie; neither key may appear at rest.
+  const sessionDataKey = generateDataKey();
+  const session = await createSession(prisma, vault.userId, sessionDataKey);
+  sessionSecrets.push(sessionDataKey.toString("hex"), session.sessionKey.toString("hex"), session.sessionKey.toString("base64url"));
+
   dump = await dumpEveryTable();
 }, 60_000);
 
@@ -246,6 +256,12 @@ describe("at rest", () => {
       expect(found.length, value).toBeGreaterThan(0);
       expect(found.filter((table) => !shared.has(table)), value).toEqual([]);
     }
+  });
+
+  it("a session row stores neither the data key nor the session key", () => {
+    expect(dump.get("Session")?.length).toBeGreaterThan(0);
+    const text = [...dump.values()].flat().join("\n").toLowerCase();
+    for (const secret of sessionSecrets) expect(text.includes(secret.toLowerCase())).toBe(false);
   });
 
   it("the valuation's issue text names the instrument and is not stored in plaintext", () => {

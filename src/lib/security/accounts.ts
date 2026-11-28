@@ -27,6 +27,7 @@ import { debugWindowTag } from "@/lib/vault/indexes";
 import type { SignUpPolicy } from "@/lib/security/config";
 import type { KnownDeviceClaims } from "@/lib/security/session-token";
 import { ScryptBusyError, withScryptSlot, type ScryptLane } from "@/lib/security/scrypt-gate";
+import { deleteUserSessions } from "@/lib/security/session-store";
 import { CLEARED_THROTTLE, claimSignInAttempt, clearSignInFailures, type ThrottleLane } from "@/lib/security/throttle";
 
 type Db = PrismaClient;
@@ -227,9 +228,14 @@ export async function changePassword(
   if (checked.kind !== "unlocked") return checked;
   const { columns } = checked;
   const unlocked = { dataKey: checked.dataKey };
-  const updated = await db.user.updateMany({
-    where: { id: user.id, sessionEpoch: user.sessionEpoch, authVerifierHash: { equals: user.authVerifierHash } },
-    data: { ...columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
+  // The epoch bump and the deletion of every session row (this browser gets a new one) together.
+  const updated = await db.$transaction(async (tx) => {
+    const result = await tx.user.updateMany({
+      where: { id: user.id, sessionEpoch: user.sessionEpoch, authVerifierHash: { equals: user.authVerifierHash } },
+      data: { ...columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
+    });
+    if (result.count === 1) await deleteUserSessions(tx, user.id);
+    return result;
   });
   if (updated.count !== 1) return { kind: "conflict" };
   const fresh = await db.user.findUniqueOrThrow({ where: { id: user.id } });
@@ -317,9 +323,13 @@ export async function recoverAccount(db: Db, input: { email: string; recoveryCod
   const password = await gated("trusted", () => passwordColumns(user.id, input.newPassword, dataKey));
   if ("kind" in password) return password;
   const recovery = recoveryColumns(user.id, dataKey);
-  const updated = await db.user.updateMany({
-    where: { id: user.id, recoveryWrappedDataKey: { equals: user.recoveryWrappedDataKey } },
-    data: { ...password, ...recovery.columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
+  const updated = await db.$transaction(async (tx) => {
+    const result = await tx.user.updateMany({
+      where: { id: user.id, recoveryWrappedDataKey: { equals: user.recoveryWrappedDataKey } },
+      data: { ...password, ...recovery.columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
+    });
+    if (result.count === 1) await deleteUserSessions(tx, user.id);
+    return result;
   });
   if (updated.count !== 1) return { kind: "conflict" };
   const fresh = await db.user.findUniqueOrThrow({ where: { id: user.id } });
@@ -330,10 +340,16 @@ export async function recoverAccount(db: Db, input: { email: string; recoveryCod
 // Sign out everywhere and the debug switch
 // ---------------------------------------------------------------------------------------
 
-/** Bumps the session epoch: every session cookie issued before now stops working. */
+/**
+ * Ends every session: deletes all of the user's session rows (each cookie then opens nothing,
+ * even with AUTH_SECRET) and bumps the session epoch, in one transaction.
+ */
 export async function signOutEverywhere(db: Db, userId: string): Promise<number> {
-  const user = await db.user.update({ where: { id: userId }, data: { sessionEpoch: { increment: 1 } }, select: { sessionEpoch: true } });
-  return user.sessionEpoch;
+  return db.$transaction(async (tx) => {
+    const user = await tx.user.update({ where: { id: userId }, data: { sessionEpoch: { increment: 1 } }, select: { sessionEpoch: true } });
+    await deleteUserSessions(tx, userId);
+    return user.sessionEpoch;
+  });
 }
 
 export const DEBUG_DEFAULT_MINUTES = 30;

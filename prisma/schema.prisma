@@ -127,6 +127,25 @@ model User {
   instrumentClassifications UserInstrumentClassification[]
   analyticsSettings         UserAnalyticsSettings?
   valuationSnapshot         ValuationSnapshot?
+  sessions                  Session[]
+}
+
+/// One signed-in browser session (docs/PRIVACY_MODEL.md "Session"; src/lib/security/session-store.ts).
+/// The data key is wrapped under a random session key that only the session cookie holds, so
+/// deleting the row (sign-out, sign-out everywhere, password change, recovery, expiry) destroys
+/// the session for good: the cookie, even with AUTH_SECRET, then opens nothing.
+model Session {
+  id             String   @id
+  userId         String
+  /// The data key wrapped under the session key ("data-key:session"), bound to the user id.
+  wrappedDataKey Bytes
+  createdAt      DateTime @default(now())
+  /// When the session ends (seven days after sign-in); expired rows are refused and swept.
+  expiresAt      DateTime
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 /// The broker catalogue: rows come only from the seeded catalogue (src/lib/ledger/institutions.ts),

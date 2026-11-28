@@ -7,7 +7,9 @@ import {
   VaultCryptoError,
   asDataKey,
   authVerifierMatches,
+  asSessionKey,
   blindIndex,
+  generateSessionKey,
   deriveVaultKeys,
   derivePasswordKeys,
   generateDataKey,
@@ -178,6 +180,20 @@ describe("regression vectors (stored data depends on these formats never changin
     );
     const key = unwrapKey(seq(0x40) as PasswordWrappingKey, wrapped, { purpose: "data-key:password", userId: "user_test_1" });
     expect(key.equals(FIXED_DATA_KEY)).toBe(true);
+  });
+
+  // WP9 (review finding 9): the session row's wrapped data key. A new purpose; no existing format changed.
+  it("a stored session-wrapped data key still unwraps, and only for its purpose and user", () => {
+    const wrapped = hex(
+      `0261045c7ee4b50c9be3025d41b8eee1c1c1d7068a3404e22a3d09706e7d92ee3c9b24f73b5438641260981dcbce2859d5ec23cab84eb3bfe19c7a9541`
+    );
+    const sessionKey = asSessionKey(seq(0x60));
+    expect(unwrapKey(sessionKey, wrapped, { purpose: "data-key:session", userId: "user_test_1" }).equals(FIXED_DATA_KEY)).toBe(true);
+    expectCryptoError(() => unwrapKey(sessionKey as never, wrapped, { purpose: "data-key:password", userId: "user_test_1" }), "DECRYPT_FAILED");
+    expectCryptoError(() => unwrapKey(sessionKey, wrapped, { purpose: "data-key:session", userId: "user_test_2" }), "DECRYPT_FAILED");
+    expectCryptoError(() => unwrapKey(asSessionKey(seq(0x61)), wrapped, { purpose: "data-key:session", userId: "user_test_1" }), "DECRYPT_FAILED");
+    expect(generateSessionKey()).toHaveLength(32);
+    expect(generateSessionKey().equals(generateSessionKey())).toBe(false);
   });
 
   it("stored payloads (plain and compressed) still open", () => {

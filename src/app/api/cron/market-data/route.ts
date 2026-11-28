@@ -4,6 +4,7 @@ import { env } from "@/lib/env";
 import { log, safeError } from "@/lib/log";
 import { runScheduledMarketData, summarizeRun } from "@/lib/market-data/jobs";
 import { prisma } from "@/lib/prisma";
+import { sweepExpiredSessions } from "@/lib/security/session-store";
 
 export const dynamic = "force-dynamic";
 
@@ -13,8 +14,10 @@ export const dynamic = "force-dynamic";
  * fills FX gaps, and fetches due listings (stalest first) until its time budget is spent.
  * Safe to call repeatedly; a call after a PARTIAL one continues with what is still due.
  *
- * Touches shared reference data only and rebuilds no one's valuation. Answers and logs counts
- * and statuses, never symbols, user ids, or provider messages.
+ * Touches shared reference data only and rebuilds no one's valuation. It also deletes expired
+ * session rows (`sweepExpiredSessions`): a delete by expiry time alone, which needs no key and
+ * reads no row. Answers and logs counts and statuses, never symbols, user ids, or provider
+ * messages.
  */
 export async function GET(request: Request) {
   if (!env.CRON_SECRET) {
@@ -26,6 +29,12 @@ export async function GET(request: Request) {
     return noStoreJson({ error: "Unauthorized" }, { status: 401 });
   }
   const started = Date.now();
+  let sessionsSwept: number | null = null;
+  try {
+    sessionsSwept = await sweepExpiredSessions(prisma);
+  } catch (error) {
+    log.error("auth.session_sweep_failed", { error: safeError(error) });
+  }
   try {
     const { pruned, refresh } = await runScheduledMarketData({ prisma });
     const summary = summarizeRun(refresh);
@@ -44,9 +53,10 @@ export async function GET(request: Request) {
       failureCount: summary.failures,
       rateLimited: summary.rateLimited,
       budgetExhausted: summary.budgetExhausted,
+      sessionsSweptCount: sessionsSwept,
       durationMs
     });
-    return noStoreJson({ pruned, refresh: summary, durationMs });
+    return noStoreJson({ pruned, refresh: summary, sessionsSwept, durationMs });
   } catch (error) {
     log.error("market_data.cron_failed", { error: safeError(error), durationMs: Date.now() - started });
     return noStoreJson({ error: "Market-data refresh failed" }, { status: 500 });

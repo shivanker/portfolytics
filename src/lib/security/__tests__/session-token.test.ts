@@ -8,7 +8,7 @@ import {
   sealKnownDeviceToken,
   sealSessionToken
 } from "@/lib/security/session-token";
-import { generateDataKey, serverSecretKey } from "@/lib/vault/crypto";
+import { generateSessionKey, serverSecretKey } from "@/lib/vault/crypto";
 
 // Synthetic secrets only.
 const KEY = serverSecretKey("synthetic-auth-secret-for-session-tests-0001", "session-cookie");
@@ -16,8 +16,10 @@ const OTHER_KEY = serverSecretKey("synthetic-auth-secret-for-session-tests-0002"
 const DEVICE_KEY = serverSecretKey("synthetic-auth-secret-for-session-tests-0001", "known-device-cookie");
 const NOW = new Date("2026-11-28T12:00:00Z");
 
+const SESSION_ID = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
+
 function claims() {
-  return { userId: "user-session-1", role: "USER" as const, epoch: 3, dataKey: generateDataKey() };
+  return { userId: "user-session-1", sessionId: SESSION_ID, epoch: 3, sessionKey: generateSessionKey() };
 }
 
 function flipChar(token: string, index: number): string {
@@ -26,24 +28,25 @@ function flipChar(token: string, index: number): string {
 }
 
 describe("session token", () => {
-  it("round-trips the user id, role, epoch, and data key", async () => {
+  it("round-trips the user id, session id, epoch, and session key (and carries no data key)", async () => {
     const input = claims();
     const token = await sealSessionToken(input, KEY, NOW);
     const opened = await openSessionToken(token, KEY, NOW);
     expect(opened).not.toBeNull();
     expect(opened!.userId).toBe(input.userId);
-    expect(opened!.role).toBe("USER");
+    expect(opened!.sessionId).toBe(SESSION_ID);
     expect(opened!.epoch).toBe(3);
-    expect(opened!.dataKey.equals(input.dataKey)).toBe(true);
+    expect(opened!.sessionKey.equals(input.sessionKey)).toBe(true);
+    expect(Object.keys(opened!).sort()).toEqual(["epoch", "sessionId", "sessionKey", "userId"]);
   });
 
-  it("is a dir/A256GCM JWE whose text does not contain the data key or user id", async () => {
+  it("is a dir/A256GCM JWE whose text does not contain the session key or user id", async () => {
     const input = claims();
     const token = await sealSessionToken(input, KEY, NOW);
     const header = JSON.parse(Buffer.from(token.split(".")[0], "base64url").toString());
     expect(header).toEqual({ alg: "dir", enc: "A256GCM" });
     expect(token.split(".")[1]).toBe("");
-    expect(token).not.toContain(Buffer.from(input.dataKey).toString("base64url"));
+    expect(token).not.toContain(Buffer.from(input.sessionKey).toString("base64url"));
     expect(token).not.toContain(input.userId);
   });
 
@@ -76,7 +79,7 @@ describe("session token", () => {
 
   it("refuses well-encrypted tokens with the wrong claims", async () => {
     const base = () =>
-      new EncryptJWT({ role: "USER", epoch: 0, dk: Buffer.alloc(32, 1).toString("base64url") })
+      new EncryptJWT({ sid: SESSION_ID, epoch: 0, sk: Buffer.alloc(32, 1).toString("base64url") })
         .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
         .setIssuer("portfolytics")
         .setAudience("portfolytics:session")
@@ -88,14 +91,23 @@ describe("session token", () => {
       base().setAudience("portfolytics:known-device"),
       base().setIssuer("someone-else"),
       base().setSubject("user with spaces"),
-      new EncryptJWT({ role: "ROOT", epoch: 0, dk: Buffer.alloc(32, 1).toString("base64url") })
+      // A session id that is not one the server makes.
+      new EncryptJWT({ sid: "not-a-session-id", epoch: 0, sk: Buffer.alloc(32, 1).toString("base64url") })
         .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
         .setIssuer("portfolytics")
         .setAudience("portfolytics:session")
         .setSubject("user-session-1")
         .setIssuedAt()
         .setExpirationTime("1m"),
-      new EncryptJWT({ role: "USER", epoch: 0, dk: Buffer.alloc(16, 1).toString("base64url") })
+      new EncryptJWT({ sid: SESSION_ID, epoch: 0, sk: Buffer.alloc(16, 1).toString("base64url") })
+        .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
+        .setIssuer("portfolytics")
+        .setAudience("portfolytics:session")
+        .setSubject("user-session-1")
+        .setIssuedAt()
+        .setExpirationTime("1m"),
+      // The old format, which carried the data key itself.
+      new EncryptJWT({ role: "USER", epoch: 0, dk: Buffer.alloc(32, 1).toString("base64url") })
         .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
         .setIssuer("portfolytics")
         .setAudience("portfolytics:session")
@@ -103,7 +115,7 @@ describe("session token", () => {
         .setIssuedAt()
         .setExpirationTime("1m"),
       // No expiry at all.
-      new EncryptJWT({ role: "USER", epoch: 0, dk: Buffer.alloc(32, 1).toString("base64url") })
+      new EncryptJWT({ sid: SESSION_ID, epoch: 0, sk: Buffer.alloc(32, 1).toString("base64url") })
         .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
         .setIssuer("portfolytics")
         .setAudience("portfolytics:session")

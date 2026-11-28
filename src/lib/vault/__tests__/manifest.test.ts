@@ -94,9 +94,11 @@ describe("vault manifest", () => {
     expect(listed).toEqual(convertedPrivateModels());
   });
 
-  it("seals every private model that holds a user's rows; only the account row and its preferences have no sealed column", () => {
+  it("seals every private model that holds a user's rows; only the account row, its sessions, and its preferences have no sealed column", () => {
     const privateModels = Object.entries(VAULT_MANIFEST).filter(([, entry]) => entry.kind === "private").map(([model]) => model).sort();
-    expect(privateModels.filter((model) => !convertedPrivateModels().includes(model))).toEqual(["User", "UserAnalyticsSettings"]);
+    // The user and session rows hold wrapped keys (private, opening nothing without the user's
+    // secret or the session cookie's key), not sealed payloads.
+    expect(privateModels.filter((model) => !convertedPrivateModels().includes(model))).toEqual(["Session", "User", "UserAnalyticsSettings"]);
     expect(convertedPrivateModels()).toEqual([
       "Account",
       "BrokerSnapshotSet",

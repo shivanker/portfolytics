@@ -21,8 +21,12 @@ import { requireApiUser, requireApiVault, requireUser, requireVault } from "@/li
 import { knownDeviceCookieName, sessionCookieKey, sessionCookieName } from "@/lib/security/config";
 import { resolveSessionToken } from "@/lib/security/session";
 import { sealSessionToken } from "@/lib/security/session-token";
+import { sweepExpiredSessions } from "@/lib/security/session-store";
+import { unlockWithPassword } from "@/lib/security/ceremony";
+import { randomUUID } from "node:crypto";
+import { jwtDecrypt } from "jose";
 import { FREE_ATTEMPTS } from "@/lib/security/throttle";
-import { derivePasswordKeys, generateDataKey, generateSalt, open, payloadAad, seal, serverSecretKey, wrapKey, type VaultKeys } from "@/lib/vault/crypto";
+import { derivePasswordKeys, generateSalt, generateSessionKey, open, payloadAad, seal, serverSecretKey, wrapKey, type VaultKeys } from "@/lib/vault/crypto";
 import { FAST_KDF, TINY_KDF } from "@/lib/security/__tests__/fast-kdf";
 import { debugWindowTag } from "@/lib/vault/indexes";
 
@@ -97,6 +101,13 @@ async function login(name: string, password: string, device?: string) {
 async function contextFor(token: string | undefined, now = new Date()) {
   const resolved = await resolveSessionToken(prisma, token, now);
   return resolved;
+}
+
+/** The user's data key, unwrapped with their password (to check that no cookie holds it). */
+async function unlockForTest(user: Parameters<typeof unlockWithPassword>[0], password: string) {
+  const unlocked = await unlockWithPassword(user, password);
+  if (!unlocked.ok) throw new Error("setup");
+  return unlocked.dataKey;
 }
 
 function sealSample(keys: VaultKeys, userId: string) {
@@ -344,17 +355,77 @@ describe("sessions", () => {
     await expect(requireApiUser()).rejects.toMatchObject({ status: 401 });
   });
 
-  it("an old cookie fails after sign-out everywhere", async () => {
-    await signUpUser("ivan");
+  it("an old cookie fails after sign-out everywhere: every session row is gone", async () => {
+    const { user } = await signUpUser("ivan");
     const first = sessionOf(await login("ivan", PASSWORD));
     const second = sessionOf(await login("ivan", PASSWORD));
+    expect(await prisma.session.count({ where: { userId: user.id } })).toBe(2);
     jar.session = second;
     const response = await logoutEverywhereRoute();
     expect(response.status).toBe(200);
     expect(cookie(response, sessionCookieName())).toBe("");
-    expect(await contextFor(first)).toEqual({ ok: false, reason: "stale_epoch" });
-    expect(await contextFor(second)).toEqual({ ok: false, reason: "stale_epoch" });
+    expect(await prisma.session.count({ where: { userId: user.id } })).toBe(0);
+    expect(await contextFor(first)).toEqual({ ok: false, reason: "no_session" });
+    expect(await contextFor(second)).toEqual({ ok: false, reason: "no_session" });
     expect((await contextFor(sessionOf(await login("ivan", PASSWORD)))).ok).toBe(true);
+  });
+
+  // Review finding 9: the cookie used to carry the data key, so any cookie ever issued, with
+  // AUTH_SECRET, yielded it for good. Now the cookie holds a session key that wraps the data key
+  // only in the session's row.
+  it("plain sign-out ends that session for good: the cookie and AUTH_SECRET together yield nothing", async () => {
+    const { user } = await signUpUser("gina");
+    const token = sessionOf(await login("gina", PASSWORD))!;
+    const other = sessionOf(await login("gina", PASSWORD))!;
+    const live = await contextFor(token);
+    if (!live.ok) throw new Error("setup");
+    const dataKey = (await unlockForTest(user, PASSWORD));
+
+    const response = await logoutRoute(post("/api/auth/logout", {}, { [sessionCookieName()]: token }));
+    expect(response.status).toBe(303);
+    expect(await contextFor(token)).toEqual({ ok: false, reason: "no_session" });
+    // The other browser's session is untouched.
+    expect((await contextFor(other)).ok).toBe(true);
+
+    // Whoever holds the cookie and AUTH_SECRET can open the cookie: it names a row that no longer
+    // exists, and nothing in it is the data key.
+    const { payload } = await jwtDecrypt(token, sessionCookieKey(), { keyManagementAlgorithms: ["dir"], contentEncryptionAlgorithms: ["A256GCM"] });
+    expect(Object.keys(payload).sort()).toEqual(["aud", "epoch", "exp", "iat", "iss", "sid", "sk", "sub"]);
+    for (const value of Object.values(payload)) {
+      if (typeof value !== "string") continue;
+      const decoded = Buffer.from(value, "base64url");
+      expect(decoded.equals(dataKey)).toBe(false);
+    }
+    expect(await prisma.session.count({ where: { id: String(payload.sid) } })).toBe(0);
+    // Even a restored copy of another row cannot be opened with this cookie's key.
+    const remaining = await prisma.session.findFirstOrThrow({ where: { userId: user.id } });
+    await prisma.session.create({ data: { id: String(payload.sid), userId: user.id, wrappedDataKey: remaining.wrappedDataKey, expiresAt: remaining.expiresAt } });
+    expect(await contextFor(token)).toEqual({ ok: false, reason: "key_mismatch" });
+  });
+
+  it("an expired session row is refused and swept; sign-in sweeps the user's expired rows; the cron sweeps everyone's", async () => {
+    const { user } = await signUpUser("hank");
+    const token = sessionOf(await login("hank", PASSWORD))!;
+    const row = await prisma.session.findFirstOrThrow({ where: { userId: user.id } });
+    await prisma.session.update({ where: { id: row.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    expect(await contextFor(token)).toEqual({ ok: false, reason: "expired" });
+    expect(await prisma.session.count({ where: { id: row.id } })).toBe(0);
+
+    // Two more sessions; one expires; the next sign-in removes it.
+    sessionOf(await login("hank", PASSWORD));
+    const kept = sessionOf(await login("hank", PASSWORD))!;
+    const [stale] = await prisma.session.findMany({ where: { userId: user.id }, orderBy: { createdAt: "asc" } });
+    await prisma.session.update({ where: { id: stale.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    sessionOf(await login("hank", PASSWORD));
+    expect(await prisma.session.count({ where: { id: stale.id } })).toBe(0);
+    expect((await contextFor(kept)).ok).toBe(true);
+
+    // The daily cron deletes expired rows of every user, by expiry alone.
+    const { user: other } = await signUpUser("iris");
+    sessionOf(await login("iris", PASSWORD));
+    await prisma.session.updateMany({ where: { userId: { in: [user.id, other.id] } }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    expect(await sweepExpiredSessions(prisma)).toBeGreaterThanOrEqual(3);
+    expect(await prisma.session.count({ where: { userId: { in: [user.id, other.id] } } })).toBe(0);
   });
 
   it("a tampered, foreign, or forged cookie fails", async () => {
@@ -364,14 +435,23 @@ describe("sessions", () => {
     expect(await contextFor(tampered)).toEqual({ ok: false, reason: "bad_token" });
 
     const foreignKey = serverSecretKey("a-different-synthetic-auth-secret-000000", "session-cookie");
-    const foreign = await sealSessionToken({ userId: user.id, role: "USER", epoch: 0, dataKey: generateDataKey() }, foreignKey);
+    const foreign = await sealSessionToken({ userId: user.id, sessionId: randomUUID(), epoch: 0, sessionKey: generateSessionKey() }, foreignKey);
     expect(await contextFor(foreign)).toEqual({ ok: false, reason: "bad_token" });
 
-    // Someone holding AUTH_SECRET but not the user's data key cannot mint a working session.
-    const forged = await sealSessionToken({ userId: user.id, role: "ADMIN", epoch: 0, dataKey: generateDataKey() }, sessionCookieKey());
+    // Someone holding AUTH_SECRET but not a session's key cannot mint a working session: an
+    // invented session id names no row, and a real one (ids are plaintext in the database)
+    // holds a data key their invented key does not unwrap.
+    const invented = await sealSessionToken({ userId: user.id, sessionId: randomUUID(), epoch: 0, sessionKey: generateSessionKey() }, sessionCookieKey());
+    expect(await contextFor(invented)).toEqual({ ok: false, reason: "no_session" });
+    const realRow = await prisma.session.findFirstOrThrow({ where: { userId: user.id } });
+    const forged = await sealSessionToken({ userId: user.id, sessionId: realRow.id, epoch: 0, sessionKey: generateSessionKey() }, sessionCookieKey());
     expect(await contextFor(forged)).toEqual({ ok: false, reason: "key_mismatch" });
+    // A real session presented as another user's.
+    const { user: other } = await signUpUser("judy-other");
+    const crossed = await sealSessionToken({ userId: other.id, sessionId: realRow.id, epoch: 0, sessionKey: generateSessionKey() }, sessionCookieKey());
+    expect(await contextFor(crossed)).toEqual({ ok: false, reason: "no_session" });
 
-    const deleted = await sealSessionToken({ userId: "user-that-does-not-exist", role: "USER", epoch: 0, dataKey: generateDataKey() }, sessionCookieKey());
+    const deleted = await sealSessionToken({ userId: "user-that-does-not-exist", sessionId: randomUUID(), epoch: 0, sessionKey: generateSessionKey() }, sessionCookieKey());
     expect(await contextFor(deleted)).toEqual({ ok: false, reason: "unknown_user" });
   });
 
@@ -435,7 +515,7 @@ describe("password change", () => {
     const response = await passwordRoute(post("/api/auth/password", { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }));
     expect(response.status).toBe(200);
 
-    expect(await contextFor(oldSession)).toEqual({ ok: false, reason: "stale_epoch" });
+    expect(await contextFor(oldSession)).toEqual({ ok: false, reason: "no_session" });
     const fresh = await contextFor(sessionOf(response));
     expect(fresh.ok && opens(fresh.context.keys, sample)).toBe(true);
 
@@ -483,7 +563,7 @@ describe("recovery", () => {
 
     const fresh = await contextFor(sessionOf(response));
     expect(fresh.ok && opens(fresh.context.keys, sample)).toBe(true);
-    expect(await contextFor(oldSession)).toEqual({ ok: false, reason: "stale_epoch" });
+    expect(await contextFor(oldSession)).toEqual({ ok: false, reason: "no_session" });
 
     const row = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
     expect(row.signInFailures).toBe(0);
