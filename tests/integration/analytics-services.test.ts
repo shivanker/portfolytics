@@ -47,6 +47,7 @@ import { PUT as putClassification } from "@/app/api/analytics/classifications/[i
 import { waterfallResidual } from "@/lib/analytics/math/waterfall";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { readSnapshotState } from "@/lib/valuation/snapshot-store";
+import { listClassifications } from "@/lib/vault/repos/classifications";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
 import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings, getOverview, getPerformance, getTrustSummary } from "@/lib/analytics/services";
 import { PERIOD_KEYS, type AnalyticsQueryInput, type OverviewData } from "@/lib/analytics/types";
@@ -516,6 +517,7 @@ describe("getDiversification", () => {
       { params: Promise.resolve({ instrumentId: ids.gamma }) }
     );
     expect(refused.status).toBe(404);
+    expect(await listClassifications(prisma, vaults.userB)).toEqual([]);
     expect(await prisma.userInstrumentClassification.count({ where: { userId: ids.userB } })).toBe(0);
     await prisma.userInstrumentClassification.deleteMany({ where: { userId: ids.userA } });
   });

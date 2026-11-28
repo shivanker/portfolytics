@@ -14,6 +14,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import type { ClassificationField, ProviderHints, ResolvedClassification } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import { loadClassificationOverrides } from "@/lib/ledger/loader";
+import { deleteClassification, saveClassification } from "@/lib/vault/repos/classifications";
 
 const FIELDS: ClassificationField[] = ["assetClass", "vehicle", "sector", "region", "country"];
 
@@ -60,7 +61,6 @@ async function resultFor(prisma: PrismaClient, vault: VaultContext, instrumentId
  * 409, so a stale editor never overwrites a newer save.
  */
 export async function setClassificationOverride(prisma: PrismaClient, vault: VaultContext, instrumentId: string, input: ClassificationOverrideInput): Promise<ClassificationResult> {
-  const userId = vault.userId;
   await assertVisibleInstrument(prisma, vault, instrumentId);
   await prisma.$transaction(async (tx) => {
     const existing = (await loadClassificationOverrides(tx, vault, [instrumentId]))[0] ?? null;
@@ -73,21 +73,17 @@ export async function setClassificationOverride(prisma: PrismaClient, vault: Vau
       FIELDS.map((f) => [f, input[f] === undefined ? existing?.[f] ?? null : input[f]])
     ) as Record<ClassificationField, string | null>;
     if (FIELDS.every((f) => merged[f] === null)) {
-      if (existing) await tx.userInstrumentClassification.delete({ where: { userId_instrumentId: { userId, instrumentId } } });
+      if (existing) await deleteClassification(tx, vault, instrumentId);
       return;
     }
-    await tx.userInstrumentClassification.upsert({
-      where: { userId_instrumentId: { userId, instrumentId } },
-      create: { userId, instrumentId, ...merged },
-      update: merged
-    });
+    await saveClassification(tx, vault, instrumentId, merged);
   });
   return resultFor(prisma, vault, instrumentId);
 }
 
 export async function clearClassificationOverride(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<ClassificationResult> {
   await assertVisibleInstrument(prisma, vault, instrumentId);
-  await prisma.userInstrumentClassification.deleteMany({ where: { userId: vault.userId, instrumentId } });
+  await deleteClassification(prisma, vault, instrumentId);
   return resultFor(prisma, vault, instrumentId);
 }
 

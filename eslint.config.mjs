@@ -5,7 +5,7 @@ import nextVitals from "eslint-config-next/core-web-vitals";
  * 1). Must equal `convertedPrivateModels()` in `src/lib/vault/manifest.ts`; the manifest test
  * checks that. Add a model here when its repository lands.
  */
-const VAULT_ONLY_MODELS = ["Account", "BrokerSnapshotSet", "ImportBatch", "ImportRow", "RawPayload", "ReconciliationRun", "Transaction"];
+const VAULT_ONLY_MODELS = ["Account", "BrokerSnapshotSet", "ImportBatch", "ImportRow", "RawPayload", "ReconciliationRun", "Transaction", "UserInstrumentClassification"];
 
 const lowerFirst = (name) => name.charAt(0).toLowerCase() + name.slice(1);
 

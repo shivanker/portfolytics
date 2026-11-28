@@ -220,11 +220,21 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       createdAt: CREATED
     }
   },
+  UserInstrumentClassification: {
+    kind: "private",
+    reason: "one user's classification override for one instrument (src/lib/vault/repos/classifications.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      instrumentIndex: index("instrument: one override per user and instrument (unique per user)"),
+      payload: sealedColumn("instrumentId", "assetClass", "vehicle", "sector", "region", "country"),
+      updatedAt: metadata("timestamp: the version an editor sends back, so a stale save is refused")
+    }
+  },
 
   // ---------------------------------------------------------------------------------------
   // Private models WP5b converts
   // ---------------------------------------------------------------------------------------
-  UserInstrumentClassification: pendingModel(["userId", "instrumentId", "assetClass", "vehicle", "sector", "region", "country", "updatedAt"]),
   ValuationSnapshot: pendingModel([
     "userId", "buildId", "engineVersion", "inputsHash", "baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "buildStartedAt",
     "builtAt", "durationMs", "computeMs", "summary", "accountDays", "positionDays", "pendingBuildId", "buildingSince", "lastFailedAt"

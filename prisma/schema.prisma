@@ -156,22 +156,21 @@ model Account {
 }
 
 model Instrument {
-  id                      String                         @id @default(cuid())
-  name                    String
-  symbol                  String?
-  isin                    String?
-  cusip                   String?
-  figi                    String?
-  exchange                String?
-  currency                String?
-  assetType               String?
+  id         String                @id @default(cuid())
+  name       String
+  symbol     String?
+  isin       String?
+  cusip      String?
+  figi       String?
+  exchange   String?
+  currency   String?
+  assetType  String?
   /// Day-granular, as on every catalogue row: a shared row's creation time could be matched
   /// with one user's import (docs/PRIVACY_MODEL.md "Known residual leaks").
-  createdAt               DateTime                       @default(dbgenerated("CURRENT_DATE")) @db.Date
-  updatedAt               DateTime                       @updatedAt
-  aliases                 InstrumentAlias[]
-  marketLink              InstrumentMarketLink?
-  classificationOverrides UserInstrumentClassification[]
+  createdAt  DateTime              @default(dbgenerated("CURRENT_DATE")) @db.Date
+  updatedAt  DateTime              @updatedAt
+  aliases    InstrumentAlias[]
+  marketLink InstrumentMarketLink?
 
   @@index([symbol, exchange])
   @@index([isin])
@@ -529,20 +528,20 @@ model MarketDataFetch {
 
 // User-scoped configuration.
 
-/// Per-field override; null means "inherit". Only for instruments visible to the user.
+/// One user's override of how an instrument is classified; a null field inherits. Plaintext:
+/// ids, the instrument blind index (one override per instrument), and the version time; the
+/// instrument id and the fields are sealed (src/lib/vault/repos/classifications.ts).
 model UserInstrumentClassification {
-  userId       String
-  instrumentId String
-  assetClass   String?
-  vehicle      String?
-  sector       String?
-  region       String?
-  country      String? // ISO 3166-1 alpha-2, optional finer grain
-  updatedAt    DateTime   @updatedAt
-  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+  id              String   @id
+  userId          String
+  /// Blind index of the instrument id.
+  instrumentIndex String
+  /// Sealed: instrument id, asset class, vehicle, sector, region, country.
+  payload         Bytes
+  updatedAt       DateTime @updatedAt
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@id([userId, instrumentId])
+  @@unique([userId, instrumentIndex])
 }
 
 model UserAnalyticsSettings {

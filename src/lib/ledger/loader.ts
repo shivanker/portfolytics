@@ -18,6 +18,7 @@ import { institutionNames } from "@/lib/ledger/institutions";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountAggregates, accountExists, listAccounts } from "@/lib/vault/repos/accounts";
 import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broker-evidence";
+import { listClassifications } from "@/lib/vault/repos/classifications";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 import { firstTradeDates, hasInstrumentTransaction, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
 
@@ -144,13 +145,17 @@ export type LoadedClassification = {
   updatedAt: Date;
 };
 
-/** The user's classification overrides (all, or for the given instruments). */
+/** The user's classification overrides (all, or for the given instruments), decrypted. */
 export async function loadClassificationOverrides(db: Db, vault: VaultContext, instrumentIds?: string[]): Promise<LoadedClassification[]> {
-  if (instrumentIds && instrumentIds.length === 0) return [];
-  return db.userInstrumentClassification.findMany({
-    where: { userId: vault.userId, ...(instrumentIds ? { instrumentId: { in: instrumentIds } } : {}) },
-    select: { instrumentId: true, assetClass: true, vehicle: true, sector: true, region: true, country: true, updatedAt: true }
-  });
+  return (await listClassifications(db, vault, instrumentIds)).map(({ instrumentId, assetClass, vehicle, sector, region, country, updatedAt }) => ({
+    instrumentId,
+    assetClass,
+    vehicle,
+    sector,
+    region,
+    country,
+    updatedAt
+  }));
 }
 
 /**

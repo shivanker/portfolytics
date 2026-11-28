@@ -5,10 +5,10 @@ const mocks = vi.hoisted(() => ({
   requireApiVault: vi.fn(),
   getValuationStatus: vi.fn(),
   recomputeValuation: vi.fn(),
+  classifications: { listClassifications: vi.fn(), saveClassification: vi.fn(), deleteClassification: vi.fn() },
   prisma: {
     transaction: { findFirst: vi.fn() },
     valuationSnapshot: { findUnique: vi.fn() },
-    userInstrumentClassification: { findMany: vi.fn(), deleteMany: vi.fn(), upsert: vi.fn(), delete: vi.fn() },
     instrument: { findUniqueOrThrow: vi.fn() },
     benchmark: { findMany: vi.fn() },
     userAnalyticsSettings: { findUnique: vi.fn(), upsert: vi.fn() },
@@ -21,6 +21,8 @@ vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("@/lib/analytics/services", () => ({ getValuationStatus: mocks.getValuationStatus }));
 vi.mock("@/lib/analytics/services/recompute", () => ({ recomputeValuation: mocks.recomputeValuation }));
 vi.mock("@/lib/env", () => ({ env: { ANALYTICS_DEMO_DATA: false } }));
+// Overrides are sealed rows: the routes reach them only through their repository.
+vi.mock("@/lib/vault/repos/classifications", () => mocks.classifications);
 
 import { DELETE, PUT } from "@/app/api/analytics/classifications/[instrumentId]/route";
 import { POST } from "@/app/api/analytics/recompute/route";
@@ -108,8 +110,8 @@ describe("/api/analytics/classifications/[instrumentId]", () => {
     const del = await DELETE(new Request("http://localhost", { method: "DELETE" }), params("foreign-instrument"));
     expect(del.status).toBe(404);
     expect(mocks.prisma.transaction.findFirst).toHaveBeenCalledWith({ where: { userId: "user-1", instrumentIndex: instrumentIndex(vault, "foreign-instrument") }, select: { id: true } });
-    expect(mocks.prisma.userInstrumentClassification.upsert).not.toHaveBeenCalled();
-    expect(mocks.prisma.userInstrumentClassification.deleteMany).not.toHaveBeenCalled();
+    expect(mocks.classifications.saveClassification).not.toHaveBeenCalled();
+    expect(mocks.classifications.deleteClassification).not.toHaveBeenCalled();
   });
 
   it("validates the body against the taxonomy before writing", async () => {
@@ -117,21 +119,17 @@ describe("/api/analytics/classifications/[instrumentId]", () => {
     expect((await PUT(jsonRequest("{not json"), params("ins-1"))).status).toBe(400);
     expect((await PUT(jsonRequest({ sector: "ENERGY" }, "text/plain"), params("ins-1"))).status).toBe(415);
     expect((await PUT(jsonRequest({ sector: "ENERGY", userId: "user-2" }), params("ins-1"))).status).toBe(400);
-    expect(mocks.prisma.userInstrumentClassification.upsert).not.toHaveBeenCalled();
+    expect(mocks.classifications.saveClassification).not.toHaveBeenCalled();
   });
 
   it("upserts the session user's override for a visible instrument and refuses a stale version", async () => {
     mocks.prisma.transaction.findFirst.mockResolvedValue({ id: "tx-1" });
-    mocks.prisma.userInstrumentClassification.findMany.mockResolvedValue([]);
+    mocks.classifications.listClassifications.mockResolvedValue([]);
     mocks.prisma.instrument.findUniqueOrThrow.mockResolvedValue({ id: "ins-1", name: "Example plc", symbol: "EXM.L", isin: null, figi: null, exchange: null, currency: "GBP", marketLink: null });
     const response = await PUT(jsonRequest({ sector: "energy", region: null }), params("ins-1"));
     expect(response.status).toBe(200);
-    expect(mocks.prisma.userInstrumentClassification.upsert).toHaveBeenCalledWith({
-      where: { userId_instrumentId: { userId: "user-1", instrumentId: "ins-1" } },
-      create: { userId: "user-1", instrumentId: "ins-1", assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null },
-      update: { assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null }
-    });
-    mocks.prisma.userInstrumentClassification.findMany.mockResolvedValue([{ instrumentId: "ins-1", updatedAt: new Date("2026-11-02T19:21:40.000Z"), assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null }]);
+    expect(mocks.classifications.saveClassification).toHaveBeenCalledWith(mocks.prisma, vault, "ins-1", { assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null });
+    mocks.classifications.listClassifications.mockResolvedValue([{ id: "cls-1", instrumentId: "ins-1", updatedAt: new Date("2026-11-02T19:21:40.000Z"), assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null }]);
     const stale = await PUT(jsonRequest({ sector: "UTILITIES", expectedUpdatedAt: "2026-11-01T00:00:00.000Z" }), params("ins-1"));
     expect(stale.status).toBe(409);
   });
