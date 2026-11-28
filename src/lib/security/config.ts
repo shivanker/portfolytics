@@ -13,12 +13,9 @@
  *   Invite mode without a valid code behaves as closed.
  */
 import { z } from "zod";
-import { env, readSignUpEnv, type SignUpEnv } from "@/lib/env";
+import { DEVELOPMENT_AUTH_SECRET, env, readSignUpEnv, type SignUpEnv } from "@/lib/env";
 import { serverSecretKey, type ServerSecretKey } from "@/lib/vault/crypto";
 import { KNOWN_DEVICE_MAX_AGE_SECONDS, SESSION_MAX_AGE_SECONDS } from "@/lib/security/session-token";
-
-/** The development default in `src/lib/env.ts`; public, so never acceptable in production. */
-const DEVELOPMENT_AUTH_SECRET = "development-auth-secret-change-me-please";
 
 function isProduction(): boolean {
   return process.env.NODE_ENV === "production";

@@ -1,16 +1,21 @@
 /**
  * Next.js instrumentation: runs once when a server instance starts, and on every request error.
  *
- * - `register` installs the console guard (`src/lib/log.ts`): in production, anything Next.js
- *   or a library writes through `console` (an error that escaped a page, with its message; a
- *   warning) becomes a redacted log line, so docs/PRIVACY_MODEL.md "Rules for code" 5 holds
- *   for code outside `src/` too.
+ * - `register` first refuses to start a production server whose environment is unusable
+ *   (`assertProductionEnvironment` in `src/lib/env.ts`: a missing or default secret, no
+ *   database, a preview on the production database; the message names variables only), then
+ *   installs the console guard (`src/lib/log.ts`): in production, anything Next.js or a library
+ *   writes through `console` (an error that escaped a page, with its message; a warning) becomes
+ *   a redacted log line, so docs/PRIVACY_MODEL.md "Rules for code" 5 holds for code outside
+ *   `src/` too.
  * - `onRequestError` records an escaped error as its class, code, and location, and what kind
  *   of request it was; never its message or the request's path.
  */
+import { assertProductionEnvironment } from "@/lib/env";
 import { installConsoleGuard, log, safeError } from "@/lib/log";
 
 export function register(): void {
+  assertProductionEnvironment();
   installConsoleGuard();
 }
 
