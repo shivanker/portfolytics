@@ -118,14 +118,19 @@ npm run prisma:generate
 npm run typecheck
 npm test
 npm run lint
-npm run build
+npm run build                                               # pass throwaway env values
+docker compose -p portfolytics up -d --wait postgres-test   # test database, 127.0.0.1:5443
+npm run test:integration                                    # migrates it, then runs the suite
 ```
 
-How to start the local databases and run the Postgres integration suite is in `README.md`.
+How to start the development database and the dev server is in `README.md`. Compose runs
+only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pass
+`-p portfolytics`. Operations scripts run on the host: `npx tsx scripts/<name>.ts`.
 
 ## Code Map
 
-- `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit.
+- `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit;
+  `SOURCE_PAYLOAD_KIND` maps each transaction source to the raw payload kind behind it.
 - `src/lib/ledger/stepper.ts`: the one ledger stepper; holdings and valuation both run on it.
 - `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash.
 - `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
@@ -134,19 +139,26 @@ How to start the local databases and run the Postgres integration suite is in `R
 - `src/lib/import/`: file parsers (generic and Trading 212 CSV, Interactive Brokers activity
   statements, Snowball Analytics exports, manual correction batches).
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
-  cross-check, un-adjustment, storage, refresh, FX, and pruning.
+  cross-check, un-adjustment, storage, refresh, FX, and pruning. `jobs.ts` holds the entry
+  points (the scheduled refresh behind the cron route and the post-import backfill), and
+  `budget.ts` the time budgets they run under.
 - `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
-  day-loop engine (`computeValuation` is a pure function of its inputs).
+  day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
+  `rebuildValuation`; `jobs.ts` has `rebuildAfterLedgerChange`, which the import commit and
+  rollback routes and the ledger-changing scripts call.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,
   holding returns, concentration. Pure functions.
 - `src/lib/analytics/classification/`: taxonomy, curated seed, per-field resolution.
 - `src/lib/analytics/services/`: the only entry point pages use to read analytics.
+  `recompute.ts` is the inline Update-now rebuild.
 - `src/lib/analytics/fixtures/demo.ts`: synthetic demo DTOs for development and component
   tests.
 - `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)
-  and API routes. `src/components/analytics/` holds the shell, shared primitives, and
+  and API routes. `api/cron/market-data` is the bearer-authorised market-data cron;
+  `src/lib/api/cron-auth.ts` checks its secret. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
-- `scripts/`: operations CLIs.
+- `scripts/`: operations CLIs, run on the host with `npx tsx`; `test-integration.sh` behind
+  `npm run test:integration`.
 
 Keep this map current when a work package moves or adds modules.
 

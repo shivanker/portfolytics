@@ -61,7 +61,7 @@ an unlocked script, never by an operator alone.
 | Package | What | State |
 |---|---|---|
 | WP0 | Repository bootstrap, scrubbed import, plan | done |
-| WP1 | Strip to a statement-only core without a worker | not started |
+| WP1 | Strip to a statement-only core without a worker | done |
 | WP2 | Vault crypto library and logger | not started |
 | WP3 | Encrypted schema, vault repositories, auth and session | not started |
 | WP4 | Valuation snapshot, in-memory analytics, shared market-data needs | not started |
@@ -145,6 +145,23 @@ behaviour.
 - All checks green; the integration suite runs from the host against `postgres-test`.
 - `docs/ARCHITECTURE.md` no longer describes live sync, BYOK, sync status UI, or BullMQ, and
   describes the inline jobs and the cron route.
+
+**Outcome (done 2026-11-28).** Built as specified; `docs/ARCHITECTURE.md` "Inline Jobs And
+The Cron Route" is the reference. Notes for later packages:
+
+- Budgets: cron 45 s, post-import backfill 10 s, 4 s reserve, interactive HTTP policy. A
+  scheduled run skips listings fetched in the last six hours so repeated calls continue.
+  Listings are ordered important first, then stalest first (previously alphabetical).
+- The commit and rollback routes rebuild in-request and answer `afterCommit` /
+  `afterRollback`; the ledger-changing scripts rebuild after `--commit`. Other inputs to the
+  fingerprint (a market-data refresh, a new day, a manual snapshot, settings) leave the
+  valuation stale until Update now, as WP4 intends. The not-built state offers "Build
+  valuation" instead of promising a background build.
+- `TrustSummary` lost its `sync` block and the per-account connection fields; the evidence
+  strip shows coverage, valuation state, and reconciliation.
+- New code logs nothing: the cron route, the post-import follow-up, and the recompute route
+  report statuses and counts in their responses. WP3 should add `log.event` calls there.
+- The dev server binds 127.0.0.1:3101 and the default development database is port 5442.
 
 ## WP2: vault crypto library and logger
 

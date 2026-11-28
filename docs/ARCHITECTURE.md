@@ -1,15 +1,17 @@
 # Architecture
 
-> **Being re-architected.** This document was imported with the code and still describes the
-> predecessor's live broker sync, per-user API keys, and BullMQ worker. `docs/PLAN.md` removes
-> them (WP1) and adds per-user encryption (`docs/PRIVACY_MODEL.md`). The ledger, ingestion,
-> market-data, valuation, and analytics sections describe behaviour that is kept.
+> **Encryption is not built yet.** Statement and activity upload is the only data source, and
+> nothing runs in the background except a market-data cron. Per-user encryption at rest
+> (`docs/PRIVACY_MODEL.md`) arrives in WP3 and the per-user valuation snapshot in WP4
+> (`docs/PLAN.md`); until then private tables are plaintext and valuations use the tables
+> described under "Valuation Cache".
 
 ## Core Principle
 
-Portfolytics is raw-first, append/merge-only, and re-derivable. Every CSV upload, manual
-broker-evidence document, or broker API response occurrence is stored as its own immutable
-`RawPayload` before normalized ledger writes happen. Retained raw data makes later replay
+Portfolytics is raw-first, append/merge-only, and re-derivable. Every uploaded file and every
+manual broker-evidence document is stored as its own immutable `RawPayload` before
+normalized ledger writes happen; a future live connection would store each response the same
+way. Retained raw data makes later replay
 and re-derivation possible; an explicit workflow for replaying failed occurrences remains
 open.
 
@@ -59,8 +61,8 @@ Broker evidence follows the same provenance rule as transaction imports. A valid
 snapshot write consumes one raw occurrence and stores a normalized complete-set record plus
 all positions and cash balances in a single transaction. Completeness is recorded
 independently for position and cash domains, so an explicit empty report remains distinct
-from missing evidence. The writer checks user, account, connection, provider, payload kind,
-and sync-run context; database foreign keys preserve referential integrity. Deleting raw
+from missing evidence. The writer checks user, account, provider, and payload kind; database
+foreign keys preserve referential integrity. Deleting raw
 content leaves the set and normalized snapshots intact but clears its optional payload
 reference.
 
@@ -68,9 +70,7 @@ Authenticated manual ingestion follows the same path: the route authenticates be
 reading, retains the exact bounded JSON body as `MANUAL_JSON`, then validates and calls
 `storeBrokerSnapshots()`. Parse and validation failures remain auditable `FAILED` raw
 occurrences; normalized sets are written only after validation. The reconciliation form
-exposes independent completeness controls, including explicit empty domains. Live SnapTrade
-sync follows the same rule: each positions or balances response becomes one raw occurrence
-backing one single-domain complete set.
+exposes independent completeness controls, including explicit empty domains.
 
 Reconciliation chooses the newest complete position set and newest complete cash set
 independently for each account. Keys omitted from a selected complete set compare against
@@ -78,6 +78,11 @@ broker zero; a ledger domain with no complete broker set is `STALE`, not implici
 or matched. Each reconciliation item stores the exact set that supplied its evidence.
 
 ## Ingestion Flow
+
+Imports are keyed by `TransactionSource` (today `CSV` and `MANUAL`) and each source names the
+`RawPayloadKind` that must back it (`SOURCE_PAYLOAD_KIND` in `src/lib/ledger/ingestion.ts`).
+`API_JSON` stays in the enum so a future connection can add its own source without touching
+the engine; nothing in the commit path assumes a file upload.
 
 1. Store a create-only raw occurrence with provider metadata and SHA-256 hash. Identical
    bytes remain distinct occurrences; each import batch owns exactly one.
@@ -90,139 +95,64 @@ or matched. Each reconciliation item stores the exact set that supplied its evid
 
 ## Identity
 
-Accounts use durable broker metadata such as broker account number when available. SnapTrade
-IDs are treated as provider metadata because reconnecting can rotate provider identifiers.
-
-Live SnapTrade sync makes this concrete. Each provider account derives durable-key
-candidates in priority order: `inst:<institution_account_id>` (SnapTrade documents this as a
-stable institution-provided identifier), then `num:<account number>`, then
-`stid:<SnapTrade account id>` as a last resort. An incoming account matches an existing
-ledger account if any candidate matches the stored key, and a matched account is never
-re-keyed — provider metadata (`externalId`, `brokerAccountRef`, name) refreshes instead, so
-SnapTrade id rotation heals silently while dedupe keys stay stable. New accounts are created
-under the highest-priority candidate. Two provider accounts resolving to one ledger account,
-or one provider account matching multiple ledger accounts, are refused and reported as sync
-errors rather than merged; the deliberate account-merge flow remains future work.
+Accounts use durable broker metadata such as the broker account number when available. The
+ledger account key is `<institution slug>:<durable key>`, unique per user; a later import of
+the same account updates its descriptive fields and never re-keys it (and never resets a
+wrapper label with an import that carries none).
 
 Instruments use aliases from day one so symbols, ISINs, CUSIPs, FIGIs, broker-specific
-symbols, and exchange variants can converge onto one canonical instrument. SnapTrade data
-attaches `snaptrade`-source aliases (`universal_symbol_id` from activities, `instrument_id`
-from positions, plus tickers) and FIGI codes when present, reusing the same serializable
-instrument resolution as commits.
+symbols, and exchange variants can converge onto one canonical instrument, through the same
+serializable instrument resolution as commits.
 
 ## Multi-user Isolation
 
-All private records are scoped by `user_id`. SnapTrade follows a BYOK model: each user
-stores their own encrypted `clientId` and `consumerKey`. `User.snapTradeAuthMode` explicitly
-distinguishes Personal and Commercial keys. Existing users migrate to `COMMERCIAL`; the
-Settings form defaults to `PERSONAL` for users without saved keys.
+All private records are scoped by `user_id`, and every route and service intersects what it
+is asked for with the signed-in user's own rows. There are no per-user broker or aggregator
+API keys; a future live connection uses platform credentials (`docs/PRIVACY_MODEL.md` "Future
+live connections").
 
-Personal keys identify their owner directly: onboarding skips `registerUser`, stores no
-provider `userId`/`userSecret`, and omits both fields from portal and all data-plane requests.
-Commercial keys retain the per-user provider `userId` and encrypted `userSecret` flow.
-The signed `/snapTrade/partners` configuration endpoint validates keys without fetching
-financial data. Personal setup also generates a read-only portal link before saving, which
-checks that the key works without a Commercial user and supplies the initial onboarding
-link. Configuration and connection creation commit atomically, with a compare-and-set
-guard against concurrent credential replacements. Re-saving the same client preserves sync
-history; switching client ID or authentication mode requires a separate Portfolytics login
-until an explicit provider-identity migration exists.
+## Inline Jobs And The Cron Route
 
-See [SnapTrade Personal vs Commercial](https://docs.snaptrade.com/docs/personal-vs-commercial)
-for the upstream authentication contract and `docs/ONBOARDING.md` for user-facing setup.
+There is no background worker or job queue. Everything that touches a user's data runs inside that
+user's request (or an operations script); the only scheduled work is the shared market-data
+refresh.
 
-## Live SnapTrade Sync
+- **Market data** (`src/lib/market-data/jobs.ts`). `runScheduledMarketData` prunes retained
+  fetch bodies, resolves due links, fills FX gaps, and fetches due listings.
+  `backfillNewInstruments(userId)` runs after an import commit: when the user's ledger
+  references an instrument with no market link, it resolves links and backfills only listings
+  that still need their history; otherwise it makes no request. Both run under a time budget
+  (`src/lib/market-data/budget.ts`, 45 s and 10 s, each with a 4 s reserve) and the
+  interactive HTTP policy (no minute-long 429 back-off). A budgeted run checks before each
+  instrument resolution, the FX pass, and each listing fetch, stops cleanly when the budget is
+  spent, and reports `budgetExhausted` with the deferred counts; what did not start stays due.
+  A unit already started is never interrupted, so a slow provider can overrun by one unit.
+  Listings go important first (benchmarks and held listings), then stalest first.
+- **Cron route.** `GET /api/cron/market-data` with `Authorization: Bearer $CRON_SECRET`
+  (refused with 503 while `CRON_SECRET` is unset, 401 on a wrong secret; constant-time
+  comparison) runs `runScheduledMarketData` and answers counts and statuses only: no symbols,
+  user ids, or provider messages. It is safe to call repeatedly: resolution retries only links
+  whose retry date has passed, FX fetches only missing days, and a scheduled run skips
+  listings fetched in the last six hours, so a call after a `PARTIAL` one continues with what
+  is still due. It touches shared reference data and rebuilds no one's valuation.
+- **Valuation** (`src/lib/valuation/jobs.ts`). `rebuildAfterLedgerChange` runs after an import
+  commit (backfill first, so the build can use new closes, then the rebuild) and after a
+  rollback (rebuild only). It never throws: the ledger change already stands, and the route
+  answers the follow-up's statuses as `afterCommit` / `afterRollback`. The ledger-changing
+  scripts (corrections, Snowball import, rollback, empty-account deletion) rebuild the same way
+  after `--commit`, without the market-data backfill.
+- **Update now.** `POST /api/analytics/recompute` forces a rebuild inline and answers
+  `{ result: { status: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY", runId? }, valuation }`, where
+  `valuation` is what `GET /api/analytics/status` returns (state, run id, build time,
+  valuation date, latest price date; no job ids). `BUSY` means another request's build holds
+  the one-RUNNING-per-user index; the client then polls the status route until that run is
+  current. A failed build answers 500 without details and leaves a `FAILED` run.
+- **Reconciliation** runs inline on demand (the Reconciliation page's button and
+  `POST /api/reconciliation`). Nothing is scheduled.
 
-`runSnapTradeLiveSync()` implements the raw-first provider pipeline behind the sync worker,
-using per-user BYOK credentials and the canonical (un-prefixed) SnapTrade API paths — the
-`/api/v1` prefix was deprecated upstream on 2026-06-12. Every response body is persisted
-verbatim as an `API_JSON` raw occurrence linked to its `SyncRun` before parsing, and every
-number in a SnapTrade payload is decoded losslessly to its exact decimal string so money
-never transits JS floats.
-
-Activities ride the existing import engine: each paginated page is one raw occurrence plus
-one auto-committed import batch, so live rows get the same commit-time reclassification,
-conflict preservation, and rollback tooling as CSV imports. `SNAPTRADE`-source batches
-require sync-run provenance and a SnapTrade connection; other sources still reject sync
-payloads. The dedupe `externalId` is the SnapTrade activity id — `external_reference_id`
-groups related buy/fee/fx rows and must not dedupe them — and provider-signed amounts are
-preserved as reported. Activities denominated in a security rather than a fiat currency
-stage as reviewable `INVALID` rows.
-
-Positions use the V2 endpoint (exact decimal strings, `data_freshness.as_of` as the set's
-`asOf`); balances become cash-complete sets stamped with the provider's last successful
-holdings sync. Accounts whose holdings are unavailable (`holdings_unavailable`) or still in
-their initial sync contribute no snapshot evidence, so reconciliation reports `STALE`
-instead of trusting a falsely empty report; a balance row with an unknown cash value marks
-its payload `FAILED` for the same reason. Non-investment (`DEPOSIT`/`LOC`) provider accounts
-are ignored.
-
-Sync state lives on existing columns: `BrokerConnection.syncCursor` holds per-account
-activity watermarks (advanced only to SnapTrade's own reported last-successful-sync and
-re-fetched with a 7-day overlap that the dedupe engine absorbs), and each `SyncRun` records
-cursor before/after, a per-call provider request log, and ingestion counters. Activity paging
-trusts the provider's reported total (a short page does not end a backfill), and a truncated
-response leaves the watermark untouched. Unit failures mark their payload `FAILED` (a failed
-commit leaves its claimed payload and `STAGED` batch reviewable) and yield a `PARTIAL` run.
-`PARTIAL` runs advance the cursor and `lastSyncedAt` but still count toward staleness, so
-three consecutive failed or partial runs mark the connection `STALE`; a clean run resets it
-to `ACTIVE`; upstream 401/403 marks it `BROKEN`. Re-saving validated BYOK credentials
-preserves sync health and turns a `BROKEN` connection back to `STALE` so it is retried.
-
-**Holding new accounts.** `SNAPTRADE_HOLD_NEW_ACCOUNTS=true` is an operator switch for
-linking a broker under supervision (`src/lib/snaptrade/account-hold.ts`). While it is on,
-an account in SnapTrade's response whose durable keys match no ledger account of that user
-is dropped before account mapping: no `Account` or `Institution` row, no activity, position,
-or balance requests, and `runSnapTradeLiveSync()` reports the number in `heldAccounts`. The
-accounts response itself is still stored raw. `getProviderSyncStatus()` ignores held accounts
-too, so their pending initial data does not put the accounts that do sync on 15-minute
-retries. The switch must be off for a user's first sync, which is what creates their
-accounts; it defaults to off.
-
-## Background Jobs
-
-The worker and scheduler use BullMQ/Redis. CSV commit can run synchronously for small files,
-while scheduled syncs and reconciliation are queued. Polling is the reliability baseline;
-webhooks are optional future acceleration. Scheduler IDs use a BullMQ-safe 15-minute
-interval bucket, deduplicating duplicate enqueue attempts within a tick while allowing the
-next tick to run. Only SnapTrade-method connections are enqueued for sync, including
-`NEEDS_SETUP` ones: a SnapTrade connection exists only once BYOK credentials are saved, so
-the first scheduled run bootstraps it without a manual click. The worker normally skips
-connections synced within the last six hours before creating a `SyncRun`, so intervening
-scheduler ticks leave no run rows. While the latest retained, parsed accounts response
-explicitly reports pending initial transactions or available holdings, the next 15-minute
-tick may retry. A one-minute minimum gap avoids a scheduled fetch immediately after a
-manual one; using a full 15-minute cooldown from completion would accidentally skip every
-other tick. Missing readiness flags and permanently unavailable holdings do not trigger
-the shorter interval. Both worker and sync orchestration use `shouldSkipSnapTradeSync()`.
-
-`POST /api/snaptrade/sync` (the dashboard/Settings "Sync now" button) enqueues a forced sync
-that bypasses the freshness skip, deduplicated per connection within a one-minute bucket,
-and returns its job ID. Request-scoped queue clients have bounded connection/command waits
-and a 3.5-second operation deadline; workers retain their persistent retrying connections.
-
-## Sync Status UI
-
-The dashboard and Settings poll authenticated, uncached `GET /api/snaptrade/status`.
-The endpoint selects the user's SnapTrade connection deterministically and returns only
-safe readiness counts, connection health, latest-run timing, received-response count, and
-import counters. While a run is active, counters come from its committed import batches.
-Provider readiness is read losslessly from retained parsed account responses and includes
-the observation time; the UI does not imply that it knows the provider's current state
-between syncs. No raw financial payloads, credentials, provider account IDs, or raw error
-messages are returned.
-
-An optional manual job ID is checked against both the selected connection and job owner.
-The worker records its `SyncRun` ID in job progress. The browser keeps outstanding manual
-job IDs in session storage, distinguishes queued/running/failed/completed work, and clears
-terminal jobs so later scheduled results can appear. Polling occurs every three seconds
-while busy, fifteen seconds while provider initialization is pending, and thirty seconds
-otherwise. Requests are aborted on unmount and timeout; a polling/queue outage is shown
-without discarding saved results. Completed attempts refresh the surrounding ledger page.
-
-The panel explains why broker evidence may arrive before transaction history, that the
-ledger is incomplete while history is pending, and that automatic retries continue with
-the page closed. It shows counts and states rather than an unsupported percentage or ETA.
+A refresh that changes closes or FX, a new valuation date, a manual broker snapshot, or a
+settings change makes a valuation stale; pages then show the stale state with Update now. A
+user with no valuation sees "Build valuation".
 
 ## Analytics
 
@@ -265,9 +195,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
 - Every provider response is retained gzipped in `MarketDataFetch`: 90 days of all
   responses plus the newest full history per listing indefinitely, so prices can be
   re-derived and history survives a delisting.
-- The worker's `market-data` queue refreshes twice a day (after 06:00 and 22:15 UTC), prunes
-  daily, and backfills a newly seen instrument within the hour. Requests are serial with a
-  minimum gap, bounded retries, and back-off on HTTP 429.
+- The cron route refreshes and prunes on whatever schedule the platform gives it, and an
+  import commit backfills newly seen instruments in-request (see "Inline Jobs And The Cron
+  Route"). Requests are serial with a minimum gap, bounded retries, and back-off on HTTP 429
+  (short for request-scoped callers, long for the CLI).
 - `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run]`,
   `refresh [--full]`, `link`, `no-market-data`, `prune`.
 
@@ -313,10 +244,9 @@ transaction, and older runs are deleted. Readers only ever follow the active run
   account and day the change in value equals external flow plus income minus fees plus FX
   effect plus a market residual, exactly, on the stored rows.
 - A cheap fingerprint of the inputs (ledger rows, accounts, links, newest prices and FX,
-  broker snapshots, engine version) decides whether a rebuild is needed. The scheduler
-  checks every user every 15 minutes, so a sync, a rollback, or a correction script is picked
-  up without those code paths knowing about valuation. A sync and a market-data refresh also
-  enqueue a build, and `POST /api/analytics/recompute` does so on demand.
+  broker snapshots, engine version) decides whether a rebuild is needed. Rebuilds run
+  in-request after an import commit or rollback, on `POST /api/analytics/recompute`, after a
+  ledger-changing script's `--commit`, and from `scripts/valuation.ts rebuild`.
 - A rebuild of the current ledger takes a few seconds. It is whole-user; incremental rebuild
   is deferred.
 - Valuation tables are a derived cache. They are never evidence and are safe to drop.
@@ -372,7 +302,8 @@ is the seam where v2 look-through weights will replace that.
   valid account shows an empty-scope state; it never widens to all accounts.
 - Every service intersects the requested accounts with the user's own and reads only the
   user's active valuation run. API routes exist only for mutations and polling:
-  `/api/analytics/status`, `/api/analytics/recompute`,
+  `/api/analytics/status`, `/api/analytics/recompute`, `/api/cron/market-data` (shared data
+  only, bearer secret),
   `/api/analytics/classifications/[instrumentId]`, `/api/analytics/settings`,
   `PATCH /api/accounts/[accountId]` (wrapper label only), and the ADMIN-only
   `/api/market-data/links` routes. Instruments and their market links are shared between

@@ -14,9 +14,9 @@ promise.
 
 The code was imported from a private self-hosted predecessor and is being re-architected for
 Vercel and Neon: statement upload only, per-user encryption at rest, no background worker.
-[`docs/PLAN.md`](docs/PLAN.md) lists the work packages and their state. Until that plan's
-first packages land, parts of the tree still describe the predecessor (a BullMQ worker, a
-SnapTrade connector, Docker Compose services).
+[`docs/PLAN.md`](docs/PLAN.md) lists the work packages and their state. Statement upload is
+already the only data source and nothing runs in the background except a market-data cron;
+encryption at rest is not built yet.
 
 ## Stack
 
@@ -24,6 +24,30 @@ SnapTrade connector, Docker Compose services).
 - Postgres with Prisma
 - Decimal.js / Prisma Decimal for money, quantities, prices, fees, and FX
 - Daily prices from Yahoo Finance, FX from Frankfurter (ECB), identifier lookups from OpenFIGI
+
+## Local development
+
+Docker Compose runs only the databases, both bound to `127.0.0.1`. Always pass the project
+name, so nothing collides with another local stack:
+
+```bash
+docker compose -p portfolytics up -d --wait postgres        # development, port 5442
+cp .env.example .env                                        # placeholders; replace the secrets
+npm ci
+npx prisma migrate deploy
+npm run db:seed                                             # institutions and the bootstrap user
+npm run dev                                                 # http://127.0.0.1:3101
+```
+
+`npm run db:seed` creates the bootstrap user only when `BOOTSTRAP_EMAIL` and
+`BOOTSTRAP_PASSWORD` are set. Market data is fetched only with `MARKET_DATA_ENABLED=true`.
+
+Operations scripts run on the host with `DATABASE_URL` and `DIRECT_DATABASE_URL` pointing at
+the database to use, for example `npx tsx scripts/valuation.ts verify --user <email>` or
+`npx tsx scripts/market-data.ts status`. Each script's header comment lists its commands.
+
+The market-data cron route can be exercised locally with
+`curl -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3101/api/cron/market-data`.
 
 ## Checks
 
@@ -33,7 +57,19 @@ npm run prisma:generate
 npm run typecheck
 npm test
 npm run lint
-npm run build
+npm run build      # validates the environment; throwaway values are fine
 ```
+
+The Postgres integration suite runs from the host against a throwaway database on tmpfs:
+
+```bash
+docker compose -p portfolytics up -d --wait postgres-test   # port 5443
+npm run test:integration                                    # applies migrations, then runs vitest
+docker compose -p portfolytics rm -sf postgres-test         # discard it (it starts empty next time)
+```
+
+`npm run test:integration` targets `127.0.0.1:5443/portfolytics_test` unless
+`TEST_DATABASE_URL` says otherwise, refuses any database not named `portfolytics_test`, keeps
+market data disabled, and passes extra arguments to vitest (for example one test file).
 
 Agents and contributors: start with [`AGENTS.md`](AGENTS.md).

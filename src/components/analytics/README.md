@@ -28,7 +28,7 @@ Server components fetch; client components receive serialisable DTO slices. The 
 server component that:
 
 1. calls `loadAnalyticsContext(searchParams)` (session, parsed global query, link query,
-   demo flag, SnapTrade flag);
+   demo flag);
 2. calls the services from `@/lib/analytics/services` with `ctx.user.id` and `ctx.input`
    (plus your page-local parameters, e.g. `status`, `dimension`);
 3. handles `AnalyticsNotImplementedError` (services not available on this deployment) with
@@ -295,8 +295,13 @@ children, actions?, surface?})`, `SectionErrorState({name, error, retry?, surfac
 **Valuation states** (`shared/ValuationStates.tsx`): `NotBuiltState({holdings,
 hasTransactions, valuation, unavailable?})` with `LedgerHoldingsTable`, `UpdatingNotice({valuation})`,
 `EmptyScopeState({allAccountsHref})`, `BeforeInceptionState({period, inception})`.
-`ValuationStatusPoller` polls `GET /api/analytics/status` (WP3) while building and refreshes
-once a run is current; it stops quietly on 404.
+`NotBuiltState` offers "Build valuation" (nothing builds in the background; an import commit
+builds one too) and says "Valuation is being built" only while a build is running.
+`ValuationStatusPoller` polls `GET /api/analytics/status` only while a build started by another
+request is running (state `UPDATING`) and refreshes once its run is current; it stops quietly
+on 404. `UpdateNowButton` posts `POST /api/analytics/recompute`, which rebuilds inline and
+answers `{ result: { status, runId? }, valuation }`; it refreshes the page on the answer, and
+follows the status route only when the answer is `BUSY` (another build was running).
 
 **`InspectorButton`** (client, `shared/Inspector.tsx`) — the 18px ⓘ (44px hit area) or text
 button that opens a labelled dialog with `rows` (`{label, value, strong?}`) and explanatory
@@ -329,17 +334,16 @@ reproduced from the rates beside it), holding detail for status and period contr
 **`TimingCallout`** — Performance's wash panel: `effect`, `irr`, `twr`, `comparable`.
 `timingSentence(effect)` gives the design's sentences.
 
-**`EvidenceStrip`** (client) — `trust`, `snapTrade?`. Collapsed: "Valuation evidence" (visible at
+**`EvidenceStrip`** (client) — `trust`. Collapsed: "Valuation evidence" (visible at
 every width), then "Prices at <coverage.asOf> · 99.5% market-priced" (the share never rounds up
 to 100%), the latest valuation only when it is not current or is dated later than the coverage,
-reconciliation, sync state. Coverage must describe the page's own closing date: fetch the
+and reconciliation. Coverage must describe the page's own closing date: fetch the
 trust with `getTrustSummary(userId, query.accountIds, { asOf: query.period.end })` (Overview's
 service does this itself); a page that decides completeness from it (Diversification) also
-checks `coverage.asOf` against its own as-of date. Expanded: the latest build, last successful
-sync, latest sync attempt and broker-evidence dates in a separately labelled list;
-coverage values, estimated and unpriced positions, issues, per-account sync and broker
-evidence, the existing `SnapTradeSyncPanel` (mounted only when open and configured), links to
-Reconciliation and Settings. Every analytics page ends with it (Overview places it under the
+checks `coverage.asOf` against its own as-of date. Expanded: the latest build and broker-evidence
+dates in a separately labelled list; coverage values, estimated and unpriced positions,
+issues, broker evidence per account, Update now when the valuation is not current, and links
+to Reconciliation and Settings. Every analytics page ends with it (Overview places it under the
 summary). Wording lives in `shared/evidence.ts`.
 
 **`TimeSeriesChart`** (client) — Recharts `ComposedChart` on a true time axis. *Design:
@@ -474,7 +478,6 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/holdings",
   useSearchParams: () => new URLSearchParams("period=1Y")
 }));
-vi.mock("@/components/SnapTradeSyncPanel", () => ({ SnapTradeSyncPanel: () => null }));
 ```
 
 Charts render nothing until measured (ResizeObserver is absent in jsdom), so assert on the
