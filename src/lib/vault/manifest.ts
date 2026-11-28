@@ -1,0 +1,179 @@
+/**
+ * The vault manifest: the privacy class of every stored field of every Prisma model
+ * (docs/PRIVACY_MODEL.md "Three classes of data" and "Guardrail tests"). The manifest test
+ * reads `prisma/schema.prisma` and fails when a field is missing here, when an entry names a
+ * field the schema does not have, or when a class does not fit its column type.
+ *
+ * Classes:
+ *
+ * - `shared`: shared reference data with no user id (the model is shared as a whole).
+ * - `metadata`: plaintext on a private row because the database must filter, order, join, or
+ *   enforce uniqueness on it. Every metadata field records why.
+ * - `index`: a blind index (`src/lib/vault/indexes.ts`), stable for one user only.
+ * - `private`: ciphertext. On a converted model, a `Bytes` column sealed by its repository;
+ *   `sealed` lists what the payload holds. On `User`, the wrapped keys (ciphertext under a key
+ *   only the user's password or recovery code opens).
+ * - `notYetEncrypted`: a private model WP5b converts. Listed so the gap is visible, not
+ *   hidden; 5b removes the class.
+ *
+ * A new field is private unless there is a recorded reason for it not to be.
+ */
+
+export type FieldClass = "shared" | "metadata" | "index" | "private" | "notYetEncrypted";
+
+export type FieldEntry =
+  | { readonly class: "shared" }
+  | { readonly class: "metadata"; readonly reason: string }
+  | { readonly class: "index"; readonly reason: string }
+  | { readonly class: "private"; readonly sealed?: readonly string[]; readonly reason?: string }
+  | { readonly class: "notYetEncrypted" };
+
+/** How a model is held: shared reference data, a private model, or one 5b still has to convert. */
+export type ModelKind = "shared" | "private" | "notYetEncrypted";
+
+export interface ModelEntry {
+  readonly kind: ModelKind;
+  readonly reason?: string;
+  readonly fields: Readonly<Record<string, FieldEntry>>;
+}
+
+const shared = { class: "shared" } as const;
+const pending = { class: "notYetEncrypted" } as const;
+const metadata = (reason: string) => ({ class: "metadata", reason }) as const;
+const index = (reason: string) => ({ class: "index", reason }) as const;
+const sealedColumn = (...sealed: string[]) => ({ class: "private", sealed }) as const;
+
+const ROW_ID = metadata("row id: joins and the additional authenticated data");
+const OWNER = metadata("owning user: scopes every query");
+const CREATED = metadata("timestamp: ordering and the valuation fingerprint");
+const UPDATED = metadata("timestamp: the valuation fingerprint");
+
+function sharedModel(reason: string, fields: string[]): ModelEntry {
+  return { kind: "shared", reason, fields: Object.fromEntries(fields.map((field) => [field, shared])) };
+}
+
+function pendingModel(fields: string[]): ModelEntry {
+  return { kind: "notYetEncrypted", fields: Object.fromEntries(fields.map((field) => [field, pending])) };
+}
+
+export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
+  // ---------------------------------------------------------------------------------------
+  // Users and preferences
+  // ---------------------------------------------------------------------------------------
+  User: {
+    kind: "private",
+    reason: "the account row: identity, preferences, and key material that opens nothing without the user's secret",
+    fields: {
+      id: ROW_ID,
+      email: metadata("sign-in lookup"),
+      role: metadata("authorisation"),
+      baseCurrency: metadata("display preference"),
+      createdAt: CREATED,
+      updatedAt: UPDATED,
+      kdfSalt: metadata("public scrypt salt"),
+      kdfParams: metadata("public scrypt parameters"),
+      authVerifierHash: metadata("hash of the auth verifier: checks a password, opens nothing"),
+      passwordWrappedDataKey: { class: "private", reason: "the data key wrapped under the password" },
+      recoverySalt: metadata("public HKDF salt for the recovery key"),
+      recoveryWrappedDataKey: { class: "private", reason: "the data key wrapped under the recovery code" },
+      publicKey: metadata("X25519 public key"),
+      wrappedPrivateKey: { class: "private", reason: "the X25519 private key wrapped under a data-key subkey" },
+      sessionEpoch: metadata("signs out every session when bumped"),
+      debugUntil: metadata("the user's time-boxed debug window"),
+      signInFailures: metadata("sign-in throttling"),
+      signInBlockedUntil: metadata("sign-in throttling"),
+      knownDeviceSignInFailures: metadata("sign-in throttling"),
+      knownDeviceBlockedUntil: metadata("sign-in throttling")
+    }
+  },
+  UserAnalyticsSettings: {
+    kind: "private",
+    reason: "display preferences, metadata under the privacy model",
+    fields: {
+      userId: OWNER,
+      timeZone: metadata("display preference"),
+      defaultBenchmarkId: metadata("display preference"),
+      concentrationThreshold: metadata("display preference"),
+      updatedAt: UPDATED
+    }
+  },
+
+  // ---------------------------------------------------------------------------------------
+  // Ledger (converted by WP5a, table by table)
+  // ---------------------------------------------------------------------------------------
+  Account: pendingModel(["id", "userId", "institutionId", "name", "accountType", "currency", "durableKey", "externalId", "brokerAccountRef", "isActive", "createdAt", "updatedAt"]),
+  RawPayload: pendingModel(["id", "userId", "kind", "provider", "sourceRef", "sha256", "content", "metadata", "replayStatus", "errorMessage", "createdAt"]),
+  ImportBatch: pendingModel(["id", "userId", "rawPayloadId", "status", "source", "filename", "rowCount", "insertedCount", "skippedCount", "duplicateCount", "conflictCount", "errorCount", "committedAt", "rolledBackAt", "createdAt", "updatedAt"]),
+  ImportRow: pendingModel(["id", "importBatchId", "rowNumber", "disposition", "canonical", "errors", "dedupKey", "transactionId", "createdAt"]),
+  Transaction: pendingModel(["id", "userId", "accountId", "instrumentId", "importBatchId", "rawPayloadId", "source", "type", "tradeDate", "settleDate", "currency", "quantity", "price", "amount", "fees", "taxes", "fxRate", "externalId", "dedupKey", "description", "metadata", "lastSeenAt", "createdAt", "updatedAt"]),
+
+  // ---------------------------------------------------------------------------------------
+  // Private models WP5b converts
+  // ---------------------------------------------------------------------------------------
+  BrokerSnapshotSet: pendingModel(["id", "userId", "accountId", "rawPayloadId", "source", "asOf", "positionsComplete", "cashComplete", "createdAt"]),
+  PositionSnapshot: pendingModel(["id", "snapshotSetId", "instrumentId", "quantity", "marketValue", "currency", "createdAt"]),
+  CashBalanceSnapshot: pendingModel(["id", "snapshotSetId", "currency", "balance", "createdAt"]),
+  ReconciliationRun: pendingModel(["id", "userId", "status", "asOf", "tolerance", "createdAt"]),
+  ReconciliationItem: pendingModel([
+    "id", "reconciliationRunId", "brokerSnapshotSetId", "accountId", "instrumentId", "kind", "currency", "ledgerQuantity",
+    "brokerQuantity", "ledgerAmount", "brokerAmount", "deltaQuantity", "deltaAmount", "status", "createdAt"
+  ]),
+  UserInstrumentClassification: pendingModel(["userId", "instrumentId", "assetClass", "vehicle", "sector", "region", "country", "updatedAt"]),
+  ValuationSnapshot: pendingModel([
+    "userId", "buildId", "engineVersion", "inputsHash", "baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "buildStartedAt",
+    "builtAt", "durationMs", "computeMs", "summary", "accountDays", "positionDays", "pendingBuildId", "buildingSince", "lastFailedAt"
+  ]),
+
+  // ---------------------------------------------------------------------------------------
+  // Shared reference data (no user id)
+  // ---------------------------------------------------------------------------------------
+  Institution: sharedModel("broker catalogue", ["id", "slug", "name", "country", "createdAt"]),
+  Instrument: sharedModel("instrument catalogue (day-granular creation dates)", ["id", "name", "symbol", "isin", "cusip", "figi", "exchange", "currency", "assetType", "createdAt", "updatedAt"]),
+  InstrumentAlias: sharedModel("instrument catalogue aliases", ["id", "instrumentId", "source", "aliasType", "aliasValue", "createdAt"]),
+  MarketSymbol: sharedModel("provider listings", [
+    "id", "provider", "symbol", "quoteCurrency", "providerCurrencyRaw", "currencyInferred", "exchangeName", "exchangeTimezone", "instrumentType", "status",
+    "historyFrom", "historyTo", "lastFetchedAt", "lastSuccessAt", "lastFullFetchAt", "consecutiveFailures", "nextAttemptAt", "lastError", "lastChangedAt",
+    "createdAt", "updatedAt"
+  ]),
+  MarketPrice: sharedModel("daily closes", ["marketSymbolId", "date", "close", "fetchId", "fetchedAt"]),
+  MarketSplit: sharedModel("provider splits", ["marketSymbolId", "exDate", "numerator", "denominator", "firstSeenAt", "fetchId"]),
+  FxRate: sharedModel("ECB reference rates", ["source", "base", "quote", "date", "rate", "fetchId", "fetchedAt"]),
+  InstrumentMarketLink: sharedModel("how an instrument is priced; needs rounded to 1 January", [
+    "instrumentId", "marketSymbolId", "status", "method", "candidates", "priceCheck", "providerHints", "manualByUserId", "note", "checkedAt", "nextAttemptAt",
+    "neededFrom", "createdAt", "updatedAt"
+  ]),
+  FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", ["currency", "neededFrom"]),
+  Benchmark: sharedModel("benchmark catalogue", ["id", "code", "name", "marketSymbolId", "isDefault", "sortOrder", "createdAt"]),
+  MarketDataFetch: sharedModel("audit of outbound market-data requests", [
+    "id", "provider", "marketSymbolId", "requestKey", "url", "isFullHistory", "httpStatus", "outcome", "startedAt", "durationMs", "responseSha256",
+    "responseGzip", "responseBytes", "rowsWritten", "report", "errorMessage"
+  ])
+};
+
+/** Private models whose repositories are built, and which only `src/lib/vault/` may query. */
+export function convertedPrivateModels(): string[] {
+  return Object.entries(VAULT_MANIFEST)
+    .filter(([, entry]) => entry.kind === "private" && Object.values(entry.fields).some((field) => field.class === "private" && "sealed" in field))
+    .map(([model]) => model)
+    .sort();
+}
+
+/** Private models still stored in plaintext: the gap WP5b closes. */
+export function notYetEncryptedModels(): string[] {
+  return Object.entries(VAULT_MANIFEST)
+    .filter(([, entry]) => entry.kind === "notYetEncrypted")
+    .map(([model]) => model)
+    .sort();
+}
+
+/** Shared reference models: the only tables an instrument's identifiers may appear in. */
+export function sharedModels(): string[] {
+  return Object.entries(VAULT_MANIFEST)
+    .filter(([, entry]) => entry.kind === "shared")
+    .map(([model]) => model)
+    .sort();
+}
+
+// Referenced by the converted models' entries as they land.
+void index;
+void sealedColumn;
