@@ -20,13 +20,16 @@ import {
   getImportBatchWithRows,
   markImportCommitted,
   markImportRolledBack,
-  updateImportRow
+  updateImportRows,
+  type ImportRowUpdate
 } from "@/lib/vault/repos/import-batches";
 import { asJson } from "@/lib/vault/repos/json";
 import {
   deleteTransactionsOfBatch,
+  findByImportIdentities,
   findByImportIdentity,
-  insertTransactionIfNew,
+  insertTransactionsIfNew,
+  type NewTransaction,
   transactionIdsOfBatch,
   type VaultTransaction
 } from "@/lib/vault/repos/transactions";
@@ -91,12 +94,18 @@ async function compareInstrumentIdentity(
   prisma: DbClient,
   existing: VaultTransaction,
   tx: CanonicalTransaction,
+  memo?: CommitMemo,
 ) {
   if (!tx.instrument) {
     return existing.instrumentId === null ? [] : ["instrumentId"];
   }
 
-  const lookup = await findInstrumentByIdentity(prisma, tx.instrument);
+  const key = JSON.stringify(tx.instrument);
+  let lookup = memo?.lookups.get(key);
+  if (!lookup) {
+    lookup = await findInstrumentByIdentity(prisma, tx.instrument);
+    memo?.lookups.set(key, lookup);
+  }
   if (
     lookup.status !== "RESOLVED" ||
     lookup.instrumentId !== existing.instrumentId
@@ -106,11 +115,34 @@ async function compareInstrumentIdentity(
   return [];
 }
 
-export async function classifyCanonicalTransaction(
-  prisma: DbClient,
-  vault: VaultContext,
-  tx: CanonicalTransaction
-): Promise<ClassifiedTransaction> {
+/**
+ * Lookups a preview or a commit repeats for every row, remembered for that one call (for a
+ * commit, the length of its serializable transaction, where their answers cannot change
+ * underneath it): the ledger account by key, the account's transactions by import identity
+ * (fetched once per account, then kept current as the commit inserts), an imported account's
+ * resolution, and instrument lookups and resolutions. Never shared between calls or requests.
+ */
+type CommitMemo = {
+  accounts: Map<string, Awaited<ReturnType<typeof findAccountByKey>>>;
+  /** Per account id: dedupe key → stored transaction, for the dedupe keys of this batch. */
+  identities: Map<string, Map<string, VaultTransaction>>;
+  resolvedAccounts: Map<string, Awaited<ReturnType<typeof resolveAccount>>>;
+  instruments: Map<string, Awaited<ReturnType<typeof resolveInstrument>>>;
+  lookups: Map<string, Awaited<ReturnType<typeof findInstrumentByIdentity>>>;
+};
+
+function newCommitMemo(): CommitMemo {
+  return { accounts: new Map(), identities: new Map(), resolvedAccounts: new Map(), instruments: new Map(), lookups: new Map() };
+}
+
+async function memoAccountByKey(prisma: DbClient, vault: VaultContext, key: string, memo?: CommitMemo) {
+  if (!memo) return findAccountByKey(prisma, vault, key);
+  if (!memo.accounts.has(key)) memo.accounts.set(key, await findAccountByKey(prisma, vault, key));
+  return memo.accounts.get(key)!;
+}
+
+/** The structural checks and the dedupe key of a canonical row. */
+function validateCanonical(tx: CanonicalTransaction): { errors: string[]; dedupKey?: string } {
   const errors: string[] = [];
   if (!tx.account?.durableKey) errors.push("Missing account durable key");
   if (!tx.account?.institutionSlug) errors.push("Missing institution");
@@ -124,24 +156,61 @@ export async function classifyCanonicalTransaction(
   } catch (error) {
     errors.push(error instanceof Error ? error.message : "Could not compute dedupe key");
   }
+  return { errors, dedupKey };
+}
 
+/**
+ * Fetches, once per account, the account's transactions with any of `dedupKeys` into the memo,
+ * so classifying many rows of one batch costs one query per account instead of one per row.
+ */
+async function prefetchIdentities(prisma: DbClient, vault: VaultContext, memo: CommitMemo, rows: CanonicalTransaction[]) {
+  const keysByAccount = new Map<string, Set<string>>();
+  for (const tx of rows) {
+    const { errors, dedupKey } = validateCanonical(tx);
+    if (errors.length || !dedupKey) continue;
+    const key = ledgerAccountKey(tx.account);
+    const set = keysByAccount.get(key) ?? new Set<string>();
+    set.add(dedupKey);
+    keysByAccount.set(key, set);
+  }
+  for (const [key, dedupKeys] of keysByAccount) {
+    const account = await memoAccountByKey(prisma, vault, key, memo);
+    if (!account || memo.identities.has(account.id)) continue;
+    memo.identities.set(account.id, await findByImportIdentities(prisma, vault, account.id, [...dedupKeys]));
+  }
+}
+
+/** The stored transaction with this identity in the account: from the memo when it was prefetched. */
+async function storedByIdentity(prisma: DbClient, vault: VaultContext, accountId: string, dedupKey: string, memo?: CommitMemo) {
+  const known = memo?.identities.get(accountId);
+  if (known) return known.get(dedupKey) ?? null;
+  return findByImportIdentity(prisma, vault, accountId, dedupKey);
+}
+
+export async function classifyCanonicalTransaction(
+  prisma: DbClient,
+  vault: VaultContext,
+  tx: CanonicalTransaction,
+  memo?: CommitMemo
+): Promise<ClassifiedTransaction> {
+  const { errors, dedupKey } = validateCanonical(tx);
   if (errors.length || !dedupKey) {
     return { disposition: "INVALID", transaction: tx, dedupKey, errors };
   }
 
-  const account = await findAccountByKey(prisma, vault, ledgerAccountKey(tx.account));
+  const account = await memoAccountByKey(prisma, vault, ledgerAccountKey(tx.account), memo);
 
   if (!account) {
     return { disposition: "NEW", transaction: tx, dedupKey };
   }
 
-  const existing = await findByImportIdentity(prisma, vault, account.id, dedupKey);
+  const existing = await storedByIdentity(prisma, vault, account.id, dedupKey, memo);
 
   if (!existing) return { disposition: "NEW", transaction: tx, dedupKey };
 
   const conflicts = [
     ...compareEconomicFields(existing, tx),
-    ...(await compareInstrumentIdentity(prisma, existing, tx)),
+    ...(await compareInstrumentIdentity(prisma, existing, tx, memo)),
   ];
   if (conflicts.length) {
     return {
@@ -219,9 +288,10 @@ export async function createImportPreview(params: {
       status: 400
     });
   }
-  const classified = await Promise.all(
-    transactions.map((tx) => classifyCanonicalTransaction(prisma, vault, tx))
-  );
+  const memo = newCommitMemo();
+  await prefetchIdentities(prisma, vault, memo, transactions);
+  const classified: ClassifiedTransaction[] = [];
+  for (const tx of transactions) classified.push(await classifyCanonicalTransaction(prisma, vault, tx, memo));
 
   const counts = countClassified(classified);
 
@@ -261,7 +331,7 @@ export async function createImportPreview(params: {
               : null
         }))
       });
-    })
+    }, { maxWait: 5_000, timeout: 30_000 })
     .catch((error: unknown) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         throw Object.assign(new Error("Raw payload is already attached to an import batch"), {
@@ -326,6 +396,8 @@ function reviveCanonical(input: unknown): CanonicalTransaction {
 }
 
 const serializableAttempts = 4;
+/** NEW rows inserted per statement at commit. */
+const INSERT_CHUNK = 1000;
 
 export async function withSerializableRetry<T>(
   prisma: PrismaClient,
@@ -385,103 +457,142 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
     // market-data refresh can plan without reading anyone's ledger.
     const needs = emptyNeeds();
     const owner = await tx.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } });
+    const memo = newCommitMemo();
+    const staged = [...batch.rows].sort((a, b) => a.rowNumber - b.rowNumber);
+    await prefetchIdentities(tx, vault, memo, staged.filter((row) => row.disposition !== ImportRowDisposition.INVALID).map((row) => reviveCanonical(row.canonical)));
+    // Every row's commit-time classification, written in bulk after the loop.
+    const rowUpdates: ImportRowUpdate[] = [];
+    // NEW rows are inserted in chunks (ON CONFLICT DO NOTHING on the import identity). A row whose
+    // identity is still pending flushes them first, so it is classified against the inserted row
+    // exactly as if every row had been inserted one by one.
+    type Pending = { row: (typeof staged)[number]; canonical: CanonicalTransaction; dedupKey: string; accountId: string; accountCurrency: string | null; instrumentId: string | null; input: NewTransaction };
+    const pending: Pending[] = [];
+    const pendingKeys = new Set<string>();
+    const flush = async () => {
+      if (pending.length === 0) return;
+      const results = await insertTransactionsIfNew(tx, vault, pending.map((entry) => entry.input));
+      for (const [index, entry] of pending.entries()) {
+        const inserted = results[index];
+        if (inserted) {
+          counts.inserted += 1;
+          memo.identities.get(entry.accountId)?.set(entry.dedupKey, inserted);
+          addNeeds(needs, { instrumentId: entry.instrumentId, tradeDate: entry.canonical.tradeDate, currencies: [entry.canonical.currency, entry.accountCurrency, owner?.baseCurrency] });
+          rowUpdates.push({ row: entry.row, change: { disposition: ImportRowDisposition.NEW, dedupKey: entry.dedupKey, transactionId: inserted.id, errors: null } });
+          continue;
+        }
+        // Lost a race to a concurrent commit: re-read the stored row by its identity and compare.
+        const winner = await findByImportIdentity(tx, vault, entry.accountId, entry.dedupKey);
+        if (!winner) throw new Error("A skipped duplicate has no stored transaction");
+        const conflicts = compareEconomicFields(winner, entry.canonical);
+        if ((winner.instrumentId ?? null) !== entry.instrumentId) conflicts.push("instrumentId");
+        if (conflicts.length) counts.conflict += 1;
+        else counts.duplicate += 1;
+        memo.identities.get(entry.accountId)?.set(entry.dedupKey, winner);
+        rowUpdates.push({
+          row: entry.row,
+          change: { disposition: conflicts.length ? ImportRowDisposition.CONFLICT : ImportRowDisposition.DUPLICATE, dedupKey: entry.dedupKey, transactionId: winner.id, errors: conflicts.length ? asJson(conflicts) : null }
+        });
+      }
+      pending.length = 0;
+      pendingKeys.clear();
+    };
 
-    for (const row of [...batch.rows].sort((a, b) => a.rowNumber - b.rowNumber)) {
+    for (const row of staged) {
       if (row.disposition === ImportRowDisposition.INVALID) {
         counts.error += 1;
         continue;
       }
 
       const canonical = reviveCanonical(row.canonical);
-      const classified = await classifyCanonicalTransaction(tx, vault, canonical);
+      const identity = validateCanonical(canonical).dedupKey;
+      if (identity && pendingKeys.has(`${ledgerAccountKey(canonical.account)}|${identity}`)) await flush();
+      const classified = await classifyCanonicalTransaction(tx, vault, canonical, memo);
       if (classified.disposition === "INVALID") {
         counts.error += 1;
-        await updateImportRow(tx, vault, row, {
+        rowUpdates.push({ row, change: {
           disposition: ImportRowDisposition.INVALID,
           dedupKey: classified.dedupKey ?? null,
           transactionId: null,
           errors: asJson(classified.errors)
-        });
+        } });
         continue;
       }
 
       const dedupKey = classified.dedupKey;
       if (classified.disposition === "DUPLICATE") {
         counts.duplicate += 1;
-        await updateImportRow(tx, vault, row, {
+        rowUpdates.push({ row, change: {
           disposition: ImportRowDisposition.DUPLICATE,
           dedupKey,
           transactionId: classified.transactionId,
           errors: null
-        });
+        } });
         continue;
       }
       if (classified.disposition === "CONFLICT") {
         counts.conflict += 1;
-        await updateImportRow(tx, vault, row, {
+        rowUpdates.push({ row, change: {
           disposition: ImportRowDisposition.CONFLICT,
           dedupKey,
           transactionId: classified.transactionId,
           errors: asJson(classified.conflicts)
-        });
+        } });
         continue;
       }
 
-      const account = await resolveAccount(tx, vault, canonical.account);
-      const instrument = await resolveInstrument(tx, canonical.instrument);
-
-      const inserted = await insertTransactionIfNew(tx, vault, {
-        accountId: account.id,
-        instrumentId: instrument?.id ?? null,
-        importBatchId: batch.id,
-        rawPayloadId: batch.rawPayloadId,
-        source: canonical.source,
-        type: canonical.type,
-        tradeDate: canonical.tradeDate,
-        settleDate: canonical.settleDate ?? null,
-        currency: canonical.currency,
-        quantity: canonical.quantity === undefined || canonical.quantity === null ? null : D(canonical.quantity),
-        price: canonical.price === undefined || canonical.price === null ? null : D(canonical.price),
-        amount: D(requireAmount(canonical)),
-        fees: D(canonical.fees ?? 0),
-        taxes: D(canonical.taxes ?? 0),
-        fxRate: canonical.fxRate === undefined || canonical.fxRate === null ? null : D(canonical.fxRate),
-        externalId: canonical.externalId ?? null,
-        description: canonical.description ?? null,
-        metadata: canonical.metadata ?? null,
-        dedupKey
-      });
-
-      if (inserted) {
-        counts.inserted += 1;
-        addNeeds(needs, { instrumentId: instrument?.id ?? null, tradeDate: canonical.tradeDate, currencies: [canonical.currency, account.currency, owner?.baseCurrency] });
-        await updateImportRow(tx, vault, row, {
-          disposition: ImportRowDisposition.NEW,
-          dedupKey,
-          transactionId: inserted.id,
-          errors: null
-        });
-        continue;
+      // The same account (by key and descriptive fields) and instrument (by identity) resolve once.
+      const accountMemoKey = JSON.stringify(canonical.account);
+      let account = memo.resolvedAccounts.get(accountMemoKey);
+      if (!account) {
+        account = await resolveAccount(tx, vault, canonical.account);
+        memo.resolvedAccounts.set(accountMemoKey, account);
+        memo.accounts.set(ledgerAccountKey(canonical.account), account);
+        if (!memo.identities.has(account.id)) memo.identities.set(account.id, new Map());
+      }
+      const instrumentMemoKey = JSON.stringify(canonical.instrument ?? null);
+      let instrument = memo.instruments.get(instrumentMemoKey);
+      if (instrument === undefined) {
+        instrument = await resolveInstrument(tx, canonical.instrument);
+        memo.instruments.set(instrumentMemoKey, instrument);
+        // Resolution can create the instrument or attach aliases: later lookups of this identity see it.
+        if (canonical.instrument) memo.lookups.delete(instrumentMemoKey);
       }
 
-      const winner = await findByImportIdentity(tx, vault, account.id, dedupKey);
-      if (!winner) throw new Error("A skipped duplicate has no stored transaction");
-      const conflicts = compareEconomicFields(winner, canonical);
-      if ((winner.instrumentId ?? null) !== (instrument?.id ?? null)) {
-        conflicts.push("instrumentId");
-      }
-      const disposition = conflicts.length
-        ? ImportRowDisposition.CONFLICT
-        : ImportRowDisposition.DUPLICATE;
-      if (conflicts.length) counts.conflict += 1;
-      else counts.duplicate += 1;
-      await updateImportRow(tx, vault, row, {
-        disposition,
+      pending.push({
+        row,
+        canonical,
         dedupKey,
-        transactionId: winner.id,
-        errors: conflicts.length ? asJson(conflicts) : null
+        accountId: account.id,
+        accountCurrency: account.currency,
+        instrumentId: instrument?.id ?? null,
+        input: {
+          accountId: account.id,
+          instrumentId: instrument?.id ?? null,
+          importBatchId: batch.id,
+          rawPayloadId: batch.rawPayloadId,
+          source: canonical.source,
+          type: canonical.type,
+          tradeDate: canonical.tradeDate,
+          settleDate: canonical.settleDate ?? null,
+          currency: canonical.currency,
+          quantity: canonical.quantity === undefined || canonical.quantity === null ? null : D(canonical.quantity),
+          price: canonical.price === undefined || canonical.price === null ? null : D(canonical.price),
+          amount: D(requireAmount(canonical)),
+          fees: D(canonical.fees ?? 0),
+          taxes: D(canonical.taxes ?? 0),
+          fxRate: canonical.fxRate === undefined || canonical.fxRate === null ? null : D(canonical.fxRate),
+          externalId: canonical.externalId ?? null,
+          description: canonical.description ?? null,
+          metadata: canonical.metadata ?? null,
+          dedupKey
+        }
       });
+      pendingKeys.add(`${ledgerAccountKey(canonical.account)}|${dedupKey}`);
+      if (pending.length >= INSERT_CHUNK) await flush();
     }
+    await flush();
+
+    await updateImportRows(tx, vault, rowUpdates);
 
     await recordMarketDataNeeds(tx, needs);
 

@@ -228,10 +228,12 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
       throw bad(`The file has more than ${MAX_STATEMENT_ROWS.toLocaleString("en-GB")} rows. Export a shorter period and upload each file separately.`, 413);
     }
   } catch (error) {
-    const message = error instanceof StatementFormatError || error instanceof UploadError ? error.message : "The file could not be read.";
-    await failRawPayload(prisma, vault, raw.id, message);
-    if (error instanceof StatementFormatError || error instanceof UploadError) throw bad(message, error instanceof UploadError ? error.status : 400);
-    throw bad(message);
+    const expected = error instanceof StatementFormatError || error instanceof UploadError;
+    await failRawPayload(prisma, vault, raw.id, expected ? error.message : "The importer failed while reading the file.");
+    // A file the format refuses is the user's to fix (4xx, with the reason); anything else is a
+    // defect here and answers 500 without details.
+    if (expected) throw bad(error.message, error instanceof UploadError ? error.status : 400);
+    throw error;
   }
 
   return stageParsed(prisma, vault, { raw, fileName, format, reason, options, parsed, warnings });
@@ -274,7 +276,7 @@ async function stageParsed(
     if (earlier.length) {
       const totals = new Set(parsed.periodTotals);
       transactions = transactions.filter((tx) => !totals.has(tx));
-      const covered = earlier.map((p) => `${p.from} to ${p.to}`).join(", ");
+      const covered = [...new Set(earlier.map((p) => `${p.from} to ${p.to}`))].sort().join(", ");
       for (const tx of parsed.periodTotals) {
         heldOut.push({
           location: "Cash Report (a total for the whole period)",
@@ -307,7 +309,7 @@ async function stageParsed(
   // Warnings that guard against a doubled or misplaced ledger.
   const sameFile = (await findRawPayloadsByContent(prisma, vault, raw.content)).filter((payload) => payload.id !== raw.id && payload.replayStatus !== "FAILED");
   if (sameFile.length) {
-    warnings.push(`You uploaded this exact file before (${sameFile.length === 1 ? "once" : `${sameFile.length} times`}, last on ${sameFile[0].createdAt.toISOString().slice(0, 10)}). Rows already in the ledger are duplicates and are not added again.`);
+    warnings.push(`You uploaded this exact file before (${sameFile.length === 1 ? "once" : `${sameFile.length} times`}, last on ${sameFile[0].createdAt.toISOString().slice(0, 10)}). Rows the account already has are duplicates and are not added again.`);
   }
   const targetIds = [...existingByKey.values()].filter((a): a is NonNullable<typeof a> => a !== null).map((a) => a.id);
   const keys: string[] = [];

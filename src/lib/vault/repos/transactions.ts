@@ -257,6 +257,21 @@ export async function insertTransactionIfNew(db: Db, vault: VaultContext, input:
   return row ? decode(vault, row) : null;
 }
 
+/**
+ * Inserts transactions in the given order (ids sort in that order), each unless the account
+ * already has one with the same import identity, in statements of 1,000. Returns, aligned with
+ * `inputs`, the stored row or null where one already existed.
+ */
+export async function insertTransactionsIfNew(db: Db, vault: VaultContext, inputs: readonly NewTransaction[]): Promise<Array<VaultTransaction | null>> {
+  const rows = inputs.map((input) => rowData(vault, input));
+  const stored = new Map<string, VaultTransaction>();
+  for (let i = 0; i < rows.length; i += 1000) {
+    const created = await db.transaction.createManyAndReturn({ data: rows.slice(i, i + 1000), skipDuplicates: true, select: SELECT });
+    for (const row of created) stored.set(row.id, decode(vault, row));
+  }
+  return rows.map((row) => stored.get(row.id as string) ?? null);
+}
+
 /** Inserts transactions in the given order (ids sort in that order) and returns their ids. */
 export async function insertTransactions(db: Db, vault: VaultContext, inputs: NewTransaction[]): Promise<string[]> {
   const rows = inputs.map((input) => rowData(vault, input));
@@ -271,6 +286,26 @@ export async function findByImportIdentity(db: Db, vault: VaultContext, accountI
     select: SELECT
   });
   return row ? decode(vault, row) : null;
+}
+
+/**
+ * The account's transactions with any of these dedupe keys, by dedupe key (one query per 5,000
+ * keys on the import-identity blind index). A commit classifies a whole batch against it.
+ */
+export async function findByImportIdentities(db: Db, vault: VaultContext, accountId: string, dedupKeys: readonly string[]): Promise<Map<string, VaultTransaction>> {
+  const found = new Map<string, VaultTransaction>();
+  const unique = [...new Set(dedupKeys)];
+  for (let i = 0; i < unique.length; i += 5000) {
+    const rows = await db.transaction.findMany({
+      where: { userId: vault.userId, accountId, importIdentity: { in: unique.slice(i, i + 5000).map((key) => importIdentityIndex(vault, key)) } },
+      select: SELECT
+    });
+    for (const row of rows) {
+      const transaction = decode(vault, row);
+      found.set(transaction.dedupKey, transaction);
+    }
+  }
+  return found;
 }
 
 /**

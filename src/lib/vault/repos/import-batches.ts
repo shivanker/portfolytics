@@ -250,6 +250,31 @@ export async function updateImportRow(
   });
 }
 
+export type ImportRowUpdate = {
+  row: VaultImportRow;
+  change: { disposition: ImportRowDisposition; dedupKey: string | null; transactionId: string | null; errors: JsonValue | null };
+};
+
+/**
+ * Records many rows' classifications at commit time in a few statements (500 rows each), each
+ * payload re-sealed exactly as `updateImportRow` seals it. Only rows of the user's own batches
+ * are touched.
+ */
+export async function updateImportRows(db: Db, vault: VaultContext, updates: readonly ImportRowUpdate[]): Promise<void> {
+  for (let i = 0; i < updates.length; i += 500) {
+    const values = updates.slice(i, i + 500).map(({ row, change }) => {
+      const payload: RowPayload = { importBatchId: row.importBatchId, rowNumber: row.rowNumber, disposition: change.disposition, canonical: row.canonical, errors: change.errors, dedupKey: change.dedupKey };
+      const sealed = Buffer.from(sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), payload));
+      return Prisma.sql`(${row.id}, ${change.disposition}::"ImportRowDisposition", ${change.transactionId}::text, ${sealed}::bytea)`;
+    });
+    await db.$executeRaw(Prisma.sql`
+      UPDATE "ImportRow" AS r
+      SET disposition = v.disposition, "transactionId" = v.transaction_id, payload = v.payload
+      FROM (VALUES ${Prisma.join(values)}) AS v(id, disposition, transaction_id, payload)
+      WHERE r.id = v.id AND r."importBatchId" IN (SELECT id FROM "ImportBatch" WHERE "userId" = ${vault.userId})`);
+  }
+}
+
 /**
  * STAGED to COMMITTED with the commit's counts. `statement`, when given, replaces the batch's
  * statement summary (the commit records what happened to the staged evidence), re-sealed with
