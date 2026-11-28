@@ -3,6 +3,15 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 
+type PrepareResponse = {
+  status: "WORKING" | "DONE" | "DISABLED";
+  instrumentsPending: number;
+  listingsPending: number;
+};
+
+/** Calls made at most while preparing market data after a commit (each is a few seconds). */
+const MAX_PREPARE_CALLS = 30;
+
 type Preview = {
   id: string;
   rowCount: number;
@@ -17,6 +26,7 @@ export function ImportForm() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [preparing, setPreparing] = useState<string | null>(null);
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -38,13 +48,37 @@ export function ImportForm() {
     if (!preview) return;
     setLoading(true);
     const response = await fetch(`/api/imports/${preview.id}/commit`, { method: "POST" });
-    setLoading(false);
     if (!response.ok) {
+      setLoading(false);
       const body = await response.json();
       setError(body.error ?? "Commit failed");
       return;
     }
+    await prepareMarketData();
+    setLoading(false);
     router.refresh();
+  }
+
+  /**
+   * Finds market listings and price history for the newly imported instruments in short calls,
+   * then rebuilds the valuation. The import already stands; valuation uses trade-price
+   * estimates for anything still without closes, so a failure here is not an error.
+   */
+  async function prepareMarketData() {
+    setPreparing("Preparing market data...");
+    try {
+      for (let call = 0; call < MAX_PREPARE_CALLS; call++) {
+        const response = await fetch("/api/market-data/prepare", { method: "POST" });
+        if (!response.ok) break;
+        const body = (await response.json()) as PrepareResponse;
+        if (body.status !== "WORKING") break;
+        setPreparing(`Preparing market data: ${body.instrumentsPending} instruments to look up, ${body.listingsPending} price histories to fetch...`);
+      }
+    } catch {
+      // Leave it to the next import or Update now.
+    } finally {
+      setPreparing(null);
+    }
   }
 
   return (
@@ -101,6 +135,11 @@ export function ImportForm() {
         </div>
       </form>
       {error ? <p className="mt-4 rounded bg-red-50 p-3 text-sm text-red-700">{error}</p> : null}
+      {preparing ? (
+        <p className="mt-4 rounded bg-paper p-3 text-sm text-ink" role="status">
+          {preparing}
+        </p>
+      ) : null}
       {preview ? (
         <div className="mt-5 rounded border border-line bg-paper p-4">
           <div className="grid gap-3 text-sm md:grid-cols-5">

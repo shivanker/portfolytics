@@ -144,6 +144,12 @@ async function planListings(
   return { plans, skipped };
 }
 
+/** Listings whose stored history does not yet reach back to their need (what a backfill fetches). */
+export async function countListingsNeedingHistory(prisma: PrismaClient, now: Date): Promise<number> {
+  const { plans } = await planListings(prisma, now, { full: false, symbols: null, newOnly: true, skipFetchedWithinMs: null });
+  return plans.length;
+}
+
 type RunState = {
   prisma: PrismaClient;
   providers: MarketDataProviders;

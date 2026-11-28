@@ -23,7 +23,7 @@ import type {
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { refreshMarketData } from "@/lib/market-data/refresh";
 import { resolveInstrumentLinks } from "@/lib/market-data/resolution";
-import { backfillNewInstruments, BUDGET_RESERVE_MS, runScheduledMarketData } from "@/lib/market-data/jobs";
+import { backfillNewInstruments, BUDGET_RESERVE_MS, prepareMarketData, runScheduledMarketData } from "@/lib/market-data/jobs";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -755,6 +755,33 @@ describe("market-data jobs", () => {
     const benchmarkCall = prices.calls.find((entry) => entry.symbol === "VWRP.L")!;
     expect(benchmarkCall.from).toBe(addDays("2024-01-01", -30));
     expect(toDbDate(call.to).getTime()).toBe(toDbDate("2024-01-10").getTime());
+  });
+
+  it("prepare works through a new portfolio in short calls until nothing is left", async () => {
+    const { prices, providers } = fakeProviders();
+    const { context, instrument } = await setupXyz(prices);
+    const clock = steppingClock(prices, 20_000);
+    const deps = { prisma, providers, now: () => NOW_1, clock };
+    const facts = await factsOf(context);
+
+    // 8 s budget, 4 s reserve, 20 s per fetch: one unit of provider work per call.
+    const first = await prepareMarketData(deps, facts);
+    expect(first).toMatchObject({ status: "WORKING", instrumentsPending: 0, listingsPending: 4 });
+    expect((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).status).toBe(MarketLinkStatus.RESOLVED);
+    const progress = [first.listingsPending];
+    let step = first;
+    for (let call = 0; call < 10 && step.status === "WORKING"; call++) {
+      step = await prepareMarketData(deps, facts);
+      progress.push(step.listingsPending);
+    }
+    expect(step).toMatchObject({ status: "DONE", instrumentsPending: 0, listingsPending: 0 });
+    expect(progress).toEqual([4, 3, 2, 1, 0]);
+    expect(new Set(prices.calls.map((call) => call.symbol))).toEqual(new Set(["XYZ", ...SEEDED_BENCHMARKS.map((b) => b.symbol)]));
+    // Nothing left: a further call makes no request.
+    const calls = prices.calls.length;
+    expect((await prepareMarketData(deps, facts)).status).toBe("DONE");
+    expect(prices.calls).toHaveLength(calls);
+    expect(await prepareMarketData({ prisma, now: () => NOW_1 }, facts)).toMatchObject({ status: "DISABLED" });
   });
 
   it("an import commit records shared needs, never raising them", async () => {

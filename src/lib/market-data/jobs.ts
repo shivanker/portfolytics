@@ -19,12 +19,14 @@ import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
-import { refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
+import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
 
 /** The cron route's budget: well inside a 60-second serverless limit. */
 export const CRON_BUDGET_MS = 45_000;
 /** The post-import backfill's budget: the import response should not wait long. */
 export const POST_IMPORT_BUDGET_MS = 10_000;
+/** One prepare call's budget: short calls the client repeats while it shows progress. */
+export const PREPARE_BUDGET_MS = 8_000;
 /** No new unit of provider work starts with less than this left (see `budget.ts`). */
 export const BUDGET_RESERVE_MS = 4_000;
 /**
@@ -173,4 +175,49 @@ export async function pendingInstruments(prisma: PrismaClient, facts: Map<string
     if (!link) return true;
     return (link.status === "UNRESOLVED" || link.status === "PRICE_CHECK_FAILED") && (!link.nextAttemptAt || link.nextAttemptAt <= now);
   }).length;
+}
+
+export type PrepareProgress = {
+  /** WORKING: call again. DONE: nothing left to fetch now. DISABLED: market data is off. */
+  status: "WORKING" | "DONE" | "DISABLED";
+  /** The user's instruments still without a link (or with a retry due). */
+  instrumentsPending: number;
+  /** Listings whose history does not yet reach back far enough. */
+  listingsPending: number;
+  run: MarketDataRunSummary | null;
+};
+
+/**
+ * One short step of preparing market data for a signed-in user's newly imported portfolio,
+ * for `POST /api/market-data/prepare`: resolve the user's pending instruments against the
+ * user's trades (with the FX fill), else backfill listings that still need their history
+ * (without FX, so repeated calls make no needless request), within `budgetMs`. Returns what is
+ * left; the client calls again until DONE. A listing that keeps failing backs off and stops
+ * counting, so the loop ends.
+ */
+export async function prepareMarketData(
+  deps: MarketDataJobDeps,
+  facts: Map<string, InstrumentFacts>,
+  options: { budgetMs?: number } = {}
+): Promise<PrepareProgress> {
+  const now = deps.now?.() ?? new Date();
+  const providers = interactiveProviders(deps);
+  if (!providers) return { status: "DISABLED", instrumentsPending: 0, listingsPending: 0, run: null };
+  const budget = timeBudget(options.budgetMs ?? PREPARE_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS, now: deps.clock });
+  let run: MarketDataRunResult | null = null;
+  if ((await pendingInstruments(deps.prisma, facts, now)) > 0) {
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts }));
+  } else if ((await countListingsNeedingHistory(deps.prisma, now)) > 0) {
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, fx: false }));
+  }
+  const after = deps.now?.() ?? new Date();
+  const instrumentsPending = await pendingInstruments(deps.prisma, facts, after);
+  const listingsPending = await countListingsNeedingHistory(deps.prisma, after);
+  const stalled = run?.status === "PARTIAL" && "report" in run && run.report.rateLimited;
+  return {
+    status: (instrumentsPending > 0 || listingsPending > 0) && !stalled ? "WORKING" : "DONE",
+    instrumentsPending,
+    listingsPending,
+    run: run ? summarizeRun(run) : null
+  };
 }
