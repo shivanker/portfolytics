@@ -861,8 +861,9 @@ export function loadLedger(ctx: AnalyticsContext): Promise<LedgerRow[]> {
         : []
       ).map((i) => [i.id, i])
     );
-    // An exact copy into the project's Decimal (no rounding, no string round trip).
-    const exact = (value: Decimal.Value) => D(value);
+    // The loader already returns the project's Decimal; decimal.js values are immutable, so
+    // they are shared rather than copied.
+    const exact = (value: Decimal) => value;
     const days = new Map<number, LocalDate>();
     const localDate = (instant: Date) => {
       let day = days.get(instant.getTime());

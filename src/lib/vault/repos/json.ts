@@ -14,3 +14,32 @@ export const zJson: z.ZodType<JsonValue> = z.lazy(() =>
 export function asJson(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
 }
+
+/**
+ * True when `value` is plain JSON that `zJson` accepts unchanged: strings, finite numbers,
+ * booleans, null, dense arrays, and plain objects (no class instances) of those. Stricter
+ * than `zJson` where they differ; used by fast payload checks, which fall back to the schema.
+ */
+export function isPlainJson(value: unknown, depth = 0): value is JsonValue {
+  if (depth > 64) return false;
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+      return true;
+    case "number":
+      return Number.isFinite(value);
+    case "object": {
+      if (value === null) return true;
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i += 1) if (!(i in value) || !isPlainJson(value[i], depth + 1)) return false;
+        return true;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return false;
+      for (const key of Object.keys(value)) if (!isPlainJson((value as Record<string, unknown>)[key], depth + 1)) return false;
+      return true;
+    }
+    default:
+      return false;
+  }
+}

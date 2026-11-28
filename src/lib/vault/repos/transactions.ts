@@ -18,11 +18,11 @@
  */
 import { Prisma, TransactionSource, TransactionType } from "@prisma/client";
 import { z } from "zod";
-import type { Decimal } from "@/lib/decimal";
+import { Decimal } from "@/lib/decimal";
 import { definePayloadCodec, zFiniteDecimal } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { importIdentityIndex, instrumentIndex, instrumentIndexOrNull } from "@/lib/vault/indexes";
-import { zJson, type JsonValue } from "@/lib/vault/repos/json";
+import { isPlainJson, zJson, type JsonValue } from "@/lib/vault/repos/json";
 import { checkCopies, checkIndex, newRowId, openColumn, sealColumn, storedNumeric, storedNumericOrNull, type Db } from "@/lib/vault/rows";
 
 const transactionPayload = z
@@ -48,7 +48,54 @@ const transactionPayload = z
   .strict();
 type TransactionPayload = z.infer<typeof transactionPayload>;
 
-export const TRANSACTION_PAYLOAD = definePayloadCodec<TransactionPayload>("vault.transaction", transactionPayload);
+/** The schema itself, for the test that the hand-written check agrees with it. */
+export const TRANSACTION_PAYLOAD_SCHEMA = transactionPayload;
+
+const TRANSACTION_KEYS: ReadonlySet<string> = new Set(Object.keys(transactionPayload.shape));
+const TRANSACTION_TYPES: ReadonlySet<unknown> = new Set(Object.values(TransactionType));
+const TRANSACTION_SOURCES: ReadonlySet<unknown> = new Set(Object.values(TransactionSource));
+
+const isString = (value: unknown): value is string => typeof value === "string";
+const isStringOrNull = (value: unknown) => value === null || typeof value === "string";
+const isValidDate = (value: unknown) => value instanceof Date && !Number.isNaN(value.getTime());
+const isFiniteDecimal = (value: unknown) => Decimal.isDecimal(value) && (value as Decimal).isFinite();
+const isFiniteDecimalOrNull = (value: unknown) => value === null || isFiniteDecimal(value);
+
+/**
+ * Exactly the checks of `transactionPayload` (a strict object: these keys and no other, each of
+ * its type), written out by hand because the ledger decodes thousands of these per request.
+ * `vault-repositories` and the codec tests check that it agrees with the schema.
+ */
+export function isTransactionPayload(value: unknown): value is TransactionPayload {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v);
+  if (keys.length !== TRANSACTION_KEYS.size) return false;
+  for (const key of keys) if (!TRANSACTION_KEYS.has(key)) return false;
+  return (
+    isString(v.accountId) &&
+    TRANSACTION_TYPES.has(v.type) &&
+    isValidDate(v.tradeDate) &&
+    TRANSACTION_SOURCES.has(v.source) &&
+    isStringOrNull(v.instrumentId) &&
+    (v.settleDate === null || isValidDate(v.settleDate)) &&
+    isString(v.currency) &&
+    isFiniteDecimalOrNull(v.quantity) &&
+    isFiniteDecimalOrNull(v.price) &&
+    isFiniteDecimal(v.amount) &&
+    isFiniteDecimal(v.fees) &&
+    isFiniteDecimal(v.taxes) &&
+    isFiniteDecimalOrNull(v.fxRate) &&
+    isStringOrNull(v.externalId) &&
+    isStringOrNull(v.description) &&
+    (v.metadata === null || isPlainJson(v.metadata)) &&
+    isString(v.dedupKey)
+  );
+}
+
+export const TRANSACTION_PAYLOAD = definePayloadCodec<TransactionPayload>("vault.transaction", transactionPayload, { accept: isTransactionPayload });
 
 export type VaultTransaction = {
   id: string;
@@ -119,7 +166,10 @@ type StoredTransaction = Prisma.TransactionGetPayload<{ select: typeof SELECT }>
 
 const column = (rowId: string) => ({ table: "Transaction", column: "payload", rowId }) as const;
 
-function decode(vault: VaultContext, row: StoredTransaction): VaultTransaction {
+/** Recomputes instrument blind indexes, each distinct instrument once (for one read only). */
+type IndexMemo = Map<string, string>;
+
+function decode(vault: VaultContext, row: StoredTransaction, instrumentIndexes?: IndexMemo): VaultTransaction {
   const payload = openColumn(vault, TRANSACTION_PAYLOAD, column(row.id), row.payload);
   checkCopies("Transaction", row.id, {
     accountId: [row.accountId, payload.accountId],
@@ -128,7 +178,12 @@ function decode(vault: VaultContext, row: StoredTransaction): VaultTransaction {
     source: [row.source, payload.source]
   });
   checkIndex("Transaction", row.id, "importIdentity", row.importIdentity, importIdentityIndex(vault, payload.dedupKey));
-  checkIndex("Transaction", row.id, "instrumentIndex", row.instrumentIndex, instrumentIndexOrNull(vault, payload.instrumentId));
+  let expectedInstrumentIndex: string | null = null;
+  if (payload.instrumentId !== null) {
+    expectedInstrumentIndex = instrumentIndexes?.get(payload.instrumentId) ?? instrumentIndex(vault, payload.instrumentId);
+    instrumentIndexes?.set(payload.instrumentId, expectedInstrumentIndex);
+  }
+  checkIndex("Transaction", row.id, "instrumentIndex", row.instrumentIndex, expectedInstrumentIndex);
   return {
     id: row.id,
     userId: row.userId,
@@ -229,7 +284,8 @@ export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTran
     FROM "Transaction"
     WHERE "userId" = ${vault.userId}
     ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
-  return rows.map((row) => decode(vault, row));
+  const instrumentIndexes: IndexMemo = new Map();
+  return rows.map((row) => decode(vault, row, instrumentIndexes));
 }
 
 /**

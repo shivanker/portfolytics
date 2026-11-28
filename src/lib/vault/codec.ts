@@ -191,13 +191,25 @@ function fromJson(value: Json): CodecValue {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(fromJson);
   const keys = Object.keys(value);
-  const tagKeys = keys.filter((key) => key.startsWith("$") && !key.startsWith("$$"));
-  if (tagKeys.length > 0) {
+  let tag: string | null = null;
+  for (const key of keys) {
+    if (key.charCodeAt(0) === 36 /* $ */ && key.charCodeAt(1) !== 36) {
+      tag = key;
+      break;
+    }
+  }
+  if (tag !== null) {
     if (keys.length !== 1) malformed();
-    return fromTagged(value, tagKeys[0]);
+    return fromTagged(value, tag);
   }
   const out: Record<string, CodecValue> = {};
-  for (const key of keys) defineKey(out, key.startsWith("$$") ? key.slice(1) : key, fromJson(value[key]));
+  for (const key of keys) {
+    const name = key.charCodeAt(0) === 36 ? key.slice(1) : key;
+    const child = fromJson(value[key]);
+    // Plain assignment is fast; "__proto__" must stay an own data property.
+    if (name === "__proto__") defineKey(out, name, child);
+    else out[name] = child;
+  }
   return out;
 }
 
@@ -215,12 +227,15 @@ export function encodeValue(value: unknown): Buffer {
   return Buffer.from(JSON.stringify(json), "utf8");
 }
 
+// Stateless; reused so each decode does not construct one.
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
 /** Decodes bytes made by `encodeValue`. Prefer a typed `definePayloadCodec`. */
 export function decodeValue(bytes: Uint8Array): CodecValue {
   if (!(bytes instanceof Uint8Array)) malformed();
   let parsed: Json;
   try {
-    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Json;
+    parsed = JSON.parse(UTF8.decode(bytes)) as Json;
   } catch {
     return malformed();
   }
@@ -240,12 +255,23 @@ export interface PayloadCodec<T> {
   decode(bytes: Uint8Array): T;
 }
 
+export interface PayloadCodecOptions<T> {
+  /**
+   * A hand-written check, for payloads decoded many times per request (the ledger), that
+   * accepts a decoded value only when the schema would accept it unchanged. Decode returns a
+   * value it accepts as is and sends anything else through the schema, which then throws the
+   * usual error, so the check may be stricter than the schema but never looser. A test must
+   * show it agrees with the schema (see the transaction payload's).
+   */
+  readonly accept?: (value: unknown) => value is T;
+}
+
 /**
  * A codec for one payload type. The schema's input and output types must be the same `T`
  * (no transforms that change the type), so that whatever `encode` writes, `decode` reads back
  * as the same `T`. Use `zDecimal`/`zFiniteDecimal` and `z.date()` for exact values.
  */
-export function definePayloadCodec<T>(name: string, schema: z.ZodType<T, ZodTypeDef, T>): PayloadCodec<T> {
+export function definePayloadCodec<T>(name: string, schema: z.ZodType<T, ZodTypeDef, T>, options: PayloadCodecOptions<T> = {}): PayloadCodec<T> {
   if (!/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(name)) throw new TypeError("Payload codec name must be an identifier");
   const check = (value: unknown): T => {
     const result = schema.safeParse(value);
@@ -275,6 +301,7 @@ export function definePayloadCodec<T>(name: string, schema: z.ZodType<T, ZodType
       } catch (error) {
         return rethrowNamed(error);
       }
+      if (options.accept?.(decoded)) return decoded as T;
       return check(decoded);
     }
   });
