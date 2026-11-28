@@ -35,7 +35,12 @@ describe("checkOrigin", () => {
 
 describe("proxy", () => {
   it("runs on every API route", () => {
-    expect(config.matcher).toBe("/api/:path*");
+    // The matcher now also covers pages (for the Content-Security-Policy nonce); what matters
+    // here is that no API path escapes it.
+    const [pattern] = config.matcher;
+    for (const path of ["/api/auth/login", "/api/imports/preview", "/api/imports/x/commit", "/api/export", "/api/cron/market-data"]) {
+      expect(new RegExp(`^${pattern}$`).test(path), path).toBe(true);
+    }
   });
 
   it("refuses a cross-site POST to an API route with 403", async () => {

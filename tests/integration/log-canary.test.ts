@@ -319,7 +319,8 @@ async function route(file: string, method: "GET" | "POST" | "PUT" | "PATCH" | "D
   const handler = mod[method];
   if (!handler) throw new Error(`${entry} is not exported`);
   const cookie = [...H.jar].map(([name, value]) => `${name}=${encodeURIComponent(value)}`).join("; ");
-  const headers: Record<string, string> = { origin: ORIGIN, ...(cookie ? { cookie } : {}), ...call.headers };
+  // As a browser sends them for a fetch from this application's own pages.
+  const headers: Record<string, string> = { origin: ORIGIN, "sec-fetch-site": "same-origin", ...(cookie ? { cookie } : {}), ...call.headers };
   let body: BodyInit | undefined;
   if (call.json !== undefined) {
     body = JSON.stringify(call.json);
@@ -524,6 +525,8 @@ async function run() {
   expect((await route("api/reconciliation/route.ts", "GET")).status).toBe(200);
   expect((await route("api/transactions/route.ts", "GET")).status).toBe(200);
   expect((await route("api/holdings/route.ts", "GET")).status).toBe(200);
+  // A link on another site: refused before anything is read (review finding 11).
+  expect((await route("api/export/route.ts", "GET", { headers: { "sec-fetch-site": "cross-site" } })).status).toBe(403);
   const exported = await route("api/export/route.ts", "GET");
   expect(exported.status).toBe(200);
   expect(await exported.text()).toContain(CANARY.accountName); // the export is the user's own data
