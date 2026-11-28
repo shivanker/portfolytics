@@ -17,6 +17,7 @@ import { Prisma, type AccountType, type PrismaClient, type ReconciliationStatus,
 import { institutionNames } from "@/lib/ledger/institutions";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountAggregates, accountExists, listAccounts } from "@/lib/vault/repos/accounts";
+import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broker-evidence";
 import { firstTradeDates, hasInstrumentTransaction, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
 
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -89,11 +90,6 @@ export async function loadTransactions(db: Db, vault: VaultContext): Promise<Loa
   }));
 }
 
-/** An exact copy of a stored numeric in the project's Decimal (the constructor never rounds). */
-function exact(value: Prisma.Decimal): Decimal {
-  return new Decimal(value.toString());
-}
-
 /** Broker positions that carry a market value: the valuation's price-only evidence. */
 export type LoadedPositionEvidence = {
   instrumentId: string;
@@ -103,24 +99,30 @@ export type LoadedPositionEvidence = {
   asOf: Date;
 };
 
+/**
+ * Every broker position with a market value, with its set's as-of time, from the user's
+ * snapshot sets in the order they were stored (creation time, then id; positions in report
+ * order). Decrypted through the broker-evidence repository, which checks each set's copies.
+ */
 export async function loadPositionEvidence(db: Db, vault: VaultContext): Promise<LoadedPositionEvidence[]> {
-  const rows = await db.positionSnapshot.findMany({
-    where: { marketValue: { not: null }, snapshotSet: { userId: vault.userId } },
-    select: { instrumentId: true, quantity: true, marketValue: true, currency: true, snapshotSet: { select: { asOf: true } } }
-  });
-  return rows.map((row) => ({ instrumentId: row.instrumentId, quantity: exact(row.quantity), marketValue: exact(row.marketValue as Prisma.Decimal), currency: row.currency, asOf: row.snapshotSet.asOf }));
+  const evidence: LoadedPositionEvidence[] = [];
+  for (const set of await listSnapshotSets(db, vault)) {
+    for (const position of set.positions) {
+      if (position.marketValue === null) continue;
+      evidence.push({ instrumentId: position.instrumentId, quantity: position.quantity, marketValue: position.marketValue, currency: position.currency, asOf: set.asOf });
+    }
+  }
+  return evidence;
 }
 
 /** Per account, the as-of time of its newest complete broker evidence (positions or cash). */
 export async function loadLatestEvidence(db: Db, vault: VaultContext, accountIds: string[]): Promise<Map<string, Date>> {
-  if (accountIds.length === 0) return new Map();
-  const rows = await db.brokerSnapshotSet.findMany({
-    where: { userId: vault.userId, accountId: { in: accountIds }, OR: [{ positionsComplete: true }, { cashComplete: true }] },
-    orderBy: [{ accountId: "asc" }, { asOf: "desc" }],
-    distinct: ["accountId"],
-    select: { accountId: true, asOf: true }
-  });
-  return new Map(rows.map((row) => [row.accountId, row.asOf]));
+  const latest = new Map<string, Date>();
+  for (const set of await listSnapshotSets(db, vault, { accountIds, complete: "any" })) {
+    const current = latest.get(set.accountId);
+    if (!current || set.asOf.getTime() > current.getTime()) latest.set(set.accountId, set.asOf);
+  }
+  return latest;
 }
 
 export type LoadedReconciliation = { asOf: Date; items: Array<{ accountId: string; status: ReconciliationStatus }> };
@@ -173,17 +175,16 @@ export type LedgerAggregates = {
  */
 export async function loadLedgerAggregates(db: Db, owner: { userId: string }): Promise<LedgerAggregates> {
   const userId = owner.userId;
-  const [rows, transactions, accounts] = await Promise.all([
-    db.$queryRaw<Array<Omit<LedgerAggregates, "accounts" | "transactions">>>(Prisma.sql`
+  const [rows, transactions, accounts, evidence] = await Promise.all([
+    db.$queryRaw<Array<Pick<LedgerAggregates, "baseCurrency" | "timeZone">>>(Prisma.sql`
     SELECT
       (SELECT "baseCurrency" FROM "User" WHERE id = ${userId}) AS "baseCurrency",
-      (SELECT "timeZone" FROM "UserAnalyticsSettings" WHERE "userId" = ${userId}) AS "timeZone",
-      (SELECT count(*)::text || ':' || coalesce(extract(epoch FROM max("createdAt"))::text, '')
-         FROM "BrokerSnapshotSet" WHERE "userId" = ${userId}) AS "evidence"`),
+      (SELECT "timeZone" FROM "UserAnalyticsSettings" WHERE "userId" = ${userId}) AS "timeZone"`),
     transactionAggregates(db, owner),
-    accountAggregates(db, owner)
+    accountAggregates(db, owner),
+    snapshotSetAggregates(db, owner)
   ]);
-  return { ...rows[0], transactions, accounts };
+  return { ...rows[0], transactions, accounts, evidence };
 }
 
 /** Each account's first trade date (metadata: trade dates stay plaintext). */

@@ -7,6 +7,8 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
+import { insertSnapshotSet, listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
+import { evidenceCounts, seedSnapshotSet } from "./helpers/evidence-seed";
 import { seedAccount } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 
@@ -127,14 +129,10 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       positionsComplete: true,
       cashComplete: true,
     });
-    const linkedRaw = await prisma.rawPayload.findUniqueOrThrow({
-      where: { id: raw.id },
-      include: {
-        brokerSnapshotSets: {
-          include: { positions: true, cashBalances: true },
-        },
-      },
-    });
+    const linkedRaw = {
+      ...(await prisma.rawPayload.findUniqueOrThrow({ where: { id: raw.id } })),
+      brokerSnapshotSets: await listSnapshotSets(prisma, user.vault, { rawPayloadId: raw.id }),
+    };
     expect(linkedRaw.replayStatus).toBe("PARSED");
     expect(linkedRaw.brokerSnapshotSets).toHaveLength(1);
     expect(linkedRaw.brokerSnapshotSets[0].positions).toHaveLength(1);
@@ -186,7 +184,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       status: "rejected",
       reason: { status: 409 },
     });
-    expect(await prisma.positionSnapshot.count()).toBe(1);
+    expect((await evidenceCounts(prisma, user.vault)).positions).toBe(1);
   });
 
   it("keeps repeated reports as distinct timestamp-tied occurrences", async () => {
@@ -233,7 +231,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       rawPayloadId: duplicateRaw.id,
     });
     expect(repeated.snapshotSet.rawPayloadId).toBe(duplicateRaw.id);
-    expect(await prisma.positionSnapshot.count()).toBe(2);
+    expect((await evidenceCounts(prisma, user.vault)).positions).toBe(2);
     expect(await prisma.brokerSnapshotSet.count()).toBe(2);
     await expect(
       prisma.rawPayload.findUniqueOrThrow({ where: { id: duplicateRaw.id } }),
@@ -279,8 +277,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       }),
     ).rejects.toMatchObject({ status: 400 });
 
-    expect(await prisma.positionSnapshot.count()).toBe(0);
-    expect(await prisma.cashBalanceSnapshot.count()).toBe(0);
+    expect(await evidenceCounts(prisma, user.vault)).toEqual({ sets: 0, positions: 0, cashBalances: 0 });
     await expect(
       prisma.rawPayload.findUniqueOrThrow({ where: { id: raw.id } }),
     ).resolves.toMatchObject({ replayStatus: "PENDING" });
@@ -334,8 +331,7 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
         accountId: owner.account.id,
       }),
     ).rejects.toMatchObject({ status: 404 });
-    expect(await prisma.positionSnapshot.count()).toBe(0);
-    expect(await prisma.cashBalanceSnapshot.count()).toBe(0);
+    expect(await evidenceCounts(prisma, owner.user.vault, other.user.vault)).toEqual({ sets: 0, positions: 0, cashBalances: 0 });
   });
 
   it("rejects provider and kind mismatches", async () => {
@@ -374,33 +370,18 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     await expect(
       storeBrokerSnapshots({ ...base, source: TransactionSource.CSV }),
     ).rejects.toMatchObject({ status: 400 });
-    expect(await prisma.positionSnapshot.count()).toBe(0);
+    expect((await evidenceCounts(prisma, first.user.vault)).positions).toBe(0);
   });
 
-  it("enforces payload foreign keys and preserves snapshots when evidence is deleted", async () => {
+  // The position and cash tables (and their foreign keys to the set and to Instrument) went
+  // when WP5b folded them into the set's sealed payload; what remains to check is that the
+  // normalized evidence outlives its raw payload.
+  it("preserves snapshots when evidence is deleted", async () => {
     const { user, account } = await createContext({
       email: "snapshot-fk@example.com",
     });
     const instrument = await createInstrument();
     const asOf = new Date("2026-08-13T12:00:00.000Z");
-    await expect(
-      prisma.positionSnapshot.create({
-        data: {
-          snapshotSetId: "missing-snapshot-set",
-          instrumentId: instrument.id,
-          quantity: "1",
-        },
-      }),
-    ).rejects.toMatchObject({ code: "P2003" });
-    await expect(
-      prisma.cashBalanceSnapshot.create({
-        data: {
-          snapshotSetId: "missing-snapshot-set",
-          currency: "GBP",
-          balance: "1",
-        },
-      }),
-    ).rejects.toMatchObject({ code: "P2003" });
 
     const raw = await storeRawPayload({
       prisma,
@@ -409,47 +390,23 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       provider: "manual",
       content: "{}",
     });
-    const snapshotSet = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        rawPayloadId: raw.id,
-        source: TransactionSource.MANUAL,
-        asOf,
-        positionsComplete: true,
-        cashComplete: true,
-      },
-    });
-    const position = await prisma.positionSnapshot.create({
-      data: {
-        snapshotSetId: snapshotSet.id,
-        instrumentId: instrument.id,
-        quantity: "1",
-      },
-    });
-    const cash = await prisma.cashBalanceSnapshot.create({
-      data: {
-        snapshotSetId: snapshotSet.id,
-        currency: "GBP",
-        balance: "5",
-      },
+    const snapshotSet = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      rawPayloadId: raw.id,
+      asOf,
+      positionsComplete: true,
+      cashComplete: true,
+      positions: [{ instrumentId: instrument.id, quantity: "1" }],
+      cashBalances: [{ currency: "GBP", balance: "5" }],
     });
 
     await prisma.rawPayload.delete({ where: { id: raw.id } });
-    await expect(
-      prisma.brokerSnapshotSet.findUniqueOrThrow({
-        where: { id: snapshotSet.id },
-      }),
-    ).resolves.toMatchObject({ rawPayloadId: null });
-    await expect(
-      prisma.positionSnapshot.findUniqueOrThrow({ where: { id: position.id } }),
-    ).resolves.toMatchObject({ snapshotSetId: snapshotSet.id });
-    await expect(
-      prisma.cashBalanceSnapshot.findUniqueOrThrow({ where: { id: cash.id } }),
-    ).resolves.toMatchObject({ snapshotSetId: snapshotSet.id });
-    await expect(
-      prisma.instrument.delete({ where: { id: instrument.id } }),
-    ).rejects.toMatchObject({ code: "P2003" });
+    const [kept] = await listSnapshotSets(prisma, user.vault);
+    expect(kept).toMatchObject({ id: snapshotSet.id, rawPayloadId: null });
+    expect(kept.positions).toEqual([
+      expect.objectContaining({ instrumentId: instrument.id }),
+    ]);
+    expect(kept.cashBalances.map((cash) => [cash.currency, cash.balance.toString()])).toEqual([["GBP", "5"]]);
   });
 
   it("enforces account ownership for snapshot-set parents in the database", async () => {
@@ -457,15 +414,15 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     const other = await createContext({ email: "snapshot-parent-other@example.com" });
 
     await expect(
-      prisma.brokerSnapshotSet.create({
-        data: {
-          userId: owner.user.id,
-          accountId: other.account.id,
-          source: TransactionSource.MANUAL,
-          asOf: new Date("2026-08-13T12:00:00.000Z"),
-          positionsComplete: true,
-          cashComplete: false,
-        },
+      insertSnapshotSet(prisma, owner.user.vault, {
+        accountId: other.account.id,
+        rawPayloadId: null,
+        source: TransactionSource.MANUAL,
+        asOf: new Date("2026-08-13T12:00:00.000Z"),
+        positionsComplete: true,
+        cashComplete: false,
+        positions: [],
+        cashBalances: [],
       }),
     ).rejects.toMatchObject({ code: "P2003" });
     expect(await prisma.brokerSnapshotSet.count()).toBe(0);

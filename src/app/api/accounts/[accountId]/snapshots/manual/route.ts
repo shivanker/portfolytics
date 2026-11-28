@@ -27,8 +27,8 @@ export async function POST(
       {
         ...result,
         counts: {
-          positions: result.positionSnapshotIds.length,
-          cashBalances: result.cashSnapshotIds.length,
+          positions: result.positionCount,
+          cashBalances: result.cashBalanceCount,
         },
       },
       { status: 201 },

@@ -8,6 +8,7 @@ import {
 import { D } from "@/lib/decimal";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountExists } from "@/lib/vault/repos/accounts";
+import { insertSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { claimRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
 
 type DecimalInput = Prisma.Decimal | string;
@@ -95,8 +96,6 @@ export async function storeBrokerSnapshots(params: {
     positions,
     cashBalances,
   } = params;
-  const userId = vault.userId;
-
   if (!positionsComplete && !cashComplete) {
     throw Object.assign(new Error("At least one snapshot domain must be complete"), {
       status: 400,
@@ -173,54 +172,35 @@ export async function storeBrokerSnapshots(params: {
         });
       }
 
-      const snapshotSet = await tx.brokerSnapshotSet.create({
-        data: {
-          userId,
-          accountId,
-          rawPayloadId,
-          source,
-          asOf,
-          positionsComplete,
-          cashComplete,
-        },
+      // One sealed row holds the whole report, so it is stored completely or not at all.
+      const snapshotSet = await insertSnapshotSet(tx, vault, {
+        accountId,
+        rawPayloadId,
+        source,
+        asOf,
+        positionsComplete,
+        cashComplete,
+        positions: positions.map((position) => ({
+          instrumentId: position.instrumentId,
+          quantity: decimalString(position.quantity, "Position quantity"),
+          marketValue:
+            position.marketValue === undefined || position.marketValue === null
+              ? null
+              : decimalString(position.marketValue, "Position market value"),
+          currency: position.currency
+            ? currencyCode(position.currency, "Position currency")
+            : null,
+        })),
+        cashBalances: cashBalances.map((cash) => ({
+          currency: currencyCode(cash.currency, "Cash currency"),
+          balance: decimalString(cash.balance, "Cash balance"),
+        })),
       });
-
-      const storedPositions = await Promise.all(
-        positions.map((position) =>
-          tx.positionSnapshot.create({
-            data: {
-              snapshotSetId: snapshotSet.id,
-              instrumentId: position.instrumentId,
-              quantity: decimalString(position.quantity, "Position quantity"),
-              marketValue:
-                position.marketValue === undefined ||
-                position.marketValue === null
-                  ? undefined
-                  : decimalString(position.marketValue, "Position market value"),
-              currency: position.currency
-                ? currencyCode(position.currency, "Position currency")
-                : undefined,
-            },
-          }),
-        ),
-      );
-
-      const storedCashBalances = await Promise.all(
-        cashBalances.map((cash) =>
-          tx.cashBalanceSnapshot.create({
-            data: {
-              snapshotSetId: snapshotSet.id,
-              currency: currencyCode(cash.currency, "Cash currency"),
-              balance: decimalString(cash.balance, "Cash balance"),
-            },
-          }),
-        ),
-      );
 
       return {
         snapshotSet,
-        positions: storedPositions,
-        cashBalances: storedCashBalances,
+        positions: snapshotSet.positions,
+        cashBalances: snapshotSet.cashBalances,
       };
     })
     .catch((error: unknown) => {

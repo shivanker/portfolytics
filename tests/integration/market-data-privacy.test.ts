@@ -15,6 +15,7 @@ import type { DailyBarsResult, MarketDataProviders, RawExchange } from "@/lib/ma
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
+import { VAULT_MANIFEST } from "@/lib/vault/manifest";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
@@ -25,8 +26,8 @@ const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 
 /** Shared reference data: the only models the cron may touch. */
 const SHARED_MODELS = new Set(["Institution", "Instrument", "InstrumentAlias", "MarketSymbol", "MarketPrice", "MarketSplit", "FxRate", "FxCurrencyNeed", "InstrumentMarketLink", "Benchmark", "MarketDataFetch"]);
-/** Every other table: a user's rows or a user's preferences. */
-const PRIVATE_TABLES = ["User", "Account", "RawPayload", "ImportBatch", "ImportRow", "Transaction", "BrokerSnapshotSet", "PositionSnapshot", "CashBalanceSnapshot", "ReconciliationRun", "ReconciliationItem", "UserInstrumentClassification", "UserAnalyticsSettings", "ValuationSnapshot"];
+/** Every other table, from the vault manifest: a user's rows or a user's preferences. */
+const PRIVATE_TABLES = Object.keys(VAULT_MANIFEST).filter((model) => !SHARED_MODELS.has(model));
 
 function raw(status: number, body: string): RawExchange {
   return { url: "https://fake.test/", status, body, startedAt: new Date(), durationMs: 1, attempts: 1 };

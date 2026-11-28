@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
+import { seedSnapshotSet } from "./helpers/evidence-seed";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 
@@ -130,19 +131,14 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       currency: "GBP",
       amount: "25",
     });
-    await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-12T00:00:00.000Z"),
-        positionsComplete: false,
-        cashComplete: false,
-        positions: {
-          create: [{ instrumentId: instrument.id, quantity: "999" }],
-        },
-        cashBalances: { create: [{ currency: "GBP", balance: "999" }] },
-      },
+    await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-12T00:00:00.000Z"),
+      positionsComplete: false,
+      cashComplete: false,
+      positions: [{ instrumentId: instrument.id, quantity: "999" }],
+      cashBalances: [{ currency: "GBP", balance: "999" }],
     });
 
     const run = await runReconciliation(prisma, user.vault);
@@ -187,32 +183,24 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       quantity: "5",
       key: "exited-position",
     });
-    await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-10T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: {
-          create: [
-            { instrumentId: first.id, quantity: "10" },
-            { instrumentId: exited.id, quantity: "5" },
-          ],
-        },
-      },
+    await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-10T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [
+          { instrumentId: first.id, quantity: "10" },
+          { instrumentId: exited.id, quantity: "5" },
+        ],
     });
-    const newest = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-11T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: { create: [{ instrumentId: first.id, quantity: "10" }] },
-      },
+    const newest = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-11T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: first.id, quantity: "10" }],
     });
 
     const run = await runReconciliation(prisma, user.vault);
@@ -247,45 +235,34 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       currency: "USD",
       amount: "50",
     });
-    await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-10T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: true,
-        positions: { create: [{ instrumentId: instrument.id, quantity: "10" }] },
-        cashBalances: {
-          create: [
-            { currency: "GBP", balance: "100" },
-            { currency: "USD", balance: "50" },
-          ],
-        },
-      },
+    await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-10T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: true,
+      positions: [{ instrumentId: instrument.id, quantity: "10" }],
+      cashBalances: [
+          { currency: "GBP", balance: "100" },
+          { currency: "USD", balance: "50" },
+        ],
     });
-    const latestPosition = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-11T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: { create: [{ instrumentId: instrument.id, quantity: "9" }] },
-      },
+    const latestPosition = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-11T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: instrument.id, quantity: "9" }],
     });
-    const latestCash = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-12T00:00:00.000Z"),
-        positionsComplete: false,
-        cashComplete: true,
-        positions: { create: [{ instrumentId: instrument.id, quantity: "999" }] },
-        cashBalances: { create: [{ currency: "GBP", balance: "100" }] },
-      },
+    const latestCash = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-12T00:00:00.000Z"),
+      positionsComplete: false,
+      cashComplete: true,
+      positions: [{ instrumentId: instrument.id, quantity: "999" }],
+      cashBalances: [{ currency: "GBP", balance: "100" }],
     });
 
     const run = await runReconciliation(prisma, user.vault);
@@ -332,16 +309,13 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       provider: "manual",
       content: "{}",
     });
-    const set = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: account.id,
-        rawPayloadId: raw.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-13T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: true,
-      },
+    const set = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      rawPayloadId: raw.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-13T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: true,
     });
     await prisma.rawPayload.delete({ where: { id: raw.id } });
 
@@ -376,42 +350,33 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       key: "tie-position",
     });
     const asOf = new Date("2026-08-13T00:00:00.000Z");
-    await prisma.brokerSnapshotSet.create({
-      data: {
-        id: "tie-a",
-        userId: first.user.id,
-        accountId: first.account.id,
-        source: TransactionSource.MANUAL,
-        asOf,
-        createdAt: new Date("2026-08-13T01:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: { create: [{ instrumentId: instrument.id, quantity: "1" }] },
-      },
+    await seedSnapshotSet(prisma, first.user.vault, {
+      id: "tie-a",
+      accountId: first.account.id,
+      source: TransactionSource.MANUAL,
+      asOf,
+      createdAt: new Date("2026-08-13T01:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: instrument.id, quantity: "1" }],
     });
-    const latest = await prisma.brokerSnapshotSet.create({
-      data: {
-        id: "tie-z",
-        userId: first.user.id,
-        accountId: first.account.id,
-        source: TransactionSource.MANUAL,
-        asOf,
-        createdAt: new Date("2026-08-13T01:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: { create: [{ instrumentId: instrument.id, quantity: "3" }] },
-      },
+    const latest = await seedSnapshotSet(prisma, first.user.vault, {
+      id: "tie-z",
+      accountId: first.account.id,
+      source: TransactionSource.MANUAL,
+      asOf,
+      createdAt: new Date("2026-08-13T01:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: instrument.id, quantity: "3" }],
     });
-    await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: other.user.id,
-        accountId: other.account.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-14T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: { create: [{ instrumentId: instrument.id, quantity: "999" }] },
-      },
+    await seedSnapshotSet(prisma, other.user.vault, {
+      accountId: other.account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-14T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: instrument.id, quantity: "999" }],
     });
 
     const run = await runReconciliation(prisma, first.user.vault);
@@ -450,31 +415,21 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
       quantity: "2",
       key: "multi-second",
     });
-    const firstSet = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: firstAccount.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-12T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: {
-          create: [{ instrumentId: firstInstrument.id, quantity: "1" }],
-        },
-      },
+    const firstSet = await seedSnapshotSet(prisma, user.vault, {
+      accountId: firstAccount.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-12T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: firstInstrument.id, quantity: "1" }],
     });
-    const secondSet = await prisma.brokerSnapshotSet.create({
-      data: {
-        userId: user.id,
-        accountId: secondAccount.id,
-        source: TransactionSource.MANUAL,
-        asOf: new Date("2026-08-13T00:00:00.000Z"),
-        positionsComplete: true,
-        cashComplete: false,
-        positions: {
-          create: [{ instrumentId: secondInstrument.id, quantity: "2" }],
-        },
-      },
+    const secondSet = await seedSnapshotSet(prisma, user.vault, {
+      accountId: secondAccount.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-13T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: secondInstrument.id, quantity: "2" }],
     });
 
     const run = await runReconciliation(prisma, user.vault);

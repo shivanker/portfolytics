@@ -55,8 +55,8 @@ describe("manual snapshot route", () => {
       snapshotSetId: "set-1",
       positionsComplete: true,
       cashComplete: false,
-      positionSnapshotIds: ["position-1"],
-      cashSnapshotIds: [],
+      positionCount: 1,
+      cashBalanceCount: 0,
     });
 
     const response = await POST(

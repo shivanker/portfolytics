@@ -6,6 +6,7 @@ import { compareNames } from "@/lib/ledger/accounts";
 import { requireUser, requireVault } from "@/lib/security/auth";
 import { loadTransactions } from "@/lib/ledger/loader";
 import { listAccounts } from "@/lib/vault/repos/accounts";
+import { evidenceInstrumentIds } from "@/lib/vault/repos/broker-evidence";
 import { formatDecimal, formatMoney, formatDate } from "@/lib/ui/format";
 
 const statusPresentation = {
@@ -41,15 +42,10 @@ export default async function ReconciliationPage() {
       include: { items: { include: { instrument: true } } },
     }),
     listAccounts(prisma, vault),
-    // Instruments in the user's ledger (decrypted) or broker positions.
-    loadTransactions(prisma, vault).then((ledger) =>
+    // Instruments in the user's ledger or broker positions (both decrypted).
+    Promise.all([loadTransactions(prisma, vault), evidenceInstrumentIds(prisma, vault)]).then(([ledger, evidenced]) =>
       prisma.instrument.findMany({
-        where: {
-          OR: [
-            { id: { in: [...new Set(ledger.map((tx) => tx.instrumentId).filter((id): id is string => id !== null))] } },
-            { positionSnapshots: { some: { snapshotSet: { userId: user.id } } } },
-          ],
-        },
+        where: { id: { in: [...new Set([...ledger.map((tx) => tx.instrumentId).filter((id): id is string => id !== null), ...evidenced])] } },
         orderBy: { name: "asc" },
         select: { id: true, name: true, symbol: true },
       }),

@@ -10,6 +10,7 @@ import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { getAccount } from "@/lib/vault/repos/accounts";
+import { evidenceInstrumentIds } from "@/lib/vault/repos/broker-evidence";
 import { failRawPayload } from "@/lib/vault/repos/raw-payloads";
 import { instrumentsWithTransactions } from "@/lib/vault/repos/transactions";
 
@@ -159,7 +160,6 @@ export async function ingestManualSnapshot(params: {
   content: string;
 }) {
   const { prisma, vault, accountId, content } = params;
-  const userId = vault.userId;
   if (Buffer.byteLength(content, "utf8") > MAX_MANUAL_SNAPSHOT_BYTES) {
     throw statusError("Manual snapshot body is too large", 413);
   }
@@ -195,18 +195,13 @@ export async function ingestManualSnapshot(params: {
     if (instrumentIds.length) {
       // Visible: in the catalogue, and in one of the user's transactions (found through the
       // instrument blind index) or broker positions.
-      const traded = await instrumentsWithTransactions(prisma, vault, instrumentIds);
+      const [traded, evidenced] = await Promise.all([
+        instrumentsWithTransactions(prisma, vault, instrumentIds),
+        evidenceInstrumentIds(prisma, vault, instrumentIds),
+      ]);
       const visibleInstrumentCount = await prisma.instrument.count({
         where: {
-          id: { in: instrumentIds },
-          OR: [
-            { id: { in: [...traded] } },
-            {
-              positionSnapshots: {
-                some: { snapshotSet: { userId } },
-              },
-            },
-          ],
+          id: { in: instrumentIds.filter((id) => traded.has(id) || evidenced.has(id)) },
         },
       });
       if (visibleInstrumentCount !== instrumentIds.length) {
@@ -243,8 +238,8 @@ export async function ingestManualSnapshot(params: {
       snapshotSetId: stored.snapshotSet.id,
       positionsComplete: stored.snapshotSet.positionsComplete,
       cashComplete: stored.snapshotSet.cashComplete,
-      positionSnapshotIds: stored.positions.map((position) => position.id),
-      cashSnapshotIds: stored.cashBalances.map((cash) => cash.id),
+      positionCount: stored.positions.length,
+      cashBalanceCount: stored.cashBalances.length,
     };
   } catch (error) {
     await failRawPayload(prisma, vault, raw.id, boundedErrorMessage(error));

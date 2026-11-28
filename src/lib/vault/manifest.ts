@@ -188,12 +188,26 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
     }
   },
 
+  BrokerSnapshotSet: {
+    kind: "private",
+    reason: "one broker report for one account: reconciliation evidence (src/lib/vault/repos/broker-evidence.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      accountId: metadata("link to the user's own account: newest evidence per account"),
+      rawPayloadId: metadata("provenance link to the user's own raw payload; each payload backs at most one report per account and time"),
+      source: metadata("enum source: which raw payload kind backs the report"),
+      asOf: metadata("snapshot as-of time: newest evidence per account"),
+      positionsComplete: metadata("status: the report covers every position (an empty complete report is evidence of none)"),
+      cashComplete: metadata("status: the report covers every cash balance"),
+      payload: sealedColumn("positions (instrumentId, quantity, marketValue, currency)", "cashBalances (currency, balance)", "accountId, source, asOf, positionsComplete, cashComplete (authenticated copies)"),
+      createdAt: CREATED
+    }
+  },
+
   // ---------------------------------------------------------------------------------------
   // Private models WP5b converts
   // ---------------------------------------------------------------------------------------
-  BrokerSnapshotSet: pendingModel(["id", "userId", "accountId", "rawPayloadId", "source", "asOf", "positionsComplete", "cashComplete", "createdAt"]),
-  PositionSnapshot: pendingModel(["id", "snapshotSetId", "instrumentId", "quantity", "marketValue", "currency", "createdAt"]),
-  CashBalanceSnapshot: pendingModel(["id", "snapshotSetId", "currency", "balance", "createdAt"]),
   ReconciliationRun: pendingModel(["id", "userId", "status", "asOf", "tolerance", "createdAt"]),
   ReconciliationItem: pendingModel([
     "id", "reconciliationRunId", "brokerSnapshotSetId", "accountId", "instrumentId", "kind", "currency", "ledgerQuantity",

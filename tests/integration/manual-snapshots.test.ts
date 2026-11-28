@@ -13,6 +13,8 @@ import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 import { getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
+import { evidenceCounts } from "./helpers/evidence-seed";
 
 /** The user's only raw payload, decrypted with its content. */
 async function onlyRawPayload(user: { id: string; vault: VaultContext }) {
@@ -141,14 +143,13 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     expect(result).toMatchObject({
       accountId: account.id,
       asOf: new Date("2026-08-13T12:00:00.000Z"),
-      positionSnapshotIds: [expect.any(String)],
-      cashSnapshotIds: [expect.any(String)],
+      positionCount: 1,
+      cashBalanceCount: 1,
     });
     const raw = {
       ...(await getRawPayloadWithContent(prisma, user.vault, result.rawPayloadId))!,
-      brokerSnapshotSets: await prisma.brokerSnapshotSet.findMany({
-        where: { rawPayloadId: result.rawPayloadId },
-        include: { positions: true, cashBalances: true },
+      brokerSnapshotSets: await listSnapshotSets(prisma, user.vault, {
+        rawPayloadId: result.rawPayloadId,
       }),
     };
     expect(raw).toMatchObject({
@@ -194,8 +195,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       replayStatus: "FAILED",
       errorMessage: "Request body must be valid JSON",
     });
-    expect(await prisma.positionSnapshot.count()).toBe(0);
-    expect(await prisma.cashBalanceSnapshot.count()).toBe(0);
+    expect(await evidenceCounts(prisma, user.vault)).toEqual({ sets: 0, positions: 0, cashBalances: 0 });
   });
 
   it("does not retain a payload when the account is missing or belongs to another user", async () => {
@@ -262,8 +262,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
         where: { userId: user.id, replayStatus: "FAILED" },
       }),
     ).toBe(2);
-    expect(await prisma.positionSnapshot.count()).toBe(0);
-    expect(await prisma.cashBalanceSnapshot.count()).toBe(0);
+    expect(await evidenceCounts(prisma, user.vault)).toEqual({ sets: 0, positions: 0, cashBalances: 0 });
   });
 
   it("retains repeated reports as separate auditable occurrences", async () => {
@@ -289,8 +288,9 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
 
     expect(second.rawPayloadId).not.toBe(first.rawPayloadId);
     expect(second.snapshotSetId).not.toBe(first.snapshotSetId);
-    expect(await prisma.positionSnapshot.count()).toBe(2);
-    expect(await prisma.cashBalanceSnapshot.count()).toBe(2);
+    const counts = await evidenceCounts(prisma, user.vault);
+    expect(counts.positions).toBe(2);
+    expect(counts.cashBalances).toBe(2);
     const raws = await prisma.rawPayload.findMany({
       where: { userId: user.id },
       orderBy: { createdAt: "asc" },
@@ -333,20 +333,20 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     expect(positionOnly).toMatchObject({
       positionsComplete: true,
       cashComplete: false,
-      positionSnapshotIds: [],
-      cashSnapshotIds: [],
+      positionCount: 0,
+      cashBalanceCount: 0,
     });
     expect(cashOnly).toMatchObject({
       positionsComplete: false,
       cashComplete: true,
-      positionSnapshotIds: [],
-      cashSnapshotIds: [],
+      positionCount: 0,
+      cashBalanceCount: 0,
     });
     expect(bothEmpty).toMatchObject({
       positionsComplete: true,
       cashComplete: true,
-      positionSnapshotIds: [],
-      cashSnapshotIds: [],
+      positionCount: 0,
+      cashBalanceCount: 0,
     });
   });
 

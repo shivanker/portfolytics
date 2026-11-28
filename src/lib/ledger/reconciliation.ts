@@ -4,6 +4,7 @@ import { D, Decimal, isEffectivelyZero } from "@/lib/decimal";
 import { withAccounts } from "@/lib/ledger/accounts";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import type { VaultContext } from "@/lib/vault/context";
+import { latestCompleteSets, type VaultSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 
 const tolerance = {
   quantity: "0.000001",
@@ -28,28 +29,12 @@ type ReconciliationDraft = {
 export async function runReconciliation(prisma: PrismaClient, vault: VaultContext) {
   const userId = vault.userId;
   const ledger = await getLedgerHoldings(prisma, vault);
-  const latestPositionSets = await prisma.brokerSnapshotSet.findMany({
-    where: { userId, positionsComplete: true },
-    orderBy: [
-      { accountId: "asc" },
-      { asOf: "desc" },
-      { createdAt: "desc" },
-      { id: "desc" }
-    ],
-    distinct: ["accountId"],
-    include: { positions: true }
-  });
-  const latestCashSets = await prisma.brokerSnapshotSet.findMany({
-    where: { userId, cashComplete: true },
-    orderBy: [
-      { accountId: "asc" },
-      { asOf: "desc" },
-      { createdAt: "desc" },
-      { id: "desc" }
-    ],
-    distinct: ["accountId"],
-    include: { cashBalances: true }
-  });
+  // Newest complete set per account, positions and cash chosen independently, on the
+  // authenticated as-of time (then creation time, then id). Accounts in id order.
+  const byAccount = (sets: Map<string, VaultSnapshotSet>) => [...sets.values()].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
+  const [positionSets, cashSets] = await Promise.all([latestCompleteSets(prisma, vault, "positions"), latestCompleteSets(prisma, vault, "cash")]);
+  const latestPositionSets = byAccount(positionSets);
+  const latestCashSets = byAccount(cashSets);
 
   const items: ReconciliationDraft[] = [];
   const positionSetsByAccount = new Map(

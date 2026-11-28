@@ -69,7 +69,16 @@ export function newRowId(): string {
 // ---------------------------------------------------------------------------------------
 
 /** The tables whose columns the vault seals. */
-export type VaultTable = "Account" | "RawPayload" | "ImportBatch" | "ImportRow" | "Transaction";
+export type VaultTable =
+  | "Account"
+  | "RawPayload"
+  | "ImportBatch"
+  | "ImportRow"
+  | "Transaction"
+  | "BrokerSnapshotSet"
+  | "ReconciliationRun"
+  | "UserInstrumentClassification"
+  | "ValuationSnapshot";
 
 export interface ColumnBinding {
   readonly table: VaultTable;
@@ -92,6 +101,21 @@ export function sealColumn<T>(vault: VaultContext, codec: PayloadCodec<T>, bindi
 export function openColumn<T>(vault: VaultContext, codec: PayloadCodec<T>, binding: ColumnBinding, sealed: Uint8Array): T {
   const aad = payloadAad({ table: binding.table, column: binding.column, rowId: binding.rowId, userId: vault.userId });
   return codec.decode(open(vault.preparedKeys.payloadKey, sealed, aad));
+}
+
+/**
+ * Seals bytes that are already encoded (the valuation snapshot's blobs, whose own format is
+ * pinned by `src/lib/valuation/snapshot.ts`) to one column of one row of this user.
+ */
+export function sealBytes(vault: VaultContext, binding: ColumnBinding, bytes: Uint8Array, options?: SealOptions): Uint8Array<ArrayBuffer> {
+  const aad = payloadAad({ table: binding.table, column: binding.column, rowId: binding.rowId, userId: vault.userId });
+  return storedBytes(seal(vault.preparedKeys.payloadKey, bytes, aad, options));
+}
+
+/** Opens bytes sealed by `sealBytes`. A wrong key, row, column, or user fails. */
+export function openBytes(vault: VaultContext, binding: ColumnBinding, sealed: Uint8Array): Buffer {
+  const aad = payloadAad({ table: binding.table, column: binding.column, rowId: binding.rowId, userId: vault.userId });
+  return open(vault.preparedKeys.payloadKey, sealed, aad);
 }
 
 // ---------------------------------------------------------------------------------------
