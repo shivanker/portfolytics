@@ -170,3 +170,9 @@ export async function findRawPayloadsByContent(db: Db, vault: VaultContext, cont
   });
   return rows.map((row) => decode(vault, row));
 }
+
+/** All of the user's raw payloads with their content, oldest first (for the user's own export). */
+export async function listRawPayloadsWithContent(db: Db, vault: VaultContext): Promise<VaultRawPayloadWithContent[]> {
+  const rows = await db.rawPayload.findMany({ where: { userId: vault.userId }, select: { ...SELECT, content: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+  return rows.map((row) => ({ ...decode(vault, row), content: openColumn(vault, RAW_PAYLOAD_CONTENT, column(row.id, "content"), row.content) }));
+}
