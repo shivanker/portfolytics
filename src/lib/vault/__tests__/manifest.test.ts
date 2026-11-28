@@ -110,6 +110,28 @@ describe("vault manifest", () => {
     ]);
   });
 
+  // Review guardrail gap: a new field on a shared model could hold user-derived data (finding 1
+  // passed every other check). Every free-text and JSON field of a shared model names where its
+  // value comes from, and none comes from a user's private data.
+  it("names the source of every String and Json field of a shared model, and none is derived from a user", () => {
+    const allowed = ["provider", "operator", "statement", "system", "need"];
+    const checked: string[] = [];
+    for (const model of sharedModels()) {
+      for (const field of schema.models.get(model)!) {
+        const classification = VAULT_MANIFEST[model].fields[field.name] as { class: string; source?: string };
+        const where = `${model}.${field.name}`;
+        if (field.type === "String" || field.type === "Json") {
+          expect(classification.source, `${where} names no source`).toBeDefined();
+          expect(allowed, `${where} is derived from a user`).toContain(classification.source);
+          checked.push(where);
+        } else {
+          expect(classification.source, `${where} holds no text, so it names no source`).toBeUndefined();
+        }
+      }
+    }
+    expect(checked).toEqual(expect.arrayContaining(["InstrumentMarketLink.candidates", "InstrumentMarketLink.providerHints", "MarketDataFetch.report", "Instrument.name"]));
+  });
+
   it("names the shared catalogue tables", () => {
     expect(sharedModels()).toEqual([
       "Benchmark",

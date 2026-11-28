@@ -19,8 +19,25 @@
 
 export type FieldClass = "shared" | "metadata" | "index" | "private";
 
+/**
+ * Where a free-text or JSON field of a shared model gets its value (review guardrail gap: a
+ * shared row must not hold anything derived from one user's private data). The manifest test
+ * requires one for every `String` and `Json` field of a shared model, and refuses `user`.
+ *
+ * - `provider`: what a market-data provider returned (a listing's currency, a close, an error).
+ * - `operator`: the seeded catalogue, or what an admin set (a note, a benchmark).
+ * - `statement`: an instrument's public name and identifiers as an uploaded statement gave
+ *   them: reference data about the security, not the user's holding (that a row appears at all
+ *   is the "catalogue timing" leak the privacy model records).
+ * - `system`: made by the application from shared data only (ids, method names, fixed text,
+ *   request keys built from tickers, identifiers, and shared needs).
+ * - `need`: a shared need rounded to a year (the "history depth" leak the privacy model records).
+ * - `user`: derived from one user's private data. Never allowed on a shared model.
+ */
+export type SharedSource = "provider" | "operator" | "statement" | "system" | "need" | "user";
+
 export type FieldEntry =
-  | { readonly class: "shared" }
+  | { readonly class: "shared"; readonly source?: SharedSource }
   | { readonly class: "metadata"; readonly reason: string }
   | { readonly class: "index"; readonly reason: string }
   | { readonly class: "private"; readonly sealed?: readonly string[]; readonly reason?: string };
@@ -44,8 +61,16 @@ const OWNER = metadata("owning user: scopes every query");
 const CREATED = metadata("timestamp: ordering and the valuation fingerprint");
 const UPDATED = metadata("timestamp: the valuation fingerprint");
 
-function sharedModel(reason: string, fields: string[]): ModelEntry {
-  return { kind: "shared", reason, fields: Object.fromEntries(fields.map((field) => [field, shared])) };
+/**
+ * A shared model: every field is shared. `fields` names each field's source (`SharedSource`), or
+ * null for a field that holds no text (a number, a date, a flag, an enum, bytes).
+ */
+function sharedModel(reason: string, fields: Record<string, SharedSource | null>): ModelEntry {
+  return {
+    kind: "shared",
+    reason,
+    fields: Object.fromEntries(Object.entries(fields).map(([field, source]) => [field, source === null ? shared : { class: "shared", source }]))
+  };
 }
 
 export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
@@ -250,27 +275,43 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   // ---------------------------------------------------------------------------------------
   // Shared reference data (no user id)
   // ---------------------------------------------------------------------------------------
-  Institution: sharedModel("broker catalogue", ["id", "slug", "name", "country", "createdAt"]),
-  Instrument: sharedModel("instrument catalogue (day-granular creation dates)", ["id", "name", "symbol", "isin", "cusip", "figi", "exchange", "currency", "assetType", "createdAt"]),
-  InstrumentAlias: sharedModel("instrument catalogue aliases", ["id", "instrumentId", "source", "aliasType", "aliasValue", "createdAt"]),
-  MarketSymbol: sharedModel("provider listings", [
-    "id", "provider", "symbol", "quoteCurrency", "providerCurrencyRaw", "currencyInferred", "exchangeName", "exchangeTimezone", "instrumentType", "status",
-    "historyFrom", "historyTo", "lastFetchedAt", "lastSuccessAt", "lastFullFetchAt", "consecutiveFailures", "nextAttemptAt", "lastError", "lastChangedAt",
-    "createdAt", "updatedAt"
-  ]),
-  MarketPrice: sharedModel("daily closes", ["marketSymbolId", "date", "close", "fetchId", "fetchedAt"]),
-  MarketSplit: sharedModel("provider splits", ["marketSymbolId", "exDate", "numerator", "denominator", "firstSeenAt", "fetchId"]),
-  FxRate: sharedModel("ECB reference rates", ["source", "base", "quote", "date", "rate", "fetchId", "fetchedAt"]),
-  InstrumentMarketLink: sharedModel("how an instrument is priced; needs rounded to 1 January", [
-    "instrumentId", "marketSymbolId", "status", "method", "candidates", "priceCheckPassed", "providerHints", "manualByUserId", "note", "checkedAt", "nextAttemptAt",
-    "neededFrom", "createdAt"
-  ]),
-  FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", ["currency", "neededFrom"]),
-  Benchmark: sharedModel("benchmark catalogue", ["id", "code", "name", "marketSymbolId", "isDefault", "sortOrder", "createdAt"]),
-  MarketDataFetch: sharedModel("audit of outbound market-data requests", [
-    "id", "provider", "marketSymbolId", "requestKey", "url", "isFullHistory", "httpStatus", "outcome", "startedAt", "durationMs", "responseSha256",
-    "responseGzip", "responseBytes", "rowsWritten", "report", "errorMessage"
-  ])
+  Institution: sharedModel("broker catalogue (seeded only; an import never creates a row)", {
+    id: "system", slug: "operator", name: "operator", country: "operator", createdAt: null
+  }),
+  Instrument: sharedModel("instrument catalogue (day-granular creation dates, no update time)", {
+    id: "system", name: "statement", symbol: "statement", isin: "statement", cusip: "statement", figi: "statement", exchange: "statement",
+    currency: "statement", assetType: "statement", createdAt: null
+  }),
+  InstrumentAlias: sharedModel("instrument catalogue aliases (canonical, or scoped to a catalogue broker)", {
+    id: "system", instrumentId: "system", source: "system", aliasType: "system", aliasValue: "statement", createdAt: null
+  }),
+  MarketSymbol: sharedModel("provider listings", {
+    id: "system", provider: "system", symbol: "provider", quoteCurrency: "provider", providerCurrencyRaw: "provider", currencyInferred: null,
+    exchangeName: "provider", exchangeTimezone: "provider", instrumentType: "provider", status: null, historyFrom: null, historyTo: null,
+    lastFetchedAt: null, lastSuccessAt: null, lastFullFetchAt: null, consecutiveFailures: null, nextAttemptAt: null, lastError: "provider",
+    lastChangedAt: null, createdAt: null, updatedAt: null
+  }),
+  MarketPrice: sharedModel("daily closes", { marketSymbolId: "system", date: null, close: null, fetchId: "system", fetchedAt: null }),
+  MarketSplit: sharedModel("provider splits", {
+    marketSymbolId: "system", exDate: null, numerator: null, denominator: null, firstSeenAt: null, fetchId: "system"
+  }),
+  FxRate: sharedModel("ECB reference rates", { source: "system", base: "system", quote: "provider", date: null, rate: null, fetchId: "system", fetchedAt: null }),
+  InstrumentMarketLink: sharedModel("how an instrument is priced: outcome only (no cross-check figures), needs rounded to 1 January, day-granular times", {
+    instrumentId: "system", marketSymbolId: "system", status: null, method: "system",
+    // Fixed text or what the provider said (resolution.ts `sharedCandidateRecord`).
+    candidates: "system",
+    priceCheckPassed: null, providerHints: "provider", manualByUserId: "operator", note: "operator", checkedAt: null, nextAttemptAt: null,
+    neededFrom: null, createdAt: null
+  }),
+  FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", { currency: "need", neededFrom: null }),
+  Benchmark: sharedModel("benchmark catalogue", {
+    id: "operator", code: "operator", name: "operator", marketSymbolId: "operator", isDefault: null, sortOrder: null, createdAt: null
+  }),
+  MarketDataFetch: sharedModel("audit of outbound market-data requests", {
+    id: "system", provider: "system", marketSymbolId: "system", requestKey: "system", url: "system", isFullHistory: null, httpStatus: null,
+    outcome: null, startedAt: null, durationMs: null, responseSha256: "provider", responseGzip: null, responseBytes: null, rowsWritten: null,
+    report: "system", errorMessage: "provider"
+  })
 };
 
 /** Private models whose repositories are built, and which only `src/lib/vault/` may query. */
