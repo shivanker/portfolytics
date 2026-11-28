@@ -13,6 +13,7 @@ import { backfillNewInstruments, runScheduledMarketData } from "@/lib/market-dat
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import type { DailyBarsResult, MarketDataProviders, RawExchange } from "@/lib/market-data/providers/types";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
+import { TEST_USER_KEYS } from "./helpers/test-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
@@ -120,7 +121,7 @@ vi.spyOn(console, "log").mockImplementation(() => undefined);
 
 describe("the market-data cron", () => {
   it("reads and writes shared reference data only", async () => {
-    const user = await prisma.user.create({ data: { email: "cron-privacy@example.test", passwordHash: "integration-test-only" } });
+    const user = await prisma.user.create({ data: { email: "cron-privacy@example.test", ...TEST_USER_KEYS } });
     const institution = await prisma.institution.create({ data: { slug: "cron-privacy", name: "Cron Privacy Broker" } });
     const account = await prisma.account.create({ data: { userId: user.id, institutionId: institution.id, name: "Synthetic", currency: "GBP", durableKey: "cron-privacy" } });
     const instrument = await prisma.instrument.create({ data: { name: "Synthetic Q", symbol: "SYNQ", exchange: "NASDAQ", currency: "USD" } });
