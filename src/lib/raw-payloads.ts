@@ -1,11 +1,13 @@
-import crypto from "node:crypto";
-import type { Prisma, PrismaClient } from "@prisma/client";
-import { RawPayloadKind } from "@prisma/client";
+/**
+ * Stores an upload or evidence document verbatim, sealed, before anything is parsed
+ * (docs/ARCHITECTURE.md "Ingestion Flow" step 1). The vault repository does the storage;
+ * this is the entry point the import routes, manual evidence, and scripts call.
+ */
+import type { PrismaClient, RawPayloadKind } from "@prisma/client";
 import type { VaultContext } from "@/lib/vault/context";
+import { createRawPayload, sha256 } from "@/lib/vault/repos/raw-payloads";
 
-export function sha256(content: string): string {
-  return crypto.createHash("sha256").update(content).digest("hex");
-}
+export { sha256 };
 
 export async function storeRawPayload(params: {
   prisma: PrismaClient;
@@ -16,18 +18,6 @@ export async function storeRawPayload(params: {
   content: string;
   metadata?: Record<string, unknown>;
 }) {
-  const { prisma, vault, kind, provider, sourceRef, content, metadata } = params;
-  const userId = vault.userId;
-
-  return prisma.rawPayload.create({
-    data: {
-      userId,
-      kind,
-      provider,
-      sourceRef,
-      sha256: sha256(content),
-      content,
-      metadata: metadata as Prisma.InputJsonValue | undefined
-    }
-  });
+  const { prisma, vault, ...input } = params;
+  return createRawPayload(prisma, vault, input);
 }

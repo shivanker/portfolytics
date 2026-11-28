@@ -102,7 +102,6 @@ describe("vault manifest", () => {
       "ImportBatch",
       "ImportRow",
       "PositionSnapshot",
-      "RawPayload",
       "ReconciliationItem",
       "ReconciliationRun",
       "Transaction",

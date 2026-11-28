@@ -8,6 +8,7 @@ import {
 import { D } from "@/lib/decimal";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountExists } from "@/lib/vault/repos/accounts";
+import { claimRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
 
 type DecimalInput = Prisma.Decimal | string;
 
@@ -115,17 +116,11 @@ export async function storeBrokerSnapshots(params: {
 
   return prisma
     .$transaction(async (tx) => {
-      const rawPayload = await tx.rawPayload.findFirst({
-        where: { id: rawPayloadId, userId },
-        include: {
-          importBatch: { select: { id: true } },
-          _count: { select: { brokerSnapshotSets: true } },
-        },
-      });
+      const rawPayload = await getRawPayloadForClaim(tx, vault, rawPayloadId);
       if (!rawPayload) {
         throw Object.assign(new Error("Raw payload not found"), { status: 404 });
       }
-      if (rawPayload.importBatch) {
+      if (rawPayload.importBatchId) {
         throw Object.assign(
           new Error("Import payloads cannot be used as broker snapshots"),
           {
@@ -135,7 +130,7 @@ export async function storeBrokerSnapshots(params: {
       }
       if (
         rawPayload.replayStatus !== ReplayStatus.PENDING ||
-        rawPayload._count.brokerSnapshotSets > 0
+        rawPayload.snapshotSetCount > 0
       ) {
         throw Object.assign(new Error("Raw payload has already been processed"), {
           status: 409,
@@ -172,11 +167,7 @@ export async function storeBrokerSnapshots(params: {
         throw Object.assign(new Error("Instrument not found"), { status: 404 });
       }
 
-      const claim = await tx.rawPayload.updateMany({
-        where: { id: rawPayloadId, userId, replayStatus: ReplayStatus.PENDING },
-        data: { replayStatus: ReplayStatus.PARSED, errorMessage: null },
-      });
-      if (claim.count !== 1) {
+      if (!(await claimRawPayload(tx, vault, rawPayloadId))) {
         throw Object.assign(new Error("Raw payload has already been processed"), {
           status: 409,
         });

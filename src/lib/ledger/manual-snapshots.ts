@@ -10,6 +10,7 @@ import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { getAccount } from "@/lib/vault/repos/accounts";
+import { failRawPayload } from "@/lib/vault/repos/raw-payloads";
 
 export const MAX_MANUAL_SNAPSHOT_BYTES = 1_000_000;
 export const MAX_MANUAL_SNAPSHOT_FUTURE_MS = 5 * 60 * 1_000;
@@ -242,13 +243,7 @@ export async function ingestManualSnapshot(params: {
       cashSnapshotIds: stored.cashBalances.map((cash) => cash.id),
     };
   } catch (error) {
-    await prisma.rawPayload.updateMany({
-      where: { id: raw.id, userId, replayStatus: ReplayStatus.PENDING },
-      data: {
-        replayStatus: ReplayStatus.FAILED,
-        errorMessage: boundedErrorMessage(error),
-      },
-    });
+    await failRawPayload(prisma, vault, raw.id, boundedErrorMessage(error));
     throw error;
   }
 }

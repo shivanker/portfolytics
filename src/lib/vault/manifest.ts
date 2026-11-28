@@ -114,7 +114,22 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       updatedAt: UPDATED
     }
   },
-  RawPayload: pendingModel(["id", "userId", "kind", "provider", "sourceRef", "sha256", "content", "metadata", "replayStatus", "errorMessage", "createdAt"]),
+  RawPayload: {
+    kind: "private",
+    reason: "an upload or evidence document kept verbatim (src/lib/vault/repos/raw-payloads.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      kind: metadata("enum kind: which import source a payload may back"),
+      replayStatus: metadata("status: claimed exactly once, atomically"),
+      sizeBytes: metadata("size (a residual leak the privacy model accepts)"),
+      contentIndex: index("content-identity of the SHA-256: the same file uploaded twice"),
+      content: sealedColumn("content (compressed)"),
+      payload: sealedColumn("kind (authenticated copy)", "provider", "sourceRef", "sha256", "metadata"),
+      errorMessage: sealedColumn("errorMessage"),
+      createdAt: CREATED
+    }
+  },
   ImportBatch: pendingModel(["id", "userId", "rawPayloadId", "status", "source", "filename", "rowCount", "insertedCount", "skippedCount", "duplicateCount", "conflictCount", "errorCount", "committedAt", "rolledBackAt", "createdAt", "updatedAt"]),
   ImportRow: pendingModel(["id", "importBatchId", "rowNumber", "disposition", "canonical", "errors", "dedupKey", "transactionId", "createdAt"]),
   Transaction: pendingModel(["id", "userId", "accountId", "instrumentId", "importBatchId", "rawPayloadId", "source", "type", "tradeDate", "settleDate", "currency", "quantity", "price", "amount", "fees", "taxes", "fxRate", "externalId", "dedupKey", "description", "metadata", "lastSeenAt", "createdAt", "updatedAt"]),

@@ -12,6 +12,7 @@ import { computeDedupKey } from "@/lib/ledger/dedup";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
+import { claimRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import {
   findInstrumentByIdentity,
@@ -159,14 +160,11 @@ export async function createImportPreview(params: {
   const { prisma, vault, filename, rawPayloadId, provider, source, transactions } = params;
   const userId = vault.userId;
 
-  const rawPayload = await prisma.rawPayload.findFirst({
-    where: { id: rawPayloadId, userId },
-    include: { importBatch: { select: { id: true } } }
-  });
+  const rawPayload = await getRawPayloadForClaim(prisma, vault, rawPayloadId);
   if (!rawPayload) {
     throw Object.assign(new Error("Raw payload not found"), { status: 404 });
   }
-  if (rawPayload.importBatch) {
+  if (rawPayload.importBatchId) {
     throw Object.assign(new Error("Raw payload is already attached to an import batch"), {
       status: 409
     });
@@ -203,11 +201,7 @@ export async function createImportPreview(params: {
 
   const batch = await prisma
     .$transaction(async (tx) => {
-      const claim = await tx.rawPayload.updateMany({
-        where: { id: rawPayloadId, userId, replayStatus: ReplayStatus.PENDING },
-        data: { replayStatus: ReplayStatus.PARSED, errorMessage: null }
-      });
-      if (claim.count !== 1) {
+      if (!(await claimRawPayload(tx, vault, rawPayloadId))) {
         throw Object.assign(new Error("Raw payload has already been processed"), { status: 409 });
       }
 
@@ -349,7 +343,7 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
   return withSerializableRetry(prisma, async (tx) => {
     const batch = await tx.importBatch.findFirst({
       where: { id: importBatchId, userId },
-      include: { rows: { orderBy: { rowNumber: "asc" } }, rawPayload: true }
+      include: { rows: { orderBy: { rowNumber: "asc" } } }
     });
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status !== ImportBatchStatus.STAGED) {
@@ -421,7 +415,7 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
           accountId: account.id,
           instrumentId: instrument?.id,
           importBatchId: batch.id,
-          rawPayloadId: batch.rawPayload.id,
+          rawPayloadId: batch.rawPayloadId,
           source: canonical.source,
           type: canonical.type,
           tradeDate: canonical.tradeDate,

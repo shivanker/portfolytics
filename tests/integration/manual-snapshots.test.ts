@@ -12,6 +12,13 @@ import {
 import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
+import { getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+
+/** The user's only raw payload, decrypted with its content. */
+async function onlyRawPayload(user: { id: string; vault: VaultContext }) {
+  const { id } = await prisma.rawPayload.findFirstOrThrow({ where: { userId: user.id }, select: { id: true } });
+  return getRawPayloadWithContent(prisma, user.vault, id);
+}
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -137,14 +144,13 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       positionSnapshotIds: [expect.any(String)],
       cashSnapshotIds: [expect.any(String)],
     });
-    const raw = await prisma.rawPayload.findUniqueOrThrow({
-      where: { id: result.rawPayloadId },
-      include: {
-        brokerSnapshotSets: {
-          include: { positions: true, cashBalances: true },
-        },
-      },
-    });
+    const raw = {
+      ...(await getRawPayloadWithContent(prisma, user.vault, result.rawPayloadId))!,
+      brokerSnapshotSets: await prisma.brokerSnapshotSet.findMany({
+        where: { rawPayloadId: result.rawPayloadId },
+        include: { positions: true, cashBalances: true },
+      }),
+    };
     expect(raw).toMatchObject({
       userId: user.id,
       kind: "MANUAL_JSON",
@@ -183,9 +189,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       }),
     ).rejects.toMatchObject({ status: 400 });
 
-    await expect(
-      prisma.rawPayload.findFirstOrThrow({ where: { userId: user.id } }),
-    ).resolves.toMatchObject({
+    await expect(onlyRawPayload(user)).resolves.toMatchObject({
       content,
       replayStatus: "FAILED",
       errorMessage: "Request body must be valid JSON",
@@ -432,9 +436,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
         content,
       }),
     ).rejects.toMatchObject({ status: 400 });
-    await expect(
-      prisma.rawPayload.findFirstOrThrow({ where: { userId: user.id } }),
-    ).resolves.toMatchObject({
+    await expect(onlyRawPayload(user)).resolves.toMatchObject({
       content,
       replayStatus: "FAILED",
       errorMessage: "Snapshot date cannot be more than five minutes in the future",

@@ -196,25 +196,32 @@ model InstrumentAlias {
   @@index([instrumentId])
 }
 
+/// One stored upload or evidence document, verbatim, before anything is normalized.
+/// Plaintext: ids, kind, replay status, size, creation time, and the content-identity blind
+/// index; the content, provider, source reference, hash, metadata, and any error are sealed
+/// (src/lib/vault/repos/raw-payloads.ts).
 model RawPayload {
-  id                 String              @id @default(cuid())
+  id                 String              @id
   userId             String
   kind               RawPayloadKind
-  provider           String
-  sourceRef          String?
-  sha256             String
-  content            String
-  metadata           Json?
   replayStatus       ReplayStatus        @default(PENDING)
-  errorMessage       String?
+  sizeBytes          Int
+  /// Blind index of the content's SHA-256: the same file uploaded twice by one user.
+  contentIndex       String
+  /// Sealed and compressed: the content exactly as uploaded.
+  content            Bytes
+  /// Sealed: provider, source reference, SHA-256, metadata, and a copy of `kind`.
+  payload            Bytes
+  /// Sealed: why processing failed (set only with replayStatus FAILED).
+  errorMessage       Bytes?
   createdAt          DateTime            @default(now())
   user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   importBatch        ImportBatch?
   transactions       Transaction[]
   brokerSnapshotSets BrokerSnapshotSet[]
 
-  @@index([userId, provider, createdAt])
-  @@index([userId, sha256])
+  @@index([userId, createdAt])
+  @@index([userId, contentIndex])
 }
 
 model ImportBatch {

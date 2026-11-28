@@ -20,6 +20,7 @@ import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
+import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { createVaultUser } from "./helpers/vault-user";
 
 const fixture = fs.readFileSync(
@@ -138,12 +139,14 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(second.sha256).toBe(first.sha256);
     expect(second.content).toBe(first.content);
     expect(await prisma.rawPayload.count({ where: { userId: user.id } })).toBe(2);
-    await expect(prisma.rawPayload.findUniqueOrThrow({ where: { id: first.id } })).resolves.toMatchObject({
+    await expect(getRawPayloadWithContent(prisma, user.vault, first.id)).resolves.toMatchObject({
+      content: fixture,
       sourceRef: "first.csv",
       metadata: { filename: "first.csv", marker: "first" },
       replayStatus: "PARSED"
     });
-    await expect(prisma.rawPayload.findUniqueOrThrow({ where: { id: second.id } })).resolves.toMatchObject({
+    await expect(getRawPayloadWithContent(prisma, user.vault, second.id)).resolves.toMatchObject({
+      content: fixture,
       sourceRef: "second.csv",
       metadata: { filename: "second.csv", marker: "second" },
       replayStatus: "PENDING"
@@ -262,11 +265,12 @@ describe.sequential("ledger ingestion against Postgres", () => {
       errorCount: 0
     });
     expect(duplicate.rawPayloadId).not.toBe(first.rawPayloadId);
-    const occurrences = await prisma.importBatch.findMany({
-      where: { id: { in: [first.id, duplicate.id] } },
-      orderBy: { createdAt: "asc" },
-      include: { rawPayload: true }
-    });
+    const occurrences = await Promise.all(
+      (await prisma.importBatch.findMany({ where: { id: { in: [first.id, duplicate.id] } }, orderBy: { createdAt: "asc" } })).map(async (batch) => ({
+        ...batch,
+        rawPayload: (await getRawPayload(prisma, user.vault, batch.rawPayloadId))!
+      }))
+    );
     expect(occurrences).toHaveLength(2);
     expect(occurrences.map((batch) => batch.filename)).toEqual([
       "trading212.csv",
@@ -766,9 +770,9 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(await prisma.transaction.count({ where: { userId: user.id } })).toBe(0);
     const retained = await prisma.importBatch.findUniqueOrThrow({
       where: { id: preview.id },
-      include: { rawPayload: true, rows: { orderBy: { rowNumber: "asc" } } }
+      include: { rows: { orderBy: { rowNumber: "asc" } } }
     });
-    expect(retained.rawPayload).toBeTruthy();
+    expect(await getRawPayloadWithContent(prisma, user.vault, retained.rawPayloadId)).toMatchObject({ content: fixture });
     expect(retained.rows).toHaveLength(3);
     expect(retained.rows.every((row) => row.transactionId === null)).toBe(true);
 
