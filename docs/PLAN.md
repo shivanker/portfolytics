@@ -68,7 +68,7 @@ an unlocked script, never by an operator alone.
 | WP4 | Sign-up, sign-in, sessions, and the key ceremony | done |
 | WP5 | Encrypted schema, vault repositories, guardrail tests | done |
 | WP6 | Statement formats and upload flow | done |
-| WP7 | Vercel and Neon deployment | not started |
+| WP7 | Vercel and Neon deployment | configuration ready (7a); deployment waits for the owner |
 | WP8 | Security review | first review done; second pass next |
 | WP9 | Fixes from the security review | done |
 
@@ -742,6 +742,112 @@ deployment and record here:
       the pages work under them in a browser (checked locally on a production build in WP9).
 - [ ] **Session cookie.** `__Host-portfolytics_session` is set `Secure`, `HttpOnly`,
       `SameSite=Lax`, path `/`, and sign-out deletes the session row.
+
+**7a outcome (2026-11-28): configuration ready; deployment waits for the owner.** Everything
+the repository needs for Vercel and Neon is built, and `docs/DEPLOYMENT.md` is the owner's
+runbook: what is verified from documentation, what was verified locally, and what only the
+first deployment can confirm. Nothing was deployed and no cloud resource was created or
+contacted. 1,062 unit tests and 312 Postgres integration tests pass (from 1,008 and 311);
+typecheck, lint, and a production build with no environment set are clean. No expected figure
+in any test changed.
+
+- **Connections.** The application uses Neon's pooled connection (`DATABASE_URL`); migrations
+  use the direct one (`DIRECT_DATABASE_URL`, or the Neon integration's `DATABASE_URL_UNPOOLED`).
+  Nothing uses what a transaction-mode pooler cannot keep:
+  - the serializable commit, rollback, and discard are interactive transactions;
+  - the account repository's `FOR UPDATE` locks rows inside a transaction;
+  - the build lease is one conditional upsert;
+  - raw queries are single statements.
+
+  The whole integration suite (312 tests) passes through PgBouncer 1.26 in transaction mode with
+  Neon's published settings. A local `next start` through it ran sign-in, a 20,000-row upload
+  and commit, recompute, the export, and the cron. The Prisma generator also targets
+  `rhel-openssl-3.0.x` (Vercel's runtime), and the build traces that engine into every
+  function.
+- **Migrations on deploy.** `npm run vercel-build` runs `scripts/deploy-migrations.ts check`,
+  the build, then `apply`. The gate (`src/lib/deploy/migration-gate.ts`) migrates only a
+  database it can identify through `PRODUCTION_DATABASE_HOST`:
+  - production only on that host, over a direct connection;
+  - a preview only on its own database, never production;
+  - a preview with no database is skipped; anything it cannot tell is refused.
+
+  Prisma's output is redacted. A failed migration fails the build, so no deployment is created.
+  A running preview whose `DATABASE_URL` is the production database refuses to start.
+- **Squashed `init`.** One migration (`20261130000000_init`): the generated schema plus the
+  seed rows (four benchmark listings, four benchmarks, the institution catalogue). `heldOutCount`
+  is in the schema.
+  - Dropped: the guards against plaintext or keyless rows, the rewrites of existing rows (market
+    links, debug windows, the snapshot reset, catalogue pruning), and the long-gone valuation-run
+    partial index.
+  - On empty databases, pg_dump of the old chain and of the new init differ only in column
+    order within tables, and the seed rows are identical.
+  - `prisma migrate diff --from-url <migrated> --to-schema-datamodel` reports no difference.
+  - The full integration suite passes on it, directly and through the pooler.
+- **Durations** (`maxDuration` per route; Hobby's maximum with Fluid compute is 300 s):
+  - 300 s: the cron, the commit, the rollback, and the export.
+  - 180 s: the discard.
+  - 120 s: the preview, recompute, and prepare.
+
+  Each is derived from the code's own limits (four serializable attempts of 5 + 30 s, the 10 s
+  backfill, the 8 s prepare step, one provider request of 32.5 s, a rebuild allowance), and
+  `src/lib/deploy/__tests__/platform-config.test.ts` checks them.
+
+  Measured at 20,000 rows on the development host: preview 7.2 s, commit 15.7 s, forced rebuild
+  5.4 s; through `next start`, the commit with backfill and rebuild took 16.4 s. Under heavy host
+  load (average 7.7 on 4 CPUs) one commit attempt passed its own 30 s transaction and was refused
+  safely. The runbook has the owner time it on Vercel and lower `MAX_STATEMENT_ROWS` if it takes
+  more than about 20 s.
+- **Daily cron** at 05:00 UTC (Hobby: once a day, within the hour). The cron's budget rises
+  from 45 s to 210 s (`CRON_BUDGET_MS`): providers are paced 1.5 s apart, so 45 s refreshed
+  about 20 listings a run, and one run a day must cover a whole portfolio (about 135 now). A
+  missed run delays a day's closes until the next run; nothing is lost.
+- **Streamed export.** `GET /api/export` streams `streamUserExport`: the ledger, each batch's
+  rows, and the evidence a page at a time, the uploads one at a time. The text is byte for byte
+  what the buffered export gave. It keeps the same same-origin refusal and `private, no-store`,
+  checks the session before the response starts, and logs a mid-stream failure as `safeError`
+  only. Local measurement on a 63 MB export: about 75 MB of heap growth, against 275 MB
+  buffered. Through `next start`, a 49.7 MB export arrived with chunked transfer encoding.
+- **Limits against the platform** (`docs/DEPLOYMENT.md` section 13):
+  - The upload cap (4 MiB + 64 KiB) is under the 4.5 MB request limit: unchanged.
+  - The commit route answered the whole batch (about 20 MB at 20,000 rows), above the 4.5 MB
+    buffered-response limit, so a commit that stood would have looked failed. The commit and
+    rollback routes now answer `importBatchOutcome` (about 300 bytes) and the form reads it.
+  - next.config's unreachable 8 MB server-action body limit is gone (no server actions exist).
+  - Memory: peak about 950 MB for a 20,000-row preview, 700 MB for its commit; Hobby's 2 GB is
+    fixed. Scrypt takes 128 MiB per derivation, at most three at once per instance.
+  - `MAX_STATEMENT_ROWS` is unchanged; no documented limit requires a change, and the runbook
+    says when to lower it.
+- **Environment.** `src/lib/env.ts` refuses to start a production server when:
+  - `AUTH_SECRET` or `CRON_SECRET` is missing, short, a published default or placeholder, or
+    the two are equal;
+  - `DATABASE_URL` or `APP_URL` is unset, or `APP_URL` is not https outside localhost;
+  - demo data is on;
+  - a preview's database is the production database.
+
+  It checks at module load and in `register()`, and is skipped during `next build`; messages
+  name variables only. `.env.example` lists every variable.
+- **Deviations from this plan:**
+  - The cron budget changed (above).
+  - The commit and rollback answers changed shape (above).
+  - `maxDuration` is set in each route rather than in `vercel.json` (the Next.js route segment
+    config, which the build records in its functions manifest).
+  - Additions: `PRODUCTION_DATABASE_HOST` and the migration gate, `DATABASE_URL_UNPOOLED` as an
+    alternative name, `LEDGER_TRANSACTION_LIMITS` (the literals it replaces are unchanged),
+    paged repository readers (`pageLedger`, `pageImportRows`, `pageSnapshotSets`,
+    `listRawPayloadIds`, `listImportBatches({ oldestFirst })`), and
+    `scripts/synthetic-statement.ts` for the first-deployment checks.
+  - `listRawPayloadsWithContent` and `listImportBatchesWithRows` were removed with their only
+    caller.
+- **Tests rewritten** (no assertion weakened):
+  - The export route test mocks `streamUserExport` and reads the streamed body.
+  - The export integration test reads the stream and adds a same-text-at-every-page-size case.
+  - The import route tests expect the bounded outcome (with a case proving rows and the summary
+    stay out).
+  - The import form test mocks the new commit answer.
+- **Not done here** (needs a deployment; the runbook's section 5 says how): the five checklist
+  items above, Yahoo from Vercel's addresses, the commit time and memory on Vercel's hardware,
+  the `Origin` check behind the platform's proxy, and Neon's branch per preview. Section 13
+  ends with the list of facts to confirm.
 
 ## WP8: security review and hardening
 

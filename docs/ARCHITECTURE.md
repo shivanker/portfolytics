@@ -6,7 +6,9 @@
 > background except a market-data cron. Every table holding a
 > user's rows (accounts, raw payloads, import batches and rows, transactions, broker evidence,
 > reconciliation runs, classification overrides, and the valuation snapshot) is sealed behind
-> a vault repository (see "Vault"); only metadata and blind indexes stay plaintext.
+> a vault repository (see "Vault"); only metadata and blind indexes stay plaintext. The
+> **Vercel and Neon configuration is ready** (WP7a; see "Deployment" and `docs/DEPLOYMENT.md`);
+> nothing is deployed yet.
 
 ## Core Principle
 
@@ -154,7 +156,10 @@ for a committed one and discard for a staged one. Discarding a staged import
 (`discardStagedImportBatch`, after a confirmation) deletes its rows, the batch with its
 statement summary and staged evidence, and its raw payload when nothing else references it; the
 ledger is unchanged, so nothing is rebuilt. A committed or rolled-back batch is refused with 409
-(rollback is the operation for those). Nothing expires on its own.
+(rollback is the operation for those). Nothing expires on its own. The commit and rollback
+routes answer the batch's bounded outcome (`importBatchOutcome`, `src/lib/import/batch-outcome.ts`:
+id, status, counts, times, and the statement's evidence outcomes), never its rows or statement
+summary, so a commit at the row cap cannot exceed the platform's 4.5 MB response limit.
 
 - **Sizes** (`src/lib/import/limits.ts`, enforced in `upload.ts`). The browser gzips the file
   with `CompressionStream` (the platform refuses bodies above 4.5 MB) and refuses a file above
@@ -438,7 +443,7 @@ detail outside production, and in production only for a user whose debug window 
   for callers who proved something (a known-device sign-in, the signed-in re-checks, recovery
   after the code verified). A caller waits at most 250 ms with at most eight waiting, else gets
   429 with `Retry-After: 1`, before any throttle counter changes. Per process; the platform's
-  per-address limits are a WP7 item.
+  per-address rate limit is configured on the deployment (`docs/DEPLOYMENT.md` section 6).
 - **Sessions** (`session-token.ts`, `session-store.ts`, `session.ts`). Sign-in creates a
   `Session` row holding the data key wrapped under a random session key (`data-key:session`)
   and sets a JWE cookie (`dir`, `A256GCM`, keyed by HKDF of `AUTH_SECRET`; `HttpOnly`,
@@ -505,8 +510,9 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   through the ledger loader by the caller): when one of the user's instruments has no market
   link, or an unresolved one whose weekly retry is due, it resolves those links against the
   user's trades and backfills listings that still need their history; otherwise it makes no
-  request. Both run under a time budget (`src/lib/market-data/budget.ts`, 45 s and 10 s, each
-  with a 4 s reserve) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
+  request. Both run under a time budget (`src/lib/market-data/budget.ts`, 210 s and 10 s, each
+  with a 4 s reserve; the cron's 210 s lets one daily run refresh about 135 listings at the
+  providers' 1.5 s pace, inside the route's 300 s platform limit) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
   run checks before each instrument resolution, the FX pass, and each listing fetch, stops
   cleanly when the budget is spent, and reports `budgetExhausted` with the deferred counts; what
   did not start stays due. A unit already started is never interrupted, so a slow provider can
@@ -518,7 +524,8 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   and a scheduled run skips listings fetched in the last six hours, so a call after a `PARTIAL`
   one continues with what is still due. It touches shared reference data only (an integration
   test runs it through a recording client and fails on any private table) and rebuilds no
-  one's valuation.
+  one's valuation. On Vercel it runs once a day (`vercel.json`, 05:00 UTC, within the hour on
+  Hobby); a missed run only delays that day's closes to the next run.
 - **Prepare.** `POST /api/market-data/prepare` (signed in) runs one short budgeted step (8 s,
   4 s reserve) of `prepareMarketData` for the session user: resolve the user's pending
   instruments against their own trades (with the FX fill), else backfill listings whose stored
@@ -544,6 +551,42 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
 - **Reconciliation** runs inline on demand (the Reconciliation page's button and
   `POST /api/reconciliation`). Nothing is scheduled. The newest 20 runs per user are kept.
 
+## Deployment
+
+Production runs on Vercel (Next.js functions in one region, Fluid compute) with Neon Postgres.
+`docs/DEPLOYMENT.md` is the runbook and records which platform facts are verified from
+documentation, which locally, and which only the first deployment can confirm.
+
+- **Connections.** The application uses the pooled connection (`DATABASE_URL`, Neon's PgBouncer
+  in transaction mode); the Prisma CLI uses the direct one (`DIRECT_DATABASE_URL`) because
+  `prisma migrate deploy` takes a session advisory lock. Nothing in the application needs
+  session state: transactions (including the serializable commit and its `FOR UPDATE` locks)
+  are interactive transactions, the build lease is one conditional upsert, and raw queries are
+  single statements. The Postgres integration suite passes through PgBouncer in Neon's mode.
+  The Prisma generator targets Vercel's runtime (`rhel-openssl-3.0.x`) as well as the local
+  machine.
+- **Migrations on deploy** (`vercel.json` build command `npm run vercel-build`):
+  `scripts/deploy-migrations.ts check`, `next build`, then `apply`. `decideMigration`
+  (`src/lib/deploy/migration-gate.ts`) migrates only a database it can identify through
+  `PRODUCTION_DATABASE_HOST`: production only on that host over a direct connection
+  (`DIRECT_DATABASE_URL`, or the Neon integration's `DATABASE_URL_UNPOOLED`), a preview only on
+  its own database, never production; it refuses what it cannot tell, and Prisma's output is
+  redacted. A failed migration fails the build, so no deployment is created. Migrations must be
+  backward compatible with the code they replace (expand, then contract).
+- **Durations.** Each heavy route exports `maxDuration` (cron, commit, rollback, export 300 s;
+  discard 180 s; preview, recompute, prepare 120 s), derived from `LEDGER_TRANSACTION_LIMITS`,
+  the market-data budgets, and measured times; `src/lib/deploy/__tests__/platform-config.test.ts`
+  checks each against its worst case and the Hobby maximum.
+- **Cron.** One daily run of `GET /api/cron/market-data` (`vercel.json`); see "Inline Jobs And
+  The Cron Route".
+- **Environment checks** (`src/lib/env.ts`, from `src/instrumentation.ts`). A production server
+  refuses to start without its secrets (or with a default or placeholder one), without
+  `DATABASE_URL` or an https `APP_URL`, with demo data on, or as a preview on the production
+  database. Messages name variables only. `next build` needs no secrets.
+- **Sizes.** Request bodies stay under the platform's 4.5 MB (uploads 4 MiB + 64 KiB); every
+  buffered response is bounded (lists at most 500 rows, the preview at most 500 rows and 500
+  held-out rows, the commit and rollback their outcome) and the export streams.
+
 ## User Export
 
 `GET /api/export` (`src/lib/export/user-export.ts`) gives the signed-in user everything they
@@ -553,8 +596,18 @@ analytics settings, accounts, the whole ledger, every raw payload with its conte
 uploaded, import batches with their rows, broker evidence, the stored reconciliation runs,
 classification overrides, and the catalogue instruments and aliases they refer to. Money and
 quantities are exact decimal strings. The derived valuation snapshot, key material, and
-sign-in throttling state are left out. The whole export is built in one response, so a very
-large history may need streaming or paging once responses have a platform size limit (WP7).
+sign-in throttling state are left out.
+
+The export is streamed, never held whole: `streamUserExport` writes the document piece by piece
+(`src/lib/export/json-stream.ts`), reading the ledger (`pageLedger`, in ledger order), each
+batch's rows (`pageImportRows`), and the evidence (`pageSnapshotSets`) 500 at a time and the
+uploads one at a time (`listRawPayloadIds`, `getRawPayloadWithContent`), and the route sends it
+as a byte stream pulled by the client. Its text is exactly `JSON.stringify(document, null, 2)`
+whatever the page size (a test proves it), so the platform's 4.5 MB limit on a buffered response
+does not apply. The session is checked before the response starts; a failure after that breaks
+the download off (the browser reports it failed) and is logged as `safeError` only. It is not a
+point-in-time snapshot: a ledger change made during the download may show only in later
+sections.
 
 A refresh that changes closes or FX, a new valuation date, a manual broker snapshot, or a
 settings change makes a valuation stale; pages then show the stale state with Update now. A

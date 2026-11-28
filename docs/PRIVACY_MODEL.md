@@ -247,7 +247,7 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
    escaped a page, with its message) is reduced to the same redacted form. Not covered: a module
    that captured a console method before the guard ran, direct `process.stdout.write`, and the
    hosting platform's own request handling and logging (checked on a deployment; see
-   `docs/PLAN.md` WP7).
+   `docs/PLAN.md` WP7 and `docs/DEPLOYMENT.md` section 5, check 11).
 6. Background jobs (cron) have no user key. They may touch shared reference data only.
    Anything that needs a user's data runs inside that user's request.
 7. Operations scripts that touch user data unlock with the user's password or recovery code.

@@ -10,7 +10,11 @@ hosted on Vercel with Neon Postgres. Read these before making non-trivial change
 4. `prisma/schema.prisma`.
 
 For UI work also read `docs/analytics/design/DESIGN_SPEC.md` and
-`src/components/analytics/README.md` (UI primitives and page rules).
+`src/components/analytics/README.md` (UI primitives and page rules). For anything that touches
+the deployment (Vercel configuration, environment variables, migrations, route durations, the
+cron, sizes), read `docs/DEPLOYMENT.md`: the owner's runbook and the record of which platform
+facts are verified and which are not. Agents never run the Vercel CLI or create cloud resources;
+deploying is the owner's step.
 
 Older code comments cite `TECH_PLAN`, `BUILD_NOTES`, and work packages `WP0` to `WP5`. Those
 are design records and packages of the private predecessor, not the packages in
@@ -124,10 +128,18 @@ npm run prisma:generate
 npm run typecheck
 npm test
 npm run lint
-npm run build                                               # pass throwaway env values
+npm run build                                               # needs no secrets
 docker compose -p portfolytics up -d --wait postgres-test   # test database, 127.0.0.1:5443
 npm run test:integration                                    # migrates it, then runs the suite
+npx tsx scripts/synthetic-statement.ts --rows 20000 > f.csv # synthetic file at the row cap
 ```
+
+On Vercel the build command is `npm run vercel-build` (`vercel.json`): the migration gate's
+`check`, the build, then `apply` (`scripts/deploy-migrations.ts`; outside Vercel it does nothing).
+A migration must stay compatible with the code it replaces, because it runs before that code
+goes live. A production server (`NODE_ENV=production`) refuses to start without its secrets
+(`src/lib/env.ts`); `npm run build` needs none. A local `next start` needs `AUTH_SECRET`,
+`CRON_SECRET`, `DATABASE_URL`, and `APP_URL` (http is accepted for localhost).
 
 How to start the development database and the dev server is in `README.md`. Compose runs
 only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pass
@@ -184,7 +196,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   matching, raw-first storage, overlap hold-outs, self-check, staging, the preview DTO) and
   `replayStoredUpload`; `statement-summary.ts` is the sealed statement summary's schema;
   `upload.ts` the size limits, bounded body read, and gzip inflation (`limits.ts` holds the
-  limits for the browser too).
+  limits for the browser too); `batch-outcome.ts` is the bounded answer of the commit and
+  rollback routes (never the batch's rows or summary).
 - `src/lib/import/`: the other parsers: the legacy generic CSV (`csv.ts`, `parseTransactionsCsv`,
   used by tests and fixtures), Snowball Analytics exports and manual correction batches (both
   script-only).
@@ -222,10 +235,20 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `testVault()` for unit tests.
 - `src/lib/log.ts`: the only logger in `src/`. Fields are restricted by key name; errors are
   logged as `safeError(e)`; `installConsoleGuard()` redacts everything printed through
-  `console` in production. `src/instrumentation.ts` installs it at server start and logs
-  escaped request errors (`onRequestError`).
+  `console` in production. `src/instrumentation.ts` first refuses to start a production server
+  with an unusable environment (`assertProductionEnvironment`, `src/lib/env.ts`), then installs
+  the guard, and logs escaped request errors
+  (`onRequestError`).
 - `src/lib/export/user-export.ts`: the user's own export behind `GET /api/export` (everything
-  they own, decrypted; see `docs/ARCHITECTURE.md` "User Export").
+  they own, decrypted; see `docs/ARCHITECTURE.md` "User Export"), streamed: `streamUserExport`
+  reads through the repositories' paged readers and writes with `json-stream.ts`, whose text is
+  exactly `JSON.stringify(document, null, 2)`.
+- `src/lib/deploy/migration-gate.ts`: `decideMigration` (which database a Vercel build may
+  migrate) and `redactConnectionDetails`; `scripts/deploy-migrations.ts` runs it.
+  `src/lib/deploy/__tests__/platform-config.test.ts` holds `vercel.json` and every route's
+  `maxDuration` to the Hobby limits and the code's own budgets.
+- `vercel.json`: the build command, the function region, and the daily cron. Each heavy route
+  sets `export const maxDuration` itself.
 - `src/lib/api/response.ts`: `noStoreJson`, `jsonError`, and `PRIVATE_NO_STORE`; every API
   response is `Cache-Control: private, no-store`.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,
@@ -259,7 +282,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   the first user and prints the recovery code once; `check-ibkr-statement.ts` checks an
   Interactive Brokers statement offline through the registry; `import-snowball.ts` and
   `import-corrections.ts` are the script-only importers; `test-integration.sh` is behind
-  `npm run test:integration`.
+  `npm run test:integration`; `deploy-migrations.ts` is the Vercel build's migration gate;
+  `synthetic-statement.ts` writes a synthetic cash-only CSV for checking a deployment.
 - `src/components/ImportForm.tsx` (gzips the file, previews, commits with the self-check
   confirmation), `BrokerGuides.tsx` (which export to download per broker),
   `RollbackImportButton.tsx` (committed imports), and `DiscardImportButton.tsx` (staged

@@ -19,8 +19,22 @@ already the only data source, nothing runs in the background except a market-dat
 every table holding a user's data is encrypted at rest (WP5), statements are uploaded
 through a format registry with each file's own self-check (WP6), and the security review's
 findings are fixed (WP9: session rows, shared market data that holds nothing user-derived,
-instrument tokens in URLs, a Content-Security-Policy, and more). The Vercel and Neon deployment
-(WP7) comes next.
+instrument tokens in URLs, a Content-Security-Policy, and more). The Vercel and Neon
+configuration is ready (WP7a); the deployment itself waits for the owner, who follows
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+## Deploying
+
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) is the runbook: creating the Vercel project and the
+Neon database, every environment variable, the first user, the checks to run on the first
+deployment, backups, secret rotation, and rollback. In short:
+
+- Vercel builds with `npm run vercel-build`, which applies migrations over Neon's direct
+  connection only to a database it can identify: production only when the database is
+  `PRODUCTION_DATABASE_HOST`, and a preview never on the production database.
+- The application connects through Neon's pooled connection.
+- A cron calls `/api/cron/market-data` once a day.
+- A production server refuses to start while a secret is missing or still a placeholder.
 
 ## Importing statements
 
@@ -63,7 +77,9 @@ npm run dev                                                 # http://127.0.0.1:3
 The institution catalogue is inserted by a migration (`npm run db:seed` refreshes its names);
 an import never adds an institution. Create the first user with
 `npx tsx scripts/bootstrap-user.ts --email <email>`; it asks for a password and prints the
-recovery code once. Market data is fetched only with `MARKET_DATA_ENABLED=true`.
+recovery code once. Market data is fetched only with `MARKET_DATA_ENABLED=true`. A database
+created before the migrations were squashed into one `init` (WP7) does not match the new
+history: reset it (`npx prisma migrate reset`) and re-create its user.
 
 Operations scripts run on the host with `DATABASE_URL` and `DIRECT_DATABASE_URL` pointing at
 the database to use, for example `npx tsx scripts/valuation.ts verify --user <email>` or
@@ -77,7 +93,8 @@ transactions, broker evidence, reconciliation runs, classification overrides, an
 snapshot. The migrations that encrypted them refuse to run over plaintext rows, so a development
 database created before them has to be reset (`npx prisma migrate reset`) and its user
 re-created with `scripts/bootstrap-user.ts`. A signed-in user can download everything they own,
-decrypted, from Settings (`GET /api/export`, answered only to a same-origin request).
+decrypted, from Settings (`GET /api/export`, answered only to a same-origin request, streamed so
+it has no size limit).
 
 Signing in creates a session row that holds the data key wrapped under a random key only the
 session cookie carries; signing out deletes the row, so the cookie opens nothing afterwards.
@@ -98,7 +115,7 @@ npm run prisma:generate
 npm run typecheck
 npm test
 npm run lint
-npm run build      # validates the environment; throwaway values are fine
+npm run build      # needs no secrets; a production server (next start) refuses to start without them
 ```
 
 The Postgres integration suite runs from the host against a throwaway database on tmpfs:
