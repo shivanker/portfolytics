@@ -44,6 +44,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { format } from "node:util";
+import { gzipSync } from "node:zlib";
 import { createElement, isValidElement, type ReactElement } from "react";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -158,6 +159,11 @@ const CANARY = {
   prismaValue: "logcanary-prisma-value-47e9",
   decimalValue: "logcanary-decimal-1f08",
   instrumentName: "LogCanary Instrument Name 64bd",
+  statementAccount: "ULOGC7310",
+  statementDeposit: "7531902468.13",
+  statementQuantity: "86429.753108642",
+  statementValue: "3197531086.42",
+  statementInstrument: "LogCanary Statement Holding 2d7e",
   email: EMAIL,
   password: PASSWORD,
   newPassword: NEW_PASSWORD,
@@ -171,6 +177,40 @@ const CSV = [
   `Deposit,2024-05-01T09:00:00Z,,,,,,GBP,${CANARY.deposit},GBP,,${CANARY.externalId}-0,${CANARY.note}`,
   `${CANARY.description},2024-05-02T10:00:00Z,${ISIN},${TICKER},${CANARY.instrumentName},${CANARY.quantity},${CANARY.price},GBP,${CANARY.total},GBP,${CANARY.fee},${CANARY.externalId}-1,${CANARY.note}`
 ].join("\n");
+
+/**
+ * An Interactive Brokers activity statement full of canaries: one deposit and a position the
+ * rows do not explain, so its self-check fails and the commit needs the user's confirmation.
+ */
+const STATEMENT = [
+  "Statement,Header,Field Name,Field Value",
+  "Statement,Data,Title,Activity Statement",
+  'Statement,Data,Period,"May 1, 2024 - May 31, 2024"',
+  "Account Information,Header,Field Name,Field Value",
+  `Account Information,Data,Account,${CANARY.statementAccount}`,
+  "Account Information,Data,Base Currency,GBP",
+  "Cash Report,Header,Currency Summary,Currency,Total",
+  "Cash Report,Data,Starting Cash,GBP,0",
+  `Cash Report,Data,Ending Cash,GBP,${CANARY.statementDeposit}`,
+  "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Value",
+  `Open Positions,Data,Summary,Stocks,GBP,LCSTM,${CANARY.statementQuantity},1,${CANARY.statementValue}`,
+  "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
+  `Deposits & Withdrawals,Data,GBP,2024-05-02,${CANARY.note} transfer,${CANARY.statementDeposit}`,
+  `${CANARY.malformed} Section,Header,Value`,
+  `${CANARY.malformed} Section,Data,${CANARY.total}`,
+  "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+  `Financial Instrument Information,Data,Stocks,LCSTM,${CANARY.statementInstrument},987650001,XS0LOGCNRY02,LCSTM,LSE,1,COMMON,`
+].join("\n");
+
+/** The upload form as the browser sends it: the file gzipped, its name, and the account fields. */
+function uploadForm(content: string | Uint8Array, fileName: string, fields: Record<string, string> = {}, options: { gzip?: boolean } = {}): FormData {
+  const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
+  const form = new FormData();
+  form.set("file", new Blob([options.gzip === false ? bytes : gzipSync(bytes)]), "upload.gz");
+  form.set("fileName", fileName);
+  for (const [name, value] of Object.entries(fields)) form.set(name, value);
+  return form;
+}
 
 // ---------------------------------------------------------------------------------------
 // Capture
@@ -439,14 +479,16 @@ async function run() {
   expect((await route("api/auth/debug/route.ts", "POST", { json: { enabled: true, minutes: 30 } })).status).toBe(200);
   expect((await route("api/auth/debug/route.ts", "POST", { json: { enabled: false } })).status).toBe(200);
 
-  // Import a statement full of canaries, then the follow-up market-data steps.
-  const form = new FormData();
-  form.set("file", new File([CSV], CANARY.filename, { type: "text/csv" }));
-  form.set("institutionSlug", CANARY.institution);
-  form.set("accountName", CANARY.accountName);
-  form.set("accountCurrency", "GBP");
-  form.set("accountType", "ISA");
-  form.set("durableAccountKey", CANARY.durableKey);
+  // Import a file full of canaries, then the follow-up market-data steps.
+  const form = uploadForm(CSV, CANARY.filename, {
+    format: "generic-csv",
+    accountMode: "new",
+    institutionSlug: CANARY.institution,
+    accountName: CANARY.accountName,
+    accountCurrency: "GBP",
+    accountType: "ISA",
+    accountNumber: CANARY.durableKey
+  });
   const preview = await route("api/imports/preview/route.ts", "POST", { form });
   expect(preview.status).toBe(200);
   const batchId = String((await json(preview)).id);
@@ -467,6 +509,17 @@ async function run() {
   expect((await route("api/analytics/settings/route.ts", "PUT", { json: { timeZone: "Europe/London", concentrationThreshold: 0.2 } })).status).toBe(200);
   expect((await route("api/analytics/recompute/route.ts", "POST")).status).toBe(200);
   expect((await route("api/analytics/status/route.ts", "GET")).status).toBe(200);
+  // An activity statement: its evidence is stored with its batch, after the user confirms the
+  // failed self-check (the first commit, without confirmation, is refused).
+  const statementPreview = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT, `${CANARY.filename}.statement.csv`, { identifiedAccountType: "GIA" }) });
+  expect(statementPreview.status).toBe(200);
+  const statementBatchId = String((await json(statementPreview)).id);
+  expect((await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: statementBatchId } })).status).toBe(409);
+  expect((await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: statementBatchId }, json: { acceptSelfCheckFailure: true } })).status).toBe(200);
+  // The same statement again: nothing new, and its evidence is a duplicate.
+  const again = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT, `${CANARY.filename}.again.csv`) });
+  expect(again.status).toBe(200);
+  outcomes["statement again"] = (await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: String((await json(again)).id) }, json: { acceptSelfCheckFailure: true } })).status;
   expect((await route("api/reconciliation/route.ts", "POST")).status).toBe(200);
   expect((await route("api/reconciliation/route.ts", "GET")).status).toBe(200);
   expect((await route("api/transactions/route.ts", "GET")).status).toBe(200);
@@ -506,10 +559,23 @@ async function run() {
   expect(outcomes[`holdings/[instrumentId]/page.tsx {"params":{"instrumentId":"unknown-instrument"}}`]).toBe("not-found");
 
   // Forced failure 1: malformed uploads and evidence that embed canaries.
-  const bad = new FormData();
-  bad.set("file", new File([`\u0000${CANARY.malformed},"unterminated ${CANARY.total}\n${CANARY.accountName}`], `${CANARY.malformed}.csv`, { type: "text/csv" }));
-  bad.set("accountName", CANARY.accountName);
-  outcomes["malformed upload"] = (await route("api/imports/preview/route.ts", "POST", { form: bad })).status;
+  const malformedText = `\u0000${CANARY.malformed},"unterminated ${CANARY.total}\n${CANARY.accountName}`;
+  outcomes["malformed upload (not compressed)"] = (await route("api/imports/preview/route.ts", "POST", { form: uploadForm(malformedText, `${CANARY.malformed}.csv`, { accountMode: "new", accountName: CANARY.accountName, accountCurrency: "GBP" }, { gzip: false }) })).status;
+  outcomes["malformed upload (no format)"] = (await route("api/imports/preview/route.ts", "POST", { form: uploadForm(malformedText, `${CANARY.malformed}.csv`, { accountMode: "new", accountName: CANARY.accountName, accountCurrency: "GBP" }) })).status;
+  outcomes["malformed upload (parse fails after storing)"] = (
+    await route("api/imports/preview/route.ts", "POST", {
+      form: uploadForm(`Date,Action,Amount\n2024-01-01,Deposit,${CANARY.deposit}\n"unterminated ${CANARY.total},${CANARY.malformed}`, `${CANARY.malformed}.csv`, {
+        format: "generic-csv",
+        accountMode: "existing",
+        accountId: account.id
+      })
+    })
+  ).status;
+  outcomes["upload not text"] = (await route("api/imports/preview/route.ts", "POST", { form: uploadForm(new Uint8Array([0xff, 0xfe, 0xfd, ...Buffer.from(CANARY.total)]), `${CANARY.malformed}.csv`) })).status;
+  outcomes["decompression bomb"] = (await route("api/imports/preview/route.ts", "POST", { form: uploadForm(Buffer.alloc(40 * 1024 * 1024, 0x41), `${CANARY.malformed}.csv`) })).status;
+  outcomes["oversized body"] = (await route("api/imports/preview/route.ts", "POST", { form: uploadForm(globalThis.crypto.getRandomValues(new Uint8Array(65536)).map((byte) => byte), `${CANARY.malformed}.csv`, { pad: "x".repeat(4.5 * 1024 * 1024) }, { gzip: false }) })).status;
+  outcomes["several accounts"] = (await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT.replace("Deposits & Withdrawals,Header,Currency,", "Deposits & Withdrawals,Header,Account,Currency,"), `${CANARY.malformed}.csv`) })).status;
+  outcomes["commit body malformed"] = (await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: statementBatchId }, text: `{"acceptSelfCheckFailure": ${CANARY.malformed}` })).status;
   outcomes["missing file"] = (await route("api/imports/preview/route.ts", "POST", { form: new FormData() })).status;
   outcomes["malformed evidence"] = (await route("api/accounts/[accountId]/snapshots/manual/route.ts", "POST", { params: { accountId: account.id }, text: `{"asOf": "${CANARY.malformed}", "cashBalances": [{"balance": ${CANARY.brokerCash}` })).status;
   outcomes["evidence numbers"] = (await route("api/accounts/[accountId]/snapshots/manual/route.ts", "POST", { params: { accountId: account.id }, text: JSON.stringify({ asOf: "2024-05-03T12:00:00.000Z", cashBalances: [{ currency: "GBP", balance: Number(CANARY.brokerCash) }] }) })).status;
@@ -570,8 +636,22 @@ async function run() {
   await db.transaction.update({ where: { id: second.id }, data: { type: second.type } });
   expect((await route("api/transactions/route.ts", "GET")).status).toBe(200);
 
-  // Roll back the import, then the account operations that change keys or sessions.
+  // Roll back the imports (the statement's evidence goes with it, refused first while the second
+  // upload confirms it), then the account operations that change keys or sessions.
   expect((await route("api/imports/[id]/rollback/route.ts", "POST", { params: { id: batchId } })).status).toBe(200);
+  outcomes["statement rollback while confirmed"] = (await route("api/imports/[id]/rollback/route.ts", "POST", { params: { id: statementBatchId } })).status;
+  expect(outcomes).toMatchObject({
+    "statement again": 200,
+    "malformed upload (not compressed)": 415,
+    "malformed upload (no format)": 400,
+    "malformed upload (parse fails after storing)": 400,
+    "upload not text": 415,
+    "decompression bomb": 413,
+    "oversized body": 413,
+    "several accounts": 400,
+    "commit body malformed": 400,
+    "statement rollback while confirmed": 409
+  });
   expect((await route("api/auth/password/route.ts", "POST", { json: { currentPassword: `${PASSWORD} wrong`, newPassword: NEW_PASSWORD } })).status).toBe(400);
   expect((await route("api/auth/password/route.ts", "POST", { json: { currentPassword: PASSWORD, newPassword: NEW_PASSWORD } })).status).toBe(200);
   expect((await route("api/auth/logout-everywhere/route.ts", "POST")).status).toBe(200);

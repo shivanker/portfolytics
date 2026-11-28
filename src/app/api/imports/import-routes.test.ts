@@ -31,9 +31,29 @@ describe("POST /api/imports/[id]/commit", () => {
     mocks.commitImportBatch.mockResolvedValue({ id: "batch-1", status: "COMMITTED", insertedCount: 3 });
     const response = await commit(request(), params);
     expect(response.status).toBe(200);
-    expect(mocks.commitImportBatch).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, "batch-1");
+    expect(mocks.commitImportBatch).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, "batch-1", { acceptSelfCheckFailure: false });
     expect(mocks.rebuildAfterLedgerChange).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, { backfill: true });
     expect(await response.json()).toEqual({ id: "batch-1", status: "COMMITTED", insertedCount: 3, afterCommit: outcome });
+  });
+
+  it("passes the user's confirmation of a failed self-check, and only an explicit true", async () => {
+    mocks.commitImportBatch.mockResolvedValue({ id: "batch-1", status: "COMMITTED" });
+    const withBody = (body: string) => new Request("http://localhost/api/imports/batch-1", { method: "POST", body, headers: { "content-type": "application/json" } });
+    expect((await commit(withBody(JSON.stringify({ acceptSelfCheckFailure: true })), params)).status).toBe(200);
+    expect(mocks.commitImportBatch).toHaveBeenLastCalledWith({ marker: "prisma" }, mocks.vault, "batch-1", { acceptSelfCheckFailure: true });
+    expect((await commit(withBody(JSON.stringify({ acceptSelfCheckFailure: "yes" })), params)).status).toBe(200);
+    expect(mocks.commitImportBatch).toHaveBeenLastCalledWith({ marker: "prisma" }, mocks.vault, "batch-1", { acceptSelfCheckFailure: false });
+    expect((await commit(withBody("{not json"), params)).status).toBe(400);
+    expect(mocks.commitImportBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers a failed self-check with 409 and its code, and does not rebuild", async () => {
+    mocks.commitImportBatch.mockRejectedValue(Object.assign(new Error("The statement's rows do not reproduce its own totals."), { status: 409, code: "SELF_CHECK_FAILED" }));
+    const response = await commit(request(), params);
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({ error: "The statement's rows do not reproduce its own totals.", code: "SELF_CHECK_FAILED" });
+    expect(mocks.rebuildAfterLedgerChange).not.toHaveBeenCalled();
   });
 
   it("does not rebuild when the commit is refused", async () => {

@@ -310,6 +310,26 @@ export async function listNewestTransactions(
   return rows.map((row) => decode(vault, row));
 }
 
+/**
+ * How many of these dedupe keys each of the user's accounts other than `exceptAccountId` already
+ * holds (through the import-identity blind index; metadata only). The upload preview uses it to
+ * say when a file's rows already sit in a different account, so choosing the wrong account never
+ * doubles a ledger silently.
+ */
+export async function accountsHoldingIdentities(db: Db, vault: VaultContext, dedupKeys: readonly string[], exceptAccountId: string | null): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  const indexes = [...new Set(dedupKeys)].map((key) => importIdentityIndex(vault, key));
+  for (let i = 0; i < indexes.length; i += 5000) {
+    const rows = await db.transaction.groupBy({
+      by: ["accountId"],
+      where: { userId: vault.userId, importIdentity: { in: indexes.slice(i, i + 5000) }, ...(exceptAccountId ? { accountId: { not: exceptAccountId } } : {}) },
+      _count: { _all: true }
+    });
+    for (const row of rows) counts.set(row.accountId, (counts.get(row.accountId) ?? 0) + row._count._all);
+  }
+  return counts;
+}
+
 /** One of the user's transactions, or null when unknown or another user's. */
 export async function getTransaction(db: Db, vault: VaultContext, id: string): Promise<VaultTransaction | null> {
   const row = await db.transaction.findFirst({ where: { id, userId: vault.userId }, select: SELECT });

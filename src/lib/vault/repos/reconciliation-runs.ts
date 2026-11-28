@@ -186,3 +186,18 @@ export async function removeAccountFromRuns(tx: Prisma.TransactionClient, vault:
   }
   return removed;
 }
+
+/**
+ * Deletes the user's stored runs that compared against any of these snapshot sets (evidence a
+ * rollback has just removed). Runs are derived and rebuildable; a run against evidence that no
+ * longer exists would name a set nobody can open. Returns how many were deleted. Run inside the
+ * transaction that deletes the sets.
+ */
+export async function deleteRunsUsingSets(tx: Prisma.TransactionClient, vault: VaultContext, setIds: readonly string[]): Promise<number> {
+  if (setIds.length === 0) return 0;
+  const removed = new Set(setIds);
+  const stale = (await listReconciliationRuns(tx, vault)).filter((run) => run.items.some((item) => item.brokerSnapshotSetId !== null && removed.has(item.brokerSnapshotSetId)));
+  if (stale.length === 0) return 0;
+  await tx.reconciliationRun.deleteMany({ where: { userId: vault.userId, id: { in: stale.map((run) => run.id) } } });
+  return stale.length;
+}

@@ -157,7 +157,7 @@ describe("Interactive Brokers activity statements", () => {
     expect(result.problems).toEqual(["ABC: trades give 12, Open Positions has 15"]);
   });
 
-  it("reports sections and asset categories it does not understand instead of skipping them", () => {
+  it("holds out sections and asset categories it does not understand instead of skipping them", () => {
     const result = parse([
       ...LINES,
       "Corporate Actions,Header,Asset Category,Currency,Report Date,Description,Quantity",
@@ -166,10 +166,24 @@ describe("Interactive Brokers activity statements", () => {
       'Trades,Data,Order,Equity and Index Options,USD,ABC 240621C,"2024-03-12, 10:00:00",1,2,2,-200,-1'
     ]);
 
-    expect(result.problems).toEqual([
-      'section "Corporate Actions" (1 rows) is not understood by this parser',
-      'Trades ABC 240621C 2024-03-12, 10:00:00: asset category "Equity and Index Options" is not understood by this parser'
+    // Held out rows are reported with a reason and the cells as the file has them; neither one
+    // moved cash or the stock position here, so the statement's own totals still agree.
+    expect(result.heldOut).toEqual([
+      {
+        section: "Corporate Actions",
+        row: 1,
+        reason: "Corporate actions (splits, mergers, spin-offs) are not imported yet. Record the action as a correction; the self-check shows its effect on positions and cash.",
+        text: "Stocks, USD, 2024-03-01, ABC split 2 for 1, 10"
+      },
+      {
+        section: "Trades",
+        row: 5,
+        reason: 'Trades in "Equity and Index Options" are not imported yet (only stocks, ETFs, and currency conversions are).',
+        text: "Order, Equity and Index Options, USD, ABC 240621C, 2024-03-12, 10:00:00, 1, 2, 2, -200, -1"
+      }
     ]);
+    expect(result.transactions.some((tx) => tx.instrument?.symbol === "ABC 240621C")).toBe(false);
+    expect(result.problems).toEqual([]);
   });
 
   it("rejects a file that is not an activity statement", () => {

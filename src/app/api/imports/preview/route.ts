@@ -1,75 +1,72 @@
-import { AccountType, RawPayloadKind, TransactionSource } from "@prisma/client";
+import { AccountType } from "@prisma/client";
 import { jsonError, noStoreJson } from "@/lib/api/response";
-import { parseTransactionsCsv } from "@/lib/import/csv";
-import { createImportPreview } from "@/lib/ledger/ingestion";
+import { previewStatementUpload, type AccountRequest } from "@/lib/import/statements";
+import { formFromBody, inflateUpload, readBoundedBody, UploadError } from "@/lib/import/upload";
 import { prisma } from "@/lib/prisma";
-import { storeRawPayload } from "@/lib/raw-payloads";
-import { requireApiSession } from "@/lib/security/auth";
+import { requireApiVault } from "@/lib/security/auth";
 
-function accountType(value: FormDataEntryValue | null): AccountType | undefined {
-  const raw = String(value ?? "").toUpperCase();
-  return Object.values(AccountType).includes(raw as AccountType) ? (raw as AccountType) : undefined;
+/**
+ * Stages an uploaded statement and answers its preview (src/lib/import/statements.ts).
+ *
+ * The body is a multipart form, read under a hard size cap before anything else:
+ * - `file`: the file gzipped by the browser (`CompressionStream("gzip")`);
+ * - `fileName`: the original file name (sealed with the upload; never in a URL or a log);
+ * - `format` (optional): a format id, to override detection;
+ * - `accountMode` = `existing` with `accountId`, or `new` with `institutionSlug` (when the
+ *   format does not fix it), `accountName`, `accountCurrency`, and optionally `accountType` and
+ *   `accountNumber`: the account for a file that does not name one;
+ * - `identifiedAccountType` (optional): the wrapper label for a new account the file itself names.
+ *
+ * Sizes are enforced on the body, the compressed file, and the inflated text
+ * (src/lib/import/upload.ts). Every refusal is a 4xx with a message about the file's size or
+ * shape; nothing about its content reaches a log.
+ */
+function field(form: FormData, name: string): string {
+  const value = form.get(name);
+  return typeof value === "string" ? value : "";
+}
+
+function accountType(value: string): AccountType | undefined {
+  const upper = value.trim().toUpperCase();
+  return (Object.values(AccountType) as string[]).includes(upper) ? (upper as AccountType) : undefined;
+}
+
+function accountRequest(form: FormData): AccountRequest | null {
+  const mode = field(form, "accountMode");
+  if (mode === "existing") {
+    const accountId = field(form, "accountId").trim();
+    if (!accountId) throw new UploadError("Choose the account this file belongs to.");
+    return { mode, accountId };
+  }
+  if (mode === "new") {
+    return {
+      mode,
+      institutionSlug: field(form, "institutionSlug").trim() || undefined,
+      name: field(form, "accountName"),
+      currency: field(form, "accountCurrency"),
+      accountType: accountType(field(form, "accountType")),
+      accountNumber: field(form, "accountNumber").trim() || undefined
+    };
+  }
+  return null;
 }
 
 export async function POST(request: Request) {
   try {
-    const { user, context: vault } = await requireApiSession();
-    const form = await request.formData();
+    const vault = await requireApiVault();
+    const body = await readBoundedBody(request);
+    const form = await formFromBody(body, request.headers.get("content-type"));
     const file = form.get("file");
-    if (!(file instanceof File)) {
-      throw Object.assign(new Error("CSV file is required"), { status: 400 });
-    }
-
-    const content = await file.text();
-    const institutionSlug = String(form.get("institutionSlug") ?? "trading212");
-    const accountName = String(form.get("accountName") ?? "Imported account");
-    const accountCurrency = String(form.get("accountCurrency") ?? user.baseCurrency);
-    const durableAccountKey =
-      String(form.get("durableAccountKey") ?? "").trim() || `${institutionSlug}-${accountName}`;
-
-    const raw = await storeRawPayload({
-      prisma,
-      vault,
-      kind: RawPayloadKind.CSV_TEXT,
-      provider: institutionSlug,
-      sourceRef: file.name,
+    if (!(file instanceof Blob)) throw new UploadError("Choose a file to upload.");
+    const content = inflateUpload(new Uint8Array(await file.arrayBuffer()));
+    const preview = await previewStatementUpload(prisma, vault, {
       content,
-      metadata: { filename: file.name, size: file.size }
+      fileName: field(form, "fileName") || (file instanceof File ? file.name : ""),
+      formatId: field(form, "format").trim() || undefined,
+      account: accountRequest(form),
+      accountType: accountType(field(form, "identifiedAccountType"))
     });
-
-    const transactions = parseTransactionsCsv(content, {
-      institutionSlug,
-      accountName,
-      accountCurrency,
-      durableAccountKey,
-      accountType: accountType(form.get("accountType"))
-    });
-
-    const batch = await createImportPreview({
-      prisma,
-      vault,
-      filename: file.name,
-      rawPayloadId: raw.id,
-      provider: institutionSlug,
-      source: TransactionSource.CSV,
-      transactions
-    });
-
-    return noStoreJson({
-      id: batch.id,
-      status: batch.status,
-      rowCount: batch.rowCount,
-      insertedCount: batch.insertedCount,
-      duplicateCount: batch.duplicateCount,
-      conflictCount: batch.conflictCount,
-      errorCount: batch.errorCount,
-      rows: batch.rows.map((row) => ({
-        id: row.id,
-        rowNumber: row.rowNumber,
-        disposition: row.disposition,
-        errors: row.errors
-      }))
-    });
+    return noStoreJson(preview);
   } catch (error) {
     return jsonError(error);
   }

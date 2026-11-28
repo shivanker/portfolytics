@@ -227,7 +227,8 @@ model ImportBatch {
   rawPayloadId   String            @unique
   status         ImportBatchStatus @default(STAGED)
   source         TransactionSource
-  /// Sealed: file name, and copies of `source` and `rawPayloadId`.
+  /// Sealed: file name, the statement summary (format, parse options, accounts, held-out rows,
+  /// self-check, staged evidence), and copies of `source` and `rawPayloadId`.
   payload        Bytes
   rowCount       Int               @default(0)
   insertedCount  Int               @default(0)
@@ -235,6 +236,8 @@ model ImportBatch {
   duplicateCount Int               @default(0)
   conflictCount  Int               @default(0)
   errorCount     Int               @default(0)
+  /// Rows of the file the parser could not support (each kept, with its reason, in `payload`).
+  heldOutCount   Int               @default(0)
   committedAt    DateTime?
   rolledBackAt   DateTime?
   createdAt      DateTime          @default(now())

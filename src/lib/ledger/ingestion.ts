@@ -37,6 +37,9 @@ import {
   resolveInstrument,
 } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction, ClassifiedTransaction, IngestionCounts } from "@/lib/ledger/types";
+import { readStatementSummary } from "@/lib/import/statement-summary";
+import { commitStagedEvidence, rollbackStatementEvidence } from "@/lib/ledger/statement-evidence";
+import type { JsonValue } from "@/lib/vault/repos/json";
 
 type DbClient = PrismaClient | Prisma.TransactionClient;
 
@@ -53,7 +56,18 @@ function compareEconomicFields(
   existing: VaultTransaction,
   tx: CanonicalTransaction,
 ): string[] {
-  const conflicts: string[] = [];
+  return economicDifferences(existing, tx).map((difference) => difference.field);
+}
+
+/**
+ * The economic fields on which a staged row differs from the ledger row with its identity,
+ * with both values as text (decimals exact, dates ISO), for the reviewer of a conflict.
+ */
+export function economicDifferences(
+  existing: VaultTransaction,
+  tx: CanonicalTransaction,
+): Array<{ field: string; ledger: string; file: string }> {
+  const conflicts: Array<{ field: string; ledger: string; file: string }> = [];
   const checks: Array<[string, string, string]> = [
     ["type", existing.type, tx.type],
     ["tradeDate", dateKey(existing.tradeDate), dateKey(tx.tradeDate)],
@@ -68,7 +82,7 @@ function compareEconomicFields(
   ];
 
   for (const [field, left, right] of checks) {
-    if (left !== right) conflicts.push(field);
+    if (left !== right) conflicts.push({ field, ledger: left, file: right });
   }
   return conflicts;
 }
@@ -164,8 +178,12 @@ export async function createImportPreview(params: {
   provider: string;
   source: TransactionSource;
   transactions: CanonicalTransaction[];
+  /** An uploaded statement's summary (src/lib/import/statement-summary.ts), sealed with the batch. */
+  statement?: JsonValue;
+  /** Rows of the file held out by its parser (recorded, with reasons, in `statement`). */
+  heldOutCount?: number;
 }) {
-  const { prisma, vault, filename, rawPayloadId, provider, source, transactions } = params;
+  const { prisma, vault, filename, rawPayloadId, provider, source, transactions, statement, heldOutCount } = params;
   const userId = vault.userId;
 
   const rawPayload = await getRawPayloadForClaim(prisma, vault, rawPayloadId);
@@ -217,12 +235,14 @@ export async function createImportPreview(params: {
         rawPayloadId,
         filename: filename ?? rawPayload.sourceRef,
         source,
+        statement,
         counts: {
           rowCount: classified.length,
           insertedCount: counts.inserted,
           duplicateCount: counts.duplicate,
           conflictCount: counts.conflict,
-          errorCount: counts.error
+          errorCount: counts.error,
+          heldOutCount: heldOutCount ?? 0
         },
         rows: classified.map((row, index) => ({
           rowNumber: index + 1,
@@ -336,13 +356,28 @@ export async function withSerializableRetry<T>(
   throw new Error("Serializable transaction retry loop exited unexpectedly");
 }
 
-export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
+export type CommitOptions = {
+  /**
+   * The user has seen which of the statement's own figures its rows do not reproduce and commits
+   * anyway. Without it, a batch whose statement fails its self-check is refused.
+   */
+  acceptSelfCheckFailure?: boolean;
+};
+
+export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string, options: CommitOptions = {}) {
   const userId = vault.userId;
   return withSerializableRetry(prisma, async (tx) => {
     const batch = await getImportBatchWithRows(tx, vault, importBatchId);
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status !== ImportBatchStatus.STAGED) {
       throw Object.assign(new Error("Only staged batches can be committed"), { status: 409 });
+    }
+    const summary = readStatementSummary(batch.statement);
+    if (summary?.selfCheck && !summary.selfCheck.passed && !options.acceptSelfCheckFailure) {
+      throw Object.assign(
+        new Error("The statement's rows do not reproduce its own totals. Review the figures that disagree, then confirm to commit anyway."),
+        { status: 409, code: "SELF_CHECK_FAILED" }
+      );
     }
 
     const counts: IngestionCounts = { inserted: 0, skipped: 0, duplicate: 0, conflict: 0, error: 0 };
@@ -450,13 +485,22 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
 
     await recordMarketDataNeeds(tx, needs);
 
-    await markImportCommitted(tx, vault, importBatchId, {
-      insertedCount: counts.inserted,
-      skippedCount: counts.skipped,
-      duplicateCount: counts.duplicate,
-      conflictCount: counts.conflict,
-      errorCount: counts.error
-    });
+    // The statement's evidence is stored with the batch, from the batch's own raw payload.
+    const committedSummary = summary ? await commitStagedEvidence(tx, vault, batch, summary) : null;
+
+    await markImportCommitted(
+      tx,
+      vault,
+      importBatchId,
+      {
+        insertedCount: counts.inserted,
+        skippedCount: counts.skipped,
+        duplicateCount: counts.duplicate,
+        conflictCount: counts.conflict,
+        errorCount: counts.error
+      },
+      committedSummary ? { batch, value: committedSummary as unknown as JsonValue } : undefined
+    );
     const committed = await getImportBatchWithRows(tx, vault, importBatchId);
     if (!committed) throw new Error("A committed batch could not be read back");
     return committed;
@@ -480,6 +524,7 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
       );
     }
 
+    await rollbackStatementEvidence(tx, vault, batch);
     await deleteTransactionsOfBatch(tx, vault, importBatchId);
     await markImportRolledBack(tx, vault, importBatchId);
     const rolledBack = await getImportBatch(tx, vault, importBatchId);

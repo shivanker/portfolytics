@@ -1,4 +1,5 @@
 import { jsonError, noStoreJson } from "@/lib/api/response";
+import { readBoundedBody } from "@/lib/import/upload";
 import { commitImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
@@ -8,15 +9,38 @@ import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
  * Commits a staged import, then, in the same request, backfills market data for instruments
  * new to the ledger (time-budgeted) and rebuilds the valuation. The commit stands whatever
  * happens after it; `afterCommit` reports the follow-up's statuses and counts.
+ *
+ * Optional JSON body `{ "acceptSelfCheckFailure": true }`: the user has seen which of the
+ * statement's own figures its rows do not reproduce and commits anyway. Without it, a statement
+ * that fails its self-check is refused with 409 and `code: "SELF_CHECK_FAILED"`.
  */
-export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+async function commitOptions(request: Request): Promise<{ acceptSelfCheckFailure: boolean }> {
+  if (!request.body) return { acceptSelfCheckFailure: false };
+  const body = await readBoundedBody(request, 1024);
+  if (body.byteLength === 0) return { acceptSelfCheckFailure: false };
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(body)) as { acceptSelfCheckFailure?: unknown } | null;
+    return { acceptSelfCheckFailure: parsed?.acceptSelfCheckFailure === true };
+  } catch {
+    throw Object.assign(new Error("The commit request is not valid JSON"), { status: 400 });
+  }
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "SELF_CHECK_FAILED" ? "SELF_CHECK_FAILED" : undefined;
+}
+
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const vault = await requireApiVault();
     const { id } = await params;
-    const batch = await commitImportBatch(prisma, vault, id);
+    const options = await commitOptions(request);
+    const batch = await commitImportBatch(prisma, vault, id, options);
     const afterCommit = await rebuildAfterLedgerChange(prisma, vault, { backfill: true });
     return noStoreJson({ ...batch, afterCommit });
   } catch (error) {
+    const code = errorCode(error);
+    if (code) return noStoreJson({ error: (error as Error).message, code }, { status: 409 });
     return jsonError(error);
   }
 }

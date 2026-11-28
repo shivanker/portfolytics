@@ -1,0 +1,129 @@
+/**
+ * Interactive Brokers activity statements (CSV). The parser is `src/lib/import/ibkr-statement.ts`;
+ * this adapter gives it the registry's shape.
+ *
+ * - Detection: the first record is `Statement,Header,Field Name,Field Value` and the file has
+ *   `Statement,Data,Title,Activity Statement`.
+ * - Account: named by the file (`Account Information` → `Account`), so no choice is needed. The
+ *   ledger account key is `ibkr:num:<account>`; the account currency is the statement's base
+ *   currency.
+ * - Self-check: opening cash plus the staged rows against the Cash Report's ending cash in every
+ *   currency, and opening quantities plus the staged trades against Open Positions.
+ * - Evidence: the Open Positions summary rows (stocks) and the Cash Report's ending cash, as of
+ *   the end of the statement's last day in the statement's zone.
+ */
+import { decimalString } from "@/lib/import/formats/values";
+import { IBKR_STATEMENT_PROVIDER, parseIbkrStatement } from "@/lib/import/ibkr-statement";
+import { ledgerAccountKey } from "@/lib/ledger/accounts";
+import type { CanonicalAccount } from "@/lib/ledger/types";
+import { StatementFormatError, type FormatOptions, type ParsedStatement, type SelfCheck, type StatementFormat } from "./types";
+
+export const IBKR_INSTITUTION = "ibkr";
+
+function firstRecord(content: string): string {
+  const text = content.startsWith("﻿") ? content.slice(1) : content;
+  const end = text.search(/\r?\n/);
+  return (end === -1 ? text : text.slice(0, end)).trim();
+}
+
+export const ibkrActivityStatement: StatementFormat = {
+  id: "ibkr-activity-statement",
+  label: "Interactive Brokers activity statement (CSV)",
+  provider: IBKR_STATEMENT_PROVIDER,
+  identifiesAccount: true,
+  institutionSlug: IBKR_INSTITUTION,
+
+  detect(content) {
+    if (firstRecord(content) !== "Statement,Header,Field Name,Field Value") return null;
+    if (!/^Statement,Data,Title,Activity Statement\s*$/m.test(content.slice(0, 4096))) return null;
+    return { confidence: "certain", reason: "The file starts with an Interactive Brokers activity statement header." };
+  },
+
+  parse(content, options: FormatOptions): ParsedStatement {
+    const accountNumber = /^Account Information,Data,Account,("?)([^",\r\n]+)\1\s*$/m.exec(content)?.[2]?.trim();
+    if (!accountNumber) throw new StatementFormatError("The statement does not name its account.");
+    const account: CanonicalAccount = {
+      institutionSlug: IBKR_INSTITUTION,
+      durableKey: `num:${accountNumber}`,
+      name: `Interactive Brokers ${accountNumber}`,
+      accountType: options.accountType,
+      brokerAccountRef: accountNumber
+    };
+    let result;
+    try {
+      result = parseIbkrStatement(content, { account });
+    } catch (error) {
+      throw new StatementFormatError(error instanceof Error ? error.message : "The statement could not be read.");
+    }
+    account.currency = result.statement.baseCurrency;
+    const accountKey = ledgerAccountKey(account);
+
+    const check = (transactions: Parameters<typeof result.check>[0]): SelfCheck => {
+      const outcome = result.check(transactions);
+      const figures = [
+        ...outcome.cash.map((line) => ({
+          kind: "cash" as const,
+          accountKey,
+          label: line.currency,
+          opening: line.starting,
+          computed: line.computed,
+          reported: line.reported,
+          ok: line.computed.minus(line.reported).abs().lt("0.000001")
+        })),
+        ...outcome.positions.map((line) => ({
+          kind: "position" as const,
+          accountKey,
+          label: line.symbol,
+          opening: line.prior,
+          computed: line.computed,
+          reported: line.reported,
+          ok: line.computed.eq(line.reported)
+        }))
+      ];
+      // Disagreeing figures are in `figures` (each with its numbers); the rest are problems of their own.
+      return { passed: outcome.problems.length === 0, figures, problems: outcome.otherProblems };
+    };
+
+    const instrumentOf = (symbol: string) => result.transactions.find((tx) => tx.instrument?.symbol === symbol)?.instrument;
+    const info = new Map(result.instruments.map((instrument) => [instrument.symbol, instrument]));
+    const positions = result.openPositions.complete
+      ? result.openPositions.rows.map((row) => ({
+          instrument: instrumentOf(row.symbol) ?? {
+            symbol: row.symbol,
+            name: info.get(row.symbol)?.description,
+            exchange: info.get(row.symbol)?.listingExchange,
+            currency: row.currency,
+            aliases: info.get(row.symbol)?.conid ? [{ source: "ibkr", aliasType: "conid", aliasValue: info.get(row.symbol)!.conid }] : []
+          },
+          quantity: decimalString(row.quantity),
+          marketValue: row.value === null ? null : decimalString(row.value),
+          currency: row.currency
+        }))
+      : null;
+    const cash = result.endingCash ? result.endingCash.map((line) => ({ currency: line.currency, balance: decimalString(line.balance) })) : null;
+    const notes = [
+      ...Object.entries(result.ignored).map(([reason, count]) => `${count} ${reason} are not separate ledger rows.`),
+      ...result.unknownColumns.map((column) => `Column not read: ${column}.`)
+    ];
+    const missing = [result.openPositions.note, cash ? undefined : "The statement has no Cash Report, so it states no cash to store as evidence."].filter(Boolean);
+
+    return {
+      format: "ibkr-activity-statement",
+      accounts: [account],
+      transactions: result.transactions,
+      heldOut: result.heldOut.map((row) => ({ location: `${row.section}, row ${row.row}`, reason: row.reason, text: row.text })),
+      notes,
+      period: { from: result.statement.from, to: result.statement.to },
+      evidence: positions || cash ? [{ account, asOf: result.asOf, positions, cash, ...(missing.length ? { note: missing.join(" ") } : {}) }] : [],
+      periodTotals: result.periodTotals,
+      opening: [
+        {
+          accountKey,
+          hasCash: result.cash.some((line) => !line.starting.isZero()),
+          hasPositions: result.positions.some((line) => !line.prior.isZero())
+        }
+      ],
+      check
+    };
+  }
+};

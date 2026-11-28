@@ -1,0 +1,97 @@
+/**
+ * Small helpers the CSV formats share: reading a CSV with line numbers, strict number and time
+ * parsing (never a float), and the occurrence key that keeps two identical rows of one file apart
+ * without depending on where they sit in the file.
+ */
+import { parse } from "csv-parse/sync";
+import { Decimal } from "@/lib/decimal";
+import { StatementFormatError } from "./types";
+
+export type CsvLine = { line: number; cells: string[] };
+
+/** A CSV file as its header and its data rows, each with the line it starts on. */
+export function readCsv(content: string): { header: string[]; rows: CsvLine[] } {
+  let records: Array<{ record: string[]; info: { lines: number } }>;
+  try {
+    records = parse(content, { bom: true, skip_empty_lines: true, relax_column_count: true, info: true }) as typeof records;
+  } catch {
+    throw new StatementFormatError("The file is not a readable CSV file.");
+  }
+  if (records.length === 0) throw new StatementFormatError("The file has no rows.");
+  const [first, ...rest] = records;
+  return {
+    header: first.record.map((cell) => cell.trim()),
+    rows: rest.map((entry) => ({ line: entry.info.lines, cells: entry.record.map((cell) => cell.trim()) }))
+  };
+}
+
+/** The header of a CSV file without parsing the rest (for detection). Null when it has none. */
+export function csvHeader(content: string): string[] | null {
+  const text = content.startsWith("﻿") ? content.slice(1) : content;
+  const end = text.search(/\r?\n/);
+  const firstLine = end === -1 ? text : text.slice(0, end);
+  if (!firstLine.trim()) return null;
+  try {
+    const [record] = parse(firstLine, { relax_column_count: true }) as string[][];
+    return record ? record.map((cell) => cell.trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** An exact decimal from a cell: digits, an optional sign, and an optional fraction. Null for an empty cell; throws a readable message otherwise. */
+export function cellDecimal(value: string | undefined, column: string): Decimal | null {
+  const text = (value ?? "").trim();
+  if (text === "") return null;
+  if (!/^[-+]?\d+(\.\d+)?$/.test(text)) throw new CellError(`${column} "${text}" is not a number`);
+  return new Decimal(text);
+}
+
+/** Exact decimal text for storage and the API (no exponent, no float). */
+export function decimalString(value: Decimal): string {
+  return value.toFixed();
+}
+
+/** A cell that cannot be read; the row is held out with this message. */
+export class CellError extends Error {}
+
+/**
+ * Times written as `YYYY-MM-DD HH:MM:SS` (or with `T`), with optional fractional seconds and an
+ * optional `Z` or `+00:00`, read as UTC; or a bare `YYYY-MM-DD` at midnight UTC.
+ */
+export function utcTime(value: string | undefined, column: string): Date {
+  const text = (value ?? "").trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,9})?)?)?(Z|[+-]00:?00)?$/.exec(text);
+  if (!match) throw new CellError(`${column} "${text}" is not a date and time this importer reads (YYYY-MM-DD HH:MM:SS)`);
+  const [, y, mo, d, h = "0", mi = "0", s = "0", fraction = ""] = match;
+  const ms = fraction ? Math.floor(Number(`0${fraction}`) * 1000) : 0;
+  const date = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s), ms));
+  if (date.getUTCFullYear() !== Number(y) || date.getUTCMonth() !== Number(mo) - 1 || date.getUTCDate() !== Number(d)) {
+    throw new CellError(`${column} "${text}" is not a real date`);
+  }
+  return date;
+}
+
+/** `DD/MM/YYYY` (UK order) at midnight UTC. */
+export function ukDate(value: string, column: string): Date {
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value.trim());
+  if (!match) throw new CellError(`${column} "${value}" is not a date this importer reads`);
+  const [, d, mo, y] = match.map(Number);
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d) throw new CellError(`${column} "${value}" is not a real date`);
+  return date;
+}
+
+/**
+ * Numbers identical rows of one file in the order they appear: the first is 1, the next
+ * identical one 2. Used as a row's stable key when the file gives no id, so re-importing the
+ * file, or a later file that overlaps it, gives each row the same identity wherever it sits.
+ */
+export function occurrenceCounter(): (key: string) => number {
+  const seen = new Map<string, number>();
+  return (key) => {
+    const next = (seen.get(key) ?? 0) + 1;
+    seen.set(key, next);
+    return next;
+  };
+}

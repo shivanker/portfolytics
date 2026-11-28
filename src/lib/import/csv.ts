@@ -13,7 +13,7 @@ export type CsvImportOptions = {
   durableAccountKey?: string;
 };
 
-const fieldAliases: Record<string, string[]> = {
+export const fieldAliases: Record<string, string[]> = {
   action: ["action", "type", "transaction type", "activity type"],
   date: ["time", "date", "trade date", "transaction date", "created"],
   id: ["id", "transaction id", "reference", "activity id"],
@@ -55,7 +55,7 @@ function parseDate(value: string | undefined): Date {
   return new Date("Invalid");
 }
 
-function inferType(action: string | undefined): TransactionType {
+export function inferType(action: string | undefined): TransactionType {
   const normalized = (action ?? "").toLowerCase();
   if (normalized.includes("buy")) return TransactionType.BUY;
   if (normalized.includes("sell")) return TransactionType.SELL;
@@ -72,7 +72,7 @@ function inferType(action: string | undefined): TransactionType {
   return TransactionType.UNKNOWN;
 }
 
-function signedAmount(type: TransactionType, total: Decimal | undefined): Decimal {
+export function signedAmount(type: TransactionType, total: Decimal | undefined): Decimal {
   const value = D(total ?? 0);
   if (
     new Set<TransactionType>([

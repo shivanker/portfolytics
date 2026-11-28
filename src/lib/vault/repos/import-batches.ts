@@ -3,8 +3,9 @@
  * `ImportRow`.
  *
  * `ImportBatch` keeps ids, the raw payload link, status, source, counts, and timestamps in
- * plaintext; the file name is sealed in `payload` together with authenticated copies of
- * `source` and `rawPayloadId`. `ImportRow` keeps ids, the batch link, row number, disposition,
+ * plaintext; the file name and, for an uploaded statement, its summary (format, parse
+ * options, held-out rows, self-check, staged evidence) are sealed in `payload` together with
+ * authenticated copies of `source` and `rawPayloadId`. `ImportRow` keeps ids, the batch link, row number, disposition,
  * and the transaction link in plaintext; the canonical row, its errors or conflict fields,
  * and its dedupe key are sealed in `payload` together with authenticated copies of the batch
  * id, row number, and disposition. Copies are compared on every read. The transaction link is
@@ -22,6 +23,12 @@ import { checkCopies, newRowId, openColumn, sealColumn, type Db } from "@/lib/va
 const batchPayload = z
   .object({
     filename: z.string().nullable(),
+    /**
+     * The statement summary of an uploaded file (src/lib/import/statements.ts): format, parse
+     * options, accounts, held-out rows, self-check, and staged evidence. Opaque JSON here; the
+     * statement module validates its shape. Absent on batches staged by scripts.
+     */
+    statement: zJson.optional(),
     source: z.nativeEnum(TransactionSource),
     rawPayloadId: z.string()
   })
@@ -49,6 +56,7 @@ export type ImportCounts = {
   duplicateCount: number;
   conflictCount: number;
   errorCount: number;
+  heldOutCount?: number;
 };
 
 export type VaultImportRow = {
@@ -72,12 +80,15 @@ export type VaultImportBatch = {
   status: ImportBatchStatus;
   source: TransactionSource;
   filename: string | null;
+  /** The statement summary of an uploaded file, or null for a script's batch. */
+  statement: JsonValue | null;
   rowCount: number;
   insertedCount: number;
   skippedCount: number;
   duplicateCount: number;
   conflictCount: number;
   errorCount: number;
+  heldOutCount: number;
   committedAt: Date | null;
   rolledBackAt: Date | null;
   createdAt: Date;
@@ -99,6 +110,7 @@ const BATCH_SELECT = {
   duplicateCount: true,
   conflictCount: true,
   errorCount: true,
+  heldOutCount: true,
   committedAt: true,
   rolledBackAt: true,
   createdAt: true,
@@ -116,7 +128,7 @@ function decodeBatch(vault: VaultContext, row: StoredBatch): VaultImportBatch {
   checkCopies("ImportBatch", row.id, { source: [row.source, payload.source], rawPayloadId: [row.rawPayloadId, payload.rawPayloadId] });
   const { payload: _sealed, ...plain } = row;
   void _sealed;
-  return { ...plain, filename: payload.filename };
+  return { ...plain, filename: payload.filename, statement: payload.statement ?? null };
 }
 
 function decodeRow(vault: VaultContext, row: StoredRow): VaultImportRow {
@@ -148,6 +160,15 @@ export type NewImportRow = {
   transactionId: string | null;
 };
 
+function batchPayloadOf(input: { filename: string | null; source: TransactionSource; rawPayloadId: string; statement?: JsonValue | null }): BatchPayload {
+  return {
+    filename: input.filename,
+    ...(input.statement === undefined || input.statement === null ? {} : { statement: input.statement }),
+    source: input.source,
+    rawPayloadId: input.rawPayloadId
+  };
+}
+
 /**
  * Stages a batch and all its rows in one statement. The caller has claimed the raw payload in
  * the same transaction; the unique `rawPayloadId` makes a second batch for it fail (P2002).
@@ -155,7 +176,7 @@ export type NewImportRow = {
 export async function createImportBatch(
   db: Db,
   vault: VaultContext,
-  input: { rawPayloadId: string; source: TransactionSource; filename: string | null; counts: ImportCounts; rows: NewImportRow[] }
+  input: { rawPayloadId: string; source: TransactionSource; filename: string | null; counts: ImportCounts; rows: NewImportRow[]; statement?: JsonValue }
 ): Promise<VaultImportBatchWithRows> {
   const id = newRowId();
   const rows = input.rows.map((row) => {
@@ -169,13 +190,14 @@ export async function createImportBatch(
       userId: vault.userId,
       rawPayloadId: input.rawPayloadId,
       source: input.source,
-      payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), { filename: input.filename, source: input.source, rawPayloadId: input.rawPayloadId }),
+      payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), batchPayloadOf(input)),
       rowCount: input.counts.rowCount ?? input.rows.length,
       insertedCount: input.counts.insertedCount,
       skippedCount: input.counts.skippedCount ?? 0,
       duplicateCount: input.counts.duplicateCount,
       conflictCount: input.counts.conflictCount,
       errorCount: input.counts.errorCount,
+      heldOutCount: input.counts.heldOutCount ?? 0,
       rows: { create: rows }
     },
     select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } }
@@ -228,11 +250,18 @@ export async function updateImportRow(
   });
 }
 
-/** STAGED to COMMITTED with the commit's counts. */
-export async function markImportCommitted(db: Db, vault: VaultContext, id: string, counts: ImportCounts): Promise<void> {
+/**
+ * STAGED to COMMITTED with the commit's counts. `statement`, when given, replaces the batch's
+ * statement summary (the commit records what happened to the staged evidence), re-sealed with
+ * the same file name and authenticated copies.
+ */
+export async function markImportCommitted(db: Db, vault: VaultContext, id: string, counts: ImportCounts, statement?: { batch: VaultImportBatch; value: JsonValue }): Promise<void> {
   await db.importBatch.updateMany({
     where: { id, userId: vault.userId },
     data: {
+      ...(statement
+        ? { payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), batchPayloadOf({ ...statement.batch, statement: statement.value })) }
+        : {}),
       status: ImportBatchStatus.COMMITTED,
       insertedCount: counts.insertedCount,
       skippedCount: counts.skippedCount ?? 0,

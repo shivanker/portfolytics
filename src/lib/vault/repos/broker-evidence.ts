@@ -197,6 +197,18 @@ export async function listSnapshotSets(db: Db, vault: VaultContext, filter: Snap
   return rows.map((row) => decode(vault, row));
 }
 
+/**
+ * Deletes the user's snapshot sets parsed from one raw payload (an uploaded statement whose
+ * import batch is being rolled back) and returns their ids. Run inside the rollback's
+ * transaction.
+ */
+export async function deleteSnapshotSetsOfPayload(db: Db, vault: VaultContext, rawPayloadId: string): Promise<string[]> {
+  const rows = await db.brokerSnapshotSet.findMany({ where: { userId: vault.userId, rawPayloadId }, select: { id: true } });
+  if (rows.length === 0) return [];
+  await db.brokerSnapshotSet.deleteMany({ where: { userId: vault.userId, id: { in: rows.map((row) => row.id) } } });
+  return rows.map((row) => row.id);
+}
+
 /** One of the user's snapshot sets, or null when the id is unknown or another user's. */
 export async function getSnapshotSet(db: Db, vault: VaultContext, id: string): Promise<VaultSnapshotSet | null> {
   const row = await db.brokerSnapshotSet.findFirst({ where: { id, userId: vault.userId }, select: SELECT });
