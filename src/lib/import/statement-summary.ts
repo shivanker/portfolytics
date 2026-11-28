@@ -69,7 +69,13 @@ export type StagedEvidence = z.infer<typeof stagedEvidence>;
 
 export const statementSummarySchema = z
   .object({
-    version: z.literal(1),
+    /**
+     * The importer's identity rules the batch was staged under. 2 (WP10): rows without a file id
+     * are numbered among rows with the same identity facts, by day; Trading 212 rows keep a quoted
+     * price in its own currency; generic files never take an amount's currency from its price.
+     * 1: earlier rules, under which some rows have other identities (see `ROW_IDENTITY_FORMATS`).
+     */
+    version: z.union([z.literal(1), z.literal(2)]),
     format: z.string(),
     /** The options the format ran with, exactly (replaying the raw payload with them gives the same rows). */
     options: z.object({ account: canonicalAccount.nullable(), accountType: z.string().nullable() }).strict(),
@@ -83,6 +89,16 @@ export const statementSummarySchema = z
   })
   .strict();
 export type StatementSummary = z.infer<typeof statementSummarySchema>;
+
+/** The summary version every new upload is staged with. */
+export const STATEMENT_SUMMARY_VERSION = 2 as const;
+
+/**
+ * Formats whose rows' identities changed between summary versions 1 and 2. A file of one of
+ * these formats is refused for an account holding a committed version-1 batch of one, because
+ * its rows could be matched to the wrong ledger rows or added twice.
+ */
+export const ROW_IDENTITY_FORMATS: ReadonlySet<string> = new Set(["trading212-csv", "generic-csv"]);
 
 /** A batch's statement summary, or null for a batch staged without one (scripts). Throws on a malformed summary. */
 export function readStatementSummary(value: unknown): StatementSummary | null {

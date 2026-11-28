@@ -121,6 +121,17 @@ describe("Trading 212 history exports", () => {
     expect(repeated.transactions.map((tx) => tx.externalId)).toEqual(["DEP-0001", "DEP-0001#2"]);
   });
 
+  it("numbers rows without an id among rows with the same day, not the same instant, so equal movements on one day are both kept", () => {
+    // Review 2, finding 4: two equal dividends on one day at different times had one identity.
+    const header = T212.split("\n")[0];
+    const dividend = T212.split("\n").find((line) => line.startsWith("Dividend"))!;
+    const later = dividend.replace("2025-02-14 12:00:00", "2025-02-14 16:45:00");
+    const parsed = parse([header, dividend, later].join("\n"));
+    expect(parsed.transactions).toHaveLength(2);
+    expect(parsed.transactions.map((tx) => tx.stableRowKey)).toEqual(["1", "2"]);
+    expect(new Set(parsed.transactions.map(computeDedupKey)).size).toBe(2);
+  });
+
   it("reads old exports whose headings carry the currency, and Time (UTC)", () => {
     const content = ["Action,Time (UTC),ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Exchange rate,Total (GBP),Stamp duty (GBP),ID", "Market buy,2021-06-01 10:00:00,GB00SAMPLE01,SMPL,Sample,10,2500,GBX,1,251.25,1.25,OLD-1"].join("\n");
     const [buy] = parse(content).transactions;
@@ -201,6 +212,32 @@ describe("generic transactions CSV", () => {
     expect(new Set(keysA).size).toBe(2);
     const keysB = new Set(b.transactions.map(computeDedupKey));
     for (const key of keysA) expect(keysB.has(key)).toBe(true);
+  });
+
+  it("numbers rows without an id by the facts their identity hashes, so two equal movements on one day at different times are both kept", () => {
+    // Review 2, finding 4: the occurrence was keyed on the instant while the identity keeps only the day.
+    const parsed = parse(["Date,Action,Amount,Currency", "2025-01-02 09:15:00,Deposit,100.00,GBP", "2025-01-02 14:30:00,Deposit,100.00,GBP"].join("\n"));
+    expect(parsed.transactions.map((tx) => tx.stableRowKey)).toEqual(["1", "2"]);
+    expect(new Set(parsed.transactions.map(computeDedupKey)).size).toBe(2);
+  });
+
+  it("never gives two rows of one file the same identity", () => {
+    const header = "Date,Action,Symbol,Quantity,Price,Amount,Currency,Reference";
+    const parsed = parse(
+      [
+        header,
+        "2025-01-02 09:00:00,Deposit,,,,10,GBP,",
+        "2025-01-02 10:00:00,Deposit,ABC,,,10,GBP,",
+        "2025-01-02 11:00:00,Deposit,abc,,,10,GBP,",
+        "2025-01-03 09:00:00,Buy,ABC,1,10,10,GBP,",
+        "2025-01-03 17:00:00,Buy,abc,1,10,10,GBP,",
+        "2025-01-03 18:00:00,Buy,ABC,1,9.5,10,GBP,",
+        "2025-01-04,Fee,,,,1,GBP,A",
+        "2025-01-04,Fee,,,,1,GBP,A"
+      ].join("\n")
+    );
+    const keys = parsed.transactions.map(computeDedupKey);
+    expect(new Set(keys).size).toBe(keys.length);
   });
 
   it("refuses a file without the core columns, and a missing account", () => {

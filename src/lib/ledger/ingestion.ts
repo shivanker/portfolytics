@@ -67,8 +67,17 @@ function compareEconomicFields(
  * The economic fields on which a staged row differs from the ledger row with its identity,
  * with both values as text (decimals exact, dates ISO), for the reviewer of a conflict.
  */
+export type EconomicFields = Pick<VaultTransaction, "type" | "tradeDate" | "settleDate" | "currency"> & {
+  quantity: unknown;
+  price: unknown;
+  amount: unknown;
+  fees: unknown;
+  taxes: unknown;
+  fxRate: unknown;
+};
+
 export function economicDifferences(
-  existing: VaultTransaction,
+  existing: EconomicFields,
   tx: CanonicalTransaction,
 ): Array<{ field: string; ledger: string; file: string }> {
   const conflicts: Array<{ field: string; ledger: string; file: string }> = [];
@@ -232,6 +241,63 @@ export async function classifyCanonicalTransaction(
 }
 
 /**
+ * A row whose identity repeats an earlier NEW row of the same batch is classified against that
+ * row, as the commit will once the earlier row is inserted: DUPLICATE when nothing economic
+ * differs, otherwise CONFLICT with the differing fields. Neither names a ledger row (there is
+ * none yet). So a preview never promises a row the commit will refuse (review 2, finding 4).
+ */
+async function classifyWithinBatch(prisma: DbClient, classified: ClassifiedTransaction[], memo: CommitMemo) {
+  const firstNew = new Map<string, CanonicalTransaction>();
+  for (const [index, row] of classified.entries()) {
+    if (row.disposition !== "NEW") continue;
+    const key = `${ledgerAccountKey(row.transaction.account)}|${row.dedupKey}`;
+    const earlier = firstNew.get(key);
+    if (!earlier) {
+      firstNew.set(key, row.transaction);
+      continue;
+    }
+    const conflicts = economicDifferences(storedView(earlier), row.transaction).map((difference) => difference.field);
+    if (!(await sameInstrument(prisma, earlier, row.transaction, memo))) conflicts.push("instrumentId");
+    classified[index] = conflicts.length
+      ? { disposition: "CONFLICT", transaction: row.transaction, dedupKey: row.dedupKey, transactionId: null, conflicts }
+      : { disposition: "DUPLICATE", transaction: row.transaction, dedupKey: row.dedupKey, transactionId: null };
+  }
+}
+
+/** The economic fields a canonical row would have once stored (fees and taxes default to zero). */
+function storedView(tx: CanonicalTransaction): EconomicFields {
+  return {
+    type: tx.type,
+    tradeDate: tx.tradeDate,
+    settleDate: tx.settleDate ?? null,
+    currency: tx.currency,
+    quantity: tx.quantity ?? null,
+    price: tx.price ?? null,
+    amount: tx.amount,
+    fees: tx.fees ?? 0,
+    taxes: tx.taxes ?? 0,
+    fxRate: tx.fxRate ?? null
+  };
+}
+
+/** Whether two rows of one batch name the same instrument: the same identity, or two identities that resolve to one instrument. */
+async function sameInstrument(prisma: DbClient, a: CanonicalTransaction, b: CanonicalTransaction, memo: CommitMemo): Promise<boolean> {
+  if (!a.instrument || !b.instrument) return !a.instrument && !b.instrument;
+  if (JSON.stringify(a.instrument) === JSON.stringify(b.instrument)) return true;
+  const lookup = async (identity: NonNullable<CanonicalTransaction["instrument"]>) => {
+    const key = JSON.stringify(identity);
+    let found = memo.lookups.get(key);
+    if (!found) {
+      found = await findInstrumentByIdentity(prisma, identity);
+      memo.lookups.set(key, found);
+    }
+    return found;
+  };
+  const [left, right] = [await lookup(a.instrument), await lookup(b.instrument)];
+  return left.status === "RESOLVED" && right.status === "RESOLVED" && left.instrumentId === right.instrumentId;
+}
+
+/**
  * The raw payload kind each transaction source must be backed by. A future live connection
  * adds its own source here (backed by `API_JSON`); nothing below assumes a file upload.
  */
@@ -293,6 +359,7 @@ export async function createImportPreview(params: {
   await prefetchIdentities(prisma, vault, memo, transactions);
   const classified: ClassifiedTransaction[] = [];
   for (const tx of transactions) classified.push(await classifyCanonicalTransaction(prisma, vault, tx, memo));
+  await classifyWithinBatch(prisma, classified, memo);
 
   const counts = countClassified(classified);
 

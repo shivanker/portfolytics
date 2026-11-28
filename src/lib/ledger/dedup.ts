@@ -26,6 +26,19 @@ export function instrumentKey(tx: CanonicalTransaction): string {
   );
 }
 
+/**
+ * A row's import identity is `computeDedupKey`: the file's own id when it has one, otherwise a
+ * hash of its facts and `stableRowKey`. The facts keep the trade *day*, not the instant.
+ *
+ * `identityFacts` is that hash without `stableRowKey`: two rows of one file with equal
+ * `identityFacts` would have the same identity unless their `stableRowKey`s differ. Formats
+ * number such rows by it (`numberOccurrences` in `src/lib/import/formats/values.ts`), so the
+ * numbering can never be coarser than the identity (review 2, finding 4).
+ */
+export function identityFacts(tx: CanonicalTransaction): string {
+  return computeDedupKey({ ...tx, externalId: undefined, stableRowKey: undefined });
+}
+
 export function computeDedupKey(tx: CanonicalTransaction): string {
   if (tx.externalId) {
     return `e:${hash([tx.source, tx.externalId])}`;

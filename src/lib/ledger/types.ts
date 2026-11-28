@@ -72,6 +72,7 @@ export type IngestionCounts = {
 
 export type ClassifiedTransaction =
   | { disposition: "NEW"; transaction: CanonicalTransaction; dedupKey: string }
-  | { disposition: "DUPLICATE"; transaction: CanonicalTransaction; dedupKey: string; transactionId: string }
-  | { disposition: "CONFLICT"; transaction: CanonicalTransaction; dedupKey: string; transactionId: string; conflicts: string[] }
+  // transactionId is null for a row that repeats an earlier row of its own batch at preview (no ledger row yet).
+  | { disposition: "DUPLICATE"; transaction: CanonicalTransaction; dedupKey: string; transactionId: string | null }
+  | { disposition: "CONFLICT"; transaction: CanonicalTransaction; dedupKey: string; transactionId: string | null; conflicts: string[] }
   | { disposition: "INVALID"; transaction: CanonicalTransaction; dedupKey?: string; errors: string[] };

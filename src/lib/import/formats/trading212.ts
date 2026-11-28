@@ -27,14 +27,15 @@
  *   that are a tax, a return of capital, or negative, any other action, and any row whose time,
  *   number, or currency cannot be read.
  * - Identity: the export's `ID` (numbered `#2`, `#3` if it repeats within the file); a row
- *   without one (dividends) is identified by its facts and its occurrence among identical rows,
- *   so a later export that overlaps adds only new rows.
+ *   without one (dividends) is identified by its facts and its occurrence among rows with the
+ *   same identity facts (the day, not the instant: `numberOccurrences`), so a later export that
+ *   overlaps adds only new rows.
  * - No self-check and no evidence: the export states no balances.
  */
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
-import { CellError, cellDecimal, csvHeader, decimalString, occurrenceCounter, readCsv, utcTime } from "./values";
+import { CellError, cellDecimal, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
 
 export const TRADING212_INSTITUTION = "trading212";
@@ -118,7 +119,6 @@ export const trading212Csv: StatementFormat = {
     const transactions: CanonicalTransaction[] = [];
     const heldOut: HeldOutRow[] = [];
     const ids = occurrenceCounter();
-    const facts = occurrenceCounter();
     const totalsCurrencies = new Set<string>();
 
     for (const { line, cells } of rows) {
@@ -222,9 +222,6 @@ export const trading212Csv: StatementFormat = {
           return n > 1 ? `${id}#${n}` : id;
         })() : undefined;
         const signedQuantity = quantity === null ? null : type === TransactionType.SELL ? quantity.abs().negated() : quantity.abs();
-        const stableRowKey = externalId
-          ? undefined
-          : String(facts([type, tradeDate.toISOString(), isin ?? ticker ?? "", signedQuantity?.toFixed() ?? "", decimalString(amount), currency].join("|")));
 
         const metadata: Record<string, unknown> = { trading212: { line, action } };
         const extra: Record<string, string> = { ...feeBreakdown.elsewhere, ...taxBreakdown.elsewhere };
@@ -247,7 +244,6 @@ export const trading212Csv: StatementFormat = {
           fees: decimalString(feeBreakdown.sum),
           taxes: decimalString(taxBreakdown.sum),
           externalId,
-          stableRowKey,
           description: [action, name ?? ticker].filter(Boolean).join(" "),
           instrument: instrumentRow
             ? {
@@ -270,6 +266,7 @@ export const trading212Csv: StatementFormat = {
       notes.push(`The file's totals are in ${[...totalsCurrencies].sort().join(", ")}, but the account's currency is ${account.currency}. Amounts are recorded in the currency the file gives.`);
     }
 
+    numberOccurrences(transactions);
     transactions.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
     return {
       format: "trading212-csv",

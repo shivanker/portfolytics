@@ -1,0 +1,10 @@
+Date,Action,Symbol,ISIN,Name,Quantity,Price,Amount,Currency,Reference
+2025-01-02 09:15:00,Deposit,,,,,,100.00,GBP,
+2025-01-02 14:30:00,Deposit,,,,,,100.00,GBP,
+2025-01-03 10:00:00,Buy,GNRC,XS0GENERIC00,Generic Example plc,2,40,80.00,GBP,G-1
+2025-01-10 09:00:00,Dividend,GNRC,XS0GENERIC00,Generic Example plc,,,1.20,GBP,
+2025-01-10 15:00:00,Dividend,GNRC,XS0GENERIC00,Generic Example plc,,,1.20,GBP,
+2025-01-15,Account fee,,,,,,2.00,GBP,
+2025-01-15,Account fee,,,,,,2.00,GBP,
+2025-01-20 11:00:00,Sell,GNRC,XS0GENERIC00,Generic Example plc,1,45,45.00,GBP,G-2
+2025-01-31,Interest,,,,,,0.15,GBP,

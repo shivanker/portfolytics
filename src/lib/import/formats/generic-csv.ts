@@ -17,14 +17,15 @@
  *   correction), a trade without a positive quantity or an instrument, and any cell that cannot
  *   be read.
  * - Identity: the id column when there is one (numbered `#2`, `#3` if it repeats), otherwise the
- *   row's facts and its occurrence among identical rows.
+ *   row's facts and its occurrence among rows with the same identity facts (the day, not the
+ *   instant: `numberOccurrences`).
  * - No self-check and no evidence.
  */
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { fieldAliases, inferType, signedAmount } from "@/lib/import/csv";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
-import { CellError, cellDecimal, csvHeader, decimalString, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
+import { CellError, cellDecimal, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
 
 export const GENERIC_CSV_PROVIDER = "generic-csv";
@@ -88,7 +89,6 @@ export const genericCsv: StatementFormat = {
     const transactions: CanonicalTransaction[] = [];
     const heldOut: HeldOutRow[] = [];
     const ids = occurrenceCounter();
-    const facts = occurrenceCounter();
 
     for (const { line, cells } of rows) {
       const get = (field: Field): string | undefined => {
@@ -139,9 +139,6 @@ export const genericCsv: StatementFormat = {
           const n = ids(id);
           return n > 1 ? `${id}#${n}` : id;
         })() : undefined;
-        const stableRowKey = externalId
-          ? undefined
-          : String(facts([type, tradeDate.toISOString(), isin ?? symbol ?? "", signedQuantity?.toFixed() ?? "", decimalString(amount), currency].join("|")));
 
         transactions.push({
           source: TransactionSource.CSV,
@@ -155,7 +152,6 @@ export const genericCsv: StatementFormat = {
           fees: decimalString(fees),
           taxes: decimalString(taxes),
           externalId,
-          stableRowKey,
           description: action ?? name,
           instrument: instrumentRow
             ? {
@@ -174,6 +170,7 @@ export const genericCsv: StatementFormat = {
       }
     }
 
+    numberOccurrences(transactions);
     transactions.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
     return {
       format: "generic-csv",

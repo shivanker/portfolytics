@@ -38,9 +38,11 @@ const fixture = (name: string) => fs.readFileSync(path.join(process.cwd(), "test
 const Q1 = fixture("ibkr-2025-q1.csv");
 const FEB_JUN = fixture("ibkr-2025-feb-jun.csv");
 const T212 = fixture("trading212-2025.csv");
+const GENERIC = fixture("generic-2025.csv");
+const T212_SMALL = fs.readFileSync(path.join(process.cwd(), "tests/fixtures/trading212.csv"), "utf8");
 const ACCOUNT_KEY = "ibkr:num:U9000001";
 const EMAIL_PREFIX = "statement-upload-";
-const SYMBOLS = ["XMPL", "SMPL"];
+const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP"];
 
 let vault: VaultContext;
 let userCounter = 0;
@@ -446,7 +448,9 @@ describe("the commit at scale", () => {
     const account = { institutionSlug: "scale-broker", durableKey: "num:R-1", name: "Repeated", currency: "GBP" };
     const row = (amount: string, externalId: string) => ({ source: TransactionSource.CSV, account, type: TransactionType.DEPOSIT, tradeDate: new Date("2025-01-02T00:00:00Z"), currency: "GBP", amount, externalId });
     const batch = await createImportPreview({ prisma, vault, rawPayloadId: raw.id, provider: "scale-test", source: TransactionSource.CSV, transactions: [row("10", "X-1"), row("11", "X-2"), row("10", "X-1"), row("12", "X-1"), row("11", "X-2")] });
-    expect(batch.rows.map((r) => r.disposition)).toEqual(["NEW", "NEW", "NEW", "NEW", "NEW"]); // preview compares with the ledger only
+    // The preview classifies a repeated identity within the batch as the commit will (review 2, finding 4).
+    expect(batch.rows.map((r) => r.disposition)).toEqual(["NEW", "NEW", "DUPLICATE", "CONFLICT", "DUPLICATE"]);
+    expect(batch.rows.slice(2).map((r) => r.transactionId)).toEqual([null, null, null]);
     const committed = await commitImportBatch(prisma, vault, batch.id);
     expect(committed).toMatchObject({ insertedCount: 2, duplicateCount: 2, conflictCount: 1 });
     const rows = committed.rows;
@@ -480,6 +484,88 @@ describe("the commit at scale", () => {
     expect((await commitImportBatch(prisma, vault, again.id)).duplicateCount).toBe(2600);
     expect(await countTransactions(prisma, vault)).toBe(2600);
   }, 60_000);
+});
+
+describe("a preview promises exactly what its commit does (review 2, finding 4)", () => {
+  const t212Account = { mode: "new" as const, name: "T212", currency: "GBP" };
+  const genericAccount = { mode: "new" as const, institutionSlug: "manual", name: "Generic", currency: "GBP" };
+  const FIXTURES: Array<{ name: string; content: string; extra: Partial<StatementUpload> }> = [
+    { name: "ibkr-2025-q1.csv", content: Q1, extra: {} },
+    { name: "ibkr-2025-feb-jun.csv", content: FEB_JUN, extra: {} },
+    { name: "trading212-2025.csv", content: T212, extra: { account: t212Account } },
+    { name: "trading212.csv", content: T212_SMALL, extra: { account: t212Account } },
+    { name: "generic-2025.csv", content: GENERIC, extra: { account: genericAccount } }
+  ];
+  const committedCounts = (batch: { insertedCount: number; duplicateCount: number; conflictCount: number; errorCount: number }) => ({
+    new: batch.insertedCount,
+    duplicate: batch.duplicateCount,
+    conflict: batch.conflictCount,
+    invalid: batch.errorCount
+  });
+  const previewCounts = (preview: Awaited<ReturnType<typeof upload>>) => ({
+    new: preview.counts.new,
+    duplicate: preview.counts.duplicate,
+    conflict: preview.counts.conflict,
+    invalid: preview.counts.invalid
+  });
+
+  for (const { name, content, extra } of FIXTURES) {
+    it(`commits the counts its preview gave, first time and again: ${name}`, async () => {
+      const first = await upload(content, name, extra);
+      const committed = await commitImportBatch(prisma, vault, first.id, { acceptSelfCheckFailure: true });
+      expect(committedCounts(committed)).toEqual(previewCounts(first));
+      expect(await countTransactions(prisma, vault)).toBe(first.counts.new);
+
+      const account = (await listAccounts(prisma, vault))[0];
+      const again = await upload(content, `again-${name}`, extra.account ? { account: { mode: "existing", accountId: account.id } } : {});
+      expect(again.counts).toMatchObject({ new: 0, conflict: 0, duplicate: first.counts.new + first.counts.duplicate });
+      expect(committedCounts(await commitImportBatch(prisma, vault, again.id, { acceptSelfCheckFailure: true }))).toEqual(previewCounts(again));
+    });
+  }
+
+  it("keeps two equal deposits on one day at different times as two rows", async () => {
+    const preview = await upload(GENERIC, "generic.csv", { account: genericAccount });
+    expect(preview.counts).toMatchObject({ rows: 9, new: 9, conflict: 0, heldOut: 0 });
+    await commitImportBatch(prisma, vault, preview.id);
+    const holdings = await getLedgerHoldings(prisma, vault);
+    // 200 deposited, 80 paid, 2.40 of dividends, 4 of fees, 45 received, 0.15 of interest.
+    expect(holdings.cash.map((c) => [c.currency, c.balance.toFixed()])).toEqual([["GBP", "163.55"]]);
+  });
+
+  it("refuses a file for an account holding an import staged under the earlier identity rules, until it is rolled back", async () => {
+    const first = await upload(GENERIC, "generic.csv", { account: genericAccount });
+    await commitImportBatch(prisma, vault, first.id);
+    const account = (await listAccounts(prisma, vault))[0];
+    // A batch committed under summary version 1, as an import made before WP10 would be.
+    const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "generic-csv", content: "an older upload" });
+    const summary = { ...(await summaryOf(first.id)), version: 1 as const, evidence: [] };
+    const old = await createImportPreview({ prisma, vault, filename: "old.csv", rawPayloadId: raw.id, provider: "generic-csv", source: TransactionSource.CSV, transactions: [], statement: summary as unknown as JsonValue });
+    await commitImportBatch(prisma, vault, old.id);
+
+    const payloads = await prisma.rawPayload.count({ where: { userId: vault.userId } });
+    await expect(upload(GENERIC, "again.csv", { account: { mode: "existing", accountId: account.id } })).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("Roll it back on the Imports page and import that file again first")
+    });
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(payloads);
+    // Another account is unaffected.
+    await expect(upload(GENERIC, "other.csv", { account: genericAccount })).resolves.toMatchObject({ counts: { new: 9 } });
+
+    await rollbackImportBatch(prisma, vault, old.id);
+    await expect(upload(GENERIC, "again.csv", { account: { mode: "existing", accountId: account.id } })).resolves.toMatchObject({ counts: { new: 0, duplicate: 9 } });
+  });
+
+  it("classifies a repeated identity within one file at preview as the commit will", async () => {
+    // A file whose own ids collide once numbered: A, A (numbered A#2), a literal A#2 with another
+    // amount, A again (A#3), and a literal A#3 equal to it.
+    const content = ["Date,Action,Amount,Currency,Reference", "2025-01-04,Fee,1,GBP,A", "2025-01-04,Fee,1,GBP,A", "2025-01-04,Fee,3,GBP,A#2", "2025-01-04,Fee,1,GBP,A", "2025-01-04,Fee,1,GBP,A#3"].join("\n");
+    const preview = await upload(content, "ids.csv", { account: genericAccount });
+    expect(preview.counts).toMatchObject({ rows: 5, new: 3, duplicate: 1, conflict: 1 });
+    expect(preview.rows.find((r) => r.disposition === "CONFLICT")?.messages).toEqual(["amount differs from an earlier row of this file with the same identity"]);
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    expect(committedCounts(committed)).toEqual(previewCounts(preview));
+    expect(committed.rows.map((r) => r.disposition)).toEqual(preview.rows.map((r) => r.disposition));
+  });
 });
 
 describe("discarding a staged upload (WP9)", () => {

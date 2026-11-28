@@ -28,7 +28,14 @@ import { AccountType, ImportBatchStatus, RawPayloadKind, TransactionSource, type
 import { D, Decimal } from "@/lib/decimal";
 import { detectFormats, getFormat, StatementFormatError, type ParsedStatement, type StatementFormat } from "@/lib/import/formats";
 import type { SelfCheck } from "@/lib/import/formats/types";
-import { readStatementSummary, type CanonicalAccountJson, type StagedEvidence, type StatementSummary } from "@/lib/import/statement-summary";
+import {
+  readStatementSummary,
+  ROW_IDENTITY_FORMATS,
+  STATEMENT_SUMMARY_VERSION,
+  type CanonicalAccountJson,
+  type StagedEvidence,
+  type StatementSummary
+} from "@/lib/import/statement-summary";
 import { MAX_STATEMENT_ROWS, UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeDedupKey } from "@/lib/ledger/dedup";
@@ -115,6 +122,30 @@ async function accountForChoice(prisma: PrismaClient, vault: VaultContext, forma
     ...(request.accountType ? { accountType: request.accountType } : {}),
     ...(number ? { brokerAccountRef: number } : {})
   };
+}
+
+/**
+ * Refuses a file of a format whose row identities changed in WP10 for an account that holds a
+ * committed import of such a format staged under the earlier rules: some of the file's rows would
+ * get identities the ledger's copies do not have, and be added twice. Rolling those imports back
+ * and importing their files again puts the whole account under one set of rules.
+ */
+async function refuseEarlierIdentityRules(prisma: PrismaClient, vault: VaultContext, format: StatementFormat, account: CanonicalAccount) {
+  if (!ROW_IDENTITY_FORMATS.has(format.id)) return;
+  const key = ledgerAccountKey(account);
+  const earlier = (await listImportBatches(prisma, vault)).filter((batch) => {
+    if (batch.status !== ImportBatchStatus.COMMITTED) return false;
+    const summary = readStatementSummary(batch.statement);
+    return summary?.version === 1 && ROW_IDENTITY_FORMATS.has(summary.format) && summary.accounts.some((a) => a.accountKey === key);
+  });
+  if (earlier.length) {
+    throw bad(
+      `This account has ${earlier.length === 1 ? "an import" : `${earlier.length} imports`} made before the importer changed how it identifies rows without an id (${earlier
+        .map((batch) => batch.filename ?? "unnamed file")
+        .join(", ")}). Roll ${earlier.length === 1 ? "it" : "them"} back on the Imports page and import ${earlier.length === 1 ? "that file" : "those files"} again first, so no row is counted twice.`,
+      409
+    );
+  }
 }
 
 function accountJson(account: CanonicalAccount): CanonicalAccountJson {
@@ -212,6 +243,7 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
     chosen = await accountForChoice(prisma, vault, format, upload.account);
   }
   const options: StatementSummary["options"] = { account: chosen ? accountJson(chosen) : null, accountType: format.identifiesAccount ? (upload.accountType ?? null) : null };
+  if (chosen) await refuseEarlierIdentityRules(prisma, vault, format, chosen);
 
   const raw = await createRawPayload(prisma, vault, {
     kind: RawPayloadKind.CSV_TEXT,
@@ -345,7 +377,7 @@ async function stageParsed(
   }
 
   const summary: StatementSummary = {
-    version: 1,
+    version: STATEMENT_SUMMARY_VERSION,
     format: format.id,
     options,
     period: parsed.period,
@@ -396,6 +428,10 @@ async function presentPreview(
     const tx = row.canonical as unknown as CanonicalTransaction & { tradeDate: string; account: CanonicalAccount };
     let messages: string[] = [];
     if (row.disposition === "INVALID") messages = (row.errors as string[] | null) ?? [];
+    if (row.disposition === "DUPLICATE" && !row.transactionId) messages = ["Repeats an earlier row of this file with the same identity, so it is not added twice."];
+    if (row.disposition === "CONFLICT" && !row.transactionId) {
+      messages = ((row.errors as string[] | null) ?? []).map((field) => `${field} differs from an earlier row of this file with the same identity`);
+    }
     if (row.disposition === "CONFLICT" && row.transactionId) {
       const ledger = await getTransaction(prisma, vault, row.transactionId);
       const revived = { ...tx, tradeDate: new Date(tx.tradeDate), settleDate: tx.settleDate ? new Date(tx.settleDate as unknown as string) : undefined } as CanonicalTransaction;

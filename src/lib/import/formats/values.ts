@@ -5,6 +5,8 @@
  */
 import { parse } from "csv-parse/sync";
 import { Decimal } from "@/lib/decimal";
+import { identityFacts } from "@/lib/ledger/dedup";
+import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { StatementFormatError } from "./types";
 
 export type CsvLine = { line: number; cells: string[] };
@@ -84,8 +86,7 @@ export function ukDate(value: string, column: string): Date {
 
 /**
  * Numbers identical rows of one file in the order they appear: the first is 1, the next
- * identical one 2. Used as a row's stable key when the file gives no id, so re-importing the
- * file, or a later file that overlaps it, gives each row the same identity wherever it sits.
+ * identical one 2. Used for a file's own ids that repeat (`ID`, `ID#2`).
  */
 export function occurrenceCounter(): (key: string) => number {
   const seen = new Map<string, number>();
@@ -94,4 +95,20 @@ export function occurrenceCounter(): (key: string) => number {
     seen.set(key, next);
     return next;
   };
+}
+
+/**
+ * Gives every row without a file id its `stableRowKey`: its occurrence, in file order, among the
+ * rows whose import identity hashes exactly the same facts (`identityFacts`: account, type, the
+ * trade day, instrument, quantity, price, amount, currency). Two equal movements on one day are
+ * therefore occurrences 1 and 2 whatever their times, and re-importing the file, or a later file
+ * that overlaps it, gives each row the same identity wherever it sits. Call it on the rows in file
+ * order, before sorting them.
+ */
+export function numberOccurrences(transactions: CanonicalTransaction[]): void {
+  const facts = occurrenceCounter();
+  for (const tx of transactions) {
+    if (tx.externalId) continue;
+    tx.stableRowKey = String(facts(identityFacts(tx)));
+  }
 }
