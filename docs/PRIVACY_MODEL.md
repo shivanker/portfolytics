@@ -15,8 +15,10 @@ What that gives a user:
   That includes the operator.
 - The operator's own tools cannot read a signed-out user's data. There is no admin view of
   another user's portfolio and no operator password reset.
-- Stolen server secrets do not decrypt the database without a live session cookie or the
-  user's password.
+- Stolen server secrets do not decrypt the database without the user's password, recovery
+  code, or a live session: a session cookie together with its session row. Ending a session
+  (sign-out, sign-out everywhere, password change, recovery, expiry) deletes its row, after
+  which that cookie opens nothing, even with `AUTH_SECRET`.
 
 What it does not give:
 
@@ -26,6 +28,15 @@ What it does not give:
 - It does not stop whoever controls deployments from shipping code that captures data while
   a user is signed in. No web application can promise that.
 - A user who loses both password and recovery code loses their data.
+- The data key never rotates. A password change, recovery, or sign-out everywhere does not
+  shut out someone who already holds an older copy of the user row (a backup) together with the
+  password or recovery code that was valid then, nor someone who captured a live cookie and its
+  session row together. Rotating the data key at recovery would close the first; it costs a
+  re-encryption of everything the user owns and is not built.
+- Someone with write access to the database can deny service or lock a user out without
+  reading anything: delete rows, change the account row's role, epoch, or throttle counters,
+  replace the wrapped keys, or substitute the public key (which sign-in then refuses, failing
+  closed).
 
 User-facing wording must match this: "encrypted with your key; we cannot read it while you
 are signed out", never "we can never see your data".
@@ -39,7 +50,8 @@ All primitives come from Node's `crypto`. No custom cryptography.
 | Password master (64 bytes) | scrypt(password, per-user salt), parameters stored per user | never | split into the two keys below |
 | Auth verifier (first 32 bytes) | password master | SHA-256 of it, on `User` | checking the password at sign-in |
 | Wrapping key (last 32 bytes) | password master | never | wrapping the data key |
-| Data key (32 random bytes) | generated at sign-up | wrapped twice on `User`: under the wrapping key and under the recovery key | root of every per-user key |
+| Data key (32 random bytes) | generated at sign-up | wrapped twice on `User` (under the wrapping key and under the recovery key), and once per live session in its `Session` row (under that session's key) | root of every per-user key |
+| Session key (32 random bytes) | generated at each sign-in | only in that session's cookie | unwrapping the data key from the session row |
 | Recovery key | HKDF of a random recovery code shown once at sign-up | never (only the wrapped data key) | recovering after a forgotten password |
 | Payload key, index key | HKDF-SHA256(data key, distinct labels) | never | AES-256-GCM payloads; HMAC-SHA256 blind indexes |
 | User key pair (X25519) | generated at sign-up | public key in plaintext; private key wrapped under a data-key subkey | reserved: lets a future background job deposit data for a signed-out user (see "Future live connections") |
@@ -47,25 +59,56 @@ All primitives come from Node's `crypto`. No custom cryptography.
 - A password change re-wraps the data key; no data is re-encrypted. It bumps the user's
   session epoch, which invalidates other sessions.
 - Recovery uses the recovery code to unwrap the data key, sets a new password, and issues a
-  new recovery code.
+  new recovery code. It ends every session.
+- A recovery code is shown once. A signed-in user can issue a new one from Settings after
+  re-entering their password (the old code then stops working), so a code whose response was
+  lost can be replaced. Sign-up, recovery, and Settings continue only after the user types the
+  code's last two groups back.
+- Sign-in and recovery check the stored public key against the one the unwrapped private key
+  gives, and refuse on a mismatch.
 
 ## Session
 
-Sign-in verifies the password, unwraps the data key, and places it inside the session
-cookie. The cookie is an encrypted token (JWE, `dir` + `A256GCM`, key derived from
-`AUTH_SECRET`), `HttpOnly`, `Secure`, `SameSite=Lax`, seven days.
+Sign-in verifies the password, unwraps the data key, and starts a session:
 
-- Each request decrypts the cookie, checks the user and session epoch, derives the subkeys,
-  and builds a request-scoped vault context. The context is passed explicitly; it is never
-  stored in module state.
-- Decrypting a user's data therefore needs the database plus either the password, or a live
-  cookie together with `AUTH_SECRET`.
+- A **session row** (`Session`) holds the data key wrapped under a random 32-byte session key
+  (wrap purpose `data-key:session`, bound to the user id) and an expiry seven days out.
+- The **session cookie** is an encrypted token (JWE, `dir` + `A256GCM`, key derived from
+  `AUTH_SECRET`), `HttpOnly`, `Secure`, `SameSite=Lax`, seven days, holding the user id, the
+  session id, the session epoch, and the session key. It does not hold the data key.
+- Each request decrypts the cookie, loads the session row, refuses a missing or expired one
+  (deleting the expired row), unwraps the data key with the cookie's session key, checks the
+  epoch, proves the key against the user's wrapped private key, derives the subkeys, and builds a
+  request-scoped vault context. The context is passed explicitly; it is never stored in module
+  state.
+- Sign-out deletes that session's row. Sign-out everywhere, password change, and recovery delete
+  all of the user's rows and bump the epoch, in one transaction. Sign-in sweeps the user's
+  expired rows, and the daily cron deletes every expired row by its expiry alone, reading no row.
+- Decrypting a user's data therefore needs the database plus the password, the recovery code,
+  or a live session: a cookie whose row still exists, together with `AUTH_SECRET` to open the
+  cookie. `AUTH_SECRET` alone signs nobody in: a forged cookie names no row, or a row its
+  invented key cannot unwrap. It does let its holder mint known-device cookies for any user id
+  (a separate sign-in throttle lane, which they could also keep blocked).
 
 ## Three classes of data
 
 **Shared reference data** has no user id and is plaintext: institutions, the instrument
 catalogue and its aliases, listings, daily closes, splits, FX rates, market links,
 benchmarks, and the audit of market-data fetches.
+
+- Institutions come only from the seeded catalogue. An import never creates one: a broker the
+  user names that is not in the catalogue exists only as the slug sealed in the account's
+  payload, and broker-scoped instrument aliases are kept only for catalogue brokers.
+- A market link is resolved in one user's request and cross-checked against that user's
+  trades, but stores only the outcome: status, method, listing, provider hints, whether the
+  cross-check passed, and candidate details that are fixed text or what the provider said. The
+  figures (anchor counts, ratios, deviations, ledger dates, trade currencies) go back in that
+  request's response only. Every other user's valuation runs the same cross-check against their
+  own trades in their own request; a failure values that user's position from ledger prices
+  (an estimate, with an issue), never from the link.
+- Every free-text and JSON field of a shared model records its source in the vault manifest
+  (provider, operator, statement, system, or a shared need); none may be derived from one user's
+  private data.
 
 **Metadata** is plaintext on private rows because the database needs it to filter, order,
 join, or enforce uniqueness:
@@ -109,9 +152,25 @@ depend on them alone.
   transaction: account, type, trade date, source). The vault compares the copies on every
   read and fails loudly on a mismatch. The plaintext column is an index of the record; the
   payload is the record.
+- The ledger is read in order of trade date, then row id. Row ids are made in creation order and
+  bound to each row's ciphertext, so the order of rows that share a trade instant cannot be
+  changed through the plaintext `createdAt`.
+- The valuation snapshot carries an authenticated copy of its keyed inputs fingerprint, so an
+  older build restored under the current fingerprint fails to read instead of showing old
+  figures as current.
 - Not detected: someone with write access to the database deleting rows or restoring an
   older version of a row. Uploaded files are kept, so a ledger can be rebuilt and compared,
   but nothing alerts on such a change today.
+- Not protected at all: shared reference data (closes, FX rates, splits, market links,
+  instrument names, institutions) and the user's preferences (base currency, time zone, default
+  benchmark, concentration threshold). They are plaintext and unauthenticated, and every
+  valuation figure depends on them. On the account row, `role` (a writer could make themselves
+  an admin), `sessionEpoch`, the throttle counters, and the public key (checked at sign-in, see
+  "Keys") are plaintext. Smaller links (`Transaction.importBatchId` and `rawPayloadId`,
+  `ImportRow.transactionId`, batch status and counts, `RawPayload.replayStatus`,
+  `Account.isActive`, and the `createdAt` tie-break among evidence sets and reconciliation runs)
+  change what a rollback deletes or refuses, which evidence wins a tie, or what the Imports page
+  shows, not a ledger figure.
 
 ## Blind indexes
 
@@ -120,11 +179,12 @@ It is stable for one user and different for every other user.
 
 | Index | Value | Why the database needs it |
 |---|---|---|
-| Instrument reference | instrument id | filter, group, and join a user's rows by instrument |
+| Instrument reference | instrument id | filter, group, and join a user's rows by instrument; also the instrument token URLs use |
 | Import identity | the deterministic identity of an imported row | the unique constraint that makes re-imports idempotent |
 | Account identity | institution and the account's durable key | one ledger account per real account |
 | Content identity | hash of an uploaded file | noticing the same file uploaded twice |
 | Valuation fingerprint | SHA-256 of a valuation's inputs (counts, timestamps, preferences) | telling a current valuation from a stale one, without storing a stable digest of the user's metadata |
+| Debug-window tag | user id and the debug window's end | proving the user's key opened the window (not used for lookups) |
 
 Indexes are never shared across users: a shared key would let the server look up who holds a
 given instrument.
@@ -140,12 +200,26 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   token on income rows.
 - **Catalogue timing.** The instrument catalogue and the market-data fetch audit are shared
   and plaintext. With few users, a new catalogue row or fetch that coincides with a user's
-  import reveals that the user holds that instrument. Catalogue rows carry day-granular
-  creation dates and no user id to blunt this; it is not eliminated.
+  import reveals that the user holds that instrument. Catalogue rows (instruments, aliases,
+  market links, institutions) carry only day-granular dates and no user id: no update time,
+  a link's check and retry dates as days. The fetch audit (`MarketDataFetch.startedAt`) and the
+  listing rows (`MarketSymbol` times) stay exact, so a listing's first fetch can still be matched
+  to the import that caused it.
 - **History depth.** Each market link records how far back prices are needed, rounded down
   to 1 January, which reveals the year someone first traded an instrument. The shared list of
-  currencies that need exchange rates (`FxCurrencyNeed`) does the same for currencies.
-- **Sizes and counts.** Ciphertext lengths, numbers of accounts, imports, and transactions.
+  currencies that need exchange rates (`FxCurrencyNeed`) does the same for currencies. Price
+  and exchange-rate requests, and their audit, start at that need less a fixed 30-day lead,
+  never at a trade's own date.
+- **Pass or fail.** A market link's `priceCheckPassed` and candidate outcomes say whether the
+  resolving user's (or admin's) trades agreed with a listing, and whether that user's ledger had
+  priced trades at all. No figure is kept.
+- **Sizes and counts.** Ciphertext lengths, numbers of accounts, imports, transactions, and
+  sessions, and session creation and expiry times.
+- **URLs.** Pages and routes name an instrument by the user's own instrument token (their
+  instrument blind index), never by its catalogue id, so the hosting platform's access log does
+  not say which instruments a client holds. The admin's catalogue-wide market-link route takes
+  the instrument in the request body. Account, batch, and event ids, which resolve to nothing,
+  still appear in paths and queries.
 
 ## Rules for code
 
@@ -154,15 +228,26 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 2. No decrypted value and no key is ever stored in module-level state, a cross-request
    cache, the Next.js data cache, or a CDN-cacheable response. Private pages and routes are
    dynamic and send `Cache-Control: private, no-store`. Per-request memoisation only.
-3. Nothing private appears in a URL path or query string. Ids are fine.
+3. Nothing private appears in a URL path or query string. Row ids the system generates are
+   fine; a catalogue instrument id is not (it names a holding through the shared catalogue):
+   use the user's instrument token (`src/lib/ledger/instrument-token.ts`). The same holds for
+   log fields: only allow-listed id keys (`userId`, `sessionId`, `runId`, `batchId`,
+   `accountId`, `buildId`, `rawPayloadId`) with UUID- or cuid-shaped values are loggable, and no
+   key ending in `Id` outside that list.
 4. Outbound requests carry tickers, FIGI or ISIN identifiers, currency codes, and date
    ranges only.
 5. Logging goes through `src/lib/log.ts`. `console.*` is forbidden elsewhere in `src/`.
    A production log line carries only an event name, ids, counts, durations, statuses, and
    an error's class, code, and stack location. Never a raw error object or message from an
-   unknown error: Prisma, Decimal, and parser errors can embed values. In production the
-   console itself is guarded at server start, so what Next.js or a library prints (an error
-   that escaped a page, with its message) is reduced to the same redacted form.
+   unknown error: Prisma, Decimal, and parser errors can embed values. An error's `code` is
+   kept only in known shapes (Prisma, Node system and `ERR_` codes, SQLSTATE, upper-snake
+   constants). In production the console itself is guarded at server start: every
+   function-valued property of the console (`log`, `error`, `warn`, `dir`, `dirxml`, `table`,
+   `assert`, and the rest) is replaced, so what Next.js or a library prints (an error that
+   escaped a page, with its message) is reduced to the same redacted form. Not covered: a module
+   that captured a console method before the guard ran, direct `process.stdout.write`, and the
+   hosting platform's own request handling and logging (checked on a deployment; see
+   `docs/PLAN.md` WP7).
 6. Background jobs (cron) have no user key. They may touch shared reference data only.
    Anything that needs a user's data runs inside that user's request.
 7. Operations scripts that touch user data unlock with the user's password or recovery code.
@@ -174,6 +259,10 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 - In production, detailed logging exists only per user, for a limited time, and only when
   that user turns it on in Settings (default 30 minutes). There is no global production
   debug switch; a production build ignores one.
+- The window is stored with a keyed tag over the user id and its end (a blind index under the
+  user's key) and is honoured only when the tag verifies and the window ends at most 120
+  minutes ahead. A database writer can set the column but cannot make a window that opens
+  logging. No `log.debug` call exists in `src/` yet, so nothing is logged in detail today.
 - The always-on diagnostics in rule 5 are meant to be enough to reproduce most problems with
   a user's own export.
 
@@ -182,12 +271,22 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 These are part of the design, not optional coverage:
 
 - **Field manifest.** Every field of every Prisma model is classified as shared, metadata,
-  index, or private. The test reads the schema and fails on an unclassified field.
+  index, or private. The test reads the schema and fails on an unclassified field, and on a
+  free-text or JSON field of a shared model that names no source or a user-derived one.
 - **At-rest canary.** The integration suite imports fixtures full of unique canary values,
   then dumps every column of every table and asserts that no private canary appears
   anywhere, and that instrument canaries appear only in shared catalogue tables.
+- **At-rest with market data.** Resolution runs with a provider that returns bars (an FX
+  cross-check, a listing outside the ledger range, a manual link), and the shared tables are
+  searched for trade dates, margins around them, ratios, deviations, and anchor counts.
 - **Log canary.** The same run captures stdout, stderr, and outbound requests across every
-  route, including forced failures, and asserts that no canary and no key bytes appear.
+  route (discovered by importing each route module and reading its exports), including forced
+  failures, and asserts that no canary and no key bytes appear, and that no catalogue
+  instrument id appears in any request path, query string, or rendered link. It drives route
+  handlers and page loaders in-process with the console guard installed; it does not cover the
+  platform's own request handling or logging.
+- **Tamper cases.** Every authenticated copy the manifest lists has a case that changes the
+  plaintext column on a real row and expects the repository read to fail.
 - **Debug switch.** A production configuration ignores a global debug flag.
 
 ## Future live connections
