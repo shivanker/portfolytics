@@ -65,7 +65,7 @@ an unlocked script, never by an operator alone.
 | WP1 | Strip to a statement-only core without a worker | done |
 | WP2 | Vault crypto library and logger | done |
 | WP3 | In-memory analytics, valuation snapshot, shared market-data needs | done |
-| WP4 | Sign-up, sign-in, sessions, and the key ceremony | not started |
+| WP4 | Sign-up, sign-in, sessions, and the key ceremony | done |
 | WP5 | Encrypted schema, vault repositories, guardrail tests | not started |
 | WP6 | Statement formats and upload flow | not started |
 | WP7 | Vercel and Neon deployment | not started |
@@ -355,12 +355,47 @@ window expires.
 **Acceptance**: every page and route authenticates through the vault context; all existing
 suites pass unchanged apart from their sign-in helper; all checks green.
 
+**Outcome (done 2026-11-28).** Built as specified, with one planned difference: the call
+sites were not moved. `docs/ARCHITECTURE.md` "Authentication And Sessions" is the reference.
+
+- `requireUser()` and `requireApiUser()` keep their names and return the `User` row, now
+  checked against the new session cookie. `requireVault()` and `requireApiVault()` return the
+  `VaultContext` (`userId`, `role`, `debug`, and `keys` behind a private field, so the
+  context cannot be serialised or passed to a client component). WP5 moves call sites over.
+- Every request proves the cookie's data key by unwrapping the user's private key, so a
+  cookie minted with `AUTH_SECRET` alone does not sign anyone in. `AUTH_SECRET` protects
+  cookies only; rotating it signs everyone out and loses nothing.
+- User ids are UUIDs, generated before the insert because every wrapped key is bound to the
+  id. The migration refuses to run on a database that already has users.
+- Throttling has two lanes per account (a browser that has signed in before, and any other),
+  so a stranger's guesses cannot lock the owner out. A 429 after five wrong guesses reveals
+  that the account exists; accepted.
+- `src/proxy.ts` refuses mutating API requests whose `Origin` is not this deployment.
+- `unlockScriptVault()` in `src/lib/vault/context.ts` unlocks a script with `--user` and a
+  password (or `--recovery-code`). `scripts/bootstrap-user.ts` creates the first user.
+- Left for later packages: `BOOTSTRAP_EMAIL` and `BOOTSTRAP_PASSWORD` in `src/lib/env.ts` are
+  unused and `SIGNUP_MODE` / `SIGNUP_INVITE_CODE` are read in `src/lib/security/config.ts`
+  (WP5 tidies both into `env.ts`). For WP8: sign-up in open mode, the unknown-email path, and
+  new-browser sign-ins each cost one scrypt with no per-address limit, so the deployment
+  needs a platform rate limit on `/api/auth`; plain sign-out clears only this browser's
+  cookie, so a copied cookie lasts until it expires or the user signs out everywhere.
+
 ## WP5: encrypted schema, vault repositories, guardrail tests
 
 Storage changes; behaviour does not. Split into two runs if needed: 5a (accounts, raw
 payloads, imports, transactions, and everything that reads the ledger) then 5b (broker
 evidence, reconciliation, classification, the valuation snapshot, export, scripts, and the
 guardrail tests).
+
+**First, on its own: one Decimal for the engine.** The ledger loader hands the valuation
+engine `Prisma.Decimal` values, whose arithmetic carries 20 significant digits, while the
+analytics use the project's 40-digit `Decimal` (`src/lib/decimal.ts`). Vault payloads decode
+to the project's `Decimal`, so encrypting would silently change the engine's precision.
+Make that change deliberately and before any storage change: convert at the loader so the
+engine computes with the project's `Decimal`, in its own commit, and report every expected
+value that moves. A move is acceptable only at or beyond the twelfth decimal place of a
+stored value (where 20 digits ran out); anything larger is a defect to explain, not to
+accept. After this commit the rule is again that no expected figure changes.
 
 **Schema** (see the privacy model's three classes)
 

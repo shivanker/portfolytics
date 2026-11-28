@@ -35,12 +35,13 @@ docker compose -p portfolytics up -d --wait postgres        # development, port 
 cp .env.example .env                                        # placeholders; replace the secrets
 npm ci
 npx prisma migrate deploy
-npm run db:seed                                             # institutions and the bootstrap user
+npm run db:seed                                             # institutions
 npm run dev                                                 # http://127.0.0.1:3101
 ```
 
-`npm run db:seed` creates the bootstrap user only when `BOOTSTRAP_EMAIL` and
-`BOOTSTRAP_PASSWORD` are set. Market data is fetched only with `MARKET_DATA_ENABLED=true`.
+`npm run db:seed` seeds institutions only. Create the first user with
+`npx tsx scripts/bootstrap-user.ts --email <email>`; it asks for a password and prints the
+recovery code once. Market data is fetched only with `MARKET_DATA_ENABLED=true`.
 
 Operations scripts run on the host with `DATABASE_URL` and `DIRECT_DATABASE_URL` pointing at
 the database to use, for example `npx tsx scripts/valuation.ts verify --user <email>` or

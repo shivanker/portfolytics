@@ -189,7 +189,15 @@ name the user with `--user <email>`.
   `src/lib/api/cron-auth.ts` checks its secret. `api/market-data/prepare` is the signed-in,
   budgeted resolution and backfill step the import form drives. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
-- `scripts/`: operations CLIs, run on the host with `npx tsx`; `test-integration.sh` behind
+- `src/lib/security/`: sign-up, sign-in, and sessions. `ceremony.ts` is the key ceremony,
+  `accounts.ts` the account operations, `session.ts` and `session-token.ts` the encrypted
+  session cookie, `throttle.ts` sign-in back-off, `config.ts` cookies and the sign-up gate,
+  `origin.ts` the cross-site check that `src/proxy.ts` applies. `auth.ts` has
+  `requireVault()` and `requireApiVault()`.
+- `src/lib/vault/context.ts`: the request-scoped `VaultContext` and `unlockScriptVault()`
+  for scripts.
+- `scripts/`: operations CLIs, run on the host with `npx tsx`; `bootstrap-user.ts` creates
+  the first user and prints the recovery code once; `test-integration.sh` is behind
   `npm run test:integration`.
 
 Keep this map current when a work package moves or adds modules.
