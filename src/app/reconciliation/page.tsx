@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { compareNames } from "@/lib/ledger/accounts";
 import { requireUser, requireVault } from "@/lib/security/auth";
 import { loadTransactions } from "@/lib/ledger/loader";
+import { latestPresentedRun } from "@/lib/ledger/reconciliation";
 import { listAccounts } from "@/lib/vault/repos/accounts";
 import { evidenceInstrumentIds } from "@/lib/vault/repos/broker-evidence";
 import { formatDecimal, formatMoney, formatDate } from "@/lib/ui/format";
@@ -36,11 +37,7 @@ export default async function ReconciliationPage() {
   const vault = await requireVault();
   const user = await requireUser();
   const [latestRun, allAccounts, instruments] = await Promise.all([
-    prisma.reconciliationRun.findFirst({
-      where: { userId: user.id },
-      orderBy: { createdAt: "desc" },
-      include: { items: { include: { instrument: true } } },
-    }),
+    latestPresentedRun(prisma, vault),
     listAccounts(prisma, vault),
     // Instruments in the user's ledger or broker positions (both decrypted).
     Promise.all([loadTransactions(prisma, vault), evidenceInstrumentIds(prisma, vault)]).then(([ledger, evidenced]) =>
@@ -51,14 +48,11 @@ export default async function ReconciliationPage() {
       }),
     ),
   ]);
-  const accountName = new Map(allAccounts.map((account) => [account.id, account.name]));
   const accounts = allAccounts
     .filter((account) => account.isActive)
     .sort((a, b) => compareNames(a.name, b.name))
     .map((account) => ({ id: account.id, name: account.name, currency: account.currency }));
-  const latest = latestRun
-    ? { ...latestRun, items: latestRun.items.map((item) => ({ ...item, account: { name: accountName.get(item.accountId) ?? "" } })) }
-    : null;
+  const latest = latestRun;
 
   return (
     <>
@@ -94,16 +88,16 @@ export default async function ReconciliationPage() {
               </tr>
             </thead>
             <tbody>
-              {latest?.items.map((item) => {
+              {latest?.items.map((item, index) => {
                 const presentation = statusPresentation[item.status];
                 return (
-                  <tr className="border-t border-line" key={item.id}>
+                  <tr className="border-t border-line" key={index}>
                   <td className="px-5 py-3">
                     <span className={presentation.className}>
                       {presentation.label}
                     </span>
                   </td>
-                  <td className="px-5 py-3">{item.account.name}</td>
+                  <td className="px-5 py-3">{item.account?.name ?? ""}</td>
                   <td className="px-5 py-3">{item.instrument?.name ?? item.currency ?? item.kind}</td>
                   <td className="px-5 py-3">
                     {item.kind === "CASH"

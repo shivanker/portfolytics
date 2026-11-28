@@ -18,6 +18,7 @@ import { institutionNames } from "@/lib/ledger/institutions";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountAggregates, accountExists, listAccounts } from "@/lib/vault/repos/accounts";
 import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broker-evidence";
+import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 import { firstTradeDates, hasInstrumentTransaction, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
 
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -129,11 +130,8 @@ export type LoadedReconciliation = { asOf: Date; items: Array<{ accountId: strin
 
 /** The user's newest reconciliation run with its items' accounts and statuses. */
 export async function loadLatestReconciliation(db: Db, vault: VaultContext): Promise<LoadedReconciliation | null> {
-  return db.reconciliationRun.findFirst({
-    where: { userId: vault.userId },
-    orderBy: [{ asOf: "desc" }, { createdAt: "desc" }],
-    select: { asOf: true, items: { select: { accountId: true, status: true } } }
-  });
+  const run = await latestReconciliationRun(db, vault);
+  return run ? { asOf: run.asOf, items: run.items.map((item) => ({ accountId: item.accountId, status: item.status })) } : null;
 }
 
 export type LoadedClassification = {

@@ -13,6 +13,7 @@ import { z } from "zod";
 import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountIdentityIndex } from "@/lib/vault/indexes";
+import { reconciliationItemCounts, removeAccountFromRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
 
 export type VaultAccount = {
@@ -192,26 +193,30 @@ export async function accountAggregates(db: Db, owner: { userId: string }): Prom
 /**
  * Deletes one of the user's accounts only if nothing references it any more: no transactions,
  * no broker snapshot sets, and no reconciliation result that compared against broker evidence
- * (the check runs inside the delete). Returns whether it was deleted.
+ * (all checked inside the transaction that deletes it). The account's other reconciliation
+ * results (those that only said no evidence existed) are removed from the stored runs, as the
+ * former item table's cascade removed them. Returns whether it was deleted.
  */
 export async function deleteAccountIfEmpty(db: Db, vault: VaultContext, id: string): Promise<boolean> {
-  const deleted = await db.account.deleteMany({
-    where: {
-      id,
-      userId: vault.userId,
-      transactions: { none: {} },
-      brokerSnapshotSets: { none: {} },
-      reconciliationItems: { none: { brokerSnapshotSetId: { not: null } } }
-    }
-  });
-  return deleted.count === 1;
+  const run = async (tx: Prisma.TransactionClient) => {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT id FROM "Account" WHERE id = ${id} AND "userId" = ${vault.userId} FOR UPDATE`);
+    if (locked.length !== 1) return false;
+    if ((await reconciliationItemCounts(tx, vault, id)).evidenced > 0) return false;
+    const deleted = await tx.account.deleteMany({ where: { id, userId: vault.userId, transactions: { none: {} }, brokerSnapshotSets: { none: {} } } });
+    if (deleted.count !== 1) return false;
+    await removeAccountFromRuns(tx, vault, id);
+    return true;
+  };
+  return "$transaction" in db ? (db as Prisma.DefaultPrismaClient).$transaction(run) : run(db);
 }
 
-/** What references an account, for the empty-account script's report (metadata only). */
+/** What references an account, for the empty-account script's report. */
 export async function accountReferenceCounts(db: Db, vault: VaultContext, id: string) {
   const row = await db.account.findFirst({
     where: { id, userId: vault.userId },
-    select: { _count: { select: { transactions: true, brokerSnapshotSets: true, reconciliationItems: true } } }
+    select: { _count: { select: { transactions: true, brokerSnapshotSets: true } } }
   });
-  return row?._count ?? null;
+  if (!row) return null;
+  const results = await reconciliationItemCounts(db, vault, id);
+  return { ...row._count, reconciliationItems: results.items, evidencedReconciliationItems: results.evidenced };
 }

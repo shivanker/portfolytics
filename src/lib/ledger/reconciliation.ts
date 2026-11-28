@@ -5,6 +5,7 @@ import { withAccounts } from "@/lib/ledger/accounts";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import type { VaultContext } from "@/lib/vault/context";
 import { latestCompleteSets, type VaultSnapshotSet } from "@/lib/vault/repos/broker-evidence";
+import { createReconciliationRun, latestReconciliationRun, type VaultReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 
 const tolerance = {
   quantity: "0.000001",
@@ -27,7 +28,6 @@ type ReconciliationDraft = {
 };
 
 export async function runReconciliation(prisma: PrismaClient, vault: VaultContext) {
-  const userId = vault.userId;
   const ledger = await getLedgerHoldings(prisma, vault);
   // Newest complete set per account, positions and cash chosen independently, on the
   // authenticated as-of time (then creation time, then id). Accounts in id order.
@@ -156,29 +156,28 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
       ? ReconciliationStatus.STALE
       : ReconciliationStatus.MATCHED;
 
-  const run = await prisma.reconciliationRun.create({
-    data: {
-      userId,
-      status,
-      tolerance,
-      items: {
-        create: items.map((item) => ({
-          accountId: item.accountId,
-          brokerSnapshotSetId: item.brokerSnapshotSetId,
-          instrumentId: item.instrumentId,
-          kind: item.kind,
-          currency: item.currency,
-          ledgerQuantity: item.ledgerQuantity?.toString(),
-          brokerQuantity: item.brokerQuantity?.toString(),
-          ledgerAmount: item.ledgerAmount?.toString(),
-          brokerAmount: item.brokerAmount?.toString(),
-          deltaQuantity: item.deltaQuantity?.toString(),
-          deltaAmount: item.deltaAmount?.toString(),
-          status: item.status
-        }))
-      }
-    },
-    include: { items: { include: { instrument: true } } }
-  });
-  return { ...run, items: await withAccounts(prisma, vault, run.items) };
+  const run = await createReconciliationRun(prisma, vault, { status, tolerance, items });
+  return presentReconciliationRun(prisma, vault, run);
+}
+
+/**
+ * A stored run as the route and page show it: each item with its instrument from the shared
+ * catalogue (null when the catalogue no longer has it) and its decrypted account (null for an
+ * account that no longer exists).
+ */
+export async function presentReconciliationRun(prisma: PrismaClient, vault: VaultContext, run: VaultReconciliationRun) {
+  const instrumentIds = [...new Set(run.items.map((item) => item.instrumentId).filter((id): id is string => id !== null))];
+  const instruments = new Map(
+    (instrumentIds.length ? await prisma.instrument.findMany({ where: { id: { in: instrumentIds } } }) : []).map((instrument) => [instrument.id, instrument])
+  );
+  const items = run.items.map((item) => ({ ...item, instrument: item.instrumentId ? instruments.get(item.instrumentId) ?? null : null }));
+  const { userId: _userId, ...rest } = run;
+  void _userId;
+  return { ...rest, items: await withAccounts(prisma, vault, items) };
+}
+
+/** The user's newest stored run, presented, or null. */
+export async function latestPresentedRun(prisma: PrismaClient, vault: VaultContext) {
+  const run = await latestReconciliationRun(prisma, vault);
+  return run ? presentReconciliationRun(prisma, vault, run) : null;
 }

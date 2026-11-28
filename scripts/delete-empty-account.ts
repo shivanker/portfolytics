@@ -39,9 +39,7 @@ async function main() {
   const counts = await accountReferenceCounts(prisma, vault, account.id);
   if (!counts) throw new Error(`No account ${durableKey} for this user`);
   // A reconciliation result with a snapshot set compared the ledger against broker evidence.
-  const evidencedItems = await prisma.reconciliationItem.count({
-    where: { accountId: account.id, brokerSnapshotSetId: { not: null } }
-  });
+  const evidencedItems = counts.evidencedReconciliationItems;
   console.log(
     `Account ${account.durableKey} "${account.name}" ${account.accountType} (${account.id}): ` +
       `${counts.transactions} transactions, ${counts.brokerSnapshotSets} broker snapshots, ` +

@@ -136,6 +136,6 @@ describe("at rest", () => {
   });
 
   it("names the tables still stored in plaintext, which WP5b converts", () => {
-    expect(notYetEncryptedModels()).toEqual(["ReconciliationItem", "ReconciliationRun", "UserInstrumentClassification", "ValuationSnapshot"]);
+    expect(notYetEncryptedModels()).toEqual(["UserInstrumentClassification", "ValuationSnapshot"]);
   });
 });

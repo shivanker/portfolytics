@@ -1,19 +1,12 @@
 import { jsonError, noStoreJson } from "@/lib/api/response";
 import { prisma } from "@/lib/prisma";
-import { runReconciliation } from "@/lib/ledger/reconciliation";
-import { withAccounts } from "@/lib/ledger/accounts";
+import { latestPresentedRun, runReconciliation } from "@/lib/ledger/reconciliation";
 import { requireApiVault } from "@/lib/security/auth";
 
 export async function GET() {
   try {
     const vault = await requireApiVault();
-    const run = await prisma.reconciliationRun.findFirst({
-      where: { userId: vault.userId },
-      orderBy: { createdAt: "desc" },
-      include: { items: { include: { instrument: true } } }
-    });
-    const latest = run ? { ...run, items: await withAccounts(prisma, vault, run.items) } : null;
-    return noStoreJson({ latest });
+    return noStoreJson({ latest: await latestPresentedRun(prisma, vault) });
   } catch (error) {
     return jsonError(error);
   }

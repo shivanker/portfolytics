@@ -9,6 +9,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
 import { listImportBatchesWithRows } from "@/lib/vault/repos/import-batches";
 import { listLedger } from "@/lib/vault/repos/transactions";
+import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 
 export async function buildUserExport(prisma: PrismaClient, vault: VaultContext) {
   const userId = vault.userId;
@@ -20,7 +21,7 @@ export async function buildUserExport(prisma: PrismaClient, vault: VaultContext)
     listAccounts(prisma, vault),
     listLedger(prisma, vault),
     listImportBatchesWithRows(prisma, vault),
-    prisma.reconciliationRun.findMany({ where: { userId }, include: { items: true } })
+    listReconciliationRuns(prisma, vault)
   ]);
 
   // The instruments the ledger refers to, from the shared catalogue.
@@ -47,6 +48,9 @@ export async function buildUserExport(prisma: PrismaClient, vault: VaultContext)
       void _userId;
       return batch;
     }),
-    reconciliationRuns
+    reconciliationRuns: reconciliationRuns.map(({ userId: _userId, ...run }) => {
+      void _userId;
+      return run;
+    })
   };
 }

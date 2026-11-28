@@ -127,30 +127,29 @@ model User {
 }
 
 model Institution {
-  id        String    @id @default(cuid())
-  slug      String    @unique
+  id        String   @id @default(cuid())
+  slug      String   @unique
   name      String
   country   String?
-  createdAt DateTime  @default(now())
+  createdAt DateTime @default(now())
 }
 
 /// A user's broker account. Plaintext: ids, the active flag, timestamps, and the
 /// account-identity blind index; everything else is sealed in `payload`
 /// (src/lib/vault/repos/accounts.ts).
 model Account {
-  id                  String               @id
-  userId              String
+  id                 String              @id
+  userId             String
   /// Blind index of the ledger account key `<institution slug>:<durable key>`.
-  identityIndex       String
+  identityIndex      String
   /// Sealed: institution slug, name, wrapper type, currency, ledger account key, external ids.
-  payload             Bytes
-  isActive            Boolean              @default(true)
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
-  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  transactions        Transaction[]
-  brokerSnapshotSets  BrokerSnapshotSet[]
-  reconciliationItems ReconciliationItem[]
+  payload            Bytes
+  isActive           Boolean             @default(true)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transactions       Transaction[]
+  brokerSnapshotSets BrokerSnapshotSet[]
 
   @@unique([userId, identityIndex])
   @@unique([id, userId])
@@ -171,7 +170,6 @@ model Instrument {
   createdAt               DateTime                       @default(dbgenerated("CURRENT_DATE")) @db.Date
   updatedAt               DateTime                       @updatedAt
   aliases                 InstrumentAlias[]
-  reconciliationItems     ReconciliationItem[]
   marketLink              InstrumentMarketLink?
   classificationOverrides UserInstrumentClassification[]
 
@@ -310,65 +308,43 @@ model Transaction {
 /// the creation time; the positions and cash balances are sealed in `payload`
 /// (src/lib/vault/repos/broker-evidence.ts).
 model BrokerSnapshotSet {
-  id                  String               @id
-  userId              String
-  accountId           String
-  rawPayloadId        String?
-  source              TransactionSource
-  asOf                DateTime
-  positionsComplete   Boolean
-  cashComplete        Boolean
+  id                String            @id
+  userId            String
+  accountId         String
+  rawPayloadId      String?
+  source            TransactionSource
+  asOf              DateTime
+  positionsComplete Boolean
+  cashComplete      Boolean
   /// Sealed: positions (instrument id, quantity, market value, currency), cash balances
   /// (currency, balance), and copies of the account id, source, as-of time, and both flags.
-  payload             Bytes
-  createdAt           DateTime             @default(now())
-  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  account             Account              @relation(fields: [accountId, userId], references: [id, userId], onDelete: Cascade)
-  rawPayload          RawPayload?          @relation(fields: [rawPayloadId], references: [id], onDelete: SetNull)
-  reconciliationItems ReconciliationItem[]
+  payload           Bytes
+  createdAt         DateTime          @default(now())
+  user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  account           Account           @relation(fields: [accountId, userId], references: [id, userId], onDelete: Cascade)
+  rawPayload        RawPayload?       @relation(fields: [rawPayloadId], references: [id], onDelete: SetNull)
 
   @@unique([rawPayloadId, accountId, source, asOf])
   @@index([userId, positionsComplete, accountId, asOf])
   @@index([userId, cashComplete, accountId, asOf])
 }
 
+/// One reconciliation of the ledger against the newest complete broker evidence. Derived
+/// and rebuildable; the newest 20 per user are kept. Plaintext: ids, status, as-of time,
+/// creation time; the tolerance and every item are sealed in `payload`
+/// (src/lib/vault/repos/reconciliation-runs.ts).
 model ReconciliationRun {
-  id        String               @id @default(cuid())
+  id        String               @id
   userId    String
   status    ReconciliationStatus @default(MATCHED)
   asOf      DateTime             @default(now())
-  tolerance Json
+  /// Sealed: tolerance and items (each naming the snapshot set it used), and copies of the
+  /// status and as-of time.
+  payload   Bytes
   createdAt DateTime             @default(now())
   user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  items     ReconciliationItem[]
 
   @@index([userId, asOf])
-}
-
-model ReconciliationItem {
-  id                  String                 @id @default(cuid())
-  reconciliationRunId String
-  brokerSnapshotSetId String?
-  accountId           String
-  instrumentId        String?
-  kind                ReconciliationItemKind
-  currency            String?
-  ledgerQuantity      Decimal?               @db.Decimal(36, 12)
-  brokerQuantity      Decimal?               @db.Decimal(36, 12)
-  ledgerAmount        Decimal?               @db.Decimal(36, 12)
-  brokerAmount        Decimal?               @db.Decimal(36, 12)
-  deltaQuantity       Decimal?               @db.Decimal(36, 12)
-  deltaAmount         Decimal?               @db.Decimal(36, 12)
-  status              ReconciliationStatus
-  createdAt           DateTime               @default(now())
-  reconciliationRun   ReconciliationRun      @relation(fields: [reconciliationRunId], references: [id], onDelete: Cascade)
-  brokerSnapshotSet   BrokerSnapshotSet?     @relation(fields: [brokerSnapshotSetId], references: [id], onDelete: SetNull)
-  account             Account                @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  instrument          Instrument?            @relation(fields: [instrumentId], references: [id], onDelete: SetNull)
-
-  @@index([reconciliationRunId, status])
-  @@index([brokerSnapshotSetId])
-  @@index([accountId])
 }
 
 // ---------------------------------------------------------------------------

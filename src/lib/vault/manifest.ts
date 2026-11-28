@@ -204,15 +204,26 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       createdAt: CREATED
     }
   },
+  ReconciliationRun: {
+    kind: "private",
+    reason: "a derived comparison of the ledger with broker evidence; the newest 20 per user (src/lib/vault/repos/reconciliation-runs.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      status: metadata("status: matched, mismatched, or stale"),
+      asOf: metadata("timestamp: the newest run, and pruning to the newest 20"),
+      payload: sealedColumn(
+        "tolerance",
+        "items (accountId, brokerSnapshotSetId, instrumentId, kind, currency, ledger and broker quantities and amounts, deltas, status)",
+        "status, asOf (authenticated copies)"
+      ),
+      createdAt: CREATED
+    }
+  },
 
   // ---------------------------------------------------------------------------------------
   // Private models WP5b converts
   // ---------------------------------------------------------------------------------------
-  ReconciliationRun: pendingModel(["id", "userId", "status", "asOf", "tolerance", "createdAt"]),
-  ReconciliationItem: pendingModel([
-    "id", "reconciliationRunId", "brokerSnapshotSetId", "accountId", "instrumentId", "kind", "currency", "ledgerQuantity",
-    "brokerQuantity", "ledgerAmount", "brokerAmount", "deltaQuantity", "deltaAmount", "status", "createdAt"
-  ]),
   UserInstrumentClassification: pendingModel(["userId", "instrumentId", "assetClass", "vehicle", "sector", "region", "country", "updatedAt"]),
   ValuationSnapshot: pendingModel([
     "userId", "buildId", "engineVersion", "inputsHash", "baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "buildStartedAt",
