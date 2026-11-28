@@ -1,6 +1,7 @@
 import { createGzip, gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { formFromBody, inflateUpload, MAX_COMPRESSED_BYTES, MAX_INFLATED_BYTES, MAX_UPLOAD_BODY_BYTES, readBoundedBody, UploadError } from "@/lib/import/upload";
+import { readCsv } from "@/lib/import/formats/values";
+import { assertLineLimit, countLineBreaks, formFromBody, inflateUpload, MAX_COMPRESSED_BYTES, MAX_FILE_LINES, MAX_INFLATED_BYTES, MAX_STATEMENT_ROWS, MAX_UPLOAD_BODY_BYTES, readBoundedBody, UploadError } from "@/lib/import/upload";
 
 /** Gzips `total` bytes of zeros chunk by chunk, so the test never holds the inflated size. */
 async function zeroBomb(total: number): Promise<Uint8Array> {
@@ -121,5 +122,41 @@ describe("reading a request body under a cap", () => {
     const body = await readBoundedBody(encoded);
     expect((await formFromBody(body, encoded.headers.get("content-type"))).get("fileName")).toBe("statement.csv");
     await expect(formFromBody(body, "application/json")).rejects.toMatchObject({ status: 415 });
+  });
+});
+
+describe("bounding the lines of a file before it is stored or parsed (review 2, finding 1)", () => {
+  it("counts every line break: LF, CRLF, and a lone CR", () => {
+    expect(countLineBreaks("")).toBe(0);
+    expect(countLineBreaks("a\nb\r\nc\rd")).toBe(3);
+    expect(countLineBreaks("a\r\n\r\n")).toBe(2);
+  });
+
+  it("allows ten times the row limit and refuses a line more, with a 413 about size", () => {
+    expect(MAX_FILE_LINES).toBe(10 * MAX_STATEMENT_ROWS);
+    expect(() => assertLineLimit("x\n".repeat(MAX_FILE_LINES))).not.toThrow();
+    let refusal: unknown;
+    try {
+      assertLineLimit("x\n".repeat(MAX_FILE_LINES + 1));
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toBeInstanceOf(UploadError);
+    expect(refusal).toMatchObject({ status: 413, message: "The file has more than 200,000 lines. Export a shorter period and upload each file separately." });
+  });
+
+  it("refuses 16 MiB of two-byte lines (16 KiB compressed) in well under a second, before any parser sees it", () => {
+    const content = inflateUpload(gzipSync(Buffer.from("x\n".repeat(MAX_INFLATED_BYTES / 2), "utf8")));
+    const started = performance.now();
+    expect(() => assertLineLimit(content)).toThrow(UploadError);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("stops the CSV parser one record past the limit as a second defence", () => {
+    expect(() => readCsv("h\n" + "x\n".repeat(MAX_FILE_LINES + 5))).toThrow("The file has more than 200,000 records.");
+    expect(readCsv("a,b\n1,2\n\n3,4\n").rows).toEqual([
+      { line: 2, cells: ["1", "2"] },
+      { line: 4, cells: ["3", "4"] }
+    ]);
   });
 });

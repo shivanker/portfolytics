@@ -348,6 +348,27 @@ describe("uploading a file that does not name its account", () => {
   });
 });
 
+describe("bounding a file's lines and rows before it is stored (review 2, finding 1)", () => {
+  const account = { mode: "new" as const, institutionSlug: "manual", name: "Bounded", currency: "GBP" };
+
+  it("refuses 16 MiB of two-byte lines quickly, without exhausting memory, storing nothing", async () => {
+    const content = inflateUpload(gzipSync(Buffer.from("Date,Action,Amount\n" + "x\n".repeat(8 * 1024 * 1024 - 10), "utf8")));
+    const heap = process.memoryUsage().heapUsed;
+    const started = performance.now();
+    await expect(upload(content, "lines.csv", { account })).rejects.toMatchObject({ status: 413, message: expect.stringContaining("more than 200,000 lines") });
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(0);
+  });
+
+  it("refuses a file over the row limit before storing it", async () => {
+    const lines = ["Date,Action,Amount,Currency"];
+    for (let i = 0; i <= 20_000; i += 1) lines.push(`2025-01-01,Deposit,${i + 1},GBP`);
+    await expect(upload(lines.join("\n"), "rows.csv", { account })).rejects.toMatchObject({ status: 413, message: "The file has more than 20,000 rows. Export a shorter period and upload each file separately." });
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(0);
+  });
+});
+
 describe("the evidence rule", () => {
   /** A staged batch on a fresh CSV payload, with the given summary's evidence. */
   async function stage(evidence: StatementSummary["evidence"], content = "synthetic statement") {

@@ -7,24 +7,33 @@ import { parse } from "csv-parse/sync";
 import { Decimal } from "@/lib/decimal";
 import { identityFacts } from "@/lib/ledger/dedup";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
+import { MAX_FILE_LINES } from "@/lib/import/limits";
 import { StatementFormatError } from "./types";
 
 export type CsvLine = { line: number; cells: string[] };
 
-/** A CSV file as its header and its data rows, each with the line it starts on. */
+/**
+ * A CSV file as its header and its data rows, each with the line it starts on. The parser stops
+ * one record past `MAX_FILE_LINES`, a second defence behind the upload's line count (review 2,
+ * finding 1); each record keeps only its cells and its line, not csv-parse's per-record `info`.
+ */
 export function readCsv(content: string): { header: string[]; rows: CsvLine[] } {
-  let records: Array<{ record: string[]; info: { lines: number } }>;
+  let records: CsvLine[];
   try {
-    records = parse(content, { bom: true, skip_empty_lines: true, relax_column_count: true, info: true }) as typeof records;
+    records = parse(content, {
+      bom: true,
+      skip_empty_lines: true,
+      relax_column_count: true,
+      to: MAX_FILE_LINES + 1,
+      on_record: (record: string[], context: { lines: number }) => ({ line: context.lines, cells: record.map((cell) => cell.trim()) })
+    }) as unknown as CsvLine[];
   } catch {
     throw new StatementFormatError("The file is not a readable CSV file.");
   }
+  if (records.length > MAX_FILE_LINES) throw new StatementFormatError(`The file has more than ${MAX_FILE_LINES.toLocaleString("en-GB")} records.`);
   if (records.length === 0) throw new StatementFormatError("The file has no rows.");
   const [first, ...rest] = records;
-  return {
-    header: first.record.map((cell) => cell.trim()),
-    rows: rest.map((entry) => ({ line: entry.info.lines, cells: entry.record.map((cell) => cell.trim()) }))
-  };
+  return { header: first.cells, rows: rest };
 }
 
 /** The header of a CSV file without parsing the rest (for detection). Null when it has none. */

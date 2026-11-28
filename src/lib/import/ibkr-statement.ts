@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { parse } from "csv-parse/sync";
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
+import { MAX_FILE_LINES } from "@/lib/import/limits";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -183,7 +184,9 @@ type Section = { rows: Array<{ row: Row; cells: string[]; width: number }>; colu
 class RowError extends Error {}
 
 function readSections(content: string): Map<string, Section> {
-  const records = parse(content, { bom: true, relax_column_count: true, relax_quotes: true, skip_empty_lines: true }) as string[][];
+  // A second defence behind the upload's line count (review 2, finding 1).
+  const records = parse(content, { bom: true, relax_column_count: true, relax_quotes: true, skip_empty_lines: true, to: MAX_FILE_LINES + 1 }) as string[][];
+  if (records.length > MAX_FILE_LINES) throw new Error(`The statement has more than ${MAX_FILE_LINES.toLocaleString("en-GB")} records.`);
   const sections = new Map<string, Section>();
   const headers = new Map<string, string[]>();
   for (const record of records) {

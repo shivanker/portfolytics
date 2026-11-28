@@ -12,3 +12,10 @@ export const MAX_UPLOAD_BODY_BYTES = MAX_COMPRESSED_BYTES + MAX_FORM_OVERHEAD_BY
 export const MAX_INFLATED_BYTES = 16 * 1024 * 1024;
 /** The most rows (ledger rows plus held-out rows) one file may stage, so a commit stays bounded. */
 export const MAX_STATEMENT_ROWS = 20_000;
+/**
+ * The most lines a file may have (ten times the row limit, which no real statement reaches: an
+ * Interactive Brokers trade takes up to three or four lines). Counted on the inflated text before
+ * the file is stored or parsed, because sixteen mebibytes of two-byte lines is 8.4 million records
+ * that gzip to 16 KiB and exhaust memory in the parser (review 2, finding 1).
+ */
+export const MAX_FILE_LINES = 10 * MAX_STATEMENT_ROWS;

@@ -11,16 +11,18 @@
  * 3. the inflated file: at most `MAX_INFLATED_BYTES`. Inflation runs with zlib's
  *    `maxOutputLength`, so a decompression bomb stops at the limit instead of allocating its
  *    full size;
- * 4. the text: strict UTF-8 (a byte-order mark is kept, so the stored text is the file).
+ * 4. the text: strict UTF-8 (a byte-order mark is kept, so the stored text is the file);
+ * 5. the lines: at most `MAX_FILE_LINES` (`assertLineLimit`), checked by the upload flow before it
+ *    stores or parses anything.
  *
  * Errors carry an HTTP status and a message about sizes and formats only: never a file name,
  * a byte of content, or a parsed value.
  */
 import { gunzipSync } from "node:zlib";
 
-import { MAX_COMPRESSED_BYTES, MAX_INFLATED_BYTES, MAX_UPLOAD_BODY_BYTES } from "./limits";
+import { MAX_COMPRESSED_BYTES, MAX_FILE_LINES, MAX_INFLATED_BYTES, MAX_UPLOAD_BODY_BYTES } from "./limits";
 
-export { MAX_COMPRESSED_BYTES, MAX_FORM_OVERHEAD_BYTES, MAX_INFLATED_BYTES, MAX_STATEMENT_ROWS, MAX_UPLOAD_BODY_BYTES } from "./limits";
+export { MAX_COMPRESSED_BYTES, MAX_FILE_LINES, MAX_FORM_OVERHEAD_BYTES, MAX_INFLATED_BYTES, MAX_STATEMENT_ROWS, MAX_UPLOAD_BODY_BYTES } from "./limits";
 
 const MIB = 1024 * 1024;
 
@@ -105,5 +107,29 @@ export function inflateUpload(compressed: Uint8Array, limits: { compressed?: num
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(inflated);
   } catch {
     throw new UploadError("The file is not text (UTF-8). Upload the CSV file the broker exported.", 415);
+  }
+}
+
+/** Line breaks in a text: LF, CRLF (one break), and a lone CR, which CSV parsers also accept. */
+export function countLineBreaks(text: string): number {
+  let count = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 10) count += 1;
+    else if (code === 13) {
+      count += 1;
+      if (text.charCodeAt(index + 1) === 10) index += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Refuses (413) a file with more than `MAX_FILE_LINES` lines. One pass over the text, no
+ * allocation, so it runs before the file is stored or parsed (review 2, finding 1).
+ */
+export function assertLineLimit(text: string, limit = MAX_FILE_LINES): void {
+  if (countLineBreaks(text) > limit) {
+    throw new UploadError(`The file has more than ${limit.toLocaleString("en-GB")} lines. Export a shorter period and upload each file separately.`, 413);
   }
 }

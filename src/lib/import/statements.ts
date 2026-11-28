@@ -37,7 +37,7 @@ import {
   type StatementSummary
 } from "@/lib/import/statement-summary";
 import { isTimeZone } from "@/lib/import/ibkr-statement";
-import { MAX_STATEMENT_ROWS, UploadError } from "@/lib/import/upload";
+import { assertLineLimit, MAX_STATEMENT_ROWS, UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeDedupKey } from "@/lib/ledger/dedup";
 import { createImportPreview, economicDifferences } from "@/lib/ledger/ingestion";
@@ -239,6 +239,9 @@ function instrumentLabel(instrument: unknown): string | null {
  * marks it FAILED and is refused the same way.
  */
 export async function previewStatementUpload(prisma: PrismaClient, vault: VaultContext, upload: StatementUpload): Promise<StatementPreview> {
+  // Bounded before anything else reads the text: a file of millions of short lines would exhaust
+  // memory in the parser (review 2, finding 1).
+  assertLineLimit(upload.content);
   const fileName = upload.fileName.trim().slice(0, 255) || "upload.csv";
   const { format, reason } = chooseFormat(upload.content, fileName, upload.formatId);
   const warnings: string[] = [];
@@ -260,6 +263,20 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
   };
   if (chosen) await refuseEarlierIdentityRules(prisma, vault, format, chosen);
 
+  // Parsed in memory first (a format is pure), so a file over the row limit is refused before
+  // anything is stored (review 2, finding 1). The raw payload is still stored before any
+  // normalized write, and a file the format cannot read is stored and marked FAILED with the reason.
+  let parsed: ParsedStatement | null = null;
+  let failure: unknown = null;
+  try {
+    parsed = parseWithOptions(format, upload.content, options);
+  } catch (error) {
+    failure = error;
+  }
+  if (parsed && parsed.transactions.length + parsed.heldOut.length > MAX_STATEMENT_ROWS) {
+    throw bad(`The file has more than ${MAX_STATEMENT_ROWS.toLocaleString("en-GB")} rows. Export a shorter period and upload each file separately.`, 413);
+  }
+
   const raw = await createRawPayload(prisma, vault, {
     kind: RawPayloadKind.CSV_TEXT,
     provider: format.provider,
@@ -268,19 +285,13 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
     metadata: { format: format.id, options }
   });
 
-  let parsed: ParsedStatement;
-  try {
-    parsed = parseWithOptions(format, upload.content, options);
-    if (parsed.transactions.length + parsed.heldOut.length > MAX_STATEMENT_ROWS) {
-      throw bad(`The file has more than ${MAX_STATEMENT_ROWS.toLocaleString("en-GB")} rows. Export a shorter period and upload each file separately.`, 413);
-    }
-  } catch (error) {
-    const expected = error instanceof StatementFormatError || error instanceof UploadError;
-    await failRawPayload(prisma, vault, raw.id, expected ? error.message : "The importer failed while reading the file.");
+  if (!parsed) {
+    const expected = failure instanceof StatementFormatError || failure instanceof UploadError;
+    await failRawPayload(prisma, vault, raw.id, expected ? (failure as Error).message : "The importer failed while reading the file.");
     // A file the format refuses is the user's to fix (4xx, with the reason); anything else is a
     // defect here and answers 500 without details.
-    if (expected) throw bad(error.message, error instanceof UploadError ? error.status : 400);
-    throw error;
+    if (expected) throw bad((failure as Error).message, failure instanceof UploadError ? failure.status : 400);
+    throw failure;
   }
 
   return stageParsed(prisma, vault, { raw, fileName, format, reason, options, parsed, warnings });
