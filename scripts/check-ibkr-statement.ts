@@ -1,14 +1,15 @@
 /**
  * Read an Interactive Brokers activity statement (CSV) and check it against itself.
  *
- *   npx tsx scripts/check-ibkr-statement.ts --file <statement.csv> [--rows]
+ *   npx tsx scripts/check-ibkr-statement.ts --file <statement.csv> [--time-zone <IANA zone>] [--rows]
  *
  * Read-only and offline: it touches neither the database nor the network. It runs the same
  * format the upload flow uses (`src/lib/import/formats/ibkr-activity.ts`), prints the ledger rows
  * the statement would become (with --rows, every row), the rows it holds out and why, the
  * evidence it states, and verifies that the rows reproduce the statement's own ending cash in
  * each currency and its open positions. It exits non-zero when the statement cannot be trusted
- * as a complete record (a figure disagrees, or a row is held out).
+ * as a complete record (a figure disagrees, or a row is held out). Times are read in US Eastern
+ * unless `--time-zone` names the zone the statement is written in, as the upload form's option does.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -28,17 +29,19 @@ function tally(values: string[]): string {
 
 function main() {
   const filePath = arg("file");
-  if (!filePath) throw new Error("Usage: check-ibkr-statement.ts --file <statement.csv> [--rows]");
+  if (!filePath) throw new Error("Usage: check-ibkr-statement.ts --file <statement.csv> [--time-zone <IANA zone>] [--rows]");
   const content = fs.readFileSync(filePath, "utf8");
   const format = getFormat("ibkr-activity-statement")!;
   if (!format.detect(content, path.basename(filePath))) throw new Error("Not an Interactive Brokers activity statement");
-  const parsed = format.parse(content, {});
+  const timeZone = arg("time-zone") ?? format.defaultTimeZone ?? undefined;
+  const parsed = format.parse(content, timeZone ? { timeZone } : {});
   const { transactions } = parsed;
   const check = parsed.check!(transactions);
 
   console.log(`File:        ${path.basename(filePath)}`);
   console.log(`Account:     ${parsed.accounts[0].brokerAccountRef}, base currency ${parsed.accounts[0].currency}`);
   console.log(`Period:      ${parsed.period?.from} to ${parsed.period?.to}`);
+  console.log(`Time zone:   ${timeZone}`);
   console.log(`Ledger rows: ${transactions.length} (${tally(transactions.map((tx) => tx.type))})`);
   console.log(`Currencies:  ${tally(transactions.map((tx) => tx.currency))}`);
   for (const note of parsed.notes) console.log(`Note:        ${note}`);
