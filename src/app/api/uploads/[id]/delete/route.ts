@@ -1,6 +1,6 @@
-import { jsonError, noStoreJson } from "@/lib/api/response";
+import { noStoreJson } from "@/lib/api/response";
+import { importRouteError } from "@/lib/import/route-errors";
 import { deleteUnimportedUpload } from "@/lib/ledger/ingestion";
-import { log, safeError } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 
@@ -18,8 +18,6 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
     const { id } = await params;
     return noStoreJson(await deleteUnimportedUpload(prisma, vault, id));
   } catch (error) {
-    const response = jsonError(error);
-    if (response.status >= 500) log.error("imports.upload_delete_failed", { userId, error: safeError(error) });
-    return response;
+    return importRouteError("imports.upload_delete_failed", userId, error);
   }
 }

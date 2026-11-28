@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -21,6 +22,7 @@ import { POST as rollback } from "@/app/api/imports/[id]/rollback/route";
 import { POST as preview } from "@/app/api/imports/preview/route";
 import { POST as discard } from "@/app/api/imports/[id]/discard/route";
 import { MAX_UPLOAD_BODY_BYTES } from "@/lib/import/limits";
+import { setLogSink } from "@/lib/log";
 
 const params = { params: Promise.resolve({ id: "batch-1" }) };
 const request = () => new Request("http://localhost/api/imports/batch-1", { method: "POST" });
@@ -217,5 +219,40 @@ describe("POST /api/imports/[id]/discard", () => {
     mocks.requireApiVault.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
     expect((await discard(request(), params)).status).toBe(401);
     expect(mocks.discardStagedImportBatch).not.toHaveBeenCalled();
+  });
+});
+
+// Review 2, finding 11: the import routes logged nothing about their own failures.
+describe("a 5xx from an import route leaves one redacted log line with the user id", () => {
+  const USER = "0190a5b2-7c3d-7e4f-8a9b-0c1d2e3f4a5b";
+  const secret = "synthetic-cell-value-4f2a";
+
+  it.each([
+    ["preview", "imports.preview_failed", () => mocks.previewStatementUpload, () => preview(new Request("http://localhost/api/imports/preview", { method: "POST", body: (() => { const form = new FormData(); form.set("file", new Blob([gzipSync(Buffer.from("Date,Action,Amount\n"))]), "upload.gz"); return form; })() }))],
+    ["commit", "imports.commit_failed", () => mocks.commitImportBatch, () => commit(request(), params)],
+    ["rollback", "imports.rollback_failed", () => mocks.rollbackImportBatch, () => rollback(request(), params)],
+    ["discard", "imports.discard_failed", () => mocks.discardStagedImportBatch, () => discard(request(), params)]
+  ] as const)("%s", async (_name, event, target, call) => {
+    const lines: string[] = [];
+    const restore = setLogSink((line) => lines.push(line));
+    try {
+      mocks.requireApiVault.mockResolvedValue({ userId: USER });
+      target().mockRejectedValueOnce(new Error(`database said ${secret}`));
+      const failed = await call();
+      expect(failed.status).toBe(500);
+      expect(await failed.text()).not.toContain(secret);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(event);
+      expect(lines[0]).toContain(USER);
+      expect(lines[0]).not.toContain(secret);
+
+      // A 4xx is the user's to fix: its message is in the response, and nothing is logged.
+      lines.length = 0;
+      target().mockRejectedValueOnce(Object.assign(new Error("Import batch not found"), { status: 404 }));
+      expect((await call()).status).toBe(404);
+      expect(lines).toEqual([]);
+    } finally {
+      restore();
+    }
   });
 });

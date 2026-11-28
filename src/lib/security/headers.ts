@@ -8,7 +8,8 @@
  *   allows nothing to load and nothing to frame them.
  * - `next.config.mjs` `headers()`, on every response including static assets:
  *   `STATIC_SECURITY_HEADERS` (no MIME sniffing, no referrer to other sites, no framing for
- *   browsers that predate `frame-ancestors`).
+ *   browsers that predate `frame-ancestors`, HTTPS only, no cross-origin opener, and no
+ *   powerful browser features).
  *
  * What the page policy has to allow, and why:
  *
@@ -59,5 +60,13 @@ export function newCspNonce(): string {
 export const STATIC_SECURITY_HEADERS: ReadonlyArray<{ key: string; value: string }> = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "same-origin" },
-  { key: "X-Frame-Options", value: "DENY" }
+  { key: "X-Frame-Options", value: "DENY" },
+  // Review 2, finding 11. HTTPS only, for two years, subdomains included (browsers ignore it over
+  // plain http, so a local `next start` is unaffected); not preloaded, which would be a lasting
+  // commitment for the domain.
+  { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" },
+  // No other site's window keeps a handle to ours (a popup or opener cannot script or navigate it).
+  { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+  // The application uses none of these browser features.
+  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), browsing-topics=()" }
 ];

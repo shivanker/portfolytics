@@ -1,4 +1,5 @@
-import { jsonError, noStoreJson } from "@/lib/api/response";
+import { noStoreJson } from "@/lib/api/response";
+import { importRouteError } from "@/lib/import/route-errors";
 import { discardStagedImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
@@ -17,11 +18,13 @@ export const maxDuration = 180;
  * rebuilt.
  */
 export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+  let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    userId = vault.userId;
     const { id } = await params;
     return noStoreJson(await discardStagedImportBatch(prisma, vault, id));
   } catch (error) {
-    return jsonError(error);
+    return importRouteError("imports.discard_failed", userId, error);
   }
 }

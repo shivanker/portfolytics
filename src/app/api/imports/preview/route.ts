@@ -1,5 +1,6 @@
 import { AccountType } from "@prisma/client";
-import { jsonError, noStoreJson } from "@/lib/api/response";
+import { noStoreJson } from "@/lib/api/response";
+import { importRouteError } from "@/lib/import/route-errors";
 import { previewStatementUpload, type AccountRequest } from "@/lib/import/statements";
 import { formFromBody, inflateUpload, readBoundedBody, UploadError } from "@/lib/import/upload";
 import { prisma } from "@/lib/prisma";
@@ -61,8 +62,10 @@ function accountRequest(form: FormData): AccountRequest | null {
 }
 
 export async function POST(request: Request) {
+  let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    userId = vault.userId;
     const body = await readBoundedBody(request);
     const form = await formFromBody(body, request.headers.get("content-type"));
     const file = form.get("file");
@@ -78,6 +81,6 @@ export async function POST(request: Request) {
     });
     return noStoreJson(preview);
   } catch (error) {
-    return jsonError(error);
+    return importRouteError("imports.preview_failed", userId, error);
   }
 }

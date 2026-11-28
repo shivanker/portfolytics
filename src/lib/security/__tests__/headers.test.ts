@@ -63,7 +63,13 @@ describe("security headers (review finding 11)", () => {
     expect(Object.fromEntries(STATIC_SECURITY_HEADERS.map((h) => [h.key, h.value]))).toEqual({
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "same-origin",
-      "X-Frame-Options": "DENY"
+      "X-Frame-Options": "DENY",
+      // Review 2, finding 11.
+      "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), browsing-topics=()"
     });
+    // No server action exists, so no body limit is configured for one (review 2, finding 11).
+    expect(nextConfig.experimental?.serverActions).toBeUndefined();
   });
 });

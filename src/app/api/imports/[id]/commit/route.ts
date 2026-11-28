@@ -1,4 +1,5 @@
-import { jsonError, noStoreJson } from "@/lib/api/response";
+import { noStoreJson } from "@/lib/api/response";
+import { importRouteError } from "@/lib/import/route-errors";
 import { importBatchOutcome } from "@/lib/import/batch-outcome";
 import { readBoundedBody } from "@/lib/import/upload";
 import { commitImportBatch } from "@/lib/ledger/ingestion";
@@ -42,8 +43,10 @@ function errorCode(error: unknown): string | undefined {
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    userId = vault.userId;
     const { id } = await params;
     const options = await commitOptions(request);
     const batch = await commitImportBatch(prisma, vault, id, options);
@@ -52,6 +55,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   } catch (error) {
     const code = errorCode(error);
     if (code) return noStoreJson({ error: (error as Error).message, code }, { status: 409 });
-    return jsonError(error);
+    return importRouteError("imports.commit_failed", userId, error);
   }
 }

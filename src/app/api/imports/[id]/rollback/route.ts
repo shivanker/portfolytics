@@ -1,4 +1,5 @@
-import { jsonError, noStoreJson } from "@/lib/api/response";
+import { noStoreJson } from "@/lib/api/response";
+import { importRouteError } from "@/lib/import/route-errors";
 import { importBatchOutcome } from "@/lib/import/batch-outcome";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
@@ -18,13 +19,15 @@ export const maxDuration = 300;
  * the batch's bounded outcome (`importBatchOutcome`).
  */
 export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+  let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    userId = vault.userId;
     const { id } = await params;
     const batch = await rollbackImportBatch(prisma, vault, id);
     const afterRollback = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
     return noStoreJson({ ...importBatchOutcome(batch), afterRollback });
   } catch (error) {
-    return jsonError(error);
+    return importRouteError("imports.rollback_failed", userId, error);
   }
 }
