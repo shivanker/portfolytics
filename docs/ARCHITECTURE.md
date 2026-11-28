@@ -1,11 +1,10 @@
 # Architecture
 
-> **Encryption is half built.** Statement and activity upload is the only data source, and
-> nothing runs in the background except a market-data cron. Accounts, raw payloads, import
-> batches and rows, and transactions are encrypted at rest behind vault repositories (see
-> "Vault"). Broker evidence, reconciliation runs, classification overrides, and the valuation
-> snapshot's blobs are still plaintext until WP5b (`docs/PLAN.md`); the vault manifest lists
-> them as not yet encrypted.
+> **Encryption at rest is built** (WP5). Statement and activity upload is the only data
+> source, and nothing runs in the background except a market-data cron. Every table holding a
+> user's rows (accounts, raw payloads, import batches and rows, transactions, broker evidence,
+> reconciliation runs, classification overrides, and the valuation snapshot) is sealed behind
+> a vault repository (see "Vault"); only metadata and blind indexes stay plaintext.
 
 ## Core Principle
 
@@ -126,9 +125,9 @@ market-data callers read a user's private rows: accounts, transactions (the whol
 stepper order: trade date, creation time, id), broker position evidence and newest complete
 evidence per account, the newest reconciliation run, classification overrides, first trade
 date per account, and the cheap aggregates the fingerprint uses. Every function takes the
-request's `VaultContext`; accounts and transactions come decrypted from the vault
-repositories, the rest (WP5b) still from Prisma. The only other valuation code that touches a
-private table is the snapshot store (`src/lib/valuation/snapshot-store.ts`).
+request's `VaultContext`, and every row comes decrypted from the vault repositories. The only
+other valuation code that reads a private table is the snapshot store
+(`src/lib/valuation/snapshot-store.ts`), through its own repository.
 
 - Money and quantities come back as the project's `Decimal` (`src/lib/decimal.ts`, 40
   significant digits), exact copies of the stored values, so the engine, the analytics, and the
@@ -184,6 +183,10 @@ client or transaction; callers never see ciphertext.
 | `ImportBatch` (`import-batches.ts`) | id, userId, rawPayloadId, status, source, counts, timestamps | file name (`payload`) | | source, rawPayloadId |
 | `ImportRow` (`import-batches.ts`) | id, batch id, row number, disposition, transaction link, createdAt | canonical row, errors, dedupe key (`payload`; bound to the batch owner) | | batch id, row number, disposition |
 | `Transaction` (`transactions.ts`) | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps | instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle date, external id, description, metadata, dedupe key (`payload`) | `importIdentity` (unique per user and account), `instrumentIndex` | accountId, type, tradeDate, source; both indexes recomputed |
+| `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
+| `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence (`payload`) | | status, asOf |
+| `UserInstrumentClassification` (`classifications.ts`) | id, userId, updatedAt (the editor's version) | instrument id and the five override fields (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
+| `ValuationSnapshot` (`valuation-snapshots.ts`) | userId, buildId, engineVersion, build and compute times, the build lease, lastFailedAt | base currency, time zone, date range (`meta`); the three blobs (`summary`, `accountDays`, `positionDays`), each its own column, bound to the build id | `inputsHash`: the keyed inputs fingerprint | engineVersion (in `meta`) |
 
 - **Conventions** (`src/lib/vault/rows.ts`). Row ids are monotonic UUID v7s made in code before
   the insert (`newRowId`; ledger order breaks ties on id). `sealColumn` / `openColumn` build
@@ -202,19 +205,59 @@ client or transaction; callers never see ciphertext.
   plaintext metadata and blind indexes wherever they can (the transactions register pages on
   trade date, creation time, and id, filters on account and the instrument index, and decrypts
   only the rows it lists). Account names, now sealed, are ordered in code by UTF-16 code unit.
+- **Folded child tables.** A snapshot set's positions and cash balances and a reconciliation
+  run's items live inside the parent's payload (the former child tables went), so neither the
+  instruments nor their number are visible. Completeness is recorded per domain, so a complete
+  report with no rows ("no positions") stays distinct from a domain the report does not cover.
+  Reconciliation picks, per account and domain, the newest complete set on the authenticated
+  as-of time (then creation time, then id); each item names the set it used. A new run prunes
+  the user's runs beyond the newest 20 in the same transaction; deleting an empty account
+  removes its evidence-free results from the stored runs, as the item table's cascade did, and
+  refuses an account with results against broker evidence. Foreign keys from private rows to
+  `Instrument` are gone (the id is sealed); a reference to an instrument the catalogue no
+  longer has is shown without its catalogue row.
+- **Hot-path decoding.** The ledger is decrypted once per request (about 105 ms for 2,533
+  transactions on the development host). The transaction payload has a hand-written decode
+  check that accepts a value only when its zod schema would accept it unchanged (anything else
+  goes through the schema and fails as before; a test checks the two agree), and one ledger
+  read recomputes each distinct instrument's blind index once. Nothing decrypted is cached
+  across requests.
 - **Manifest** (`src/lib/vault/manifest.ts`). Every field of every model is classified shared,
-  metadata (with a reason), index, private, or not yet encrypted; a test parses
-  `prisma/schema.prisma` against it and checks that the lint rule lists exactly the converted
-  models.
-- **Guardrail tests** (`tests/integration/vault-*.test.ts`): at-rest canaries through the real
-  import path, cross-user and transplant failures, tamper detection, and property-style round
-  trips through every repository.
+  metadata (with a reason), index, or private; there is no other class. A test parses
+  `prisma/schema.prisma` against it, checks that every private model holding a user's rows has
+  a sealed column (only `User` and `UserAnalyticsSettings` have none), and checks that the lint
+  rule lists exactly the sealed models.
+- **Guardrail tests** (`tests/integration/vault-*.test.ts`, `log-canary.test.ts`): at-rest
+  canaries in every table with no exclusions (uploads, broker evidence, reconciliation results,
+  classification overrides, valuation figures, and issue text), cross-user and transplant
+  failures, tamper detection, property-style round trips through every repository, and the log
+  canary (below).
 
-`src/lib/log.ts` is the only logger in `src/`. A line carries an event name and fields whose
-types are restricted by key, so a value or an error message cannot be logged by accident;
-`safeError` keeps an error's class, code, and stack location only. `log.debug` writes
-unrestricted detail outside production, and in production only for a user who switched
-debugging on.
+`src/lib/log.ts` is the only logger in `src/` (`no-console` is a lint error). A line carries an
+event name and fields whose types are restricted by key, so a value or an error message cannot
+be logged by accident; `safeError` keeps an error's class (its `name`, which survives
+minification), code, and stack location only. `log.debug` writes unrestricted detail outside
+production, and in production only for a user who switched debugging on.
+
+- **Console guard.** Code outside `src/` still prints through `console`: Next.js prints an
+  error that escapes a page or route with its message, and libraries print warnings. In
+  production `src/instrumentation.ts` calls `installConsoleGuard()` at server start, so every
+  console call becomes one `console.redacted` line (method, argument count, `safeError` of the
+  first error); `onRequestError` adds `next.request_failed` with the route type. Outside
+  development Prisma's own error log is an event logged without its message (`db.client_error`).
+- **Always-on events** carry ids, counts, durations, and statuses: authentication outcomes,
+  `ledger.follow_up` (the market-data and valuation statuses after an import commit or
+  rollback, and any failure it absorbed), `valuation.recompute`, `market_data.cron_run` and
+  `market_data.cron_refused`, `analytics.page_failed` and `analytics.section_failed`.
+- **Log canary** (`tests/integration/log-canary.test.ts`). In production mode with the guard
+  installed, one canary-laden user is driven through every API route method and page loader in
+  `src/app` (the list comes from the tree, so a new route fails the test until it is driven)
+  and through forced failures: malformed uploads and evidence, Prisma and real Postgres errors
+  whose messages embed canaries, a Decimal error, a decrypt failure, and an integrity failure.
+  stdout, stderr, console, and every outbound request (a recording `fetch`; `http`/`https` are
+  tripwires) are captured; no canary, key, cookie, recovery code, or server secret may appear,
+  every line must be a structured log line, and every API response must be private, no-store.
+  The test's header explains how to add a route.
 
 ## Authentication And Sessions
 
@@ -245,11 +288,17 @@ debugging on.
 - **Vault context** (`src/lib/vault/context.ts`). `requireVault()` (pages) and
   `requireApiVault()` (routes) in `src/lib/security/auth.ts` return a frozen `VaultContext`
   `{ userId, role, keys, debug }`, memoised per request only. Its keys live in a private
-  field, so serialising or inspecting it never shows them. Every page and route that reads
-  converted rows uses these; `requireUser()` and `requireApiUser()` verify the same cookie and
-  return the user row, which pages still use for the navigation bar and a few routes for
-  non-ledger data (settings, admin market links). Scripts unlock with `unlockScriptVault()` (`--user <email>` and the password or
-  recovery code); there is no operator bypass.
+  field, so serialising or inspecting it never shows them. Every page and route that reads a
+  user's private rows takes it; pages get it with the identity for the navigation bar from
+  `requirePageSession()`. `requireUser()` and `requireApiUser()` verify the same cookie and
+  return only the identity (`SessionUser`: id, email, role, base currency, debug window), for
+  the not-found page, `/api/auth/me`, and the ADMIN check on shared market links. Scripts unlock
+  with `unlockScriptVault()` (`--user <email>` and the password or recovery code); there is no
+  operator bypass.
+- **No caching.** Every private page is dynamic (Next.js then sends `private, no-cache,
+  no-store, max-age=0, must-revalidate`), and every API response, error, the export, and the
+  cross-site refusal send `Cache-Control: private, no-store` (`PRIVATE_NO_STORE` in
+  `src/lib/api/response.ts`).
 - **Throttling** (`throttle.ts`). A claim before each password check counts it as a failure
   in advance (compare-and-swap on the counter, so concurrent guesses cannot slip through);
   after five consecutive failures attempts are refused, without scrypt, for 1 s doubling to
@@ -316,7 +365,19 @@ refresh, and it reads no user's rows.
   until that build is stored. A failed build answers 500 without details, keeps the previous
   build, and records the failure (the trust strip shows FAILED).
 - **Reconciliation** runs inline on demand (the Reconciliation page's button and
-  `POST /api/reconciliation`). Nothing is scheduled.
+  `POST /api/reconciliation`). Nothing is scheduled. The newest 20 runs per user are kept.
+
+## User Export
+
+`GET /api/export` (`src/lib/export/user-export.ts`) gives the signed-in user everything they
+own, decrypted for them, read only through the vault repositories and sent with
+`Cache-Control: private, no-store`. Its shape is `format: "portfolytics.export/v1"`: the user,
+analytics settings, accounts, the whole ledger, every raw payload with its content exactly as
+uploaded, import batches with their rows, broker evidence, the stored reconciliation runs,
+classification overrides, and the catalogue instruments and aliases they refer to. Money and
+quantities are exact decimal strings. The derived valuation snapshot, key material, and
+sign-in throttling state are left out. The whole export is built in one response, so a very
+large history may need streaming or paging once responses have a platform size limit (WP7).
 
 A refresh that changes closes or FX, a new valuation date, a manual broker snapshot, or a
 settings change makes a valuation stale; pages then show the stale state with Update now. A
@@ -432,11 +493,15 @@ live in one place) with the pure `computeValuation(inputs)`, and stores the resu
   cost basis, and in-kind flow. The price source is what coverage figures, estimate labels,
   `explain`, and `verify` read.
 
-**The row.** Engine version, inputs fingerprint, base currency and time zone, date range
-(first day, valuation date, latest market close used), build id (the `runId` routes and DTOs
-report; new on every build), build start and finish times, duration and compute time, three
-blobs, the build lease (`pendingBuildId`, `buildingSince`), and the time of the last failed
-build since the stored one.
+**The row** (`src/lib/vault/repos/valuation-snapshots.ts`). Plaintext: the build id (the
+`runId` routes and DTOs report; new on every build), engine version, build start and finish
+times, duration and compute time, the build lease (`pendingBuildId`, `buildingSince`), the
+time of the last failed build since the stored one, and the inputs fingerprint stored as a
+keyed hash (the `valuation-fingerprint` blind index of its SHA-256). Sealed, each column bound
+to the build id so no column of one build can be paired with another's: `meta` (base currency,
+time zone, date range: first day, valuation date, latest market close used; and a checked copy
+of the engine version) and the three blobs. `getValuationState`, the rebuild, `verify`, and
+`explain` therefore take the vault context.
 
 **The blobs** (`src/lib/valuation/snapshot.ts`). Each is made of payloads encoded with the
 vault codec's `definePayloadCodec` (`valuation.summary`, `valuation.accountDays`,
@@ -457,8 +522,11 @@ boundaries: a zero or equality test compares characters, sums parse digits in pl
 exact two-integer accumulator (`ExactSum`, BigInt past 10¹⁴), and a `Decimal` is made only for
 a value a page asks for. A page that needs one instrument (holding detail) or a few dates (the
 trust strip, diversification) inflates only the positions whose date range covers them.
-Encoding is deterministic: the same build always gives the same bytes. WP5 seals the same
-bytes; the position segments are already compressed, so sealing need not compress them again.
+Encoding is deterministic: the same build always gives the same bytes. The blobs are sealed
+without the envelope's compression flag (the encoder already compresses them, the position
+blob segment by segment), so opening returns exactly the encoded bytes and `verify` still
+compares stored and fresh builds byte for byte. The request's view opens each blob on first
+use.
 
 **Building.** The fingerprint is checked first (`SKIPPED_UNCHANGED` when it matches, unless
 forced). The build then takes the user's lease in one statement (an insert or a conditional
@@ -474,7 +542,8 @@ currency and time zone, count and newest `updatedAt` of the user's transactions 
 count and newest `createdAt` of the user's broker snapshot sets (from the ledger loader), and a
 global market-data version (count and newest `updatedAt` of market links; for every listing its
 quote currency, `lastChangedAt`, newest close date, and split count; newest `fetchedAt` and
-count of FX rows). It changes wherever the previous per-row fingerprint did, and also when
+count of FX rows). The stored build keeps it only as a keyed hash (above), so comparing needs
+the user's index key. It changes wherever the previous per-row fingerprint did, and also when
 market data the user does not hold changes, so a valuation can be reported stale without a
 figure moving.
 
@@ -540,10 +609,10 @@ is the seam where v2 look-through weights will replace that.
   render (a page calls the filters, its service, and the trust strip), and nothing outlives the
   request (`src/lib/analytics/services/request.ts`). There is no module-level cache of user
   data. At about 50,000 position-days and 2,500 transactions each analytics page measured about
-  100 to 450 ms of server time on the development host before encryption, and about 240 to 540
-  ms once the ledger is decrypted per request (WP5a, host load about 3.5 on 4 CPUs; the
-  performance page's median then sits just above the 500 ms target;
-  `tests/integration/analytics-latency.test.ts`, docs/PLAN.md "5a outcome"). API routes exist only for mutations and polling:
+  100 to 450 ms of server time on the development host before encryption, and about 170 to 430
+  ms with everything sealed and the ledger decrypted per request (WP5b, host load 2 to 3.7 on
+  4 CPUs; `tests/integration/analytics-latency.test.ts`, docs/PLAN.md "5b outcome"). API
+  routes exist only for mutations and polling:
   `/api/analytics/status`, `/api/analytics/recompute`, `/api/cron/market-data` (shared data
   only, bearer secret),
   `/api/analytics/classifications/[instrumentId]`, `/api/analytics/settings`,

@@ -66,7 +66,7 @@ an unlocked script, never by an operator alone.
 | WP2 | Vault crypto library and logger | done |
 | WP3 | In-memory analytics, valuation snapshot, shared market-data needs | done |
 | WP4 | Sign-up, sign-in, sessions, and the key ceremony | done |
-| WP5 | Encrypted schema, vault repositories, guardrail tests | in progress (5a done; 5b next) |
+| WP5 | Encrypted schema, vault repositories, guardrail tests | done |
 | WP6 | Statement formats and upload flow | not started |
 | WP7 | Vercel and Neon deployment | not started |
 | WP8 | Security review and hardening | not started |
@@ -530,6 +530,90 @@ and 139); typecheck, lint (the 9 existing `console` warnings), and build are gre
   export already go through the repositories for the converted tables but still read the 5b
   tables with Prisma. Also left: the user export's final shape, the log canary test, the
   remaining `console.*` calls and making the lint rule an error, and the `no-store` headers.
+
+**5b outcome (done 2026-11-28).** Broker evidence, reconciliation runs, classification overrides,
+and the valuation snapshot are sealed behind repositories; the manifest has no "not yet
+encrypted" class; the at-rest and log canary tests cover every table and every route and page.
+`docs/ARCHITECTURE.md` "Vault", "Valuation Snapshot", "User Export", and "Authentication And
+Sessions" are the reference. 926 unit tests and 235 Postgres integration tests (from 920 and
+179); typecheck, lint (no warnings; `no-console` is an error), and build are green. No expected
+figure in any valuation, analytics, reconciliation, or snapshot test changed.
+
+- **Repositories** (`src/lib/vault/repos/`): `broker-evidence.ts` (positions and cash balances
+  folded into the set's payload; copies of account, source, as-of, and both completeness
+  flags), `reconciliation-runs.ts` (items folded into the run's payload, each naming its
+  snapshot set; copies of status and as-of; newest 20 kept), `classifications.ts` (own row id,
+  instrument blind index unique per user, index rechecked), `valuation-snapshots.ts` (date
+  range, base currency, and time zone in a sealed `meta`; the three blobs sealed; every sealed
+  column bound to the build id; fingerprint stored as the new `valuation-fingerprint` blind
+  index). Each has property-style round trips and cross-user, transplant, and tamper tests.
+- **Guarantees kept.** A snapshot write consumes one raw payload and stores the whole report in
+  one insert; completeness stays per domain; reconciliation picks the newest complete set per
+  account and domain on the authenticated as-of time. Two builds from the same inputs still
+  decode identically, a failed build keeps the previous one, and `verify` still compares stored
+  and fresh builds byte for byte (the blobs open to exactly the encoded bytes).
+- **Everything else.** The user export's final shape (all the user's data, decrypted, raw
+  uploads verbatim; no valuation cache or key material). Pages that read private rows get the
+  vault context with the identity (`requirePageSession()`); `requireUser()` and
+  `requireApiUser()` return the identity only. Every API response is `private, no-store` and
+  every private page dynamic (verified against `next start`). The last `console` calls became
+  `log.error`, with `log.event` in the cron route, the post-import and rollback follow-up, and
+  the recompute route. Scripts already unlocked through `unlockScriptVault` (5a).
+- **Log canary** (`tests/integration/log-canary.test.ts`; its header is the harness's manual).
+  Before it ran, review found two leak paths outside `src/`: Next.js prints an error that
+  escapes a page or route with its message (Prisma, Postgres, and Decimal errors embed values),
+  and Prisma's own error log prints messages. Fixed by a console guard installed from
+  `src/instrumentation.ts` in production and by logging Prisma's errors as message-less events.
+  The canary run confirms the first fix: with the guard disabled it fails on the account name,
+  an amount, and the canary in a Prisma message, all printed the way Next.js prints an escaped
+  error (the Prisma-log path was not separately demonstrated). With a leaking `safeError` or a
+  value in a provider URL it fails too. With the code as committed it finds nothing.
+- **Performance** (latency portfolio: 2,533 transactions, 50,280 position-days; medians in ms).
+  Before = the sealed build before decoding work (`e851b7e`), after = this package, alternated
+  on one host at load 1.9 to 2.3 on 4 CPUs: overview 391 / 446 before, 324 / 287 after;
+  performance 523 (482 remeasured) / 492, 413 / 402; diversification 457 / 475, 395 / 403;
+  holdings 404 / 396, 232 / 233; holding detail 341 / 357, 282 / 266; overview 1Y one account
+  236 / 239, 185 / 179. In the full suite at load 3.5 to 3.7 every page met the 500 ms target
+  (performance 431). The start of the package (5a, `116f351`) measured overview 431, performance
+  771 (681), diversification 617 (543), holdings 403, holding detail 464, 1Y 331 with the host
+  saturated (load 3.3 to 4.7). The gain is decoding: the transaction payload's hand-written
+  check (agreeing with its schema; a test proves it), a faster tag walk, one instrument-index
+  HMAC per distinct instrument per read, and no Decimal copies in `loadLedger`. Decrypting the
+  ledger now costs about 105 ms (was about 170 ms); no cross-request cache.
+- **Deviations**: the snapshot blobs are sealed without the envelope's compression (the encoder
+  already compresses them); the snapshot's base currency and time zone are sealed with its date
+  range, and its build id, lease, and failure time stay plaintext; its sealed columns are bound
+  to the build id rather than the row id; the keyed fingerprint needed a fifth blind-index
+  domain in `crypto.ts` (existing formats unchanged, a regression vector added); classification
+  overrides get their own row id; foreign keys from evidence, results, and overrides to
+  `Instrument` are gone, so deleting a catalogue instrument no longer is refused by evidence or
+  cascades to overrides; deleting an empty account rewrites the stored runs to drop its
+  evidence-free results (what the item table's cascade did); manual evidence answers
+  `positionCount` and `cashBalanceCount` instead of child row ids (the route's `counts` are
+  unchanged); positions keep report order and evidence sets creation order, where the old
+  queries had no defined order; `requireUser()` and `requireApiUser()` stay for identity-only
+  call sites; `safeError` prefers an error's own `name` (it survives minification); additions:
+  the console guard, `src/instrumentation.ts`, `PayloadCodecOptions.accept`.
+- **Tests rewritten** (no assertion weakened): counts of the dropped position, cash, and item
+  tables now count through the repositories (`tests/integration/helpers/evidence-seed.ts`);
+  reconciliation seeds evidence through the repository; the snapshot test's foreign-key checks
+  for the dropped tables and the `Instrument` restriction went with them (the raw-deletion
+  check stays); the classification route test mocks the repository; route tests expect
+  `private, no-store` (was `no-store`); seeded analytics snapshots are stored through the store
+  with the user's vault; the market-data privacy test derives its private tables from the
+  manifest; the at-rest test was rewritten without exclusions; the manifest's three generated
+  per-model tests for the dropped tables went with them.
+- **For WP6**: a statement's evidence must be stored with its import batch, but today a raw
+  payload that backs a batch is refused as snapshot evidence (each payload backs one thing);
+  the commit path needs a deliberate rule for that. Snapshot sets are one row per report, so a
+  statement with many accounts or dates writes one set per account and as-of time. The export
+  is one response; very large histories will need streaming once responses are size-limited.
+- **For WP8**: review the console guard (it also reduces Next.js's startup and warning lines)
+  and `onRequestError`; plaintext columns that are not authenticated copies (a set's raw
+  payload link, creation-time tie-breaks, the override's `updatedAt` version, the snapshot's
+  build id and lease); the fast decode check's equivalence argument; that the log canary drives
+  routes in-process (Next.js's own request handling is covered only by the guard and by the
+  manual `next start` check recorded above).
 
 ## WP6: statement formats and upload flow
 

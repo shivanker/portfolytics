@@ -15,8 +15,9 @@ promise.
 The code was imported from a private self-hosted predecessor and is being re-architected for
 Vercel and Neon: statement upload only, per-user encryption at rest, no background worker.
 [`docs/PLAN.md`](docs/PLAN.md) lists the work packages and their state. Statement upload is
-already the only data source and nothing runs in the background except a market-data cron;
-encryption at rest is not built yet.
+already the only data source, nothing runs in the background except a market-data cron, and
+every table holding a user's data is encrypted at rest (WP5). The statement formats and upload
+flow (WP6) and the Vercel and Neon deployment (WP7) come next.
 
 ## Stack
 
@@ -50,10 +51,12 @@ script that reads or writes a user's ledger unlocks that user's vault with their
 (`PORTFOLYTICS_PASSWORD` or a hidden prompt), or with `--recovery-code` their recovery code
 (`PORTFOLYTICS_RECOVERY_CODE` or a prompt); there is no operator bypass.
 
-Accounts, raw payloads, import batches and rows, and transactions are encrypted at rest. The
-migrations that encrypted them refuse to run over plaintext rows, so a development database
-created before them has to be reset (`npx prisma migrate reset`) and its user re-created with
-`scripts/bootstrap-user.ts`.
+Everything a user owns is encrypted at rest: accounts, raw payloads, import batches and rows,
+transactions, broker evidence, reconciliation runs, classification overrides, and the valuation
+snapshot. The migrations that encrypted them refuse to run over plaintext rows, so a development
+database created before them has to be reset (`npx prisma migrate reset`) and its user
+re-created with `scripts/bootstrap-user.ts`. A signed-in user can download everything they own,
+decrypted, from Settings (`GET /api/export`).
 
 The market-data cron route can be exercised locally with
 `curl -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3101/api/cron/market-data`. It

@@ -136,8 +136,11 @@ Market-data commands that need a user's ledger (`resolve`, `refresh --user`, `st
 name the user with `--user <email>`. Every script that reads or writes a user's ledger unlocks
 that user's vault through `unlockScriptVault()`: the password from `PORTFOLYTICS_PASSWORD` or a
 prompt, or `--recovery-code`. Integration tests make users with real, cheap keys through
-`tests/integration/helpers/vault-user.ts` and seed ledger rows through the repositories with
-`tests/integration/helpers/ledger-seed.ts`; never insert rows of a converted model with Prisma.
+`tests/integration/helpers/vault-user.ts` and seed rows through the repositories with
+`tests/integration/helpers/ledger-seed.ts` and `evidence-seed.ts` (seeded valuation snapshots
+go through the snapshot store, `analytics-seed.ts`); never insert rows of a sealed model with
+Prisma. A new API route or page fails `tests/integration/log-canary.test.ts` until it is driven
+there; its header explains how.
 
 ## Code Map
 
@@ -174,23 +177,34 @@ prompt, or `--recovery-code`. Integration tests make users with real, cheap keys
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
   `rebuildValuation` (lease-guarded build of the snapshot) and `getValuationState`;
   `fingerprint.ts` the inputs fingerprint; `snapshot.ts` the snapshot's byte format and lazy
-  readers; `snapshot-store.ts` the `ValuationSnapshot` row (read, write, lease). `jobs.ts` has
+  readers; `snapshot-store.ts` the request's lazily opened view of the snapshot (the row itself
+  is `src/lib/vault/repos/valuation-snapshots.ts`). `jobs.ts` has
   `rebuildAfterLedgerChange`, which the import commit and rollback routes and the
   ledger-changing scripts call.
 - `src/lib/vault/crypto.ts`: the key hierarchy and ciphertext formats (scrypt, HKDF,
   AES-256-GCM envelopes bound by `payloadAad`, blind indexes, X25519 sealed boxes). Formats
   are pinned by regression vectors; changing one breaks stored data.
 - `src/lib/vault/codec.ts`: the lossless payload codec; one
-  `definePayloadCodec(name, zodSchema)` per private payload type.
-- `src/lib/vault/repos/`: one repository per converted private model (`accounts.ts`,
-  `raw-payloads.ts`, `import-batches.ts` for batches and rows, `transactions.ts`); the only code
-  allowed to query those models (lint enforces it). `json.ts` is the JSON-value schema.
+  `definePayloadCodec(name, zodSchema, { accept? })` per private payload type (`accept` is a
+  hand-written decode check for hot payloads that must agree with the schema).
+- `src/lib/vault/repos/`: one repository per sealed private model (`accounts.ts`,
+  `raw-payloads.ts`, `import-batches.ts` for batches and rows, `transactions.ts`,
+  `broker-evidence.ts`, `reconciliation-runs.ts`, `classifications.ts`,
+  `valuation-snapshots.ts`); the only code allowed to query those models (lint enforces it).
+  `json.ts` is the JSON-value schema.
 - `src/lib/vault/rows.ts`: repository conventions (`newRowId`, `sealColumn`/`openColumn`,
-  `checkCopies`/`checkIndex` and `VaultIntegrityError`, `storedNumeric`); `indexes.ts`: the four
-  blind indexes; `manifest.ts`: the privacy class of every schema field (its test parses the
-  schema and checks the lint list); `testing.ts`: `testVault()` for unit tests.
+  `sealBytes`/`openBytes`, `checkCopies`/`checkIndex` and `VaultIntegrityError`,
+  `storedNumeric`); `indexes.ts`: the blind indexes; `manifest.ts`: the privacy class of every
+  schema field (its test parses the schema and checks the lint list); `testing.ts`:
+  `testVault()` for unit tests.
 - `src/lib/log.ts`: the only logger in `src/`. Fields are restricted by key name; errors are
-  logged as `safeError(e)`.
+  logged as `safeError(e)`; `installConsoleGuard()` redacts everything printed through
+  `console` in production. `src/instrumentation.ts` installs it at server start and logs
+  escaped request errors (`onRequestError`).
+- `src/lib/export/user-export.ts`: the user's own export behind `GET /api/export` (everything
+  they own, decrypted; see `docs/ARCHITECTURE.md` "User Export").
+- `src/lib/api/response.ts`: `noStoreJson`, `jsonError`, and `PRIVATE_NO_STORE`; every API
+  response is `Cache-Control: private, no-store`.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,
   holding returns, concentration. Pure functions.
 - `src/lib/analytics/classification/`: taxonomy, curated seed, per-field resolution.
@@ -209,7 +223,9 @@ prompt, or `--recovery-code`. Integration tests make users with real, cheap keys
   `accounts.ts` the account operations, `session.ts` and `session-token.ts` the encrypted
   session cookie, `throttle.ts` sign-in back-off, `config.ts` cookies and the sign-up gate,
   `origin.ts` the cross-site check that `src/proxy.ts` applies. `auth.ts` has
-  `requireVault()` and `requireApiVault()`.
+  `requireVault()`, `requireApiVault()`, and `requirePageSession()` (the context and the
+  identity) for anything that reads private rows, and `requireUser()` / `requireApiUser()`
+  (the identity only) for the rest.
 - `src/lib/vault/context.ts`: the request-scoped `VaultContext` and `unlockScriptVault()`
   for scripts.
 - `scripts/`: operations CLIs, run on the host with `npx tsx`; `bootstrap-user.ts` creates

@@ -91,7 +91,8 @@ manifest; the default for a new field is private.
 
 - Payloads: AES-256-GCM with a fresh random 96-bit nonce. Envelope: one version byte, the
   nonce, the ciphertext, the tag. A flag in the version byte marks a compressed payload
-  (large files and the valuation cache are compressed before encryption).
+  (uploaded files are compressed before encryption; the valuation cache is compressed by its
+  own encoder and sealed as it is).
 - Additional authenticated data binds each ciphertext to its table, column, row id, and
   user id, so a ciphertext cannot be moved to another row or user. Row ids are therefore
   generated before the insert.
@@ -123,6 +124,7 @@ It is stable for one user and different for every other user.
 | Import identity | the deterministic identity of an imported row | the unique constraint that makes re-imports idempotent |
 | Account identity | institution and the account's durable key | one ledger account per real account |
 | Content identity | hash of an uploaded file | noticing the same file uploaded twice |
+| Valuation fingerprint | SHA-256 of a valuation's inputs (counts, timestamps, preferences) | telling a current valuation from a stale one, without storing a stable digest of the user's metadata |
 
 Indexes are never shared across users: a shared key would let the server look up who holds a
 given instrument.
@@ -158,7 +160,9 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 5. Logging goes through `src/lib/log.ts`. `console.*` is forbidden elsewhere in `src/`.
    A production log line carries only an event name, ids, counts, durations, statuses, and
    an error's class, code, and stack location. Never a raw error object or message from an
-   unknown error: Prisma, Decimal, and parser errors can embed values.
+   unknown error: Prisma, Decimal, and parser errors can embed values. In production the
+   console itself is guarded at server start, so what Next.js or a library prints (an error
+   that escaped a page, with its message) is reduced to the same redacted form.
 6. Background jobs (cron) have no user key. They may touch shared reference data only.
    Anything that needs a user's data runs inside that user's request.
 7. Operations scripts that touch user data unlock with the user's password or recovery code.
