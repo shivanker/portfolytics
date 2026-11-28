@@ -28,7 +28,9 @@ vi.mock("@/lib/analytics/services", () => ({
   getAnalyticsFilters: async () => demoFilters,
   getHoldings: services.getHoldings,
   getHoldingDetail: services.getHoldingDetail,
-  getTrustSummary: services.getTrustSummary
+  getTrustSummary: services.getTrustSummary,
+  // Demo instrument ids are their own tokens.
+  resolveInstrumentToken: async (_vault: unknown, token: string) => (demoHoldingDetailFor(token) ? token : null)
 }));
 
 vi.mock("@/components/analytics/shell/server-context", async () => {
@@ -89,7 +91,7 @@ vi.mock("@/components/analytics/holdings/DetailControls", () => ({
 }));
 
 import HoldingsPage from "@/app/holdings/page";
-import HoldingDetailPage from "@/app/holdings/[instrumentId]/page";
+import HoldingDetailPage from "@/app/holdings/[instrumentToken]/page";
 
 beforeEach(() => {
   services.getHoldings.mockReset();
@@ -100,8 +102,8 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
-const detailPage = (instrumentId: string, search: Record<string, string> = {}) =>
-  HoldingDetailPage({ params: Promise.resolve({ instrumentId }), searchParams: Promise.resolve(search) });
+const detailPage = (instrumentToken: string, search: Record<string, string> = {}) =>
+  HoldingDetailPage({ params: Promise.resolve({ instrumentToken }), searchParams: Promise.resolve(search) });
 
 describe("Holdings route", () => {
   it("asks the service for the status tab in the URL", async () => {

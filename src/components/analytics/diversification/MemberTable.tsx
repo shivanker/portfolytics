@@ -7,13 +7,16 @@ import { cssVar, type ColorToken } from "@/lib/ui/tokens";
 import { TableScroller } from "@/components/analytics/shared/table";
 import { ACCOUNT_LIKE_DIMENSIONS } from "@/components/analytics/diversification/dimensions";
 
-/** Holding detail for a member; account-like groups name the account so detail opens on it. */
-export function memberHref(member: Pick<AllocationMember, "instrumentId" | "accountIds">, dimension: Dimension, linkQuery: string): string | null {
-  if (!member.instrumentId) return null;
+/**
+ * Holding detail for a member, addressed by the user's instrument token (never the catalogue id);
+ * account-like groups name the account so detail opens on it.
+ */
+export function memberHref(member: Pick<AllocationMember, "instrumentToken" | "accountIds">, dimension: Dimension, linkQuery: string): string | null {
+  if (!member.instrumentToken) return null;
   const params = new URLSearchParams(linkQuery);
   if (ACCOUNT_LIKE_DIMENSIONS.has(dimension) && member.accountIds.length === 1) params.set("account", member.accountIds[0]);
   const query = params.toString();
-  return `/holdings/${encodeURIComponent(member.instrumentId)}${query ? `?${query}` : ""}`;
+  return `/holdings/${encodeURIComponent(member.instrumentToken)}${query ? `?${query}` : ""}`;
 }
 
 function accountsText(ids: readonly string[], names: Record<string, string>): string {

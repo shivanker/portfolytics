@@ -4,6 +4,7 @@
  * at the period end. Lifetime realised, income, and total return run from inception to the
  * period end; `irr` and `periodTotalReturn` are period-scoped.
  */
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { addDays, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import { chartPrice, exactString, moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { lastDisposalDate } from "@/lib/analytics/math/holding-returns";
@@ -187,6 +188,7 @@ async function computeHoldings(ctx: AnalyticsContext, status: HoldingStatus): Pr
         wrapper: account.wrapper,
         broker: account.broker,
         instrumentId: track.instrumentId,
+        instrumentToken: instrumentToken(ctx.vault, track.instrumentId),
         name: info?.name ?? track.instrumentId,
         symbol: info?.symbol ?? null,
         vehicle: info?.vehicle ?? "UNCLASSIFIED",

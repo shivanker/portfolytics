@@ -10,15 +10,18 @@ import {
 
 describe("transaction filter", () => {
   it("reads optional instrument and account ids, ignoring anything malformed", () => {
-    expect(parseTransactionFilter({})).toEqual({ instrumentId: null, accountId: null });
-    expect(parseTransactionFilter({ instrumentId: "ins_1", accountId: ["acc-1", "acc-2"] })).toEqual({ instrumentId: "ins_1", accountId: "acc-1" });
-    expect(parseTransactionFilter({ instrumentId: "x' OR 1=1", accountId: "a".repeat(65) })).toEqual({ instrumentId: null, accountId: null });
+    const token = "AbCdEfGhIjKlMnOpQrSt_-";
+    expect(parseTransactionFilter({})).toEqual({ instrumentToken: null, accountId: null });
+    expect(parseTransactionFilter({ instrument: token, accountId: ["acc-1", "acc-2"] })).toEqual({ instrumentToken: token, accountId: "acc-1" });
+    expect(parseTransactionFilter({ instrument: "x' OR 1=1", accountId: "a".repeat(65) })).toEqual({ instrumentToken: null, accountId: null });
+    // A catalogue id is not an instrument token, under either name.
+    expect(parseTransactionFilter({ instrumentId: "cm3x9k2p40000abcdefghijkl", instrument: "ins_1" })).toEqual({ instrumentToken: null, accountId: null });
   });
 
   it("builds the holding detail's link, with the selected event when given", () => {
-    expect(transactionsHref("ins-1")).toBe("/transactions?instrumentId=ins-1");
-    expect(transactionsHref("ins-1", "acc-1")).toBe("/transactions?instrumentId=ins-1&accountId=acc-1");
-    expect(transactionsHref("ins-1", null, "tx-9")).toBe("/transactions?instrumentId=ins-1&event=tx-9");
+    expect(transactionsHref("tok-1")).toBe("/transactions?instrument=tok-1");
+    expect(transactionsHref("tok-1", "acc-1")).toBe("/transactions?instrument=tok-1&accountId=acc-1");
+    expect(transactionsHref("tok-1", null, "tx-9")).toBe("/transactions?instrument=tok-1&event=tx-9");
     expect(withLedgerEvent("/transactions?instrumentId=ins-1&accountId=acc-1", "tx-9")).toBe("/transactions?instrumentId=ins-1&accountId=acc-1&event=tx-9");
     expect(withLedgerEvent("/transactions?event=old", "tx-9")).toBe("/transactions?event=tx-9");
   });

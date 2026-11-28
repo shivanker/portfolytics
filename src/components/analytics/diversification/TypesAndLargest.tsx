@@ -33,9 +33,9 @@ export function InstrumentTypesPanel({ slices, complete, error }: { slices: read
 
 export const LARGEST_SHOWN = 5;
 
-/** Holding detail for a merged position (no account filter: it spans the scope). */
-function holdingHref(instrumentId: string, linkQuery: string): string {
-  return `/holdings/${encodeURIComponent(instrumentId)}${linkQuery ? `?${linkQuery}` : ""}`;
+/** Holding detail for a merged position, by the user's instrument token (no account filter: it spans the scope). */
+function holdingHref(instrumentToken: string, linkQuery: string): string {
+  return `/holdings/${encodeURIComponent(instrumentToken)}${linkQuery ? `?${linkQuery}` : ""}`;
 }
 
 /**
@@ -76,7 +76,7 @@ export function LargestPositions({
               {rows.map((p) => (
                 <tr key={p.instrumentId}>
                   <th scope="row" className="!whitespace-normal">
-                    <Link href={holdingHref(p.instrumentId, linkQuery)} className="row-link font-[650]">
+                    <Link href={holdingHref(p.instrumentToken, linkQuery)} className="row-link font-[650]">
                       {p.name}
                     </Link>
                     {p.accountIds.length > 1 ? <small>{`${p.symbol ? `${p.symbol} · ` : ""}${p.accountIds.length} accounts`}</small> : null}

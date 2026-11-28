@@ -422,7 +422,7 @@ export function HoldingDetailView({
             transactions={detail.transactions}
             accountNames={accountNames}
             showAccount={!filtered && detail.accounts.length > 1}
-            transactionsHref={transactionsHref(detail.instrument.id, filtered?.id ?? (detail.accounts.length === 1 ? detail.accounts[0].id : null))}
+            transactionsHref={transactionsHref(detail.instrument.token, filtered?.id ?? (detail.accounts.length === 1 ? detail.accounts[0].id : null))}
           />
         )}
       </section>

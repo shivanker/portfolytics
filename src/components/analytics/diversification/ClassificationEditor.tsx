@@ -89,12 +89,13 @@ export function ClassificationEditor({
     () => [...rows].sort((a, b) => Number(b.isOpen) - Number(a.isOpen) || a.name.localeCompare(b.name, "en-GB", { sensitivity: "base" })),
     [rows]
   );
-  const row = sorted.find((r) => r.instrumentId === editId) ?? sorted[0] ?? null;
+  // The editor is keyed by the user's instrument token (also mirrored to ?edit=), never the catalogue id.
+  const row = sorted.find((r) => r.instrumentToken === editId) ?? sorted[0] ?? null;
   const [drafts, setDrafts] = useState<Record<string, ClassificationDraft>>({});
   const [status, setStatus] = useState<Status>({ kind: "idle" });
 
   const base = row ? effectiveDraft(row) : null;
-  const draft = row ? drafts[row.instrumentId] ?? base! : null;
+  const draft = row ? drafts[row.instrumentToken] ?? base! : null;
   const changes = row && base && draft ? describeChanges(base, draft, options) : [];
   const body = row && draft ? changedFields(row, draft) : {};
   const invalid = draft ? invalidFields(draft, options).filter((f) => f in body) : [];
@@ -104,7 +105,7 @@ export function ClassificationEditor({
 
   function setField(field: EditableField, value: string) {
     if (!row || !draft) return;
-    setDrafts((d) => ({ ...d, [row.instrumentId]: { ...draft, [field]: value } }));
+    setDrafts((d) => ({ ...d, [row.instrumentToken]: { ...draft, [field]: value } }));
     if (status.kind === "saved" || status.kind === "error") setStatus({ kind: "idle" });
   }
 
@@ -116,12 +117,12 @@ export function ClassificationEditor({
     setStatus({ kind: "pending", action });
     const result =
       action === "save"
-        ? await saveClassification(target.instrumentId, changedFields(target, draft), target.overrideUpdatedAt, fetchImpl)
-        : await clearClassification(target.instrumentId, target.overrideUpdatedAt, fetchImpl);
+        ? await saveClassification(target.instrumentToken, changedFields(target, draft), target.overrideUpdatedAt, fetchImpl)
+        : await clearClassification(target.instrumentToken, target.overrideUpdatedAt, fetchImpl);
     if (result.ok) {
       // Keep the draft at the new effective values: once the refreshed page arrives it equals
       // them, so nothing reads as unsaved and Save disables itself.
-      setDrafts((d) => ({ ...d, [target.instrumentId]: after }));
+      setDrafts((d) => ({ ...d, [target.instrumentToken]: after }));
       setStatus({ kind: "saved", action, name: target.name, changes: describeChanges(before, after, options), at: result.updatedAt ?? new Date().toISOString() });
       router.refresh();
       return;
@@ -166,7 +167,7 @@ export function ClassificationEditor({
               <select
                 id={`${ids}-instrument`}
                 className="select mt-1 w-full"
-                value={row.instrumentId}
+                value={row.instrumentToken}
                 onChange={(event) => {
                   setEditId(event.target.value);
                   setStatus({ kind: "idle" });
@@ -178,7 +179,7 @@ export function ClassificationEditor({
                   return (
                     <optgroup key={String(open)} label={open ? "Open positions" : "Closed positions"}>
                       {group.map((r) => (
-                        <option key={r.instrumentId} value={r.instrumentId}>
+                        <option key={r.instrumentToken} value={r.instrumentToken}>
                           {r.name}
                           {r.symbol ? ` (${r.symbol})` : ""}
                           {r.override ? " · your override" : ""}

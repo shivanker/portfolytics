@@ -223,6 +223,8 @@ export type AllocationMember = {
   /** instrumentId, or "cash:<accountId>:<currency>" for a cash balance. */
   key: string;
   instrumentId: string | null;
+  /** The user's instrument token for links (never the catalogue id in a URL); null for cash. */
+  instrumentToken: string | null;
   accountIds: string[];
   name: string;
   symbol: string | null;
@@ -415,6 +417,8 @@ export type BenchmarkHeadline = {
 
 export type MoverRow = {
   instrumentId: string;
+  /** The user's instrument token, for links (docs/PRIVACY_MODEL.md "Rules for code" 3). */
+  instrumentToken: string;
   name: string;
   symbol: string | null;
   accountIds: string[];
@@ -518,6 +522,8 @@ export type ContributionBucket = {
 
 export type HoldingPerformanceRow = {
   instrumentId: string;
+  /** The user's instrument token, for links. */
+  instrumentToken: string;
   accountIds: string[];
   name: string;
   symbol: string | null;
@@ -657,6 +663,8 @@ export type TreemapNode = {
 
 export type ClassificationEditorRow = {
   instrumentId: string;
+  /** The user's instrument token: the editor's selection and the classification route use it. */
+  instrumentToken: string;
   name: string;
   symbol: string | null;
   isOpen: boolean;
@@ -686,11 +694,11 @@ export type DiversificationData = {
     fundWeight: number;
     cashWeight: number;
     threshold: number;
-    overThreshold: Array<{ instrumentId: string; name: string; symbol: string | null; weight: number }>;
+    overThreshold: Array<{ instrumentId: string; instrumentToken: string; name: string; symbol: string | null; weight: number }>;
     instrumentCount: number; // distinct open instruments
     investedSecuritiesValue: DecimalString;
     portfolioValue: DecimalString;
-    largest: Array<{ instrumentId: string; name: string; symbol: string | null; accountIds: string[]; value: DecimalString; weight: number; securitiesWeight: number }>; // top 10, merged
+    largest: Array<{ instrumentId: string; instrumentToken: string; name: string; symbol: string | null; accountIds: string[]; value: DecimalString; weight: number; securitiesWeight: number }>; // top 10, merged
   };
   /** Month ends plus the valuation date, current classification applied to all dates. */
   overTime: {
@@ -711,7 +719,7 @@ export type DiversificationData = {
 };
 
 // ---------------------------------------------------------------------------
-// 7.3 Holdings (/holdings, /holdings/[instrumentId]?account=)
+// 7.3 Holdings (/holdings, /holdings/[instrumentToken]?account=)
 // ---------------------------------------------------------------------------
 
 /** Trailing-year split-adjusted native quote path, or null (no observations: show a dash). */
@@ -732,6 +740,8 @@ export type HoldingRow = {
   wrapper: AccountType;
   broker: { slug: string; name: string };
   instrumentId: string;
+  /** The user's instrument token, for the holding's link. */
+  instrumentToken: string;
   name: string;
   symbol: string | null;
   vehicle: string;
@@ -794,6 +804,8 @@ export type HoldingDetail = {
   accountFilter: string | null; // the ?account= filter, when given
   instrument: {
     id: string;
+    /** The user's instrument token: the page's URL and the transactions link use it. */
+    token: string;
     name: string;
     symbol: string | null;
     isin: string | null;

@@ -62,6 +62,12 @@ export async function listClassifications(db: Db, vault: VaultContext, instrumen
   return rows.map((row) => decode(vault, row));
 }
 
+/** The instrument of the user's override with this instrument token (blind index), or null. */
+export async function instrumentIdForClassificationIndex(db: Db, vault: VaultContext, index: string): Promise<string | null> {
+  const row = await db.userInstrumentClassification.findUnique({ where: { userId_instrumentIndex: { userId: vault.userId, instrumentIndex: index } }, select: SELECT });
+  return row ? decode(vault, row).instrumentId : null;
+}
+
 /** The user's override for one instrument, or null. */
 export async function getClassification(db: Db, vault: VaultContext, instrumentId: string): Promise<VaultClassification | null> {
   const row = await db.userInstrumentClassification.findUnique({

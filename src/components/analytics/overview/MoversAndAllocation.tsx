@@ -15,7 +15,7 @@ function moverItem(row: MoverRow, linkQuery: string): RankedItem {
     key: row.instrumentId,
     name: row.name,
     symbol: row.symbol,
-    href: `/holdings/${encodeURIComponent(row.instrumentId)}${linkQuery ? `?${linkQuery}` : ""}`,
+    href: `/holdings/${encodeURIComponent(row.instrumentToken)}${linkQuery ? `?${linkQuery}` : ""}`,
     amount: row.contribution,
     estimated: row.estimated,
     inspector: (

@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 const SOURCE_LABELS: Record<string, string> = { CSV: "CSV import", MANUAL: "Manual entry" };
 
 /**
- * The ledger's transactions, newest first. Optional `instrumentId` and `accountId` narrow it to
+ * The ledger's transactions, newest first. Optional `instrument` (the user's instrument token) and `accountId` narrow it to
  * one holding (the holding detail links here); `event` names one ledger event, shown on
  * arrival with its date, account and source even when it is older than the rows listed. All
  * are scoped to the signed-in user.

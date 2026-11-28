@@ -1,6 +1,7 @@
 /**
  * Performance (`/performance`), TECH_PLAN 7.3 with BUILD_NOTES section 3 "PerformanceData".
  */
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { addDays, addMonths, daysBetween } from "@/lib/analytics/dates";
 import { chartLevel, chartMoney, moneyString } from "@/lib/analytics/math/boundary";
 import { sampleDates } from "@/lib/analytics/math/downsample";
@@ -265,6 +266,7 @@ async function computePerformance(ctx: AnalyticsContext): Promise<PerformanceDat
       const info = instruments.get(instrumentId);
       rows.push({
         instrumentId,
+        instrumentToken: instrumentToken(ctx.vault, instrumentId),
         accountIds: [...new Set(tracks.map((t) => t.accountId))].sort(),
         name: info?.name ?? instrumentId,
         symbol: info?.symbol ?? null,

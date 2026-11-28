@@ -20,6 +20,8 @@ import { buildOverview } from "@/lib/analytics/services/overview";
 import { buildPerformance } from "@/lib/analytics/services/performance";
 import { resolveAnalyticsContext } from "@/lib/analytics/services/query";
 import { buildTrust, valuationStatus } from "@/lib/analytics/services/trust";
+import { resolveInstrumentToken as resolveToken } from "@/lib/ledger/instrument-token";
+import { prisma } from "@/lib/prisma";
 import type { VaultContext } from "@/lib/vault/context";
 import type {
   AnalyticsFilters,
@@ -80,6 +82,16 @@ export async function getHoldings(
 ): Promise<HoldingsData> {
   if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoHoldingsFor(q.status ?? "OPEN");
   return buildHoldings(await resolveAnalyticsContext(vault, q), q.status ?? "OPEN");
+}
+
+/**
+ * The catalogue id behind one of the user's instrument tokens (the form a URL names an
+ * instrument in; src/lib/ledger/instrument-token.ts), or null. Demo instrument ids are their own
+ * tokens.
+ */
+export async function resolveInstrumentToken(vault: VaultContext, token: string): Promise<string | null> {
+  if (env.ANALYTICS_DEMO_DATA) return (await demo()).demoHoldingDetailFor(token) ? token : null;
+  return resolveToken(prisma, vault, token);
 }
 
 /** null when the user never held the instrument (in the given account): the page 404s. */

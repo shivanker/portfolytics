@@ -4,6 +4,7 @@
  * slice returns cover the period. Allocation over time applies the current classification to
  * every date.
  */
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { classificationOptions } from "@/lib/analytics/classification/taxonomy";
 import { statRatio, moneyString } from "@/lib/analytics/math/boundary";
 import { concentration } from "@/lib/analytics/math/concentration";
@@ -89,6 +90,7 @@ async function editorRows(ctx: AnalyticsContext, instruments: Map<string, Instru
     const value = openValue.get(info.id);
     rows.push({
       instrumentId: info.id,
+      instrumentToken: instrumentToken(ctx.vault, info.id),
       name: info.name,
       symbol: info.symbol,
       isOpen: value !== undefined,
@@ -257,12 +259,13 @@ async function computeDiversification(ctx: AnalyticsContext, dimension: Dimensio
       fundWeight: result.fundWeight,
       cashWeight: result.cashWeight,
       threshold,
-      overThreshold: result.overThreshold.map((o) => ({ instrumentId: o.instrumentId, name: name(o.instrumentId), symbol: symbol(o.instrumentId), weight: o.weight })),
+      overThreshold: result.overThreshold.map((o) => ({ instrumentId: o.instrumentId, instrumentToken: instrumentToken(ctx.vault, o.instrumentId), name: name(o.instrumentId), symbol: symbol(o.instrumentId), weight: o.weight })),
       instrumentCount: merged.size,
       investedSecuritiesValue: moneyString(result.securitiesValue),
       portfolioValue: moneyString(result.portfolioValue),
       largest: result.ranked.slice(0, 10).map((r) => ({
         instrumentId: r.instrumentId,
+        instrumentToken: instrumentToken(ctx.vault, r.instrumentId),
         name: name(r.instrumentId),
         symbol: symbol(r.instrumentId),
         accountIds: [...(merged.get(r.instrumentId)?.accountIds ?? [])].sort(),

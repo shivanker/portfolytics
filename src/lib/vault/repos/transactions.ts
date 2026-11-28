@@ -330,13 +330,15 @@ export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTran
 export async function listNewestTransactions(
   db: Db,
   vault: VaultContext,
-  options: { accountId?: string | null; instrumentId?: string | null; take: number }
+  options: { accountId?: string | null; instrumentId?: string | null; instrumentToken?: string | null; take: number }
 ): Promise<VaultTransaction[]> {
+  // An instrument token is the instrument's blind index (src/lib/ledger/instrument-token.ts).
+  const index = options.instrumentId ? instrumentIndex(vault, options.instrumentId) : options.instrumentToken ?? null;
   const rows = await db.transaction.findMany({
     where: {
       userId: vault.userId,
       ...(options.accountId ? { accountId: options.accountId } : {}),
-      ...(options.instrumentId ? { instrumentIndex: instrumentIndex(vault, options.instrumentId) } : {})
+      ...(index ? { instrumentIndex: index } : {})
     },
     select: SELECT,
     orderBy: [{ tradeDate: "desc" }, { createdAt: "desc" }, { id: "desc" }],
@@ -374,6 +376,18 @@ export async function getTransaction(db: Db, vault: VaultContext, id: string): P
 /** Whether the user has a transaction in the instrument (through its blind index). */
 export async function hasInstrumentTransaction(db: Db, vault: VaultContext, instrumentId: string): Promise<boolean> {
   return (await db.transaction.findFirst({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId) }, select: { id: true } })) !== null;
+}
+
+/**
+ * The instrument behind one of the user's instrument tokens (its blind index), read from a
+ * transaction that carries it, or null when no transaction of the user's does. The decoded row's
+ * index is checked against the token, so a tampered index column cannot name another instrument.
+ */
+export async function instrumentIdForIndex(db: Db, vault: VaultContext, index: string): Promise<string | null> {
+  const row = await db.transaction.findFirst({ where: { userId: vault.userId, instrumentIndex: index }, select: SELECT });
+  if (!row) return null;
+  const decoded = decode(vault, row);
+  return decoded.instrumentId !== null && instrumentIndex(vault, decoded.instrumentId) === index ? decoded.instrumentId : null;
 }
 
 /** Which of these instruments the user has a transaction in (one query on the blind index). */

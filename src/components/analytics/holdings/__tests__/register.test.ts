@@ -159,10 +159,10 @@ describe("page-local URL state", () => {
     expect(statusForService("closed")).toBe("CLOSED");
   });
 
-  it("links a row to its detail with the global parameters and the row's account", () => {
-    const href = holdingDetailHref({ instrumentId: "demo-ins-nvda", accountId: "demo-acc-t212-isa" }, "period=1Y&benchmark=SP500");
-    expect(href).toBe("/holdings/demo-ins-nvda?period=1Y&benchmark=SP500&account=demo-acc-t212-isa");
-    expect(holdingDetailHref({ instrumentId: "a/b", accountId: "x" }, "")).toBe("/holdings/a%2Fb?account=x");
+  it("links a row to its detail by its instrument token, with the global parameters and the row's account", () => {
+    const href = holdingDetailHref({ instrumentToken: "tokNvdaSyntheticAbc12", accountId: "demo-acc-t212-isa" }, "period=1Y&benchmark=SP500");
+    expect(href).toBe("/holdings/tokNvdaSyntheticAbc12?period=1Y&benchmark=SP500&account=demo-acc-t212-isa");
+    expect(holdingDetailHref({ instrumentToken: "a/b", accountId: "x" }, "")).toBe("/holdings/a%2Fb?account=x");
   });
 
   it("returns to the register with the current global parameters and the saved local state", () => {

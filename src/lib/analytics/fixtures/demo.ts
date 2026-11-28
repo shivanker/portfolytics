@@ -1280,9 +1280,12 @@ const FLOW_MARKERS: FlowMarker[] = GRID.flatMap((d) => {
   return [...byKey.values()];
 });
 
+// Demo instrument ids are synthetic and resolve to nothing, so each serves as its own instrument
+// token (`instrumentToken`, the field links use; services put the user's blind index there).
 function moverRow(a: InstrumentAggregate): MoverRow {
   return {
     instrumentId: a.instrument.id,
+    instrumentToken: a.instrument.id,
     name: a.instrument.name,
     symbol: a.instrument.symbol,
     accountIds: a.accountIds,
@@ -1395,14 +1398,14 @@ function breakdown(dimension: Dimension): AllocationSlice[] {
     if (m) {
       m.valueDec = m.valueDec.plus(r.value);
       m.accountIds = [...new Set([...m.accountIds, r.account.id])].sort();
-    } else b.members.set(key, { key: r.instrument.id, instrumentId: r.instrument.id, accountIds: [r.account.id], name: r.instrument.name, symbol: r.instrument.symbol, currency: r.instrument.currency === "GBX" ? "GBP" : r.instrument.currency, value: "", weight: 0, valueDec: r.value });
+    } else b.members.set(key, { key: r.instrument.id, instrumentId: r.instrument.id, instrumentToken: r.instrument.id, accountIds: [r.account.id], name: r.instrument.name, symbol: r.instrument.symbol, currency: r.instrument.currency === "GBX" ? "GBP" : r.instrument.currency, value: "", weight: 0, valueDec: r.value });
   }
   for (const c of CASH_ROWS) {
     const bucket = cashBucket(dimension, c.account.id, c.currency);
     const b = slot(bucket, bucket === "CASH" || bucket.startsWith("CASH:"));
     b.value = b.value.plus(c.value);
     const key = `cash:${c.account.id}:${c.currency}`;
-    b.members.set(key, { key, instrumentId: null, accountIds: [c.account.id], name: `Cash (${c.currency}) · ${c.account.name}`, symbol: null, currency: c.currency, value: "", weight: 0, valueDec: c.value });
+    b.members.set(key, { key, instrumentId: null, instrumentToken: null, accountIds: [c.account.id], name: `Cash (${c.currency}) · ${c.account.name}`, symbol: null, currency: c.currency, value: "", weight: 0, valueDec: c.value });
   }
   return [...buckets.entries()]
     .map(([bucket, b]) => ({
@@ -1512,6 +1515,7 @@ function editorRow(instrument: DemoInstrument): ClassificationEditorRow {
   for (const [field, v] of Object.entries(instrument.supplied ?? {})) supplied[field as ClassificationField] = v as Classified;
   return {
     instrumentId: instrument.id,
+    instrumentToken: instrument.id,
     name: instrument.name,
     symbol: instrument.symbol,
     isOpen: agg?.isOpen ?? false,
@@ -1544,12 +1548,13 @@ export const demoDiversification: DiversificationData = {
     fundWeight: weightOf(SECURITIES.minus(stockValue)),
     cashWeight: weightOf(CASH_VALUE),
     threshold: THRESHOLD,
-    overThreshold: OPEN_INSTRUMENTS.filter((a) => weightOf(a.value) > THRESHOLD).map((a) => ({ instrumentId: a.instrument.id, name: a.instrument.name, symbol: a.instrument.symbol, weight: weightOf(a.value) })),
+    overThreshold: OPEN_INSTRUMENTS.filter((a) => weightOf(a.value) > THRESHOLD).map((a) => ({ instrumentId: a.instrument.id, instrumentToken: a.instrument.id, name: a.instrument.name, symbol: a.instrument.symbol, weight: weightOf(a.value) })),
     instrumentCount: OPEN_INSTRUMENTS.length,
     investedSecuritiesValue: money(SECURITIES),
     portfolioValue: money(TOTAL),
     largest: OPEN_INSTRUMENTS.slice(0, 10).map((a) => ({
       instrumentId: a.instrument.id,
+      instrumentToken: a.instrument.id,
       name: a.instrument.name,
       symbol: a.instrument.symbol,
       accountIds: a.results.filter((r) => r.isOpen).map((r) => r.account.id).sort(),
@@ -1761,6 +1766,7 @@ const HOLDING_PERF: HoldingPerformanceRow[] = INSTRUMENT_AGGS.map((a) => {
   const latestSource = a.results.find((r) => r.isOpen)?.source ?? a.results[0].source;
   return {
     instrumentId: a.instrument.id,
+    instrumentToken: a.instrument.id,
     accountIds: a.accountIds,
     name: a.instrument.name,
     symbol: a.instrument.symbol,
@@ -1940,6 +1946,7 @@ const HOLDING_ROWS_ALL: HoldingRow[] = POSITION_RESULTS.map((r) => {
     wrapper: account.wrapper,
     broker: account.broker,
     instrumentId: instrument.id,
+    instrumentToken: instrument.id,
     name: instrument.name,
     symbol: instrument.symbol,
     vehicle: instrument.classification.vehicle.value,
@@ -2052,6 +2059,7 @@ export function demoHoldingDetailFor(instrumentId: string, accountId?: string): 
     accountFilter: accountId ?? null,
     instrument: {
       id: instrument.id,
+      token: instrument.id,
       name: instrument.name,
       symbol: instrument.symbol,
       isin: instrument.isin,

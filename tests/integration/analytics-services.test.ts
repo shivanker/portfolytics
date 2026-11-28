@@ -43,7 +43,8 @@ vi.mock("@/lib/prisma", async () => {
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { PUT as putClassification } from "@/app/api/analytics/classifications/[instrumentId]/route";
+import { PUT as putClassification } from "@/app/api/analytics/classifications/[instrumentToken]/route";
+import { instrumentIndex } from "@/lib/vault/indexes";
 import { waterfallResidual } from "@/lib/analytics/math/waterfall";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { readSnapshotState } from "@/lib/valuation/snapshot-store";
@@ -498,7 +499,8 @@ describe("getDiversification", () => {
     session.userId = ids.userA;
     const ok = await putClassification(
       new Request("http://localhost/api/analytics/classifications/x", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sector: "ENERGY", region: "UK" }) }),
-      { params: Promise.resolve({ instrumentId: ids.alph }) }
+      // The route names the instrument by the user's token (review finding 12).
+      { params: Promise.resolve({ instrumentToken: instrumentIndex(vaults.userA, ids.alph) }) }
     );
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ resolved: { sector: { value: "ENERGY", source: "user" }, region: { value: "UK", source: "user" } } });
@@ -514,9 +516,15 @@ describe("getDiversification", () => {
     session.userId = ids.userB;
     const refused = await putClassification(
       new Request("http://localhost/api/analytics/classifications/x", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sector: "ENERGY" }) }),
-      { params: Promise.resolve({ instrumentId: ids.gamma }) }
+      { params: Promise.resolve({ instrumentToken: instrumentIndex(vaults.userB, ids.gamma) }) }
     );
     expect(refused.status).toBe(404);
+    // Another user's token for an instrument this user holds names nothing of this user's either.
+    const foreignToken = await putClassification(
+      new Request("http://localhost/api/analytics/classifications/x", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sector: "ENERGY" }) }),
+      { params: Promise.resolve({ instrumentToken: instrumentIndex(vaults.userA, ids.alph) }) }
+    );
+    expect(foreignToken.status).toBe(404);
     expect(await listClassifications(prisma, vaults.userB)).toEqual([]);
     expect(await prisma.userInstrumentClassification.count({ where: { userId: ids.userB } })).toBe(0);
     await prisma.userInstrumentClassification.deleteMany({ where: { userId: ids.userA } });

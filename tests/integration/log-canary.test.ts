@@ -124,7 +124,14 @@ import { Decimal } from "@/lib/decimal";
 import { sessionCookieName } from "@/lib/security/config";
 import { unlockWithPassword } from "@/lib/security/ceremony";
 import { proxy } from "@/proxy";
-import { deriveVaultKeys } from "@/lib/vault/crypto";
+import { deriveVaultKeys, type VaultKeys } from "@/lib/vault/crypto";
+import { VaultContext } from "@/lib/vault/context";
+import { instrumentIndex } from "@/lib/vault/indexes";
+
+/** A context over the canary user's keys, to compute their instrument token as the server does. */
+function canaryVault(keys: VaultKeys): VaultContext {
+  return new VaultContext({ userId, role: "ADMIN", keys, debug: false });
+}
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
@@ -289,6 +296,8 @@ function tripwire(module: typeof http | typeof https, name: string) {
 
 const APP = path.join(process.cwd(), "src/app");
 const driven = new Set<string>();
+/** Every path and query string a request or page was addressed with, and every href rendered. */
+const addressed: string[] = [];
 const responses: Array<{ entry: string; status: number; cacheControl: string | null }> = [];
 
 function relative(file: string): string {
@@ -333,6 +342,7 @@ async function route(file: string, method: "GET" | "POST" | "PUT" | "PATCH" | "D
   }
   const urlPath = `/${path.dirname(file)}`.replace(/\[(\w+)\]/g, (_m, name: string) => encodeURIComponent(call.params?.[name] ?? name));
   const request = new Request(`${ORIGIN}${urlPath}${call.query ?? ""}`, { method, headers, body });
+  addressed.push(`${urlPath}${call.query ?? ""}`);
   const response = await handler(request, { params: Promise.resolve(call.params ?? {}) });
   responses.push({ entry, status: response.status, cacheControl: response.headers.get("cache-control") });
   updateJar(response);
@@ -355,6 +365,10 @@ async function walk(node: unknown, depth = 0): Promise<void> {
   }
   if (!isValidElement(node)) return;
   const element = node as ReactElement<Record<string, unknown>>;
+  for (const key of ["href", "action", "formAction"]) {
+    const value = element.props?.[key];
+    if (typeof value === "string") addressed.push(value);
+  }
   const type = element.type as unknown;
   if (typeof type === "function" && (type as { constructor: { name: string } }).constructor.name === "AsyncFunction") {
     await walk(await (type as (props: unknown) => Promise<unknown>)(element.props), depth + 1);
@@ -368,6 +382,7 @@ async function walk(node: unknown, depth = 0): Promise<void> {
 /** Runs one page loader (path relative to src/app) and its server components, as Next.js would. */
 async function page(file: string, props: { params?: Record<string, string>; searchParams?: Record<string, string> } = {}): Promise<"ok" | "redirect" | "not-found" | "error"> {
   driven.add(relative(file));
+  addressed.push(`/${path.dirname(file)} ${JSON.stringify(props.params ?? {})} ${new URLSearchParams(props.searchParams ?? {}).toString()}`);
   const mod = (await import(path.join(APP, file))) as { default: (props: unknown) => unknown };
   try {
     await walk(await mod.default({ params: Promise.resolve(props.params ?? {}), searchParams: Promise.resolve(props.searchParams ?? {}), children: createElement("div") }));
@@ -439,6 +454,8 @@ function failNext(match: (model: string | undefined, operation: string) => boole
 
 let userId = "";
 const outcomes: Record<string, unknown> = {};
+/** Every catalogue instrument id at the end of the run (read before clean-up). */
+let catalogueIds: string[] = [];
 
 async function cleanUp() {
   await db.user.deleteMany({ where: { email: EMAIL } });
@@ -504,14 +521,17 @@ async function run() {
 
   const instrument = await db.instrument.findFirstOrThrow({ where: { isin: ISIN } });
   const account = await db.account.findFirstOrThrow({ where: { userId }, select: { id: true } });
+  const token = instrumentIndex(canaryVault(keys), instrument.id);
 
   // Evidence, labels, classification, settings, valuation, reconciliation.
   const evidence = { asOf: "2024-05-03T12:00:00.000Z", positions: [{ instrumentId: instrument.id, quantity: CANARY.brokerQuantity, marketValue: CANARY.brokerMarketValue, currency: "GBP" }], cashBalances: [{ currency: "GBP", balance: CANARY.brokerCash }] };
   expect((await route("api/accounts/[accountId]/snapshots/manual/route.ts", "POST", { params: { accountId: account.id }, json: evidence })).status).toBe(201);
   expect((await route("api/accounts/[accountId]/route.ts", "PATCH", { params: { accountId: account.id }, json: { accountType: "GIA" } })).status).toBe(200);
-  expect((await route("api/analytics/classifications/[instrumentId]/route.ts", "PUT", { params: { instrumentId: instrument.id }, json: { sector: "ENERGY" } })).status).toBe(200);
-  expect((await route("api/analytics/classifications/[instrumentId]/route.ts", "DELETE", { params: { instrumentId: instrument.id } })).status).toBe(200);
-  expect((await route("api/analytics/classifications/[instrumentId]/route.ts", "PUT", { params: { instrumentId: instrument.id }, json: { region: "UK" } })).status).toBe(200);
+  // Instruments are addressed by the user's own token (review finding 12).
+  expect((await route("api/analytics/classifications/[instrumentToken]/route.ts", "PUT", { params: { instrumentToken: token }, json: { sector: "ENERGY" } })).status).toBe(200);
+  expect((await route("api/analytics/classifications/[instrumentToken]/route.ts", "DELETE", { params: { instrumentToken: token } })).status).toBe(200);
+  expect((await route("api/analytics/classifications/[instrumentToken]/route.ts", "PUT", { params: { instrumentToken: token }, json: { region: "UK" } })).status).toBe(200);
+  outcomes["classification by catalogue id"] = (await route("api/analytics/classifications/[instrumentToken]/route.ts", "PUT", { params: { instrumentToken: "AAAAAAAAAAAAAAAAAAAAAA" }, json: { region: "UK" } })).status;
   expect((await route("api/analytics/settings/route.ts", "GET")).status).toBe(200);
   expect((await route("api/analytics/settings/route.ts", "PUT", { json: { timeZone: "Europe/London", concentrationThreshold: 0.2 } })).status).toBe(200);
   expect((await route("api/analytics/recompute/route.ts", "POST")).status).toBe(200);
@@ -539,8 +559,9 @@ async function run() {
 
   // Shared market data: the admin's link routes and the cron.
   expect((await route("api/market-data/links/route.ts", "GET")).status).toBe(200);
-  outcomes["link by symbol"] = (await route("api/market-data/links/[instrumentId]/route.ts", "PUT", { params: { instrumentId: instrument.id }, json: { symbol: `${TICKER}.L` } })).status;
-  expect((await route("api/market-data/links/[instrumentId]/route.ts", "PUT", { params: { instrumentId: instrument.id }, json: { noMarketData: true, note: "synthetic" } })).status).toBe(200);
+  // The admin's catalogue-wide link routes carry the instrument in the body, never the path.
+  outcomes["link by symbol"] = (await route("api/market-data/links/route.ts", "PUT", { json: { instrumentId: instrument.id, symbol: `${TICKER}.L` } })).status;
+  expect((await route("api/market-data/links/route.ts", "PUT", { json: { instrumentId: instrument.id, noMarketData: true, note: "synthetic" } })).status).toBe(200);
   expect((await route("api/cron/market-data/route.ts", "GET")).status).toBe(401);
   expect((await route("api/cron/market-data/route.ts", "GET", { headers: { authorization: `Bearer ${H.secrets.cron}` } })).status).toBe(200);
 
@@ -552,11 +573,13 @@ async function run() {
     ["diversification/page.tsx", {}],
     ["holdings/page.tsx", {}],
     ["holdings/page.tsx", { searchParams: { status: "ALL" } }],
-    ["holdings/[instrumentId]/page.tsx", { params: { instrumentId: instrument.id } }],
-    ["holdings/[instrumentId]/page.tsx", { params: { instrumentId: "unknown-instrument" } }],
-    ["holdings/[instrumentId]/not-found.tsx", {}],
+    ["holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: token } }],
+    ["holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: "unknown-instrument" } }],
+    ["holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: "AAAAAAAAAAAAAAAAAAAAAA" } }],
+    ["holdings/[instrumentToken]/not-found.tsx", {}],
+    ["diversification/page.tsx", { searchParams: { edit: token } }],
     ["imports/page.tsx", {}],
-    ["transactions/page.tsx", { searchParams: { instrumentId: instrument.id, accountId: account.id } }],
+    ["transactions/page.tsx", { searchParams: { instrument: token, accountId: account.id } }],
     ["reconciliation/page.tsx", {}],
     ["settings/page.tsx", {}],
     ["login/page.tsx", {}],
@@ -565,7 +588,10 @@ async function run() {
     ["layout.tsx", {}]
   ];
   for (const [file, props] of pages) outcomes[`${file} ${JSON.stringify(props)}`] = await page(file, props);
-  expect(outcomes[`holdings/[instrumentId]/page.tsx {"params":{"instrumentId":"unknown-instrument"}}`]).toBe("not-found");
+  expect(outcomes[`holdings/[instrumentToken]/page.tsx {"params":{"instrumentToken":"unknown-instrument"}}`]).toBe("not-found");
+  expect(outcomes[`holdings/[instrumentToken]/page.tsx {"params":{"instrumentToken":"AAAAAAAAAAAAAAAAAAAAAA"}}`]).toBe("not-found");
+  expect(outcomes[`holdings/[instrumentToken]/page.tsx {"params":{"instrumentToken":"${token}"}}`]).toBe("ok");
+  expect(outcomes["classification by catalogue id"]).toBe(404);
 
   // Forced failure 1: malformed uploads and evidence that embed canaries.
   const malformedText = `\u0000${CANARY.malformed},"unterminated ${CANARY.total}\n${CANARY.accountName}`;
@@ -589,7 +615,7 @@ async function run() {
   outcomes["malformed evidence"] = (await route("api/accounts/[accountId]/snapshots/manual/route.ts", "POST", { params: { accountId: account.id }, text: `{"asOf": "${CANARY.malformed}", "cashBalances": [{"balance": ${CANARY.brokerCash}` })).status;
   outcomes["evidence numbers"] = (await route("api/accounts/[accountId]/snapshots/manual/route.ts", "POST", { params: { accountId: account.id }, text: JSON.stringify({ asOf: "2024-05-03T12:00:00.000Z", cashBalances: [{ currency: "GBP", balance: Number(CANARY.brokerCash) }] }) })).status;
   outcomes["malformed settings"] = (await route("api/analytics/settings/route.ts", "PUT", { text: `{"timeZone": "${CANARY.malformed}"` })).status;
-  outcomes["malformed classification"] = (await route("api/analytics/classifications/[instrumentId]/route.ts", "PUT", { params: { instrumentId: instrument.id }, json: { sector: CANARY.malformed } })).status;
+  outcomes["malformed classification"] = (await route("api/analytics/classifications/[instrumentToken]/route.ts", "PUT", { params: { instrumentToken: token }, json: { sector: CANARY.malformed } })).status;
   outcomes["malformed sign-in"] = (await route("api/auth/login/route.ts", "POST", { text: `{"email": "${EMAIL}", "password": "${PASSWORD}` })).status;
 
   // Forced failure 2: database calls that fail with values in the error, on every kind of reader.
@@ -604,7 +630,7 @@ async function run() {
     ["performance page", () => page("performance/page.tsx")],
     ["diversification page", () => page("diversification/page.tsx")],
     ["holdings page", () => page("holdings/page.tsx")],
-    ["holding page", () => page("holdings/[instrumentId]/page.tsx", { params: { instrumentId: instrument.id } })],
+    ["holding page", () => page("holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: token } })],
     ["transactions page", () => page("transactions/page.tsx")],
     ["reconciliation page", () => page("reconciliation/page.tsx")],
     ["settings page", () => page("settings/page.tsx")],
@@ -686,6 +712,7 @@ beforeAll(async () => {
   tripwire(https, "https");
   try {
     await run();
+    catalogueIds = (await db.instrument.findMany({ select: { id: true } })).map((row) => row.id);
   } finally {
     for (const restore of restorers.reverse()) restore();
     vi.unstubAllGlobals();
@@ -751,6 +778,18 @@ describe("log canary", () => {
   it("only market-data hosts were contacted, and only through fetch", () => {
     expect(outbound.filter((r) => r.via !== "fetch")).toEqual([]);
     for (const r of outbound) expect(new URL(r.url).hostname).toMatch(/^(yahoo|frankfurter|openfigi)\.example\.invalid$/);
+  });
+
+  // Review finding 12: a catalogue instrument id resolves to a name through the shared catalogue,
+  // so in a request path it tells the platform's access log what this client holds.
+  it("no catalogue instrument id appears in any path, query string, or rendered link", () => {
+    expect(addressed.length).toBeGreaterThan(60);
+    expect(addressed.some((entry) => entry.includes("/holdings/"))).toBe(true);
+    expect(catalogueIds.length).toBeGreaterThan(0);
+    for (const id of catalogueIds) {
+      const hits = addressed.filter((entry) => entry.includes(id) || entry.includes(encodeURIComponent(id)));
+      expect(hits, id).toEqual([]);
+    }
   });
 
   it("every API response was private and never stored", () => {

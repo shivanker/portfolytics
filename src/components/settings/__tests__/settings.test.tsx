@@ -155,9 +155,10 @@ describe("market-data panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save link" }));
     await waitFor(() => expect(screen.getByText("Acme pension fund is now linked to AVIV.L.")).toBeInTheDocument());
     const [url, init] = call(fetchImpl, 1);
-    expect(url).toBe("/api/market-data/links/ins-fund");
+    // The instrument goes in the body, never the URL (review finding 12).
+    expect(url).toBe("/api/market-data/links");
     expect(init.method).toBe("PUT");
-    expect(JSON.parse(init.body as string)).toEqual({ symbol: "AVIV.L" });
+    expect(JSON.parse(init.body as string)).toEqual({ instrumentId: "ins-fund", symbol: "AVIV.L" });
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
@@ -169,7 +170,7 @@ describe("market-data panel", () => {
     expect(screen.getByLabelText("Listing symbol")).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Mark as no market data" }));
     await waitFor(() => expect(screen.getByText(/uses fallback pricing/)).toBeInTheDocument());
-    expect(JSON.parse(call(fetchImpl, 1)[1].body as string)).toEqual({ noMarketData: true });
+    expect(JSON.parse(call(fetchImpl, 1)[1].body as string)).toEqual({ instrumentId: "ins-fund", noMarketData: true });
   });
 
   it("validates the symbol as it is typed and keeps Save disabled until it is valid", async () => {
@@ -213,8 +214,8 @@ describe("market-data panel", () => {
     fireEvent.click(save);
     await waitFor(() => expect(screen.getByText("Vanguard FTSE All-World is now linked to VWRA.L.")).toBeInTheDocument());
     const [url, init] = call(fetchImpl, 1);
-    expect(url).toBe("/api/market-data/links/ins-vwrp");
-    expect(JSON.parse(init.body as string)).toEqual({ symbol: "VWRA.L" });
+    expect(url).toBe("/api/market-data/links");
+    expect(JSON.parse(init.body as string)).toEqual({ instrumentId: "ins-vwrp", symbol: "VWRA.L" });
   });
 
   it("enables Save only for a change: nothing for an unchanged manual link or an existing no-data mark", () => {

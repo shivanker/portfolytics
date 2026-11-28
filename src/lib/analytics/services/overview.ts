@@ -1,6 +1,7 @@
 /**
  * Overview (`/`), TECH_PLAN 7.3 with BUILD_NOTES section 3 "OverviewData".
  */
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { addDays } from "@/lib/analytics/dates";
 import { chartLevel, chartMoney, moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { sampleDates } from "@/lib/analytics/math/downsample";
@@ -71,10 +72,11 @@ export function benchmarkHeadline(ctx: AnalyticsContext, comparison: BenchmarkCo
   };
 }
 
-function moverRow(instrumentId: string, f: HoldingFigures, accountIds: string[], name: string, symbol: string | null): MoverRow {
+function moverRow(instrumentId: string, token: string, f: HoldingFigures, accountIds: string[], name: string, symbol: string | null): MoverRow {
   const parts = contributionStrings(f);
   return {
     instrumentId,
+    instrumentToken: token,
     name,
     symbol,
     accountIds,
@@ -231,7 +233,7 @@ async function computeOverview(ctx: AnalyticsContext): Promise<{ data: Omit<Over
       .filter(([, f]) => f.figures.hasExposure)
       .map(([id, f]) => {
         const info = instruments.get(id);
-        return moverRow(id, f.figures, [...new Set(f.tracks.map((t) => t.accountId))].sort(), info?.name ?? id, info?.symbol ?? null);
+        return moverRow(id, instrumentToken(ctx.vault, id), f.figures, [...new Set(f.tracks.map((t) => t.accountId))].sort(), info?.name ?? id, info?.symbol ?? null);
       });
     data.movers = {
       top: ranked.filter((m) => new Decimal(m.contribution).gt(0)).sort((x, y) => new Decimal(y.contribution).comparedTo(new Decimal(x.contribution))).slice(0, 5),

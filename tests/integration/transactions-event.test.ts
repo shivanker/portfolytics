@@ -5,6 +5,7 @@
 import { AccountType, PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { addDays } from "@/lib/analytics/dates";
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { loadTransactionsView, TRANSACTIONS_PAGE_LIMIT, transactionsHref, withLedgerEvent } from "@/lib/ledger/transaction-filter";
 import { insertTransactions } from "./helpers/analytics-seed";
 import type { VaultContext } from "@/lib/vault/context";
@@ -56,9 +57,10 @@ afterAll(async () => {
 describe("Transactions event link", () => {
   it("finds the selected event even when it is older than the newest 500 rows listed", async () => {
     const oldest = await prisma.transaction.findFirstOrThrow({ where: { userId: owner }, orderBy: { tradeDate: "asc" } });
-    const href = withLedgerEvent(transactionsHref(instrumentId, accountId), oldest.id);
-    expect(href).toBe(`/transactions?instrumentId=${instrumentId}&accountId=${accountId}&event=${oldest.id}`);
-    const view = await loadTransactionsView(prisma, ownerVault, { instrumentId, accountId }, oldest.id);
+    const token = instrumentToken(ownerVault, instrumentId);
+    const href = withLedgerEvent(transactionsHref(token, accountId), oldest.id);
+    expect(href).toBe(`/transactions?instrument=${token}&accountId=${accountId}&event=${oldest.id}`);
+    const view = await loadTransactionsView(prisma, ownerVault, { instrumentToken: token, accountId }, oldest.id);
     expect(view.transactions).toHaveLength(TRANSACTIONS_PAGE_LIMIT);
     expect(view.eventListed).toBe(false);
     expect(view.event).toMatchObject({ id: oldest.id, source: "MANUAL", account: { name: "Event ISA" }, instrument: { symbol: "EVT.L" } });
@@ -67,8 +69,8 @@ describe("Transactions event link", () => {
 
   it("highlights a listed event, and finds nothing for another user", async () => {
     const newest = await prisma.transaction.findFirstOrThrow({ where: { userId: owner }, orderBy: { tradeDate: "desc" } });
-    expect((await loadTransactionsView(prisma, ownerVault, { instrumentId: null, accountId: null }, newest.id)).eventListed).toBe(true);
-    const foreign = await loadTransactionsView(prisma, strangerVault, { instrumentId: null, accountId: null }, newest.id);
+    expect((await loadTransactionsView(prisma, ownerVault, { instrumentToken: null, accountId: null }, newest.id)).eventListed).toBe(true);
+    const foreign = await loadTransactionsView(prisma, strangerVault, { instrumentToken: null, accountId: null }, newest.id);
     expect(foreign).toMatchObject({ event: null, eventMissing: true, transactions: [] });
   });
 });

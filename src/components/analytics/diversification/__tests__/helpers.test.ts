@@ -214,7 +214,7 @@ describe("selection", () => {
 });
 
 describe("concentration rows", () => {
-  const largest = Array.from({ length: 10 }, (_, i) => ({ instrumentId: `i${i}`, name: `Name ${i}`, symbol: `S${i}`, accountIds: ["a"], value: "1.00", weight: 0.1, securitiesWeight: 0.1 }));
+  const largest = Array.from({ length: 10 }, (_, i) => ({ instrumentId: `i${i}`, instrumentToken: `t${i}`, name: `Name ${i}`, symbol: `S${i}`, accountIds: ["a"], value: "1.00", weight: 0.1, securitiesWeight: 0.1 }));
   const base = { top1: 0.2, top5: 0.6, top10: 0.9, largest };
 
   it("shows top 1, 5 and 10 with ten or more holdings", () => {
@@ -240,8 +240,8 @@ describe("concentration rows", () => {
     expect(formatThreshold(0.1)).toBe("10%");
     expect(formatThreshold(0.125)).toBe("12.5%");
     const over = [
-      { instrumentId: "m", name: "Microsoft", symbol: "MSFT", weight: 0.12 },
-      { instrumentId: "x", name: "Fund X", symbol: null, weight: 0.11 }
+      { instrumentId: "m", instrumentToken: "tm", name: "Microsoft", symbol: "MSFT", weight: 0.12 },
+      { instrumentId: "x", instrumentToken: "tx", name: "Fund X", symbol: null, weight: 0.11 }
     ];
     expect(thresholdFlag({ threshold: 0.1, overThreshold: over, instrumentCount: 5 })).toEqual({ label: "Over 10% of portfolio", names: "MSFT, Fund X" });
     expect(thresholdFlag({ threshold: 0.1, overThreshold: [], instrumentCount: 5 })).toBeNull();

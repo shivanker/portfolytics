@@ -282,7 +282,8 @@ describe("Holding detail", () => {
     expect(screen.getByText(/US\$12\.26 \(£9\.67\), included in the amount/)).toBeInTheDocument();
     // Scoped to this holding (and its one account, the only one that held it).
     const accounts = demoHoldingDetail.accounts;
-    const expected = accounts.length === 1 ? `/transactions?instrumentId=demo-ins-nvda&accountId=${accounts[0].id}` : "/transactions?instrumentId=demo-ins-nvda";
+    // By the instrument token (demo ids are their own tokens), never the catalogue id.
+    const expected = accounts.length === 1 ? `/transactions?instrument=demo-ins-nvda&accountId=${accounts[0].id}` : "/transactions?instrument=demo-ins-nvda";
     // The event link finds this exact row, however old; the plain filtered register stays one click away.
     expect(screen.getByRole("link", { name: "Open this event in Transactions ↗" })).toHaveAttribute("href", `${expected}&event=demo-tx-00883`);
     expect(screen.getByRole("link", { name: "All transactions for this holding ↗" })).toHaveAttribute("href", expected);

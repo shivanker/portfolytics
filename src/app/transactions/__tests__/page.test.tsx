@@ -21,19 +21,19 @@ vi.mock("@/components/Nav", () => ({ Nav: () => <nav>nav</nav> }));
 vi.mock("@/lib/prisma", () => ({ prisma: { marker: "prisma" } }));
 vi.mock("@/lib/ledger/transaction-filter", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ledger/transaction-filter")>();
-  type Filter = { instrumentId: string | null; accountId: string | null };
+  type Filter = { instrumentToken: string | null; accountId: string | null };
   // The plaintext queries' behaviour, as the page's previous mocks described it.
   const loadTransactionsView = async (_prisma: unknown, vault: { userId: string }, filter: Filter, eventId: string | null) => {
-    const where = { userId: vault.userId, ...(filter.instrumentId ? { instrumentId: filter.instrumentId } : {}), ...(filter.accountId ? { accountId: filter.accountId } : {}) };
+    const where = { userId: vault.userId, ...(filter.instrumentToken ? { instrumentIndex: filter.instrumentToken } : {}), ...(filter.accountId ? { accountId: filter.accountId } : {}) };
     const transactions = await db.findMany({ where });
     const event = eventId ? await db.txFindFirst({ where: { id: eventId, userId: vault.userId } }) : null;
-    const instrumentRow = filter.instrumentId ? await db.txFindFirst({ where: { userId: vault.userId, instrumentId: filter.instrumentId } }) : null;
+    const instrumentRow = filter.instrumentToken ? await db.txFindFirst({ where: { userId: vault.userId, instrumentIndex: filter.instrumentToken } }) : null;
     const accountRow = filter.accountId ? await db.accountFindFirst({ where: { id: filter.accountId, userId: vault.userId } }) : null;
     const instrumentName = instrumentRow?.instrument ? `${instrumentRow.instrument.name}${instrumentRow.instrument.symbol ? ` (${instrumentRow.instrument.symbol})` : ""}` : null;
     return {
       filter: {
-        active: filter.instrumentId !== null || filter.accountId !== null,
-        instrument: filter.instrumentId ? { id: filter.instrumentId, label: instrumentName ?? "An instrument you have no transactions in" } : null,
+        active: filter.instrumentToken !== null || filter.accountId !== null,
+        instrument: filter.instrumentToken ? { token: filter.instrumentToken, label: instrumentName ?? "An instrument you have no transactions in" } : null,
         account: filter.accountId ? { id: filter.accountId, label: accountRow?.name ?? "An account that is not yours" } : null
       },
       transactions,
@@ -52,6 +52,8 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+/** A synthetic instrument token (22 base64url characters). */
+const TOKEN = "TokExampleCorpAbcdef12";
 const row = { id: "tx-1", tradeDate: new Date("2025-02-10T12:00:00Z"), type: "BUY", amount: "-200", currency: "GBP", source: "CSV", account: { name: "Example ISA" }, instrument: { name: "Example Corp" } };
 
 describe("Transactions page filter", () => {
@@ -59,10 +61,11 @@ describe("Transactions page filter", () => {
     db.findMany.mockResolvedValue([row]);
     db.txFindFirst.mockResolvedValue({ instrument: { name: "Example Corp", symbol: "EXC" } });
     db.accountFindFirst.mockResolvedValue({ name: "Example ISA" });
-    render(await TransactionsPage({ searchParams: Promise.resolve({ instrumentId: "ins-1", accountId: "acc-1" }) }));
+    // The holding is named by the user's instrument token (review finding 12).
+    render(await TransactionsPage({ searchParams: Promise.resolve({ instrument: TOKEN, accountId: "acc-1" }) }));
     const { loadTransactionsView } = await import("@/lib/ledger/transaction-filter");
-    expect(loadTransactionsView).toHaveBeenCalledWith({ marker: "prisma" }, db.vault, { instrumentId: "ins-1", accountId: "acc-1" }, null);
-    expect(db.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: "user-1", instrumentId: "ins-1", accountId: "acc-1" } }));
+    expect(loadTransactionsView).toHaveBeenCalledWith({ marker: "prisma" }, db.vault, { instrumentToken: TOKEN, accountId: "acc-1" }, null);
+    expect(db.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: "user-1", instrumentIndex: TOKEN, accountId: "acc-1" } }));
     const chip = screen.getByRole("group", { name: "Active filter" });
     expect(within(chip).getByText("Example Corp (EXC)")).toBeInTheDocument();
     expect(within(chip).getByText("Example ISA")).toBeInTheDocument();
@@ -108,7 +111,7 @@ describe("Transactions page filter", () => {
     db.findMany.mockResolvedValue([]);
     db.txFindFirst.mockResolvedValue(null);
     db.accountFindFirst.mockResolvedValue(null);
-    render(await TransactionsPage({ searchParams: Promise.resolve({ instrumentId: "other-ins", accountId: "other-acc" }) }));
+    render(await TransactionsPage({ searchParams: Promise.resolve({ instrument: "OtherUsersTokenAbcde12", accountId: "other-acc" }) }));
     expect(screen.getByText("No transactions match this filter.")).toBeInTheDocument();
     expect(screen.getByText("An account that is not yours")).toBeInTheDocument();
   });

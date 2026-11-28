@@ -57,7 +57,7 @@ function currentPricing(row: MarketLinkRow): string {
  * ADMIN-only market-data panel: how each instrument is priced (from
  * `GET /api/market-data/links`), and a manual link form that pins an instrument to a
  * listing symbol or marks it as having no market data
- * (`PUT /api/market-data/links/[instrumentId]`). Choosing an instrument starts the form
+ * (`PUT /api/market-data/links`, the instrument in the body). Choosing an instrument starts the form
  * from that instrument's own pricing and clears earlier feedback; Save is enabled only for a
  * valid change, and re-entering the current automatic match pins it as a manual override.
  * The page renders it only for admins; the routes enforce the role too. A missing route or a network failure shows a message with

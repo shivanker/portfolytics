@@ -3,7 +3,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { notFound } from "next/navigation";
 import type { SearchParamsRecord } from "@/lib/analytics/search-params";
 import type { AnalyticsFilters, HoldingDetail, TrustSummary } from "@/lib/analytics/types";
-import { AnalyticsNotImplementedError, getAnalyticsFilters, getHoldingDetail, getTrustSummary } from "@/lib/analytics/services";
+import { AnalyticsNotImplementedError, getAnalyticsFilters, getHoldingDetail, getTrustSummary, resolveInstrumentToken } from "@/lib/analytics/services";
 import { AnalyticsShell } from "@/components/analytics/shell/AnalyticsShell";
 import { FallbackShell } from "@/components/analytics/shell/FallbackShell";
 import { accountNames, allAccountsHref, loadAnalyticsContext, loadLedgerHoldings } from "@/components/analytics/shell/server-context";
@@ -18,7 +18,7 @@ import { log, safeError } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
-type Params = Promise<{ instrumentId: string }>;
+type Params = Promise<{ instrumentToken: string }>;
 
 function safeDecode(value: string): string {
   try {
@@ -44,9 +44,15 @@ async function loadDetail(vault: VaultContext, instrumentId: string, accountId: 
   return { detail: inScope && narrowed ? narrowed : all, scopeAccounts: all.accounts, outside: accountId !== null && !inScope };
 }
 
+/**
+ * The URL names the instrument by the user's instrument token (review finding 12), resolved in
+ * the request; a token that names nothing of the user's is not found, as an unknown id was.
+ */
 export default async function HoldingDetailPage({ params, searchParams }: { params: Params; searchParams: Promise<SearchParamsRecord> }) {
-  const [{ instrumentId: rawId }, ctx] = await Promise.all([params, loadAnalyticsContext(searchParams)]);
-  const instrumentId = safeDecode(rawId);
+  const [{ instrumentToken: rawToken }, ctx] = await Promise.all([params, loadAnalyticsContext(searchParams)]);
+  const token = safeDecode(rawToken);
+  const instrumentId = await resolveInstrumentToken(ctx.vault, token);
+  if (!instrumentId) notFound();
   const accountParam = ctx.params.get(PARAM.account) || null;
 
   let filters: AnalyticsFilters;
@@ -107,7 +113,7 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
     const ledger = await loadLedgerHoldings(ctx.vault);
     return shell(<NotBuiltState holdings={ledger.holdings} hasTransactions={ledger.hasTransactions} valuation={trust?.valuation ?? null} />, false);
   }
-  if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref(`/holdings/${encodeURIComponent(instrumentId)}`, ctx.params)} />);
+  if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref(`/holdings/${encodeURIComponent(token)}`, ctx.params)} />);
   if (query.period.beforeInception) return shell(<BeforeInceptionState period={query.period} inception={filters.inception} />);
 
   return shell(<HoldingDetailView detail={detail} trust={trust} accountNames={names} outsideScopeAccount={outsideName} />);

@@ -8,6 +8,7 @@
  * - A slice's return is the pooled XIRR of every position in the bucket over the period (open or
  *   closed); for account, wrapper, and broker it is the account-scope IRR including cash.
  */
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { chainExposureSources, wholeInstrumentExposure, type ExposureSource } from "@/lib/analytics/classification/exposure";
 import { taxonomyLabel } from "@/lib/analytics/classification/taxonomy";
 import { statRatio, weightToDecimal } from "@/lib/analytics/math/boundary";
@@ -193,6 +194,7 @@ export function buildBreakdown(a: AllocationContext, dimension: Dimension, cash:
           member: {
             key: track.instrumentId,
             instrumentId: track.instrumentId,
+            instrumentToken: instrumentToken(a.ctx.vault, track.instrumentId),
             accountIds: [track.accountId],
             name: instrument?.name ?? track.instrumentId,
             symbol: instrument?.symbol ?? null,
@@ -212,7 +214,7 @@ export function buildBreakdown(a: AllocationContext, dimension: Dimension, cash:
     if (c.fxMissing) d.estimated = true;
     const key = `cash:${c.accountId}:${c.currency}`;
     d.members.set(key, {
-      member: { key, instrumentId: null, accountIds: [c.accountId], name: `Cash (${c.currency}) · ${c.accountName}`, symbol: null, currency: c.currency },
+      member: { key, instrumentId: null, instrumentToken: null, accountIds: [c.accountId], name: `Cash (${c.currency}) · ${c.accountName}`, symbol: null, currency: c.currency },
       value
     });
   }

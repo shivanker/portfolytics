@@ -18,17 +18,25 @@ vi.mock("@/lib/market-data/links", async (importOriginal) => ({
   setManualMarketLink: mocks.setManualMarketLink
 }));
 
-import { GET } from "@/app/api/market-data/links/route";
-import { PUT } from "@/app/api/market-data/links/[instrumentId]/route";
+import { GET, PUT as putRoute } from "@/app/api/market-data/links/route";
 import { MarketLinkError } from "@/lib/market-data/links";
 
 const admin = { id: "admin-1", role: "ADMIN" };
 const user = { id: "user-1", role: "USER" };
 
+/** The instrument travels in the body (review finding 12); JSON bodies get it added here. */
 function put(body: string, contentType = "application/json") {
-  return new Request("http://localhost/api/market-data/links/inst-1", { method: "PUT", headers: { "Content-Type": contentType }, body });
+  let sent = body;
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) sent = JSON.stringify({ instrumentId: "inst-1", ...parsed });
+  } catch {
+    // Malformed on purpose.
+  }
+  return new Request("http://localhost/api/market-data/links", { method: "PUT", headers: { "Content-Type": contentType }, body: sent });
 }
-const params = { params: Promise.resolve({ instrumentId: "inst-1" }) };
+const PUT = (request: Request, _params?: unknown) => putRoute(request);
+const params = undefined;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -58,7 +66,14 @@ describe("GET /api/market-data/links", () => {
   });
 });
 
-describe("PUT /api/market-data/links/[instrumentId]", () => {
+describe("PUT /api/market-data/links", () => {
+  it("takes the instrument from the body, never the path, and refuses a body without one", async () => {
+    mocks.requireApiUser.mockResolvedValue(admin);
+    const bare = new Request("http://localhost/api/market-data/links", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ noMarketData: true }) });
+    expect((await putRoute(bare)).status).toBe(400);
+    expect(mocks.setManualMarketLink).not.toHaveBeenCalled();
+  });
+
   it("refuses non-admins before reading the body", async () => {
     mocks.requireApiUser.mockResolvedValue(user);
     const response = await PUT(put("not json", "text/plain"), params);

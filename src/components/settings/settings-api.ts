@@ -7,7 +7,7 @@
  * - `PUT /api/analytics/settings` `{ defaultBenchmark?, concentrationThreshold?, timeZone? }`
  *   (WP3): `defaultBenchmark` is a `Benchmark.code`, `concentrationThreshold` a fraction
  *   (0.1 = 10%), `timeZone` an IANA zone. Only changed fields are sent.
- * - `GET /api/market-data/links` and `PUT /api/market-data/links/[instrumentId]` with
+ * - `GET /api/market-data/links` and `PUT /api/market-data/links` (instrument in the body) with
  *   `{ symbol }` or `{ noMarketData: true }` (WP1/WP3, ADMIN only).
  */
 import { D } from "@/lib/decimal";
@@ -217,10 +217,11 @@ export function validateListingSymbol(input: string): { ok: true; symbol: string
   return { ok: true, symbol };
 }
 
+/** The instrument goes in the body, never the URL (review finding 12). */
 export function putMarketLink(instrumentId: string, body: { symbol: string } | { noMarketData: true }, fetchImpl?: typeof fetch): Promise<Result> {
   return sendJson(
-    `/api/market-data/links/${encodeURIComponent(instrumentId)}`,
-    { method: "PUT", body },
+    "/api/market-data/links",
+    { method: "PUT", body: { instrumentId, ...body } },
     { notFound: "Manual links can’t be saved on this server yet, or the instrument no longer exists.", failed: "Couldn’t save the link. Try again." },
     fetchImpl
   );

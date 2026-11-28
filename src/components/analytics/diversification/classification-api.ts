@@ -1,9 +1,9 @@
 /**
  * Client calls for the classification editor (TECH_PLAN 7.4, built by WP3):
  *
- * - `PUT /api/analytics/classifications/[instrumentId]` with a partial classification body
+ * - `PUT /api/analytics/classifications/[instrumentToken]` with a partial classification body
  *   (`{ assetClass?, sector?, region? }`, taxonomy values) upserts this user's override.
- * - `DELETE /api/analytics/classifications/[instrumentId]` clears it.
+ * - `DELETE /api/analytics/classifications/[instrumentToken]` clears it.
  *
  * The override version (`overrideUpdatedAt`) travels as a standard conditional header so a
  * route that ignores it still works: `If-Match: "<overrideUpdatedAt>"` when an override
@@ -25,8 +25,9 @@ export type MutationResult =
   | { ok: true; updatedAt: Instant | null }
   | { ok: false; conflict: boolean; message: string };
 
-export function classificationUrl(instrumentId: string): string {
-  return `/api/analytics/classifications/${encodeURIComponent(instrumentId)}`;
+/** The route for one instrument, by the user's instrument token (never the catalogue id). */
+export function classificationUrl(instrumentToken: string): string {
+  return `/api/analytics/classifications/${encodeURIComponent(instrumentToken)}`;
 }
 
 function versionHeaders(version: Instant | null): Record<string, string> {

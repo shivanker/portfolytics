@@ -36,10 +36,11 @@ type DiversificationStateValue = DiversificationContextInfo & {
   setColour: (mode: ColourMode) => void;
   editorOpen: boolean;
   setEditorOpen: (open: boolean) => void;
+  /** The instrument being edited, by the user's instrument token (also in the URL as `edit`). */
   editId: string | null;
-  /** Opens the classification editor on an instrument and scrolls it into view. */
-  editInstrument: (instrumentId: string) => void;
-  setEditId: (instrumentId: string) => void;
+  /** Opens the classification editor on an instrument (by token) and scrolls it into view. */
+  editInstrument: (instrumentToken: string) => void;
+  setEditId: (instrumentToken: string) => void;
 };
 
 const Context = createContext<DiversificationStateValue | null>(null);
@@ -92,13 +93,13 @@ export function DiversificationProvider({
     setColourState(mode);
     mirror("colour", mode === "category" ? null : mode);
   }, []);
-  const setEditId = useCallback((instrumentId: string) => {
-    setEditIdState(instrumentId);
-    mirror("edit", instrumentId);
+  const setEditId = useCallback((instrumentToken: string) => {
+    setEditIdState(instrumentToken);
+    mirror("edit", instrumentToken);
   }, []);
   const editInstrument = useCallback(
-    (instrumentId: string) => {
-      setEditId(instrumentId);
+    (instrumentToken: string) => {
+      setEditId(instrumentToken);
       setEditorOpen(true);
       if (typeof window !== "undefined") {
         window.requestAnimationFrame?.(() => {

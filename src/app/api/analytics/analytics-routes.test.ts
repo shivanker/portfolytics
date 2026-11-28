@@ -23,8 +23,11 @@ vi.mock("@/lib/analytics/services/recompute", () => ({ recomputeValuation: mocks
 vi.mock("@/lib/env", () => ({ env: { ANALYTICS_DEMO_DATA: false } }));
 // Overrides are sealed rows: the routes reach them only through their repository.
 vi.mock("@/lib/vault/repos/classifications", () => mocks.classifications);
+// The route resolves the user's instrument token to the instrument (review finding 12).
+const tokens = vi.hoisted(() => new Map<string, string>());
+vi.mock("@/lib/ledger/instrument-token", () => ({ resolveInstrumentToken: async (_db: unknown, _vault: unknown, token: string) => tokens.get(token) ?? null }));
 
-import { DELETE, PUT } from "@/app/api/analytics/classifications/[instrumentId]/route";
+import { DELETE, PUT } from "@/app/api/analytics/classifications/[instrumentToken]/route";
 import { POST } from "@/app/api/analytics/recompute/route";
 import { GET as getSettings, PUT as putSettings } from "@/app/api/analytics/settings/route";
 import { GET as getStatus } from "@/app/api/analytics/status/route";
@@ -35,7 +38,11 @@ import { testVault } from "@/lib/vault/testing";
 const vault = testVault("user-1");
 
 const unauthorized = () => Object.assign(new Error("Unauthorized"), { status: 401 });
-const params = (instrumentId: string) => ({ params: Promise.resolve({ instrumentId }) });
+/** The route's parameter: the user's token for the instrument. */
+const params = (instrumentId: string) => {
+  const instrumentToken = instrumentIndex(vault, instrumentId);
+  return { params: Promise.resolve({ instrumentToken }) };
+};
 
 function jsonRequest(body: unknown, contentType = "application/json") {
   return new Request("http://localhost/api/analytics/x", { method: "PUT", headers: { "Content-Type": contentType }, body: typeof body === "string" ? body : JSON.stringify(body) });
@@ -101,14 +108,25 @@ describe("POST /api/analytics/recompute", () => {
   });
 });
 
-describe("/api/analytics/classifications/[instrumentId]", () => {
-  it("answers 404 for an instrument the user never held (another tenant's id)", async () => {
+describe("/api/analytics/classifications/[instrumentToken]", () => {
+  beforeEach(() => {
+    tokens.clear();
+    tokens.set(instrumentIndex(vault, "ins-1"), "ins-1");
+  });
+
+  it("answers 404 for a token that names nothing of the user's, and for an instrument the user never held", async () => {
     mocks.prisma.transaction.findFirst.mockResolvedValue(null);
     mocks.prisma.valuationSnapshot.findUnique.mockResolvedValue(null);
     const put = await PUT(jsonRequest({ sector: "ENERGY" }), params("foreign-instrument"));
     expect(put.status).toBe(404);
+    expect(await put.json()).toEqual({ error: "Instrument not found" });
     const del = await DELETE(new Request("http://localhost", { method: "DELETE" }), params("foreign-instrument"));
     expect(del.status).toBe(404);
+    // A token that resolves, for an instrument the user does not hold: the same 404.
+    tokens.set(instrumentIndex(vault, "foreign-instrument"), "foreign-instrument");
+    const held = await PUT(jsonRequest({ sector: "ENERGY" }), params("foreign-instrument"));
+    expect(held.status).toBe(404);
+    expect(await held.json()).toEqual({ error: "Instrument not found" });
     expect(mocks.prisma.transaction.findFirst).toHaveBeenCalledWith({ where: { userId: "user-1", instrumentIndex: instrumentIndex(vault, "foreign-instrument") }, select: { id: true } });
     expect(mocks.classifications.saveClassification).not.toHaveBeenCalled();
     expect(mocks.classifications.deleteClassification).not.toHaveBeenCalled();

@@ -80,7 +80,7 @@ export function BreakdownTable({ error }: { error: SectionError | null }) {
                 const rowId = `${titleId}-${slice.bucket}`;
                 const folded = map.folded.some((f) => f.bucket === slice.bucket);
                 const ret = showReturn ? bucketReturnText(slice, dimension === "currency") : null;
-                const firstUnclassified = slice.isUnclassified ? slice.members.find((m) => m.instrumentId)?.instrumentId : undefined;
+                const firstUnclassified = slice.isUnclassified ? slice.members.find((m) => m.instrumentToken)?.instrumentToken ?? undefined : undefined;
                 return (
                   <Fragment key={slice.bucket}>
                     <tr className={expanded ? "bg-row-hover" : "is-hoverable"}>

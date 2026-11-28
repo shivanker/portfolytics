@@ -156,11 +156,11 @@ export function holdingsReturnHref(globalQuery: string, savedLocal: string | nul
   return hrefWith("/holdings", params);
 }
 
-/** Link to a position's detail: global parameters plus the row's account. */
-export function holdingDetailHref(row: Pick<HoldingRow, "instrumentId" | "accountId">, globalQuery: string): string {
+/** Link to a position's detail (by the user's instrument token): global parameters plus the row's account. */
+export function holdingDetailHref(row: Pick<HoldingRow, "instrumentToken" | "accountId">, globalQuery: string): string {
   const params = new URLSearchParams(globalQuery);
   params.set(PARAM.account, row.accountId);
-  return hrefWith(`/holdings/${encodeURIComponent(row.instrumentId)}`, params);
+  return hrefWith(`/holdings/${encodeURIComponent(row.instrumentToken)}`, params);
 }
 
 /** Global parameters of a URL as a query string (for links that keep scope, period and benchmark). */

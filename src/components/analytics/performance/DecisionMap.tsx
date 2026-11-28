@@ -146,7 +146,7 @@ export function DecisionMap({ holdings, linkQuery, error }: { holdings: Performa
   }
 
   function open(index: number) {
-    router.push(holdingHref(placed[index].row.instrumentId, linkQuery));
+    router.push(holdingHref(placed[index].row.instrumentToken, linkQuery));
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -182,7 +182,7 @@ export function DecisionMap({ holdings, linkQuery, error }: { holdings: Performa
     rows: split.plotted.map((row) => ({
       key: `${row.instrumentId}|${row.accountIds.join(",")}`,
       header: (
-        <Link href={holdingHref(row.instrumentId, linkQuery)} className="row-link">
+        <Link href={holdingHref(row.instrumentToken, linkQuery)} className="row-link">
           {row.name}
         </Link>
       ),
@@ -352,7 +352,7 @@ export function DecisionMap({ holdings, linkQuery, error }: { holdings: Performa
               <ul className="m-0 list-none p-0">
                 {split.omitted.map((row) => (
                   <li key={`${row.instrumentId}|${row.accountIds.join(",")}`}>
-                    <Link href={holdingHref(row.instrumentId, linkQuery)} className="row-link">
+                    <Link href={holdingHref(row.instrumentToken, linkQuery)} className="row-link">
                       {row.name}
                     </Link>{" "}
                     · {returnReason(row.irr)}

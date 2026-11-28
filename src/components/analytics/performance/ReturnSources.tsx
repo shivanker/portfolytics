@@ -14,14 +14,15 @@ import { displaySign, formatDateRange, formatGbp, formatReturn, moneyTone, plura
 
 export const TOP_SOURCES = 5;
 
-export function holdingHref(instrumentId: string, linkQuery: string): string {
-  return `/holdings/${encodeURIComponent(instrumentId)}${linkQuery ? `?${linkQuery}` : ""}`;
+/** Holding detail by the user's instrument token (never the catalogue id). */
+export function holdingHref(instrumentToken: string, linkQuery: string): string {
+  return `/holdings/${encodeURIComponent(instrumentToken)}${linkQuery ? `?${linkQuery}` : ""}`;
 }
 
 function HoldingName({ row, linkQuery }: { row: HoldingPerformanceRow; linkQuery: string }) {
   return (
     <span className="inline-flex flex-wrap items-baseline gap-x-1.5">
-      <Link href={holdingHref(row.instrumentId, linkQuery)} className="row-link" title={row.symbol ? `${row.name} (${row.symbol})` : row.name}>
+      <Link href={holdingHref(row.instrumentToken, linkQuery)} className="row-link" title={row.symbol ? `${row.name} (${row.symbol})` : row.name}>
         {row.symbol ?? row.name}
       </Link>
       {row.symbol ? <span className="sr-only">{row.name}</span> : null}

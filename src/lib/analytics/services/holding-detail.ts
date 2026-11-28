@@ -4,6 +4,7 @@
  * is given. Returns null (the page answers 404) unless the user has transactions for the
  * instrument in those accounts.
  */
+import { instrumentToken } from "@/lib/ledger/instrument-token";
 import type { TransactionType } from "@prisma/client";
 import { addDays, daysBetween, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import { chartMoney, chartPrice, exactString, moneyString, statRatio, toStatFloat } from "@/lib/analytics/math/boundary";
@@ -136,6 +137,7 @@ async function computeDetail(ctx: AnalyticsContext, instrumentId: string, accoun
     accountFilter,
     instrument: {
       id: instrumentId,
+      token: instrumentToken(ctx.vault, instrumentId),
       name: info?.name ?? instrumentId,
       symbol: info?.symbol ?? null,
       isin: info?.isin ?? null,
@@ -353,6 +355,7 @@ async function emptyDetail(ctx: AnalyticsContext, instrumentId: string, accountF
     accountFilter,
     instrument: {
       id: instrumentId,
+      token: instrumentToken(ctx.vault, instrumentId),
       name: info?.name ?? instrumentId,
       symbol: info?.symbol ?? null,
       isin: info?.isin ?? null,

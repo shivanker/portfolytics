@@ -1,19 +1,22 @@
 /**
- * The Transactions page's optional filter (`/transactions?instrumentId=…&accountId=…`), used by
- * the holding detail's "Open in Transactions" link, and its optional `event=<id>`, which names
+ * The Transactions page's optional filter (`/transactions?instrument=<token>&accountId=…`), used
+ * by the holding detail's "Open in Transactions" link, and its optional `event=<id>`, which names
  * one ledger event to show on arrival even when it is older than the newest 500 rows listed
- * (UX review item 10). Ids are validated before any query, and every query keeps `userId`, so
- * a foreign or unknown id matches nothing and reveals no name.
+ * (UX review item 10). The instrument is named by the user's instrument token, never its catalogue
+ * id (review finding 12; src/lib/ledger/instrument-token.ts). Values are validated before any
+ * query, and every query keeps `userId`, so a foreign or unknown token or id matches nothing and
+ * reveals no name.
  */
 import type { PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import type { Decimal } from "@/lib/decimal";
 import type { VaultContext } from "@/lib/vault/context";
 import { getAccount, getAccounts } from "@/lib/vault/repos/accounts";
-import { getTransaction, hasInstrumentTransaction, listNewestTransactions, type VaultTransaction } from "@/lib/vault/repos/transactions";
+import { INSTRUMENT_TOKEN_PATTERN, resolveInstrumentToken } from "@/lib/ledger/instrument-token";
+import { getTransaction, listNewestTransactions, type VaultTransaction } from "@/lib/vault/repos/transactions";
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-export type TransactionFilterInput = { instrumentId: string | null; accountId: string | null };
+export type TransactionFilterInput = { instrumentToken: string | null; accountId: string | null };
 
 type ParamValue = string | string[] | undefined;
 
@@ -24,14 +27,15 @@ function single(value: ParamValue): string | null {
   return ID.test(trimmed) ? trimmed : null;
 }
 
-/** Reads the two optional ids; anything malformed is ignored. */
+/** Reads the instrument token and the account id; anything malformed is ignored. */
 export function parseTransactionFilter(params: Record<string, ParamValue>): TransactionFilterInput {
-  return { instrumentId: single(params.instrumentId), accountId: single(params.accountId) };
+  const token = single(params.instrument);
+  return { instrumentToken: token && INSTRUMENT_TOKEN_PATTERN.test(token) ? token : null, accountId: single(params.accountId) };
 }
 
 export type ResolvedTransactionFilter = {
   active: boolean;
-  instrument: { id: string; label: string } | null;
+  instrument: { token: string; label: string } | null;
   account: { id: string; label: string } | null;
 };
 
@@ -40,23 +44,25 @@ export type ResolvedTransactionFilter = {
  * when the user has a transaction in it, an account only when the user owns it.
  */
 export async function resolveTransactionFilter(prisma: PrismaClient, vault: VaultContext, filter: TransactionFilterInput): Promise<ResolvedTransactionFilter> {
+  const instrumentId = filter.instrumentToken ? await resolveInstrumentToken(prisma, vault, filter.instrumentToken) : null;
   const [instrument, accountRow] = await Promise.all([
-    filter.instrumentId && (await hasInstrumentTransaction(prisma, vault, filter.instrumentId))
-      ? prisma.instrument.findUnique({ where: { id: filter.instrumentId }, select: { name: true, symbol: true } })
-      : Promise.resolve(null),
+    instrumentId ? prisma.instrument.findUnique({ where: { id: instrumentId }, select: { name: true, symbol: true } }) : Promise.resolve(null),
     filter.accountId ? getAccount(prisma, vault, filter.accountId) : Promise.resolve(null)
   ]);
   const instrumentName = instrument ? `${instrument.name}${instrument.symbol ? ` (${instrument.symbol})` : ""}` : null;
   return {
-    active: filter.instrumentId !== null || filter.accountId !== null,
-    instrument: filter.instrumentId ? { id: filter.instrumentId, label: instrumentName ?? "An instrument you have no transactions in" } : null,
+    active: filter.instrumentToken !== null || filter.accountId !== null,
+    instrument: filter.instrumentToken ? { token: filter.instrumentToken, label: instrumentName ?? "An instrument you have no transactions in" } : null,
     account: filter.accountId ? { id: filter.accountId, label: accountRow?.name ?? "An account that is not yours" } : null
   };
 }
 
-/** The link to this page filtered to one holding (and one account when the view is narrowed to it). */
-export function transactionsHref(instrumentId: string, accountId?: string | null, eventId?: string | null): string {
-  const params = new URLSearchParams({ instrumentId });
+/**
+ * The link to this page filtered to one holding, by the user's instrument token (and one account
+ * when the view is narrowed to it).
+ */
+export function transactionsHref(instrumentToken: string, accountId?: string | null, eventId?: string | null): string {
+  const params = new URLSearchParams({ instrument: instrumentToken });
   if (accountId) params.set("accountId", accountId);
   if (eventId) params.set("event", eventId);
   return `/transactions?${params.toString()}`;
@@ -143,7 +149,7 @@ export async function loadTransactionsView(
 ): Promise<TransactionsView> {
   const [resolved, rows, eventRow] = await Promise.all([
     resolveTransactionFilter(prisma, vault, filter),
-    listNewestTransactions(prisma, vault, { accountId: filter.accountId, instrumentId: filter.instrumentId, take: TRANSACTIONS_PAGE_LIMIT }),
+    listNewestTransactions(prisma, vault, { accountId: filter.accountId, instrumentToken: filter.instrumentToken, take: TRANSACTIONS_PAGE_LIMIT }),
     eventId ? getTransaction(prisma, vault, eventId) : Promise.resolve(null)
   ]);
   const [transactions, events] = await Promise.all([toLedgerRows(prisma, vault, rows), toLedgerRows(prisma, vault, eventRow ? [eventRow] : [])]);
