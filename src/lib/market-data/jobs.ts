@@ -21,8 +21,14 @@ import type { InstrumentFacts } from "@/lib/market-data/facts";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
 
-/** The cron route's budget: well inside a 60-second serverless limit. */
-export const CRON_BUDGET_MS = 45_000;
+/**
+ * The cron route's budget. The platform runs the cron once a day (Vercel Hobby) and lets it run
+ * 300 s, so one run must refresh every listing: providers are paced at least
+ * `MARKET_DATA_MIN_INTERVAL_MS` (1.5 s) apart, which makes this about 135 listings a run. It
+ * stays far enough inside the route's `maxDuration` for the one provider request that may still
+ * be running when it ends (docs/DEPLOYMENT.md "The daily cron").
+ */
+export const CRON_BUDGET_MS = 210_000;
 /** The post-import backfill's budget: the import response should not wait long. */
 export const POST_IMPORT_BUDGET_MS = 10_000;
 /** One prepare call's budget: short calls the client repeats while it shows progress. */

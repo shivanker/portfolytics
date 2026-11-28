@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1 --port 3101",
     "build": "prisma generate && next build",
+    "vercel-build": "tsx scripts/deploy-migrations.ts check && npm run build && tsx scripts/deploy-migrations.ts apply",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

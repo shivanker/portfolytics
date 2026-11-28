@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "buildCommand": "npm run vercel-build",
+  "regions": ["iad1"],
+  "crons": [
+    { "path": "/api/cron/market-data", "schedule": "0 5 * * *" }
+  ]
+}

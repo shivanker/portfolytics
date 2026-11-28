@@ -332,7 +332,7 @@ export async function createImportPreview(params: {
               : null
         }))
       });
-    }, { maxWait: 5_000, timeout: 30_000 })
+    }, { maxWait: LEDGER_TRANSACTION_LIMITS.maxWaitMs, timeout: LEDGER_TRANSACTION_LIMITS.timeoutMs })
     .catch((error: unknown) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         throw Object.assign(new Error("Raw payload is already attached to an import batch"), {
@@ -396,7 +396,14 @@ function reviveCanonical(input: unknown): CanonicalTransaction {
   };
 }
 
-const serializableAttempts = 4;
+/**
+ * The ledger transactions' limits: the staging transaction of a preview, and each attempt of
+ * the serializable commit, rollback, and discard (retried on a serialization failure). A request
+ * that runs one of them can take up to `attempts × (maxWaitMs + timeoutMs)` in them; the routes'
+ * platform durations are set above that (docs/DEPLOYMENT.md "Function durations").
+ */
+export const LEDGER_TRANSACTION_LIMITS = { attempts: 4, maxWaitMs: 5_000, timeoutMs: 30_000 } as const;
+const serializableAttempts = LEDGER_TRANSACTION_LIMITS.attempts;
 /** NEW rows inserted per statement at commit. */
 const INSERT_CHUNK = 1000;
 
@@ -408,8 +415,8 @@ export async function withSerializableRetry<T>(
     try {
       return await prisma.$transaction(operation, {
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-        maxWait: 5_000,
-        timeout: 30_000,
+        maxWait: LEDGER_TRANSACTION_LIMITS.maxWaitMs,
+        timeout: LEDGER_TRANSACTION_LIMITS.timeoutMs,
       });
     } catch (error) {
       const retryable =

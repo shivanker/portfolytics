@@ -6,6 +6,13 @@ import { requireApiVault } from "@/lib/security/auth";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 /**
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
+ * Hobby plan's maximum: up to four serializable rollback attempts of at most 35 s each
+ * (`LEDGER_TRANSACTION_LIMITS`), then the valuation rebuild.
+ */
+export const maxDuration = 300;
+
+/**
  * Rolls back an import batch, then rebuilds the valuation in the same request. The rollback
  * stands whatever happens after it; `afterRollback` reports the rebuild's status. The answer is
  * the batch's bounded outcome (`importBatchOutcome`).

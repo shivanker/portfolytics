@@ -1,7 +1,15 @@
+// "native" is the machine that runs `prisma generate`; "rhel-openssl-3.0.x" is Vercel's function
+// runtime (Amazon Linux 2023), so the deployed client always has its query engine even when the
+// client was generated elsewhere (docs/DEPLOYMENT.md "Database connections").
 generator client {
-  provider = "prisma-client-js"
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
 }
 
+// DATABASE_URL: the application's connection; on Neon, the pooled one (transaction mode, the
+// host with -pooler). DIRECT_DATABASE_URL: the direct one, used only by the Prisma CLI
+// (`prisma migrate deploy` takes a session-level advisory lock a transaction pooler does not
+// keep). Locally both name the Compose database.
 datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")

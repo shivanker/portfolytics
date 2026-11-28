@@ -7,6 +7,13 @@ import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 
 /**
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): a
+ * forced valuation rebuild (about 7.5 s measured for 18,000 transactions over ten years) with a
+ * wide margin for a slower platform CPU.
+ */
+export const maxDuration = 120;
+
+/**
  * Rebuilds the session user's valuation inline (forced) and answers 200 with
  * `{ result: { status: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY", runId? }, valuation }`, where
  * `valuation` is the same object `GET /api/analytics/status` returns. A failed build answers

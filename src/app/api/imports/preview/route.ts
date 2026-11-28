@@ -6,6 +6,13 @@ import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 
 /**
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): above
+ * the staging transaction's 35 s (`LEDGER_TRANSACTION_LIMITS`) plus inflating, parsing, and
+ * sealing a file at the 20,000-row cap (about 10 s measured).
+ */
+export const maxDuration = 120;
+
+/**
  * Stages an uploaded statement and answers its preview (src/lib/import/statements.ts).
  *
  * The body is a multipart form, read under a hard size cap before anything else:

@@ -28,12 +28,9 @@ const nextConfig = {
       }
     ];
   },
-  turbopack: { root },
-  experimental: {
-    serverActions: {
-      bodySizeLimit: "8mb"
-    }
-  }
+  turbopack: { root }
+  // No server actions exist, so Next.js's 1 MB default for their bodies stands. (An earlier
+  // "8mb" here could never be reached: the platform refuses request bodies above 4.5 MB.)
 };
 
 export default nextConfig;

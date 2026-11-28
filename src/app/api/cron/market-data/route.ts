@@ -7,6 +7,12 @@ import { prisma } from "@/lib/prisma";
 import { sweepExpiredSessions } from "@/lib/security/session-store";
 
 export const dynamic = "force-dynamic";
+/**
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
+ * Hobby plan's maximum. The refresh's own 210 s budget (`CRON_BUDGET_MS`) stops starting new
+ * work first; a provider request that started can overrun it by its timeout and one retry.
+ */
+export const maxDuration = 300;
 
 /**
  * The scheduled market-data refresh, for a platform cron: `GET` with

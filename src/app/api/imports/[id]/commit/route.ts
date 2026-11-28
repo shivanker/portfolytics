@@ -7,6 +7,14 @@ import { requireApiVault } from "@/lib/security/auth";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 /**
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
+ * Hobby plan's maximum: up to four serializable commit attempts of at most 35 s each
+ * (`LEDGER_TRANSACTION_LIMITS`), then the 10 s post-import backfill (plus one provider unit's
+ * overrun) and the valuation rebuild.
+ */
+export const maxDuration = 300;
+
+/**
  * Commits a staged import, then, in the same request, backfills market data for instruments
  * new to the ledger (time-budgeted) and rebuilds the valuation. The commit stands whatever
  * happens after it; `afterCommit` reports the follow-up's statuses and counts. The answer is the

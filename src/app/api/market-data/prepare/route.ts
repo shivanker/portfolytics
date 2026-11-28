@@ -6,6 +6,13 @@ import { requireApiVault } from "@/lib/security/auth";
 import { rebuildValuation } from "@/lib/valuation/persist";
 
 /**
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): one 8
+ * s prepare step (`PREPARE_BUDGET_MS`) plus one provider unit's overrun, then the valuation
+ * rebuild when nothing is left.
+ */
+export const maxDuration = 120;
+
+/**
  * One short, budgeted step of preparing market data for the session user's portfolio after
  * an import: symbol resolution against the user's own trades, then backfills of listings that
  * still need their history. Answers counts and statuses only:
