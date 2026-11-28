@@ -69,7 +69,7 @@ export default async function SettingsPage() {
           <section className="rounded-lg border border-line bg-panel p-5">
             <h2 className="text-lg font-semibold">Data ownership</h2>
             <p className="mt-2 text-sm text-slate-600">
-              Export your normalized user data as JSON. Database-level backups are available through Docker scripts.
+              Export your normalized user data as JSON.
             </p>
             <a
               className="focus-ring mt-4 inline-block rounded bg-ink px-4 py-2 font-medium text-white"

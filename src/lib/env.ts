@@ -14,7 +14,7 @@ export const DEFAULT_YAHOO_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 const envSchema = z.object({
-  APP_URL: z.string().url().default("http://localhost:3000"),
+  APP_URL: z.string().url().default("http://localhost:3101"),
   AUTH_SECRET: z.string().min(32).default("development-auth-secret-change-me-please"),
   DATABASE_URL: z
     .string()
