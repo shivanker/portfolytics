@@ -144,7 +144,16 @@ function guarded<T>(read: () => T): T | undefined {
   }
 }
 
+/**
+ * The error's class: for an `Error`, its `name` when that is an identifier other than "Error"
+ * (the project's and Prisma's errors set it, and it survives minification in a production
+ * build, where constructor names do not); otherwise its constructor's name.
+ */
 function errorClass(error: object): string {
+  if (error instanceof Error) {
+    const own = guarded(() => error.name);
+    if (typeof own === "string" && own !== "Error" && CLASS_PATTERN.test(own)) return own;
+  }
   const name = guarded(() => (error as { constructor?: { name?: unknown } }).constructor?.name);
   return typeof name === "string" && CLASS_PATTERN.test(name) ? name : "Error";
 }
