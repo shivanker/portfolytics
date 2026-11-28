@@ -26,6 +26,50 @@ const params = { params: Promise.resolve({ id: "batch-1" }) };
 const request = () => new Request("http://localhost/api/imports/batch-1", { method: "POST" });
 const outcome = { marketData: { status: "NOTHING_TO_DO" }, valuation: { status: "BUILT", runId: "run-1" } };
 
+/** A synthetic batch as the ingestion functions return it (rows included for a commit). */
+function batchOf(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "batch-1",
+    userId: "user-1",
+    rawPayloadId: "raw-1",
+    status: "COMMITTED",
+    source: "CSV",
+    filename: "synthetic.csv",
+    statement: null,
+    rowCount: 3,
+    insertedCount: 3,
+    skippedCount: 0,
+    duplicateCount: 0,
+    conflictCount: 0,
+    errorCount: 0,
+    heldOutCount: 0,
+    committedAt: new Date("2025-01-02T03:04:05.000Z"),
+    rolledBackAt: null,
+    createdAt: new Date("2025-01-02T03:00:00.000Z"),
+    updatedAt: new Date("2025-01-02T03:04:05.000Z"),
+    ...overrides
+  };
+}
+
+/** What the routes answer for `batchOf(overrides)`: the bounded outcome. */
+function answerFor(overrides: Record<string, unknown> = {}, evidence = { stored: 0, duplicate: 0, conflict: 0 }) {
+  const batch = batchOf(overrides);
+  return {
+    id: batch.id,
+    status: batch.status,
+    rowCount: batch.rowCount,
+    insertedCount: batch.insertedCount,
+    duplicateCount: batch.duplicateCount,
+    conflictCount: batch.conflictCount,
+    errorCount: batch.errorCount,
+    skippedCount: batch.skippedCount,
+    heldOutCount: batch.heldOutCount,
+    committedAt: batch.committedAt === null ? null : (batch.committedAt as Date).toISOString(),
+    rolledBackAt: batch.rolledBackAt === null ? null : (batch.rolledBackAt as Date).toISOString(),
+    evidence
+  };
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.requireApiVault.mockResolvedValue(mocks.vault);
@@ -34,12 +78,37 @@ beforeEach(() => {
 
 describe("POST /api/imports/[id]/commit", () => {
   it("commits, then backfills and rebuilds in the same request", async () => {
-    mocks.commitImportBatch.mockResolvedValue({ id: "batch-1", status: "COMMITTED", insertedCount: 3 });
+    mocks.commitImportBatch.mockResolvedValue({ ...batchOf(), rows: [] });
     const response = await commit(request(), params);
     expect(response.status).toBe(200);
     expect(mocks.commitImportBatch).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, "batch-1", { acceptSelfCheckFailure: false });
     expect(mocks.rebuildAfterLedgerChange).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, { backfill: true });
-    expect(await response.json()).toEqual({ id: "batch-1", status: "COMMITTED", insertedCount: 3, afterCommit: outcome });
+    expect(await response.json()).toEqual({ ...answerFor(), afterCommit: outcome });
+  });
+
+  // The platform refuses a buffered response above 4.5 MB; a 20,000-row commit that had stood
+  // must not look failed. Rows and the statement summary stay out of the answer.
+  it("answers the batch's bounded outcome, never its rows or statement summary", async () => {
+    const heldOut = Array.from({ length: 3 }, (_, i) => ({ location: `row ${i}`, reason: "synthetic", text: `synthetic-held-out-${i}` }));
+    const evidence = (disposition: string) => ({ accountKey: "k", account: { institutionSlug: "manual", name: "n", durableKey: "d" }, asOf: "2025-01-01T00:00:00.000Z", positions: null, cash: null, preview: { disposition: "NEW" }, result: { disposition } });
+    const statement = {
+      format: "generic-csv",
+      options: { account: null, accountType: null },
+      period: null,
+      accounts: [],
+      heldOut,
+      notes: [],
+      warnings: [],
+      selfCheck: null,
+      evidence: [evidence("STORED"), evidence("STORED"), evidence("DUPLICATE"), evidence("CONFLICT")]
+    };
+    const rows = Array.from({ length: 5 }, (_, i) => ({ id: `row-${i}`, canonical: { description: `synthetic-row-${i}` } }));
+    mocks.commitImportBatch.mockResolvedValue({ ...batchOf({ statement }), rows });
+    const response = await commit(request(), params);
+    const text = await response.text();
+    expect(text).not.toContain("synthetic-row-");
+    expect(text).not.toContain("synthetic-held-out-");
+    expect(JSON.parse(text).evidence).toEqual({ stored: 2, duplicate: 1, conflict: 1 });
   });
 
   it("passes the user's confirmation of a failed self-check, and only an explicit true", async () => {
@@ -79,11 +148,12 @@ describe("POST /api/imports/[id]/commit", () => {
 
 describe("POST /api/imports/[id]/rollback", () => {
   it("rolls back, then rebuilds without a market-data backfill", async () => {
-    mocks.rollbackImportBatch.mockResolvedValue({ id: "batch-1", status: "ROLLED_BACK" });
+    const rolledBack = { status: "ROLLED_BACK", rolledBackAt: new Date("2025-01-03T00:00:00.000Z") };
+    mocks.rollbackImportBatch.mockResolvedValue(batchOf(rolledBack));
     const response = await rollback(request(), params);
     expect(response.status).toBe(200);
     expect(mocks.rebuildAfterLedgerChange).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, { backfill: false });
-    expect(await response.json()).toEqual({ id: "batch-1", status: "ROLLED_BACK", afterRollback: outcome });
+    expect(await response.json()).toEqual({ ...answerFor(rolledBack), afterRollback: outcome });
   });
 });
 

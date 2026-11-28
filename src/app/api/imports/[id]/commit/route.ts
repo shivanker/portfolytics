@@ -1,4 +1,5 @@
 import { jsonError, noStoreJson } from "@/lib/api/response";
+import { importBatchOutcome } from "@/lib/import/batch-outcome";
 import { readBoundedBody } from "@/lib/import/upload";
 import { commitImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
@@ -8,7 +9,9 @@ import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 /**
  * Commits a staged import, then, in the same request, backfills market data for instruments
  * new to the ledger (time-budgeted) and rebuilds the valuation. The commit stands whatever
- * happens after it; `afterCommit` reports the follow-up's statuses and counts.
+ * happens after it; `afterCommit` reports the follow-up's statuses and counts. The answer is the
+ * batch's bounded outcome (`importBatchOutcome`: counts and evidence outcomes, never its rows or
+ * statement summary), so a large commit cannot exceed the platform's response limit.
  *
  * Optional JSON body `{ "acceptSelfCheckFailure": true }`: the user has seen which of the
  * statement's own figures its rows do not reproduce and commits anyway. Without it, a statement
@@ -37,7 +40,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const options = await commitOptions(request);
     const batch = await commitImportBatch(prisma, vault, id, options);
     const afterCommit = await rebuildAfterLedgerChange(prisma, vault, { backfill: true });
-    return noStoreJson({ ...batch, afterCommit });
+    return noStoreJson({ ...importBatchOutcome(batch), afterCommit });
   } catch (error) {
     const code = errorCode(error);
     if (code) return noStoreJson({ error: (error as Error).message, code }, { status: 409 });

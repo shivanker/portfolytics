@@ -1,4 +1,5 @@
 import { jsonError, noStoreJson } from "@/lib/api/response";
+import { importBatchOutcome } from "@/lib/import/batch-outcome";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
@@ -6,7 +7,8 @@ import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 /**
  * Rolls back an import batch, then rebuilds the valuation in the same request. The rollback
- * stands whatever happens after it; `afterRollback` reports the rebuild's status.
+ * stands whatever happens after it; `afterRollback` reports the rebuild's status. The answer is
+ * the batch's bounded outcome (`importBatchOutcome`).
  */
 export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -14,7 +16,7 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
     const { id } = await params;
     const batch = await rollbackImportBatch(prisma, vault, id);
     const afterRollback = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
-    return noStoreJson({ ...batch, afterRollback });
+    return noStoreJson({ ...importBatchOutcome(batch), afterRollback });
   } catch (error) {
     return jsonError(error);
   }

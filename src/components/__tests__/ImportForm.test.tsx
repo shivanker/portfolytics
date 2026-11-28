@@ -42,7 +42,7 @@ let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   fetchMock = vi.fn(async (url: string) => {
     if (url === "/api/imports/preview") return json(PREVIEW);
-    if (url === "/api/imports/batch-1/commit") return json({ insertedCount: 1, duplicateCount: 1, conflictCount: 0, statement: { evidence: [{ result: { disposition: "STORED" } }] } });
+    if (url === "/api/imports/batch-1/commit") return json({ insertedCount: 1, duplicateCount: 1, conflictCount: 0, evidence: { stored: 1, duplicate: 0, conflict: 0 } });
     return json({ status: "DONE", instrumentsPending: 0, listingsPending: 0 });
   });
   vi.stubGlobal("fetch", fetchMock);

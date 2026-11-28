@@ -116,12 +116,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
         setError(json.error ?? "The commit failed.");
         return;
       }
-      const evidence = { stored: 0, duplicate: 0, conflict: 0 };
-      for (const ev of (json.statement?.evidence ?? []) as Array<{ result?: { disposition: string } }>) {
-        if (ev.result?.disposition === "STORED") evidence.stored += 1;
-        if (ev.result?.disposition === "DUPLICATE") evidence.duplicate += 1;
-        if (ev.result?.disposition === "CONFLICT") evidence.conflict += 1;
-      }
+      const evidence = { stored: json.evidence?.stored ?? 0, duplicate: json.evidence?.duplicate ?? 0, conflict: json.evidence?.conflict ?? 0 };
       setCommitted({ insertedCount: json.insertedCount, duplicateCount: json.duplicateCount, conflictCount: json.conflictCount, evidence });
       setPreview(null);
       await prepareMarketData();
