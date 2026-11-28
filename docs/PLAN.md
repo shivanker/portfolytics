@@ -69,7 +69,8 @@ an unlocked script, never by an operator alone.
 | WP5 | Encrypted schema, vault repositories, guardrail tests | done |
 | WP6 | Statement formats and upload flow | done |
 | WP7 | Vercel and Neon deployment | not started |
-| WP8 | Security review and hardening | not started |
+| WP8 | Security review | first review done; second pass after WP9 |
+| WP9 | Fixes from the security review | not started |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -726,6 +727,45 @@ envelope and AAD, session and cookie handling, recovery, throttling, every place
 could persist or leak (logs, errors, caches, URLs, responses, module state), and whether the
 guardrail tests would actually catch a regression. Findings are fixed or recorded here with
 a reason.
+
+## WP9: fixes from the security review
+
+The review is `docs/reviews/2026-11-28-security-review.md`. Its verdict: the cryptographic
+core keeps the promise and nothing blocks a private deployment; five findings must be fixed
+before public sign-up. All thirteen are addressed here except where a ruling says otherwise.
+Finding numbers are the review's.
+
+| # | Ruling |
+|---|---|
+| 1 | Fix. A shared market link stores only what is not derived from a user: status, method, listing, provider hints, and a pass or fail flag. Cross-check figures go back in the response of the request that ran them and nowhere else. No candidate detail holds ledger dates or trade currencies. The cross-check's FX request starts at the instrument's `neededFrom`. |
+| 2 | Fix. No shared catalogue row carries a timestamp finer than a day that an import can set: drop or truncate `updatedAt` and `checkedAt` on `Instrument`, `InstrumentAlias`, `InstrumentMarketLink`, and `Institution`. Shared `Institution` rows come only from the seeded catalogue; an import never creates one, and a user-supplied institution name lives only in the sealed account payload. Fetch-audit and listing times stay exact and the privacy model says so. |
+| 3 | Fix. Settings gains "issue a new recovery code": it re-checks the password (the password-change throttle lane), re-wraps the data key under a new code with a conditional update, and shows the code once. Sign-up and recovery ask the user to type part of the code back before continuing. |
+| 4 | Fix. A user is valued from a shared link only after their own priced trades pass the cross-check in their own request; a failure makes it an estimate for that user with a valuation issue, never a market price. Candidates from a strong identifier (ISIN, FIGI) are tried before a symbol the file supplied. |
+| 5 | Fix what code can: a small in-process cap on concurrent scrypt derivations that answers 429 when full, error handling on the health route, and a size check of its own on the preview route. The platform rate limits (sign-in, sign-up, recovery, and the heavy signed-in routes, per address or per user) go on WP7's checklist. |
+| 6 | Fix. Log id fields are an allow-list of keys whose values must be shaped like the ids the system makes; catalogue instrument ids are not loggable; an error `code` is accepted only in known shapes. |
+| 7 | Fix the guard to cover every function-valued property of the console. The two platform checks (a canary error from a page, a route, and an unawaited rejection read back from the platform's log; `Cache-Control` through the CDN) go on WP7's checklist. |
+| 8 | Fix. The debug window carries a keyed tag over the user id and end time, verified where the keys are in hand, and a window ending more than 120 minutes ahead is refused. |
+| 9 | Fix the session. The cookie carries a random session key and a session id; the data key is stored wrapped under that session key in a `Session` row (a new wrap purpose with its own regression vector). Sign-out deletes the row, so it really ends that session; sign-out everywhere, a password change, and recovery delete all of the user's rows. Expired rows are swept at sign-in and by the daily cron. Rotating the data key at recovery is not built; the privacy model says what that leaves open. |
+| 10 | Fix three: read the ledger in order of trade date then id (ids are monotonic and bound by the additional authenticated data), with no expected figure changing; keep an authenticated copy of the valuation fingerprint in the sealed meta; at sign-in, check the stored public key against the one derived from the unwrapped private key. Record the rest in the privacy model's "Integrity". |
+| 11 | Fix. The export answers only a same-origin request, and the application sends a Content-Security-Policy, `X-Content-Type-Options`, a frame-ancestors rule, and a `Referrer-Policy`. |
+| 12 | Fix. URLs and route parameters address an instrument by the user's own instrument token, resolved in the request; no catalogue instrument id appears in a path or query string. |
+| 13 | Fix. Stored money text is accepted only as `-?\d+(\.\d{1,12})?` in both modes of the exact sum, and the JSON fast check refuses an own `__proto__` key. |
+
+Also in this package:
+
+- **Guardrail gaps the review named.** A manifest rule that every `Json` and free-text field of
+  a shared model names its source (provider, operator, or derived from a user) and that none is
+  derived from a user; an at-rest run with market data on and a provider that returns bars,
+  asserting the shared rows hold no ratio and no date other than `neededFrom`; tamper cases
+  generated from the manifest's authenticated-copy lists; route discovery by importing each
+  route module and reading its exports.
+- **`docs/PRIVACY_MODEL.md`** gets the review's nine corrections, each adjusted to what this
+  package fixes.
+- **Staged uploads.** A staged batch that was never committed can be discarded by its user
+  (batch, rows, and raw payload). Nothing expires on its own.
+
+The rules of every package apply: no expected figure changes, and every fix arrives with the
+test that would have caught the finding.
 
 ## Open questions for the owner
 
