@@ -218,13 +218,17 @@ export async function findByImportIdentity(db: Db, vault: VaultContext, accountI
   return row ? decode(vault, row) : null;
 }
 
-/** The user's whole ledger in ledger order: trade date, then creation time, then id. */
+/**
+ * The user's whole ledger in ledger order: trade date, then creation time, then id. One raw
+ * query (noticeably faster than `findMany` for a whole ledger); same columns, same values.
+ */
 export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTransaction[]> {
-  const rows = await db.transaction.findMany({
-    where: { userId: vault.userId },
-    select: SELECT,
-    orderBy: [{ tradeDate: "asc" }, { createdAt: "asc" }, { id: "asc" }]
-  });
+  const rows = await db.$queryRaw<StoredTransaction[]>(Prisma.sql`
+    SELECT id, "userId", "accountId", "importBatchId", "rawPayloadId", source::text AS source, type::text AS type, "tradeDate",
+      "importIdentity", "instrumentIndex", payload, "createdAt", "updatedAt"
+    FROM "Transaction"
+    WHERE "userId" = ${vault.userId}
+    ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
   return rows.map((row) => decode(vault, row));
 }
 
