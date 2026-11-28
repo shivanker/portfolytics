@@ -19,7 +19,10 @@ already the only data source, nothing runs in the background except a market-dat
 every table holding a user's data is encrypted at rest (WP5), statements are uploaded
 through a format registry with each file's own self-check (WP6), and the security review's
 findings are fixed (WP9: session rows, shared market data that holds nothing user-derived,
-instrument tokens in URLs, a Content-Security-Policy, and more). The Vercel and Neon
+instrument tokens in URLs, a Content-Security-Policy, and more), and so are the second review
+pass's (WP10: statement parsing that never guesses a sign, currency, date order, or time zone;
+a bounded upload; a shared catalogue one user's file cannot block or rename; storage caps).
+The Vercel and Neon
 configuration is ready (WP7a); the deployment itself waits for the owner, who follows
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
@@ -40,18 +43,24 @@ deployment, backups, secret rotation, and rollback. In short:
 
 The Imports page takes a Trading 212 history export, an Interactive Brokers activity statement
 (CSV), or any transactions CSV with date, action, and amount columns, and explains per broker
-which file to download. The browser compresses the file (at most 16 MB, 4 MB compressed); the
-preview shows the rows that are new, already imported, conflicting, or held out with their
-reasons, and, for a statement that states its ending cash and positions, whether its rows
-reproduce them. A statement whose rows do not reproduce its own totals is committed only after
+which file to download. The browser compresses the file (at most 16 MB, 4 MB compressed, and
+200,000 lines); the preview shows the rows that are new, already imported, conflicting, or held
+out with their reasons, and, for a statement that states its ending cash and positions, whether
+its rows reproduce them. Nothing is repaired to make it importable: a row whose sign contradicts
+its action, whose amount currency cannot be told, or whose cells do not line up with the header
+is held out with the reason, and a file with month-first slash dates is refused. An Interactive
+Brokers statement's times are read in US Eastern unless you choose its zone on the form. A statement whose rows do not reproduce its own totals is committed only after
 you confirm. A statement's ending positions and cash are stored with the import and used by
 Reconciliation. Rolling back an import removes exactly its rows and evidence; discarding a
-preview that was never committed deletes it and its uploaded file.
+preview that was never committed deletes it and its uploaded file, and the Imports page lists
+every such preview and every upload that was never imported (with a delete). Each account may
+keep 512 MB of uploads and 25 uncommitted previews.
 
 Snowball Analytics exports and correction files are imported with
 `npx tsx scripts/import-snowball.ts` and `npx tsx scripts/import-corrections.ts` (each checks
 first and applies with `--commit`); `npx tsx scripts/check-ibkr-statement.ts --file <csv>`
-checks an Interactive Brokers statement offline.
+checks an Interactive Brokers statement offline (`--time-zone <zone>` for a statement not in US
+Eastern).
 
 ## Stack
 

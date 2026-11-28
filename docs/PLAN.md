@@ -71,7 +71,7 @@ an unlocked script, never by an operator alone.
 | WP7 | Vercel and Neon deployment | configuration ready (7a); deployment waits for the owner |
 | WP8 | Security review | two passes done; reports in `docs/reviews/` |
 | WP9 | Fixes from the security review | done |
-| WP10 | Fixes from the second review pass | not started |
+| WP10 | Fixes from the second review pass | done |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -739,10 +739,18 @@ deployment and record here:
       Next.js's `private, no-cache, no-store`) through the platform's CDN, and a second request
       from another session never receives the first one's page.
 - [ ] **Headers through the CDN.** The Content-Security-Policy with a fresh nonce per page
-      response, `X-Content-Type-Options`, `Referrer-Policy`, and `X-Frame-Options` arrive, and
-      the pages work under them in a browser (checked locally on a production build in WP9).
+      response, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`,
+      `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, and `Permissions-Policy` (the
+      last three added in WP10) arrive, and the pages work under them in a browser (checked
+      locally on a production build in WP9).
 - [ ] **Session cookie.** `__Host-portfolytics_session` is set `Secure`, `HttpOnly`,
       `SameSite=Lax`, path `/`, and sign-out deletes the session row.
+- [ ] **Database history retention** (second review, privacy-model correction 1). A deleted
+      session row lives on in the provider's point-in-time restore (and its backups) until that
+      history expires; with the cookie and `AUTH_SECRET` it still yields the data key. Set Neon's
+      history retention (the restore window) as short as recovery from an operator mistake
+      allows, record the value here and in `docs/DEPLOYMENT.md`, and keep any `pg_dump` backup
+      under the same rule.
 
 **7a outcome (2026-11-28): configuration ready; deployment waits for the owner.** Everything
 the repository needs for Vercel and Neon is built, and `docs/DEPLOYMENT.md` is the owner's
@@ -975,6 +983,63 @@ point-in-time restore until it expires) goes on WP7's checklist.
 
 The rules of every package apply: no existing expected figure changes, and every fix arrives
 with the test that would have caught the finding.
+
+**Outcome (2026-11-28): done.** Every ruling is implemented, each with a test that fails on the
+previous code for the reason the report gives. 1,103 unit tests and 335 Postgres integration
+tests pass (from 1,062 and 312); typecheck, lint, and a production build are clean. No expected
+figure in any ledger, valuation, analytics, reconciliation, or snapshot test changed. No new
+dependency and no schema migration (the one new stored field, a transaction's price currency,
+lives in the sealed payload). Commits `db18b6d` to `b97f644`.
+
+- **4.** Rows without a file id are numbered by `identityFacts` (exactly what the import identity
+  hashes, so the day, not the instant: `numberOccurrences`), and a preview classifies a row that
+  repeats an earlier row of its batch as the commit will. The statement-upload suite commits every
+  fixture and asserts the commit's counts equal the preview's, first time and again.
+  **Identity change:** a row without a file id keeps its identity unless its old number differed
+  (rows equal but for their time of day on one day, or rows the old count lumped together though
+  their identities differed). Rather than emulate the old numbering, summary version 2 marks
+  batches staged under the new rules, and a Trading 212 or generic file is refused (409, nothing
+  stored) for an account holding a committed version-1 import of those formats until it is rolled
+  back and its file imported again; a re-import is then exact. Interactive Brokers identities
+  did not change.
+- **5.** A sign that contradicts the action holds the row out (generic and Trading 212); interest
+  keeps its sign; an outflow written positive is cash out only when the file writes every outflow
+  that way (noted); generic actions that refund or reverse are held out as corrections.
+- **10.** Month-first slash dates refuse the file; an Interactive Brokers time zone option
+  (default US Eastern, stated in the preview, recorded in the summary, compared with the account's
+  earlier statements); rows with the wrong cell count held out (all three formats); a generic
+  amount's currency is its own column's or the account's, never the price's; `GBp` is pence; two
+  columns for one field refuse the file; more than twelve decimal places holds the row out.
+- **1.** Line breaks are counted before anything is stored or parsed (cap 200,000, ten times the
+  row limit); both parsers stop one record past it and keep no per-record `info`; the format runs
+  in memory before the raw payload is written, so the row limit refuses before storing.
+- **2.** An unknown strong identifier makes a new instrument even when its bare symbol is
+  another's; the new instrument takes only unowned aliases. A catalogue broker's own alias for
+  another instrument stays a contradiction (this keeps the single-user test of a Trading 212
+  ticker naming an instrument without that ISIN), so the two-user blocking remains for Trading 212
+  tickers and Interactive Brokers contract ids; generic rows no longer claim a broker-scoped alias.
+- **3.** `src/lib/ledger/identifiers.ts` shapes (ticker, ISIN check digit, FIGI, name ≤ 120);
+  formats hold out, the catalogue refuses, resolution sends only valid shapes; `description` is
+  not a name; a catalogue row takes the identifier provider's name once resolved (OpenFIGI names
+  are terse capitals, which users now see). Synthetic ISINs in fixtures and tests were given
+  valid check digits.
+- **Earlier 4.** Identifier candidates alone when OpenFIGI answers with any; none while it cannot
+  answer (retried after a day); `PRICE_NOT_CHECKED` (info) for a link no trade of the user's could
+  check; Trading 212 foreign quoted prices kept with `priceCurrency` and read only by the price
+  anchors and the cross-check (the loader gives every other reader no price for such a row).
+  Valuation engine version 5.
+- **6, 9.** Session rows are created under a `FOR SHARE` lock on the user's epoch; a stale-epoch
+  request deletes its row; at most twenty live rows. One trusted scrypt derivation per account,
+  trusted waiting list of four (one per account).
+- **7.** The Holdings search lives in component state and session storage only.
+- **8.** The Imports page lists every staged preview and every unimported upload with discard or
+  delete (`POST /api/uploads/[id]/delete`); rollback refuses a staged batch; caps of 512 MB of
+  stored upload text and 25 staged previews per user.
+- **11.** HSTS, COOP, and Permissions-Policy; the APP_URL refusal and the removed server-action
+  limit (WP7a) confirmed by tests; the import routes log `safeError` with the user id on 5xx.
+- **Deviations:** findings 9 and 7 were committed in the order 6, 9, 7, 8, 11; the contradiction
+  rule keeps every catalogue broker's alias (above); the candidate-order unit tests were rewritten
+  because the ruling removes the file symbol when an identifier candidate exists.
 
 ## Open questions for the owner
 

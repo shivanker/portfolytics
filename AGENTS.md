@@ -64,6 +64,15 @@ Ledger:
 - Store raw payloads before normalized ledger writes.
 - Keep imports replayable and auditable. Manual corrections are import batches, not hidden
   edits.
+- A format never repairs a row to make it importable. A sign that contradicts the action, an
+  amount currency it cannot tell, an ambiguous date order, a row whose cells do not line up with
+  the header, or more than twelve decimal places holds the row out (or refuses the file) with a
+  reason the user can read. Rows without a file id are numbered by exactly what their identity
+  hashes (`identityFacts`), and a preview classifies a file's repeated identities as the commit
+  will.
+- A price quoted in another currency than the row's cash (`priceCurrency`, Trading 212) is read
+  only by price anchors and the cross-check; the ledger loader gives every other reader no price
+  for such a row, so cash and cost never depend on it.
 - Use Postgres `numeric` / Prisma Decimal / Decimal.js; never JS floating point for money or
   quantities. Rates, weights, and chart coordinates may be floats. The one Decimal-to-float
   conversion is `toStatFloat` in `src/lib/analytics/math/boundary.ts`.
@@ -178,6 +187,13 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/ledger/accounts.ts`: the ledger account key, `resolveAccount` for imports, and
   `withAccounts`; `institutions.ts`: the seeded institution catalogue (`INSTITUTION_CATALOGUE`;
   an import never adds to it) and display names.
+- `src/lib/ledger/instruments.ts`: the shared instrument catalogue's resolution by aliases (an
+  unknown strong identifier makes a new instrument even when its bare symbol is another's; a
+  catalogue broker's own alias for another instrument is a contradiction); `identifiers.ts`: the
+  shapes an instrument's symbol, ISIN, FIGI, and name must have before they reach the catalogue
+  or a provider (formats hold out, the catalogue refuses, resolution sends only these).
+- `src/lib/ledger/dedup.ts`: the import identity (`computeDedupKey`) and `identityFacts`, which
+  formats number rows without a file id by (`numberOccurrences` in `formats/values.ts`).
 - `src/lib/ledger/instrument-token.ts`: instrument tokens, the form every URL and route
   parameter names an instrument in (the user's instrument blind index, never the catalogue id),
   and `resolveInstrumentToken`.
@@ -190,14 +206,20 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `statement-evidence.ts` classifies, commits, and rolls back a statement's staged evidence.
 - `src/lib/import/formats/`: the statement format registry (`detectFormats`, `getFormat`) and
   its formats: `ibkr-activity.ts` (over `src/lib/import/ibkr-statement.ts`), `trading212.ts`,
-  `generic-csv.ts`; `types.ts` is the contract, `values.ts` strict cell parsing. Formats are
-  pure: no database, network, or logging.
+  `generic-csv.ts`; `types.ts` is the contract, `values.ts` strict cell parsing (exact decimals of
+  at most twelve places, currency codes with `GBp` as pence, cell-count checks, occurrence
+  numbering). Formats are pure: no database, network, or logging, and they never repair a row: a
+  contradictory sign, an unknowable currency, an ambiguous date order, or a row that does not line
+  up with its header is held out or refuses the file.
 - `src/lib/import/statements.ts`: the upload flow (`previewStatementUpload`: format, account
   matching, raw-first storage, overlap hold-outs, self-check, staging, the preview DTO) and
-  `replayStoredUpload`; `statement-summary.ts` is the sealed statement summary's schema;
-  `upload.ts` the size limits, bounded body read, and gzip inflation (`limits.ts` holds the
-  limits for the browser too); `batch-outcome.ts` is the bounded answer of the commit and
-  rollback routes (never the batch's rows or summary).
+  `replayStoredUpload`; `statement-summary.ts` is the sealed statement summary's schema (version
+  2 since WP10's identity rules); `upload.ts` the size limits, bounded body read, gzip inflation,
+  and the line cap (`limits.ts` holds the limits for the browser too, and the storage caps);
+  `batch-outcome.ts` is the bounded answer of the commit and rollback routes (never the batch's
+  rows or summary); `imports-page.ts` what the Imports page lists (recent imports, every staged
+  preview, every upload nothing uses, storage used); `route-errors.ts` how the import routes
+  answer and log a failure (one redacted line for a 5xx).
 - `src/lib/import/`: the other parsers: the legacy generic CSV (`csv.ts`, `parseTransactionsCsv`,
   used by tests and fixtures), Snowball Analytics exports and manual correction batches (both
   script-only).
@@ -267,9 +289,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   per-page components.
 - `src/lib/security/`: sign-up, sign-in, and sessions. `ceremony.ts` is the key ceremony,
   `accounts.ts` the account operations (including the recovery-code reissue),
-  `session-store.ts` the `Session` rows (the data key wrapped under the cookie's session key),
+  `session-store.ts` the `Session` rows (the data key wrapped under the cookie's session key,
+  created only while the user's epoch is the cookie's, at most twenty live per user),
   `session-token.ts` the encrypted cookies, `session.ts` resolving and issuing sessions,
-  `scrypt-gate.ts` the in-process cap on password derivations, `throttle.ts` sign-in back-off,
+  `scrypt-gate.ts` the in-process cap on password derivations (one trusted derivation per account), `throttle.ts` sign-in back-off,
   `config.ts` cookies and the sign-up gate, `origin.ts` the cross-site check and `headers.ts`
   the Content-Security-Policy (nonce per page) and static security headers that `src/proxy.ts`
   and `next.config.mjs` apply. `auth.ts` has
@@ -287,7 +310,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/components/ImportForm.tsx` (gzips the file, previews, commits with the self-check
   confirmation), `BrokerGuides.tsx` (which export to download per broker),
   `RollbackImportButton.tsx` (committed imports), and `DiscardImportButton.tsx` (staged
-  imports, `POST /api/imports/[id]/discard`): the Imports page.
+  imports, `POST /api/imports/[id]/discard`; and uploads nothing uses,
+  `POST /api/uploads/[id]/delete`): the Imports page.
 
 Keep this map current when a work package moves or adds modules.
 

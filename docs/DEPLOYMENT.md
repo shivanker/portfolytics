@@ -407,8 +407,12 @@ in as the canary user.
    `private`, `no-store`, or sets a cookie [docs: https://vercel.com/docs/caching/cdn-cache].
 5. **Headers through the CDN.** In the same response, expect `content-security-policy` with a
    `nonce-...` that differs on every request, plus `x-content-type-options: nosniff`,
-   `referrer-policy: same-origin`, and `x-frame-options: DENY`. Then click through every page
-   in a browser and check the developer console shows no CSP violation.
+   `referrer-policy: same-origin`, `x-frame-options: DENY`,
+   `strict-transport-security: max-age=63072000; includeSubDomains`,
+   `cross-origin-opener-policy: same-origin`, and `permissions-policy: camera=(), ...` (the
+   last three since WP10; Vercel may also send its own `strict-transport-security` on its
+   domains, which is fine as long as one arrives). Then click through every page in a browser
+   and check the developer console shows no CSP violation.
 6. **API responses.** `curl -s -D - -o /dev/null -H "Cookie: ..." <base>/api/analytics/status`
    shows `cache-control: private, no-store`.
 7. **Origin check on both kinds of URL.** Sign in, upload a small file, and press Update now on
@@ -528,6 +532,14 @@ encrypted disk image or a password manager's file store.
 - **Neon's own history.** The Free plan can restore the database to any point in the last 6
   hours ("instant restore", up to 1 GB of changes) [docs:
   https://neon.com/docs/introduction/plans]. Use it for a mistake noticed quickly.
+- **History keeps signed-out sessions** (second security review; `docs/PRIVACY_MODEL.md`
+  "What it does not give"). A session row deleted by sign-out stays in that restore history, and
+  in every dump, until the history expires or the dump is destroyed; with the cookie and
+  `AUTH_SECRET` it still yields that user's data key. So keep the restore window as short as
+  recovering from your own mistakes allows (the Free plan's 6 hours is already short; on a paid
+  plan do not raise it without a reason), record the value you chose in `docs/PLAN.md` WP7's
+  checklist, and treat old dumps as you would the live database: delete the ones you no longer
+  need.
 - **A dump you keep**, over the direct connection; pg_dump fails through the pooler [docs:
   https://neon.com/docs/manage/backup-pg-dump]:
 

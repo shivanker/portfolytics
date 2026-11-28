@@ -319,7 +319,7 @@ model Transaction {
   importIdentity  String
   /// Blind index of the instrument id; null for a cash row.
   instrumentIndex String?
-  /// Sealed: instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle
+  /// Sealed: instrument id, currency, quantity, price (and its currency when not the row's), amount, fees, taxes, FX rate, settle
   /// date, external id, description, metadata, dedupe key, and copies of the account id,
   /// type, trade date, and source.
   payload         Bytes

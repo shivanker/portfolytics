@@ -97,7 +97,10 @@ the engine; nothing in the commit path assumes a file upload.
    import batch owns exactly one.
 2. Parse into canonical account/transaction/instrument DTOs (for uploads, through a statement
    format: see "Statement Formats").
-3. Run the dedupe/conflict engine in dry-run mode for preview.
+3. Run the dedupe/conflict engine in dry-run mode for preview. A row whose identity repeats an
+   earlier NEW row of the same batch is classified against that row, as the commit will once it
+   is inserted (DUPLICATE, or CONFLICT with the differing fields, naming no ledger row), so a
+   preview never promises a row the commit refuses.
 4. Reclassify every non-invalid row against current ledger state during a serializable
    commit. Insert only rows that are still `NEW`; skip exact duplicates and preserve
    economic or instrument differences as reviewable conflicts. A row's identity is its dedupe
@@ -130,19 +133,38 @@ subset of its rows, or null when the file states no totals.
 
 | Format | Detection | Account | Mapping | Held out | Self-check and evidence |
 |---|---|---|---|---|---|
-| `ibkr-activity-statement` (`ibkr-activity.ts` over `src/lib/import/ibkr-statement.ts`) | first record `Statement,Header,Field Name,Field Value` and `Title` = `Activity Statement` | named by the file: `ibkr:num:<account>`, base currency | trades in stocks and ETFs (commission inside the amount, trade currency), currency conversions as both legs plus a commission fee, deposits and withdrawals, dividends gross with withholding tax as `TAX` rows, interest, fees, and Cash Report `Sales Tax` as a period total | unknown sections (each row), corporate actions, other asset categories, unknown trade row kinds, unreadable cells; a statement with an `Account` column (several accounts) is refused | opening cash plus the staged rows against ending cash per currency, opening quantities plus staged trades against Open Positions; evidence: Open Positions (complete only when every row is a stock) and Cash Report ending cash, as of 23:59:59 on the last day in the statement's zone |
-| `trading212-csv` (`trading212.ts`) | header has `Action`, `Time` or `Time (UTC)`, `No. of shares`, `Price / share` | chosen by the user; Trading 212 accounts only | `Total` in `Currency (Total)` is the net amount, signed by the action (buys, sells, deposits, withdrawals, dividends as paid, interest); fee and tax columns are the breakdown when in the same currency; `Price / share` is the price only in that currency (pence of a pounds total divided by 100), else it and `Exchange rate` stay in metadata | stock splits, currency conversions, card spending, tax or return-of-capital or negative dividends, other actions, unreadable cells | none (the export states no balances) |
-| `generic-csv` (`generic-csv.ts`) | header has a date, an action, and an amount column (names in `fieldAliases`) | chosen by the user; any institution | action words decide the type; amount signed by type; currency from the amount-currency column, else price currency, else the account's; dates `YYYY-MM-DD` (optional UTC time) or `DD/MM/YYYY` | transfers, vests, splits, unknown actions, trades without a positive quantity or instrument, unreadable cells | none |
+| `ibkr-activity-statement` (`ibkr-activity.ts` over `src/lib/import/ibkr-statement.ts`) | first record `Statement,Header,Field Name,Field Value` and `Title` = `Activity Statement` | named by the file: `ibkr:num:<account>`, base currency | trades in stocks and ETFs (commission inside the amount, trade currency), currency conversions as both legs plus a commission fee, deposits and withdrawals, dividends gross with withholding tax as `TAX` rows, interest, fees, and Cash Report `Sales Tax` as a period total | unknown sections (each row), corporate actions, other asset categories, unknown trade row kinds, a symbol or description not of its shape, a row whose cell count differs from its section's header, unreadable cells or more than twelve decimal places; a statement with an `Account` column (several accounts) is refused | opening cash plus the staged rows against ending cash per currency, opening quantities plus staged trades against Open Positions; evidence: Open Positions (complete only when every row is a stock) and Cash Report ending cash, as of 23:59:59 on the last day in the statement's zone |
+| `trading212-csv` (`trading212.ts`) | header has `Action`, `Time` or `Time (UTC)`, `No. of shares`, `Price / share` | chosen by the user; Trading 212 accounts only | `Total` in `Currency (Total)` is the net amount: deposits, sales, and purchases written positive (a purchase's is the amount paid, recorded as cash out), withdrawals negative (positive only in an export that writes none negative), interest and dividends with their own sign; fee and tax columns are the breakdown when in the same currency; `Price / share` is the price in that currency (pence of a pounds total divided by 100); a price quoted in another currency is kept with it (`priceCurrency`, below); `Exchange rate` stays in metadata | stock splits, currency conversions, card spending, tax or return-of-capital or negative dividends, a Total whose sign contradicts its action, other actions, a symbol, ISIN, or name not of its shape, a row with the wrong number of cells, unreadable cells or more than twelve decimal places | none (the export states no balances) |
+| `generic-csv` (`generic-csv.ts`) | header has a date, an action, and an amount column (names in `fieldAliases`) | chosen by the user; any institution | action words decide the type; an amount keeps its sign when it agrees with the action, interest keeps its own, and outflows written positive are cash out only when the file writes every outflow that way (noted); currency from the amount-currency column, else the account's (never the price's); `GBp` is pence; dates `YYYY-MM-DD` (optional UTC time) or `DD/MM/YYYY` | transfers, vests, splits, refunds and reversals, unknown actions, a sign that contradicts the action, a price in another currency with no amount currency, trades without a positive quantity or instrument, a symbol, ISIN, or name not of its shape, a row with the wrong number of cells, unreadable cells or more than twelve decimal places; a file with a month-first slash date or two columns for one field is refused | none |
 
 - **Identity.** A row with the file's own id is keyed by it (numbered `#2`, `#3` when it repeats
-  in one file); a row without one by its facts and its occurrence among identical rows of the
-  file, never its position, so an overlapping later file adds only new rows. Interactive
-  Brokers ids are built from the row's facts (`ibkr:<account>:<kind>:...`).
+  in one file); a row without one by its facts and its occurrence among the file's rows whose
+  import identity hashes exactly the same facts (`identityFacts` in `src/lib/ledger/dedup.ts`:
+  the trade day, not the instant), never its position, so two equal movements on one day are
+  occurrences 1 and 2 and an overlapping later file adds only new rows (`numberOccurrences`).
+  Interactive Brokers ids are built from the row's facts (`ibkr:<account>:<kind>:...`).
+- **Instrument text.** A symbol must have a ticker's shape, an ISIN a check digit that agrees, and
+  a name at most 120 printable characters (`src/lib/ledger/identifiers.ts`); a row that fails is
+  held out, and no format reads a description column as a name. These strings reach the shared
+  catalogue and provider requests.
+- **Interactive Brokers time zone.** Trade times are wall-clock times in a zone the statement does
+  not name: US Eastern unless the user chooses another on the form (`FormatOptions.timeZone`,
+  `StatementFormat.defaultTimeZone`). The preview states the zone, the summary records it (so a
+  replay uses it), and the preview warns when the account's earlier statements were read in
+  another. A trade's id is built from the statement's text, so a different zone changes its
+  instant (a conflict on re-import), never its identity.
+- **Quoted prices in another currency (Trading 212).** A share priced in another currency than its
+  cash keeps the quoted price with that currency (`priceCurrency`, on the canonical row and in the
+  sealed transaction payload, present only then). The ledger loader gives every reader no price for
+  such a row (`price` is null, as before WP10), so cash, cost, holdings, and ledger-price estimates
+  are unchanged; only the price anchors and the cross-check read it (`priceQuote`).
 - **Cash semantics are unchanged.** Amounts are net; Trading 212 rows are already in the account
   currency, so no conversion is involved; Interactive Brokers cash stays in the currency moved.
   No broker was added to the settles-in-account-currency list.
-- **Nothing is skipped silently.** Every data row is a ledger row, a held-out row with its
-  reason, or a counted note (execution detail of an order); unknown columns are listed.
+- **Nothing is skipped silently, and nothing is repaired.** Every data row is a ledger row, a
+  held-out row with its reason, or a counted note (execution detail of an order); unknown columns
+  are listed. A row is never changed to make it importable: a sign, a currency, a date order, or a
+  time zone is never guessed.
 - `scripts/check-ibkr-statement.ts` runs the same format offline and exits non-zero when a
   figure disagrees or a row is held out.
 
@@ -167,8 +189,16 @@ summary, so a commit at the row cap cannot exceed the platform's 4.5 MB response
   running count and stops at 4 MiB plus 64 KiB of form overhead (a larger declared length is
   refused unread), requires gzip, inflates with zlib's `maxOutputLength` at 16 MiB (a
   decompression bomb stops at the limit; a 512 MiB bomb is refused without allocating its size),
-  and requires strict UTF-8 (a byte-order mark is kept). A file may stage at most 20,000 rows.
-  Refusals are 413 or 415 with a message about sizes, never content.
+  and requires strict UTF-8 (a byte-order mark is kept). A file may have at most 200,000 lines
+  (counted before it is stored or parsed; both CSV parsers also stop one record past it) and
+  stage at most 20,000 rows (the format runs in memory before the file is stored, so this is
+  refused before storing too). Refusals are 413 or 415 with a message about sizes, never content.
+- **Storage caps** (`limits.ts`). An upload is refused before it is stored when the user already
+  has 25 previews staged (409) or their stored upload text would pass 512 MB (413); each refusal
+  says what to delete. The Imports page (`loadImportsPageData`, `src/lib/import/imports-page.ts`)
+  lists every staged preview whatever its age (discard) and every upload nothing uses: a file that
+  failed to parse, or one whose staging never finished after 15 minutes (delete, `POST
+  /api/uploads/[id]/delete`, `deleteUnimportedUpload`).
 - **Format.** The user's choice (which must still detect) or the most certain detection.
 - **Accounts.** A file that names its account (Interactive Brokers) is matched to an existing
   ledger account through the account-identity index of `ibkr:num:<account>`, or creates one; it
@@ -178,9 +208,12 @@ summary, so a commit at the row cap cannot exceed the platform's 4.5 MB response
   `num:<account number>` when the user gives a number (so the same number finds it again
   through the index) and `upload:<random id>` otherwise. An existing account keeps its name and
   wrapper label.
-- **Raw first.** Format and account are settled (refusals write nothing), then the file is
-  sealed as a raw payload, then parsed. A file that fails to parse leaves its payload `FAILED`
-  with the reason.
+- **Raw first.** Format, account, and the storage caps are settled and the file is parsed in
+  memory (refusals write nothing), then the file is sealed as a raw payload before anything is
+  staged. A file that fails to parse is still stored, `FAILED` with the reason, and listed for
+  deletion. A Trading 212 or generic file is refused (409) for an account holding a committed
+  import staged under summary version 1 (before WP10's identity rules) until that import is rolled
+  back.
 - **Period totals.** A statement total for its whole period (Interactive Brokers `Sales Tax`)
   is held out when another committed statement of the same format and account covers an
   overlapping but different period: a total cannot be split by date, and importing both would
@@ -204,7 +237,10 @@ summary, so a commit at the row cap cannot exceed the platform's 4.5 MB response
   evidence with its preview and commit outcomes. `heldOutCount` is a plaintext count.
 - **Idempotent and reversible.** The same file again adds no row and no evidence; an
   overlapping later statement adds only its new rows; an economic difference is a conflict.
-  Rollback removes exactly the batch's rows and evidence (below).
+  Rollback removes exactly a committed batch's rows and evidence (below); a staged batch is
+  discarded, never rolled back (409).
+- **Failures leave a trace.** The import routes log one redacted line (`safeError`, the user id)
+  for a 5xx outcome and nothing for a 4xx (`src/lib/import/route-errors.ts`).
 
 ## Evidence From A Statement
 
@@ -248,7 +284,13 @@ account's sealed slug.
 Instruments use aliases from day one so symbols, ISINs, CUSIPs, FIGIs, broker-specific
 symbols, and exchange variants can converge onto one canonical instrument, through the same
 serializable instrument resolution as commits. A broker-scoped alias is kept only for a
-catalogue broker (aliases are shared rows).
+catalogue broker (aliases are shared rows), and a generic CSV claims none. A strong identifier
+the catalogue does not know creates a new instrument even when its bare symbol belongs to
+another (two instruments may share a ticker, and one user's file must not decide what another
+can import); the new instrument takes only aliases no other instrument holds, so a symbol-only
+file still resolves to one row. A catalogue broker's own alias for another instrument (a Trading
+212 ticker, an Interactive Brokers contract id) still contradicts the identifier: the row is a
+conflict to review, and a commit of a new row with it is refused.
 
 Pages and routes name an instrument by the user's **instrument token**, their instrument blind
 index (`src/lib/ledger/instrument-token.ts`), never by its catalogue id, which would name a
@@ -331,7 +373,7 @@ client or transaction; callers never see ciphertext.
 | `RawPayload` (`raw-payloads.ts`) | id, userId, kind, replay status, size, createdAt | content, compressed (`content`); provider, source reference, SHA-256, metadata (`payload`); error (`errorMessage`) | `contentIndex` | kind |
 | `ImportBatch` (`import-batches.ts`) | id, userId, rawPayloadId, status, source, counts (including `heldOutCount`), timestamps | file name and, for an upload, the statement summary (`payload`) | | source, rawPayloadId |
 | `ImportRow` (`import-batches.ts`) | id, batch id, row number, disposition, transaction link, createdAt | canonical row, errors, dedupe key (`payload`; bound to the batch owner) | | batch id, row number, disposition |
-| `Transaction` (`transactions.ts`) | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps | instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle date, external id, description, metadata, dedupe key (`payload`) | `importIdentity` (unique per user and account), `instrumentIndex` | accountId, type, tradeDate, source; both indexes recomputed |
+| `Transaction` (`transactions.ts`) | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps | instrument id, currency, quantity, price, the price's currency (only when not the row's), amount, fees, taxes, FX rate, settle date, external id, description, metadata, dedupe key (`payload`) | `importIdentity` (unique per user and account), `instrumentIndex` | accountId, type, tradeDate, source; both indexes recomputed |
 | `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
 | `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence (`payload`) | | status, asOf |
 | `UserInstrumentClassification` (`classifications.ts`) | id, userId, updatedAt (the editor's version) | instrument id and the five override fields (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
@@ -430,8 +472,8 @@ detail outside production, and in production only for a user whose debug window 
 - **Accounts** (`accounts.ts`). The database side: user ids are generated before the keys
   (every wrapped key is bound to its user id), writes that replace keys are conditional on
   the old verifier or wrapped key so concurrent operations cannot overwrite each other, and
-  password change, recovery, and sign-out everywhere bump `sessionEpoch` and delete every
-  session row in the same transaction. An unknown email runs the same scrypt derivation as a
+  password change, recovery, and sign-out everywhere bump `sessionEpoch` (updating the user row
+  first) and delete every session row in the same transaction. An unknown email runs the same scrypt derivation as a
   wrong password. Stored parameters weaker than the default are re-wrapped at the next
   sign-in. Sign-in and recovery refuse a stored public key the private key does not give
   (`PublicKeyMismatchError`). `reissueRecoveryCode` (Settings, `POST /api/auth/recovery-code`)
@@ -441,16 +483,21 @@ detail outside production, and in production only for a user whose debug window 
 - **scrypt gate** (`scrypt-gate.ts`). At most two password derivations run at once for
   anonymous work (unknown-browser sign-in, the unknown-address decoy, sign-up), plus one slot
   for callers who proved something (a known-device sign-in, the signed-in re-checks, recovery
-  after the code verified). A caller waits at most 250 ms with at most eight waiting, else gets
-  429 with `Retry-After: 1`, before any throttle counter changes. Per process; the platform's
+  after the code verified). A trusted caller names its account and never holds two slots for
+  it. A caller waits at most 250 ms (general callers at most eight waiting; trusted callers in
+  their own list of four, one per account), else gets 429 with `Retry-After: 1`, before any
+  throttle counter changes. Per process; the platform's
   per-address rate limit is configured on the deployment (`docs/DEPLOYMENT.md` section 6).
 - **Sessions** (`session-token.ts`, `session-store.ts`, `session.ts`). Sign-in creates a
   `Session` row holding the data key wrapped under a random session key (`data-key:session`)
   and sets a JWE cookie (`dir`, `A256GCM`, keyed by HKDF of `AUTH_SECRET`; `HttpOnly`,
   `SameSite=Lax`, seven days, `Secure` and `__Host-` prefixed in production) with the user id,
   session id, epoch, and session key. Each request opens the cookie, loads the row (refusing a
-  missing one and refusing and deleting an expired one), unwraps the data key, checks the epoch,
-  and proves the key by unwrapping the user's private key. Sign-out deletes the row; sign-in
+  missing one and refusing and deleting an expired one), unwraps the data key, checks the epoch
+  (deleting the row when it is stale), and proves the key by unwrapping the user's private key.
+  `createSession` locks the user row `FOR SHARE` and refuses (`SessionEndedError`, 409) unless
+  the epoch is still the cookie's, so a sign-in overlapping an ending leaves no row; it keeps at
+  most twenty live rows per user, oldest deleted first. Sign-out deletes the row; sign-in
   sweeps the user's expired rows; the daily cron deletes all expired rows by expiry alone. A
   cookie forged with `AUTH_SECRET` alone names no row or a row it cannot unwrap. The role used is
   the row's. `AUTH_SECRET` protects cookies only: rotating it signs everyone out and loses
@@ -494,7 +541,10 @@ detail outside production, and in production only for a user whose debug window 
   inline scripts; the root layout awaits `connection()` so every page renders per request), and
   `style-src 'unsafe-inline'` for React's style attributes; API responses get a policy that loads
   nothing. `next.config.mjs` adds `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: same-origin`, and `X-Frame-Options: DENY` to every response.
+  `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`,
+  `Strict-Transport-Security: max-age=63072000; includeSubDomains`,
+  `Cross-Origin-Opener-Policy: same-origin`, and a `Permissions-Policy` that grants no camera,
+  microphone, location, payment, USB, serial, Bluetooth, or topics to every response.
 
 ## Inline Jobs And The Cron Route
 
@@ -633,8 +683,14 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   EUR-based), and identifier lookups from OpenFIGI. Only tickers, FIGI or ISIN identifiers,
   and date ranges leave the host; nothing about users, accounts, quantities, or amounts does.
   `MARKET_DATA_ENABLED=false` stops all outbound requests.
-- Symbol resolution tries OpenFIGI's listings for the instrument's FIGI (else its ISIN), then
-  the ledger symbol, then exchange-suffix rewrites. A candidate listing is accepted only when the
+- Symbol resolution tries OpenFIGI's listings for the instrument's FIGI (else its ISIN). When
+  that answer gives any candidate, those are the only candidates: the file's symbol is not tried,
+  so no user's prices can make an identifier's listing lose to it (WP10). Only when OpenFIGI knows
+  no such identifier (or the instrument has none) are the ledger symbol and its exchange-suffix
+  rewrites tried; while OpenFIGI cannot answer (an error), nothing is tried and the link is
+  retried after a day. Only a symbol of a ticker's shape and an identifier of its shape are
+  requested (`src/lib/ledger/identifiers.ts`). Once OpenFIGI names the listings, the catalogue
+  row takes that name over the first importer's. A candidate listing is accepted only when the
   resolving user's trade prices fall inside that day's low-high range from the provider (median
   deviation at most 5%, 70% within 15%; `src/lib/market-data/cross-check.ts`). The
   check catches a wrong listing, a pence/pound mix-up, and a split error. A link is
@@ -659,7 +715,11 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   listing's stored closes (no session range, so it is never more lenient than resolution). A
   failure makes the link `PRICE_CHECK_FAILED` for that user only (`userPriceCheck: "FAILED"`):
   the position is valued from ledger prices with a `PRICE_CHECK_FAILED` issue whose reason is
-  `USER_PRICE_CHECK_FAILED`. Engine version 4.
+  `USER_PRICE_CHECK_FAILED`. A user with no trade price the listing can be compared with (no
+  priced trade, or none on a day with a close) is valued from the link, with an information-level
+  `PRICE_NOT_CHECKED` issue (`userPriceCheck: "NOT_CHECKED"`). The cross-check reads each trade's
+  price as quoted (`LoadedTransaction.priceQuote`): a Trading 212 share priced in another currency
+  than its cash is checked in its own currency. Engine version 5.
 - **Shared needs** (`src/lib/market-data/needs.ts`). Each market link records `neededFrom`: 1
   January of the earliest trade year any user imported for the instrument. `FxCurrencyNeed`
   records each currency some ledger moves cash in (transaction, account, and base currencies)
