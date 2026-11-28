@@ -10,6 +10,7 @@ import type { LocalDate, ProviderHints } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency, minorDivisor, normalizeQuoteCurrency, resolveQuoteCurrency } from "@/lib/market-data/currency";
 import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
+import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import { heldInstrumentIds, loadInstrumentFacts, type InstrumentFacts, type PricedTrade } from "@/lib/market-data/ledger-facts";
@@ -547,6 +548,9 @@ export type LinkResolutionReport = {
   results: LinkResolutionResult[];
   changedInstrumentIds: string[];
   changedMarketSymbolIds: string[];
+  /** A time budget ran out; `deferred` due instruments were left for the next run. */
+  budgetExhausted: boolean;
+  deferred: number;
 };
 
 const USABLE: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.RESOLVED_UNVERIFIED, MarketLinkStatus.MANUAL];
@@ -564,6 +568,11 @@ export async function resolveInstrumentLinks(p: {
   instrumentIds?: string[];
   all?: boolean;
   held?: Set<string>;
+  /**
+   * Stops before the next instrument once the budget runs out (see `budget.ts`). With a
+   * budget, instruments never checked before go first, so a new import is priced first.
+   */
+  budget?: TimeBudget;
 }): Promise<LinkResolutionReport> {
   const { prisma, now } = p;
   const ctx = createResolutionContext(p);
@@ -578,7 +587,9 @@ export async function resolveInstrumentLinks(p: {
     figiUnavailable: null,
     results: [],
     changedInstrumentIds: [],
-    changedMarketSymbolIds: []
+    changedMarketSymbolIds: [],
+    budgetExhausted: false,
+    deferred: 0
   };
 
   const held = p.held ?? (await heldInstrumentIds(prisma));
@@ -599,8 +610,14 @@ export async function resolveInstrumentLinks(p: {
       return false;
     })
     .sort((a, b) => a.firstTransaction.getTime() - b.firstTransaction.getTime() || a.instrument.id.localeCompare(b.instrument.id));
+  if (p.budget) due.sort((a, b) => Number(links.has(a.instrument.id)) - Number(links.has(b.instrument.id)));
   report.considered = due.length;
   if (due.length === 0) return report;
+  if (!hasTimeFor(p.budget)) {
+    report.budgetExhausted = true;
+    report.deferred = due.length;
+    return report;
+  }
 
   // One batched OpenFIGI pass for every due instrument: candidates 3 and 4, and the hints
   // classification reads (TECH_PLAN 2.4: stored whatever the outcome).
@@ -624,7 +641,12 @@ export async function resolveInstrumentLinks(p: {
     }
   }
 
-  for (const entry of due) {
+  for (const [index, entry] of due.entries()) {
+    if (!hasTimeFor(p.budget)) {
+      report.budgetExhausted = true;
+      report.deferred = due.length - index;
+      break;
+    }
     const instrument = entry.instrument;
     const link = links.get(instrument.id) ?? null;
     const figiListings = figiByInstrument.get(instrument.id);

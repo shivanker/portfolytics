@@ -17,6 +17,7 @@ import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } 
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { prisma } from "@/lib/prisma";
 import { storeRawPayload } from "@/lib/raw-payloads";
+import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -123,6 +124,8 @@ async function main() {
   if (committed.insertedCount !== transactions.length) {
     throw new Error("Committed row count differs from the file; inspect the batch");
   }
+  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 
 main()

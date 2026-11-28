@@ -1,0 +1,55 @@
+/**
+ * Valuation jobs as plain functions (no queue). `rebuildValuation` (persist.ts) is the rebuild
+ * itself: an inputs-hash check, then a whole-user rebuild with an atomic swap, guarded by a
+ * one-RUNNING-per-user index (a concurrent build returns BUSY). This module adds what used to
+ * happen around it in the worker, for callers that change the ledger in a request.
+ *
+ * Callers: the import commit and rollback routes (`rebuildAfterLedgerChange`), the Update-now
+ * route (`src/lib/analytics/services/recompute.ts`), and `scripts/valuation.ts` (directly).
+ */
+import type { PrismaClient } from "@prisma/client";
+import { backfillNewInstruments, summarizeRun, type MarketDataJobDeps, type MarketDataRunSummary } from "@/lib/market-data/jobs";
+import { rebuildValuation, type RebuildStatus } from "@/lib/valuation/persist";
+
+export type LedgerChangeOutcome = {
+  /** null when the caller asked for no market-data backfill (a rollback adds no instrument). */
+  marketData: MarketDataRunSummary | { status: "FAILED" } | null;
+  valuation: { status: RebuildStatus; runId?: string } | { status: "FAILED" };
+};
+
+/**
+ * After a ledger change has committed: optionally backfill market data for instruments the
+ * user's ledger references without a market link (budgeted), then rebuild the user's
+ * valuation if its inputs changed. Never throws: the ledger change already stands, and a
+ * failure here leaves the valuation stale (or FAILED) for Update now to retry. The outcome
+ * carries statuses and counts only.
+ */
+export async function rebuildAfterLedgerChange(
+  prisma: PrismaClient,
+  userId: string,
+  options: { backfill: boolean; now?: () => Date; providers?: MarketDataJobDeps["providers"]; clock?: () => number; backfillBudgetMs?: number }
+): Promise<LedgerChangeOutcome> {
+  let marketData: LedgerChangeOutcome["marketData"] = null;
+  if (options.backfill) {
+    try {
+      const result = await backfillNewInstruments(
+        { prisma, providers: options.providers, now: options.now, clock: options.clock },
+        userId,
+        { budgetMs: options.backfillBudgetMs }
+      );
+      marketData = summarizeRun(result);
+    } catch {
+      marketData = { status: "FAILED" };
+    }
+  }
+
+  let valuation: LedgerChangeOutcome["valuation"];
+  try {
+    const result = await rebuildValuation(prisma, userId, { now: options.now?.() });
+    valuation = result.runId ? { status: result.status, runId: result.runId } : { status: result.status };
+  } catch {
+    // rebuildValuation has already marked its run FAILED; the trust strip shows it.
+    valuation = { status: "FAILED" };
+  }
+  return { marketData, valuation };
+}

@@ -1,53 +1,42 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  add: vi.fn(),
-  close: vi.fn(),
-  waitUntilReady: vi.fn(),
-  names: [] as string[],
-  options: [] as unknown[]
-}));
+const mocks = vi.hoisted(() => ({ rebuildValuation: vi.fn() }));
+vi.mock("@/lib/valuation/persist", () => ({ rebuildValuation: mocks.rebuildValuation }));
 
-vi.mock("bullmq", () => ({
-  Queue: class {
-    constructor(name: string, options: unknown) {
-      mocks.names.push(name);
-      mocks.options.push(options);
-    }
-    on() {}
-    add = mocks.add;
-    close = mocks.close;
-    waitUntilReady = mocks.waitUntilReady;
-  }
-}));
+import { recomputeValuation } from "@/lib/analytics/services/recompute";
+import type { TrustSummary } from "@/lib/analytics/types";
 
-import { queueValuationRecompute, ValuationQueueUnavailableError } from "@/lib/analytics/services/recompute";
+const prisma = { marker: "prisma" } as never;
+const current: TrustSummary["valuation"] = { state: "CURRENT", runId: "run-2", builtAt: "2026-11-21T10:15:45.000Z", valuationDate: "2026-11-21", latestPriceDate: "2026-11-20" };
+const getValuationStatus = vi.fn();
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.names.length = 0;
-  mocks.options.length = 0;
-  mocks.close.mockResolvedValue(undefined);
-  mocks.waitUntilReady.mockResolvedValue(undefined);
+  getValuationStatus.mockResolvedValue(current);
 });
 
-describe("queueValuationRecompute", () => {
-  it("adds a forced manual valuation job with the per-minute trigger id on its own bounded connection", async () => {
+describe("recomputeValuation", () => {
+  it("forces a rebuild for the user inside the request and answers the new valuation state", async () => {
     const now = new Date("2026-11-21T10:15:42.000Z");
-    const jobId = await queueValuationRecompute("user-1", now);
-    expect(jobId).toBe(`valuation-user-1-manual-${Math.floor(now.getTime() / 60_000)}`);
-    expect(mocks.names).toEqual(["valuation"]);
-    expect(mocks.options[0]).toMatchObject({ connection: { enableOfflineQueue: false, maxRetriesPerRequest: 1, connectTimeout: 2000 } });
-    expect(mocks.add).toHaveBeenCalledWith("manual-valuation", { userId: "user-1", reason: "manual", force: true }, expect.objectContaining({ jobId }));
-    expect(mocks.close).toHaveBeenCalled();
+    mocks.rebuildValuation.mockResolvedValue({ status: "BUILT", runId: "run-2" });
+    expect(await recomputeValuation({ prisma, getValuationStatus }, "user-1", now)).toEqual({ result: { status: "BUILT", runId: "run-2" }, valuation: current });
+    expect(mocks.rebuildValuation).toHaveBeenCalledWith(prisma, "user-1", { force: true, now });
+    expect(getValuationStatus).toHaveBeenCalledWith("user-1");
   });
 
-  it("maps any Redis failure to a 503 without details and still closes", async () => {
-    mocks.waitUntilReady.mockRejectedValue(new Error("connect ECONNREFUSED redis://user:secret@host"));
-    const error = await queueValuationRecompute("user-1").catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(ValuationQueueUnavailableError);
-    expect((error as Error).message).not.toContain("secret");
-    expect((error as { status: number }).status).toBe(503);
-    expect(mocks.close).toHaveBeenCalled();
+  it("answers BUSY when another build is running, without starting one", async () => {
+    mocks.rebuildValuation.mockResolvedValue({ status: "BUSY" });
+    getValuationStatus.mockResolvedValue({ ...current, state: "UPDATING" });
+    expect(await recomputeValuation({ prisma, getValuationStatus }, "user-1")).toEqual({ result: { status: "BUSY" }, valuation: { ...current, state: "UPDATING" } });
+  });
+
+  it("propagates a failed build to the route", async () => {
+    mocks.rebuildValuation.mockRejectedValue(new Error("engine failed"));
+    await expect(recomputeValuation({ prisma, getValuationStatus }, "user-1")).rejects.toThrow("engine failed");
+  });
+
+  it("does not rebuild demo fixtures", async () => {
+    expect((await recomputeValuation({ prisma, getValuationStatus, demo: true }, "user-1")).result).toEqual({ status: "SKIPPED_UNCHANGED" });
+    expect(mocks.rebuildValuation).not.toHaveBeenCalled();
   });
 });

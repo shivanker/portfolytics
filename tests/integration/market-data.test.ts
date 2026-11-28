@@ -21,7 +21,7 @@ import type {
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { refreshMarketData } from "@/lib/market-data/refresh";
 import { resolveInstrumentLinks } from "@/lib/market-data/resolution";
-import { handleMarketDataJob } from "@/worker/jobs/market-data";
+import { backfillNewInstruments, BUDGET_RESERVE_MS, runScheduledMarketData } from "@/lib/market-data/jobs";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -614,13 +614,99 @@ describe("retention", () => {
   });
 });
 
-describe("market-data job", () => {
-  it("refreshes and enqueues post-market-data valuations for affected users", async () => {
+/** A budget clock that only moves when a fake provider answers: `msPerFetch` per price fetch. */
+function steppingClock(prices: FakeYahoo, msPerFetch: number) {
+  let elapsed = 0;
+  const fetchDaily = prices.fetchDaily.bind(prices);
+  prices.fetchDaily = async (symbol, range) => {
+    elapsed += msPerFetch;
+    return fetchDaily(symbol, range);
+  };
+  return () => elapsed;
+}
+
+describe("market-data jobs", () => {
+  it("the scheduled run prunes, refreshes everything due, and reports the affected users", async () => {
     const { prices, providers } = fakeProviders();
     const { context } = await setupXyz(prices);
-    const enqueueValuation = vi.fn().mockResolvedValue(undefined);
-    await handleMarketDataJob({ kind: "refresh", reason: "scheduled-am" }, { prisma, providers, now: () => NOW_1, enqueueValuation });
-    expect(enqueueValuation).toHaveBeenCalledWith([context.user.id], NOW_1);
+    const result = await runScheduledMarketData({ prisma, providers, now: () => NOW_1, clock: () => 0 });
+    expect(result.pruned).toBe(0);
+    expect(result.refresh.status).toBe("COMPLETE");
+    if (!("report" in result.refresh)) throw new Error("expected a report");
+    expect(result.refresh.report).toMatchObject({ linksResolved: 1, budgetExhausted: false, listingsDeferred: 0 });
+    expect(result.refresh.report.affectedUserIds).toEqual([context.user.id]);
+    expect(new Set(prices.calls.map((call) => call.symbol))).toEqual(new Set(["XYZ", ...SEEDED_BENCHMARKS.map((b) => b.symbol)]));
+  });
+
+  it("stops cleanly when its budget is spent, and a repeated call continues instead of starting over", async () => {
+    const { prices, providers } = fakeProviders();
+    await setupXyz(prices);
+    const clock = steppingClock(prices, 20_000);
+    const deps = { prisma, providers, now: () => NOW_1, clock };
+
+    // 45 s budget, 4 s reserve, 20 s per fetch: resolving XYZ and two benchmark listings fit.
+    const first = await runScheduledMarketData(deps, { budgetMs: 45_000 });
+    expect(first.refresh.status).toBe("PARTIAL");
+    if (!("report" in first.refresh)) throw new Error("expected a report");
+    expect(first.refresh.report).toMatchObject({ linksResolved: 1, listingsFetched: 2, listingsDeferred: 2, budgetExhausted: true });
+    const firstSymbols = prices.calls.map((call) => call.symbol);
+    expect(firstSymbols).toHaveLength(3);
+
+    // The second call fetches only the two listings still due.
+    const second = await runScheduledMarketData(deps, { budgetMs: 45_000 });
+    expect(second.refresh.status).toBe("COMPLETE");
+    const secondSymbols = prices.calls.slice(3).map((call) => call.symbol);
+    expect(secondSymbols).toHaveLength(2);
+    expect(secondSymbols.filter((symbol) => firstSymbols.includes(symbol))).toEqual([]);
+    expect(new Set([...firstSymbols, ...secondSymbols])).toEqual(new Set(["XYZ", ...SEEDED_BENCHMARKS.map((b) => b.symbol)]));
+
+    // A third call has nothing left to fetch.
+    const third = await runScheduledMarketData(deps, { budgetMs: 45_000 });
+    expect(third.refresh.status).toBe("COMPLETE");
+    expect(prices.calls).toHaveLength(5);
+    expect(await prisma.marketPrice.count({ where: { marketSymbolId: { in: SEEDED_BENCHMARKS.map((b) => b.marketSymbolId) } } })).toBeGreaterThan(0);
+  });
+
+  it("starts nothing when the budget is already spent", async () => {
+    const { prices, providers, fx } = fakeProviders();
+    await setupXyz(prices);
+    const result = await runScheduledMarketData({ prisma, providers, now: () => NOW_1, clock: () => 0 }, { budgetMs: BUDGET_RESERVE_MS });
+    expect(result.refresh.status).toBe("PARTIAL");
+    if (!("report" in result.refresh)) throw new Error("expected a report");
+    expect(result.refresh.report.resolution).toMatchObject({ considered: 1, deferred: 1, budgetExhausted: true });
+    expect(prices.calls).toEqual([]);
+    expect(fx.calls).toEqual([]);
+    expect(await prisma.instrumentMarketLink.count()).toBe(0);
+  });
+
+  it("the post-import backfill resolves and backfills a new instrument, then has nothing to do", async () => {
+    const { prices, providers } = fakeProviders();
+    const { context, instrument } = await setupXyz(prices);
+    const result = await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, context.user.id);
+    expect(result.status).toBe("COMPLETE");
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(link.status).toBe(MarketLinkStatus.RESOLVED);
+    expect((await storedCloses(link.marketSymbolId!)).get("2024-01-08")?.close).toBe("50");
+
+    const calls = prices.calls.length;
+    expect(await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock: () => 0 }, context.user.id)).toEqual({ status: "NOTHING_TO_DO" });
+    expect(prices.calls).toHaveLength(calls);
+  });
+
+  it("the post-import backfill leaves what does not fit its budget to the scheduled run", async () => {
+    const { prices, providers } = fakeProviders();
+    const { context, instrument } = await setupXyz(prices);
+    const clock = steppingClock(prices, 20_000);
+    const result = await backfillNewInstruments({ prisma, providers, now: () => NOW_1, clock }, context.user.id, { budgetMs: 10_000 });
+    expect(result.status).toBe("PARTIAL");
+    // The new instrument was resolved (its history comes with the accepted candidate); FX and
+    // the benchmark backfills did not start.
+    expect((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).status).toBe(MarketLinkStatus.RESOLVED);
+    expect(prices.calls.map((call) => call.symbol)).toEqual(["XYZ"]);
+
+    const scheduled = await runScheduledMarketData({ prisma, providers, now: () => NOW_1, clock: () => 0 });
+    expect(scheduled.refresh.status).toBe("COMPLETE");
+    expect(new Set(prices.calls.slice(1).map((call) => call.symbol))).toEqual(new Set(SEEDED_BENCHMARKS.map((b) => b.symbol)));
   });
 
   it("a backfill range starts 30 days before the earliest trade", async () => {

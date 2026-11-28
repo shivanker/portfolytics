@@ -69,9 +69,11 @@ export function LedgerHoldingsTable({ holdings }: { holdings: readonly LedgerHol
 }
 
 /**
- * "Valuation is being built" (TECH_PLAN 7.4 not-built state): shown when `query.run` is
- * null. Explains the wait, polls for the first run, and keeps the ledger-only holdings
- * available. With no transactions at all it shows the new-ledger empty state instead.
+ * The not-built state (TECH_PLAN 7.4): shown when `query.run` is null. Nothing builds in the
+ * background, so it offers "Build valuation" (an import builds one too); while a first build
+ * is already running in another request it says so and polls for the run. It keeps the
+ * ledger-only holdings available. With no transactions at all it shows the new-ledger empty
+ * state instead.
  */
 export function NotBuiltState({
   holdings,
@@ -92,15 +94,18 @@ export function NotBuiltState({
       </div>
     );
   }
+  const building = valuation?.state === "UPDATING";
   return (
     <div className="grid gap-4">
       <Panel variant="wash">
         <PanelHeader
-          title={unavailable ? "Valuations aren’t available yet" : "Valuation is being built"}
+          title={unavailable ? "Valuations aren’t available yet" : building ? "Valuation is being built" : "Valuation not built yet"}
           subtitle={
             unavailable
               ? "Portfolio values, returns and charts will appear here once valuations are switched on for this installation."
-              : "Portfolytics is pricing your ledger day by day. Returns, growth and allocation appear when the first build finishes; this page updates by itself."
+              : building
+                ? "Portfolytics is pricing your ledger day by day. Returns, growth and allocation appear when the first build finishes; this page updates by itself."
+                : "Portfolytics prices your ledger day by day. Build the valuation to see returns, growth and allocation."
           }
         />
         <p className="text-meta">
@@ -110,7 +115,7 @@ export function NotBuiltState({
         {!unavailable ? (
           <div className="mt-3">
             <ValuationStatusPoller valuation={valuation} />
-            <UpdateNowButton valuation={valuation} className="btn btn-solid" />
+            <UpdateNowButton valuation={valuation} className="btn btn-solid" label="Build valuation" />
           </div>
         ) : null}
       </Panel>

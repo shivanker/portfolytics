@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireApiUser: vi.fn(),
   getValuationStatus: vi.fn(),
-  queueValuationRecompute: vi.fn(),
+  recomputeValuation: vi.fn(),
   prisma: {
     transaction: { findFirst: vi.fn() },
     positionDay: { findFirst: vi.fn() },
@@ -18,7 +18,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/security/auth", () => ({ requireApiUser: mocks.requireApiUser }));
 vi.mock("@/lib/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("@/lib/analytics/services", () => ({ getValuationStatus: mocks.getValuationStatus }));
-vi.mock("@/lib/analytics/services/recompute", () => ({ queueValuationRecompute: mocks.queueValuationRecompute }));
+vi.mock("@/lib/analytics/services/recompute", () => ({ recomputeValuation: mocks.recomputeValuation }));
+vi.mock("@/lib/env", () => ({ env: { ANALYTICS_DEMO_DATA: false } }));
 
 import { DELETE, PUT } from "@/app/api/analytics/classifications/[instrumentId]/route";
 import { POST } from "@/app/api/analytics/recompute/route";
@@ -54,7 +55,7 @@ describe("analytics routes: authentication", () => {
     ]);
     expect(responses.map((r) => r.status)).toEqual([401, 401, 401, 401, 401, 401]);
     expect(mocks.getValuationStatus).not.toHaveBeenCalled();
-    expect(mocks.queueValuationRecompute).not.toHaveBeenCalled();
+    expect(mocks.recomputeValuation).not.toHaveBeenCalled();
     expect(mocks.prisma.transaction.findFirst).not.toHaveBeenCalled();
     expect(mocks.prisma.userAnalyticsSettings.upsert).not.toHaveBeenCalled();
   });
@@ -72,19 +73,21 @@ describe("GET /api/analytics/status", () => {
 });
 
 describe("POST /api/analytics/recompute", () => {
-  it("queues for the session user and returns 202 with the job id", async () => {
-    mocks.queueValuationRecompute.mockResolvedValue("valuation-user-1-manual-29000000");
+  it("rebuilds inline for the session user and answers the result with the valuation state, uncached", async () => {
+    const answer = { result: { status: "BUILT", runId: "run-2" }, valuation: { state: "CURRENT", runId: "run-2", builtAt: "2026-11-21T10:15:45.000Z", valuationDate: "2026-11-21", latestPriceDate: null } };
+    mocks.recomputeValuation.mockResolvedValue(answer);
     const response = await POST();
-    expect(response.status).toBe(202);
-    expect(mocks.queueValuationRecompute).toHaveBeenCalledWith("user-1");
-    expect(await response.json()).toEqual({ jobId: "valuation-user-1-manual-29000000" });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), "user-1");
+    expect(await response.json()).toEqual(answer);
   });
 
-  it("does not leak queue failures", async () => {
-    mocks.queueValuationRecompute.mockRejectedValue(Object.assign(new Error("redis://secret@internal"), { status: 503 }));
+  it("does not leak build failures", async () => {
+    mocks.recomputeValuation.mockRejectedValue(new Error("Decimal 123.45 in row xyz"));
     const response = await POST();
-    expect(response.status).toBe(503);
-    expect(await response.text()).not.toContain("secret");
+    expect(response.status).toBe(500);
+    expect(await response.text()).not.toContain("123.45");
   });
 });
 

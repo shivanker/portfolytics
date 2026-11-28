@@ -1,66 +1,28 @@
 /**
- * The manual "recompute" request (TECH_PLAN 7.4): a bounded, request-scoped queue client on
- * VALUATION_QUEUE, following src/lib/snaptrade/request-queue.ts. It never imports
- * src/worker/queues.ts, whose persistent connection retries forever. Duplicate clicks within a
- * minute share one job (valuationTriggerJobId).
+ * The manual "Update now" request (TECH_PLAN 7.4), run inline: a forced whole-user rebuild in
+ * the request, then the resulting valuation state. A build already running for the user (in
+ * another request or a script) answers BUSY instead of starting a second one; the client then
+ * follows `GET /api/analytics/status` until that build finishes. A failed build has already
+ * marked its run FAILED and the error propagates to the route, which answers 500 without
+ * details.
  */
-import { Queue } from "bullmq";
-import { VALUATION_QUEUE, type ValuationJob } from "@/lib/analytics/types";
-import { env } from "@/lib/env";
-import { valuationTriggerJobId } from "@/worker/scheduling";
+import type { PrismaClient } from "@prisma/client";
+import type { TrustSummary } from "@/lib/analytics/types";
+import { rebuildValuation, type RebuildStatus } from "@/lib/valuation/persist";
 
-export class ValuationQueueUnavailableError extends Error {
-  readonly status = 503;
-  constructor() {
-    super("The valuation queue is unavailable. Try again shortly.");
-    this.name = "ValuationQueueUnavailableError";
-  }
-}
+export type RecomputeResult = {
+  result: { status: RebuildStatus; runId?: string };
+  valuation: TrustSummary["valuation"];
+};
 
-async function withValuationQueue<T>(action: (queue: Queue<ValuationJob>) => Promise<T>): Promise<T> {
-  const url = new URL(env.REDIS_URL);
-  const queue = new Queue<ValuationJob>(VALUATION_QUEUE, {
-    connection: {
-      host: url.hostname,
-      port: Number(url.port || 6379),
-      username: url.username || undefined,
-      password: url.password || undefined,
-      ...(url.protocol === "rediss:" ? { tls: {} } : {}),
-      connectTimeout: 2000,
-      commandTimeout: 3000,
-      maxRetriesPerRequest: 1,
-      enableOfflineQueue: false,
-      retryStrategy: () => null
-    }
-  });
-  queue.on("error", () => {
-    /* Redis details must not reach the response. */
-  });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const operation = (async () => {
-      await queue.waitUntilReady();
-      return action(queue);
-    })();
-    return await Promise.race([
-      operation,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("Valuation queue timed out")), 3500);
-      })
-    ]);
-  } catch {
-    throw new ValuationQueueUnavailableError();
-  } finally {
-    clearTimeout(timer);
-    await queue.close().catch(() => undefined);
-  }
-}
-
-/** Enqueues a forced rebuild for the user; returns the job id. */
-export async function queueValuationRecompute(userId: string, now: Date = new Date()): Promise<string> {
-  const jobId = valuationTriggerJobId(userId, "manual", now);
-  return withValuationQueue(async (queue) => {
-    await queue.add("manual-valuation", { userId, reason: "manual", force: true }, { jobId, removeOnComplete: { age: 24 * 60 * 60, count: 1000 }, removeOnFail: { age: 7 * 24 * 60 * 60, count: 1000 } });
-    return jobId;
-  });
+export async function recomputeValuation(
+  deps: { prisma: PrismaClient; getValuationStatus: (userId: string) => Promise<TrustSummary["valuation"]>; demo?: boolean },
+  userId: string,
+  now: Date = new Date()
+): Promise<RecomputeResult> {
+  // Demo fixtures are not built from a ledger; there is nothing to rebuild.
+  if (deps.demo) return { result: { status: "SKIPPED_UNCHANGED" }, valuation: await deps.getValuationStatus(userId) };
+  const built = await rebuildValuation(deps.prisma, userId, { force: true, now });
+  const result = built.runId ? { status: built.status, runId: built.runId } : { status: built.status };
+  return { result, valuation: await deps.getValuationStatus(userId) };
 }

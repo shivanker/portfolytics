@@ -19,8 +19,9 @@ const envSchema = z.object({
   DATABASE_URL: z
     .string()
     .min(1)
-    .default("postgresql://portfolytics:portfolytics@localhost:5432/portfolytics?schema=public"),
-  REDIS_URL: z.string().default("redis://localhost:6379"),
+    .default("postgresql://portfolytics:portfolytics@localhost:5442/portfolytics?schema=public"),
+  /** Bearer secret for `GET /api/cron/market-data`; without it the route refuses every call. */
+  CRON_SECRET: optionalString(z.string().min(16)),
   BOOTSTRAP_EMAIL: z.string().email().optional(),
   BOOTSTRAP_PASSWORD: z.string().optional(),
 
@@ -45,7 +46,7 @@ export const env = envSchema.parse({
   APP_URL: process.env.APP_URL,
   AUTH_SECRET: process.env.AUTH_SECRET,
   DATABASE_URL: process.env.DATABASE_URL,
-  REDIS_URL: process.env.REDIS_URL,
+  CRON_SECRET: process.env.CRON_SECRET,
   BOOTSTRAP_EMAIL: process.env.BOOTSTRAP_EMAIL,
   BOOTSTRAP_PASSWORD: process.env.BOOTSTRAP_PASSWORD,
   MARKET_DATA_ENABLED: process.env.MARKET_DATA_ENABLED,

@@ -6,7 +6,7 @@
  *   npx tsx scripts/valuation.ts explain --user <email> --instrument <symbol|id> --date YYYY-MM-DD [--account <id>]
  *   npx tsx scripts/valuation.ts verify  --user <email>
  *
- * `rebuild` runs one build inline (not through the queue) and swaps it in. `status` shows the
+ * `rebuild` runs one build (the same rebuild the import and Update-now routes run) and swaps it in. `status` shows the
  * active run, whether it is current, coverage on its last day, and its issues. `explain` prints
  * the price source chain for one instrument on one day, plus the stored rows for it. `verify`
  * recomputes in memory (writes nothing) and checks the daily identity, the last day against

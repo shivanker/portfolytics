@@ -47,10 +47,11 @@ describe("update now rules", () => {
     expect(updateStep(null, { state: "CURRENT", runId: "run-1", builtAt: "2026-11-21T05:00:00.000Z" }, false)).toBe("done");
   });
 
-  it("explains a refused request", () => {
-    expect(requestFailureText(503)).toMatch(/job queue is unavailable/);
+  it("explains a failed request", () => {
     expect(requestFailureText(401)).toMatch(/Sign in again/);
-    expect(requestFailureText(500)).toBe("The update could not be started. Try again.");
+    expect(requestFailureText(500)).toBe("The update failed. The figures shown are from the previous build.");
+    expect(requestFailureText(504)).toMatch(/took too long/);
+    expect(requestFailureText(400)).toBe("The update could not be started. Try again.");
   });
 });
 
@@ -60,10 +61,24 @@ describe("Update now button", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("posts the recompute, follows the status until the new run is active, then refreshes", async () => {
+  it("posts the recompute, which builds inline, then refreshes without polling", async () => {
+    const built: V = { ...stale, state: "CURRENT", runId: "run-2", builtAt: "2026-11-21T05:00:00.000Z" };
+    const fetchMock = vi.fn().mockResolvedValueOnce(json({ result: { status: "BUILT", runId: "run-2" }, valuation: built }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<UpdateNowButton valuation={stale} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Update now" })));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("/api/analytics/recompute", expect.objectContaining({ method: "POST" }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status")).toHaveTextContent("Valuation updated.");
+    await act(async () => vi.advanceTimersByTimeAsync(UPDATE_POLL_MS * 2));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows the status until the new run is active when another build was already running", async () => {
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(json({ jobId: "valuation-x" }, 202))
+      .mockResolvedValueOnce(json({ result: { status: "BUSY" }, valuation: { ...stale, state: "UPDATING" } }))
       .mockResolvedValueOnce(json({ ...stale, state: "UPDATING" }))
       .mockResolvedValueOnce(json({ ...stale, state: "CURRENT", runId: "run-2", builtAt: "2026-11-21T05:00:00.000Z" }));
     vi.stubGlobal("fetch", fetchMock);
@@ -71,29 +86,31 @@ describe("Update now button", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Update now" })));
     expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/analytics/recompute", expect.objectContaining({ method: "POST" }));
     expect(screen.getByRole("button", { name: "Updating…" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent(/already building the valuation/);
     await act(async () => vi.advanceTimersByTimeAsync(UPDATE_POLL_MS));
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/analytics/status", expect.anything());
-    expect(screen.getByRole("status")).toHaveTextContent(/Building the valuation/);
+    expect(screen.getByRole("status")).toHaveTextContent(/already building the valuation/);
     await act(async () => vi.advanceTimersByTimeAsync(UPDATE_POLL_MS));
     expect(nav.refresh).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("status")).toHaveTextContent("Valuation updated.");
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("says why when the request is refused, and offers to try again", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json({ error: "Something went wrong" }, 503)));
+  it("says why when the inline build fails, and offers to try again", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json({ error: "Something went wrong" }, 500)));
     render(<UpdateNowButton valuation={stale} />);
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Update now" })));
-    expect(screen.getByRole("status")).toHaveTextContent(/job queue is unavailable/);
+    expect(screen.getByRole("status")).toHaveTextContent("The update failed. The figures shown are from the previous build.");
+    expect(nav.refresh).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
   });
 
-  it("reports a build that fails after the request", async () => {
+  it("reports a build it was following that fails", async () => {
     vi.stubGlobal(
       "fetch",
       vi
         .fn()
-        .mockResolvedValueOnce(json({ jobId: "valuation-x" }, 202))
+        .mockResolvedValueOnce(json({ result: { status: "BUSY" }, valuation: { ...stale, state: "UPDATING" } }))
         .mockResolvedValueOnce(json({ ...stale, state: "UPDATING" }))
         .mockResolvedValueOnce(json({ ...stale, state: "FAILED" }))
     );

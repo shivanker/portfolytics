@@ -27,6 +27,7 @@ import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 import { prisma } from "@/lib/prisma";
 import { storeRawPayload } from "@/lib/raw-payloads";
+import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 const profileSchema = z
   .object({
@@ -208,6 +209,8 @@ async function main() {
   if (committed.insertedCount !== newCount) {
     throw new Error("Committed row count differs from the check; inspect the batch");
   }
+  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 
 main()

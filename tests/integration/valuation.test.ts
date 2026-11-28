@@ -9,7 +9,7 @@ import {
   type TransactionType
 } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { LocalDate, MarketDataJob } from "@/lib/analytics/types";
+import type { LocalDate } from "@/lib/analytics/types";
 import { fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import { D } from "@/lib/decimal";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -22,7 +22,7 @@ import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
-import { handleValuationJob } from "@/worker/jobs/valuation";
+import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { resetReferenceData } from "./helpers/reference-data";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -447,24 +447,21 @@ describe.sequential("valuation against Postgres", () => {
     expect((await getValuationState(prisma, user.id, { now: NOW })).running).toBe(true);
   });
 
-  it("the job handler builds without market data and asks for a refresh of unlinked instruments", async () => {
+  it("the post-import rebuild builds without market data, and skips an unchanged ledger", async () => {
     const user = await createUser("handler@example.com");
     const account = await createT212Account(user.id);
     const fund = await createInstrument("FND", "GBX");
     await addTransaction({ userId: user.id, accountId: account.id, type: "DEPOSIT", date: "2026-11-01", amount: "100" });
     await addTransaction({ userId: user.id, accountId: account.id, instrumentId: fund.id, type: "BUY", date: "2026-11-02", currency: "GBX", quantity: "10", price: "500", amount: "-5000" });
 
-    const enqueued: Array<{ jobId: string; data: MarketDataJob }> = [];
-    const deps = {
-      prisma,
-      enqueueMarketDataRefresh: async (jobId: string, data: MarketDataJob) => {
-        enqueued.push({ jobId, data });
-      },
-      now: () => new Date("2026-11-21T09:30:00.000Z")
-    };
-    const first = await handleValuationJob({ userId: user.id, reason: "manual" }, deps);
+    // Market data is disabled under test (no providers are bound), so the backfill is skipped
+    // and the build values the fund from its trade price.
+    const now = () => new Date("2026-11-21T09:30:00.000Z");
+    const firstOutcome = await rebuildAfterLedgerChange(prisma, user.id, { backfill: true, now });
+    expect(firstOutcome.marketData).toMatchObject({ status: "DISABLED", listingsFetched: 0 });
+    const first = firstOutcome.valuation;
     expect(first.status).toBe("BUILT");
-    expect(enqueued).toEqual([{ jobId: `marketdata-new-${Math.floor(Date.parse("2026-11-21T09:30:00.000Z") / 3_600_000)}`, data: { kind: "refresh", reason: "new-instruments" } }]);
+    if (first.status === "FAILED") throw new Error("unreachable");
 
     const positions = await prisma.positionDay.findMany({ where: { runId: first.runId }, orderBy: { date: "desc" }, take: 1 });
     expect(positions[0]).toMatchObject({ priceSource: "TRADE_CARRIED", priceCurrency: "GBX" });
@@ -472,9 +469,8 @@ describe.sequential("valuation against Postgres", () => {
     const issues = await prisma.valuationIssue.findMany({ where: { runId: first.runId }, select: { kind: true, severity: true } });
     expect(issues).toEqual([{ kind: "UNRESOLVED_SYMBOL", severity: "warn" }]);
 
-    const second = await handleValuationJob({ userId: user.id, reason: "scheduled" }, deps);
-    expect(second).toEqual({ status: "SKIPPED_UNCHANGED", runId: first.runId });
-    expect(enqueued).toHaveLength(1);
+    const second = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false, now });
+    expect(second).toEqual({ marketData: null, valuation: { status: "SKIPPED_UNCHANGED", runId: first.runId } });
   });
 
   it("stores UNPRICED rows with null price fields and counts them on the account", async () => {

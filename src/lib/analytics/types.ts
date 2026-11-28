@@ -861,19 +861,3 @@ export type HoldingDetail = {
   issues: ValuationIssueSummary[];
   errors: SectionError[];
 };
-
-// ---------------------------------------------------------------------------
-// Jobs (TECH_PLAN 2.7). Queue names are shared by workers and request-scoped clients.
-// ---------------------------------------------------------------------------
-
-export const MARKET_DATA_QUEUE = "market-data";
-export const VALUATION_QUEUE = "valuation";
-
-export type MarketDataRefreshReason = "scheduled-am" | "scheduled-pm" | "new-instruments" | "manual";
-export type MarketDataJob =
-  | { kind: "refresh"; reason: MarketDataRefreshReason; full?: boolean; symbols?: string[] }
-  | { kind: "prune" };
-
-export type ValuationJobReason = "scheduled" | "manual" | "post-sync" | "post-market-data" | "page-read";
-export type ValuationJob = { userId: string; reason: ValuationJobReason; force?: boolean };
-export type ValuationJobResult = { status: "SKIPPED_UNCHANGED" | "BUILT" | "BUSY"; runId?: string };

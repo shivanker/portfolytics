@@ -142,15 +142,26 @@ describe("page states", () => {
     expect(demoOverviewEmptyScope.query.accountIds).toEqual([]);
   });
 
-  it("not built: explains the wait and keeps the ledger-only holdings table", () => {
-    render(
+  it("not built: offers to build, and keeps the ledger-only holdings table", () => {
+    const { rerender } = render(
       <NotBuiltState
         hasTransactions
         valuation={demoOverviewNotBuilt.trust.valuation}
         holdings={[{ accountId: "a", accountName: "Trading 212 ISA", instrumentId: "i", instrumentName: "NVIDIA", symbol: "NVDA", quantity: "2008.811000", bookCost: "26859.12", averageCost: "13.37", costCurrency: "GBP" }]}
       />
     );
+    expect(screen.getByRole("heading", { name: "Valuation not built yet" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Build valuation" })).toBeInTheDocument();
+    rerender(<NotBuiltState hasTransactions valuation={{ ...demoOverviewNotBuilt.trust.valuation, state: "UPDATING" }} holdings={[]} />);
     expect(screen.getByRole("heading", { name: "Valuation is being built" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Build valuation" })).not.toBeInTheDocument();
+    rerender(
+      <NotBuiltState
+        hasTransactions
+        valuation={demoOverviewNotBuilt.trust.valuation}
+        holdings={[{ accountId: "a", accountName: "Trading 212 ISA", instrumentId: "i", instrumentName: "NVIDIA", symbol: "NVDA", quantity: "2008.811000", bookCost: "26859.12", averageCost: "13.37", costCurrency: "GBP" }]}
+      />
+    );
     const table = screen.getByRole("region", { name: "Ledger-derived holdings" });
     expect(within(table).getByText("NVIDIA")).toBeInTheDocument();
     expect(within(table).getByText("2,008.811")).toBeInTheDocument();

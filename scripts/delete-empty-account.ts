@@ -6,14 +6,15 @@
  *
  * Without --commit it only reports what the account holds. It refuses an account that has
  * transactions, broker snapshots, reconciliation results that compare against a broker
- * snapshot, or a broker connection: those are ledger truth or evidence and are never removed
+ * snapshot: those are ledger truth or evidence and are never removed
  * here. The rows that go with the account are derived: its valuation days, and the
- * reconciliation results that only say no broker snapshot existed. Rebuild the valuation
- * afterwards (`scripts/valuation.ts rebuild --user <email> --force`).
+ * reconciliation results that only say no broker snapshot existed. The valuation is rebuilt
+ * afterwards.
  *
  * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost.
  */
 import { prisma } from "@/lib/prisma";
+import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -75,7 +76,9 @@ async function main() {
     }
   });
   if (deleted.count !== 1) throw new Error("The account changed while it was being deleted; nothing was removed");
-  console.log(`Deleted account ${account.durableKey}. Rebuild the valuation now.`);
+  console.log(`Deleted account ${account.durableKey}.`);
+  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 
 main()

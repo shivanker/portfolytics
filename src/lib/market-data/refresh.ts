@@ -2,10 +2,16 @@
  * One market-data refresh (TECH_PLAN 2.5 and 2.7): resolve due links, fill FX gaps, then fetch
  * each due listing. Incremental fetches re-read the last 10 days; a revised overlap or a newly
  * reported past split triggers a full refetch in the same run.
+ *
+ * Request-scoped callers pass a time budget (`budget.ts`): the run then stops before the next
+ * instrument, FX pass, or listing once the budget is spent and reports what it deferred.
+ * Listings are fetched most important first (benchmarks and held listings), then stalest
+ * first, so repeated budgeted runs work through the whole set instead of refetching its head.
  */
 import { MarketDataFetchOutcome, MarketLinkStatus, MarketSymbolStatus, Prisma, type MarketSymbol, type PrismaClient } from "@prisma/client";
 import { addDays, fromDbDate, todayIn } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
+import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, refreshFx, type FxRefreshReport } from "@/lib/market-data/fx";
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import { heldInstrumentIds, usersOfInstruments } from "@/lib/market-data/ledger-facts";
@@ -40,6 +46,10 @@ export type MarketDataRefreshReport = {
   fx: FxRefreshReport | null;
   failures: Array<{ symbol: string; outcome: string; message: string }>;
   listingsSkipped: number;
+  /** The time budget ran out before every due unit started; the rest stays due. */
+  budgetExhausted: boolean;
+  /** Due listings not fetched because the budget ran out (or a rate limit stopped the run). */
+  listingsDeferred: number;
 };
 
 const USABLE_LINKS: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.RESOLVED_UNVERIFIED, MarketLinkStatus.MANUAL];
@@ -58,7 +68,7 @@ async function planListings(
   prisma: PrismaClient,
   held: Set<string>,
   now: Date,
-  options: { full: boolean; symbols: string[] | null; newOnly: boolean }
+  options: { full: boolean; symbols: string[] | null; newOnly: boolean; skipFetchedWithinMs: number | null }
 ): Promise<{ plans: ListingPlan[]; skipped: number }> {
   const listings = await prisma.marketSymbol.findMany({
     where: { provider: YAHOO },
@@ -117,6 +127,17 @@ async function planListings(
       skipped += 1;
       continue;
     }
+    // A repeated scheduled run leaves listings it already brought up to date alone.
+    if (
+      !full &&
+      !explicit &&
+      options.skipFetchedWithinMs !== null &&
+      listing.lastFetchedAt !== null &&
+      listing.lastFetchedAt.getTime() > now.getTime() - options.skipFetchedWithinMs
+    ) {
+      skipped += 1;
+      continue;
+    }
     if (!full && !explicit && !isBenchmark && !heldNow) {
       const recent = listing.lastFetchedAt && listing.lastFetchedAt.getTime() > now.getTime() - UNHELD_RECHECK_DAYS * 86_400_000;
       if (recent) {
@@ -126,7 +147,12 @@ async function planListings(
     }
     plans.push({ listing, desiredFrom, full, important: isBenchmark || heldNow });
   }
-  plans.sort((a, b) => Number(b.important) - Number(a.important) || a.listing.symbol.localeCompare(b.listing.symbol));
+  plans.sort(
+    (a, b) =>
+      Number(b.important) - Number(a.important) ||
+      (a.listing.lastFetchedAt?.getTime() ?? 0) - (b.listing.lastFetchedAt?.getTime() ?? 0) ||
+      a.listing.symbol.localeCompare(b.listing.symbol)
+  );
   return { plans, skipped };
 }
 
@@ -237,8 +263,12 @@ export async function refreshMarketData(p: {
   /** Defaults true. */
   resolve?: boolean;
   fx?: boolean;
-  /** Only listings that still need a backfill (the hourly new-instruments refresh). */
+  /** Only listings that still need a backfill (the post-import new-instruments refresh). */
   newOnly?: boolean;
+  /** Stop starting new work once this budget is spent (request-scoped callers). */
+  budget?: TimeBudget;
+  /** Skip incremental fetches of listings fetched within this window (the repeatable cron). */
+  skipFetchedWithinMs?: number;
 }): Promise<MarketDataRefreshReport> {
   const { prisma, providers, now } = p;
   const report: MarketDataRefreshReport = {
@@ -253,33 +283,50 @@ export async function refreshMarketData(p: {
     resolution: null,
     fx: null,
     failures: [],
-    listingsSkipped: 0
+    listingsSkipped: 0,
+    budgetExhausted: false,
+    listingsDeferred: 0
   };
   const held = await heldInstrumentIds(prisma);
 
   let resolution: LinkResolutionReport | null = null;
   if (p.resolve !== false) {
-    resolution = await resolveInstrumentLinks({ prisma, providers, now, held });
+    resolution = await resolveInstrumentLinks({ prisma, providers, now, held, budget: p.budget });
     const { results, ...summary } = resolution;
     void results;
     report.resolution = summary;
     report.linksResolved = resolution.resolved + resolution.unverified;
     report.linksUnresolved = resolution.unresolved + resolution.priceCheckFailed;
     report.rateLimited = resolution.rateLimited;
+    report.budgetExhausted = resolution.budgetExhausted;
   }
 
-  if (p.fx !== false) report.fx = await refreshFx(prisma, providers.fx, now);
+  if (p.fx !== false) {
+    if (hasTimeFor(p.budget)) report.fx = await refreshFx(prisma, providers.fx, now);
+    else report.budgetExhausted = true;
+  }
 
   const state: RunState = { prisma, providers, now, report, changed: new Set(resolution?.changedMarketSymbolIds ?? []) };
   if (!report.rateLimited) {
-    const { plans, skipped } = await planListings(prisma, held, now, { full: p.full === true, symbols: p.symbols?.length ? p.symbols : null, newOnly: p.newOnly === true });
+    const { plans, skipped } = await planListings(prisma, held, now, {
+      full: p.full === true,
+      symbols: p.symbols?.length ? p.symbols : null,
+      newOnly: p.newOnly === true,
+      skipFetchedWithinMs: p.skipFetchedWithinMs ?? null
+    });
     report.listingsSkipped = skipped;
-    for (const plan of plans) {
+    for (const [index, plan] of plans.entries()) {
+      if (!hasTimeFor(p.budget)) {
+        report.budgetExhausted = true;
+        report.listingsDeferred = plans.length - index;
+        break;
+      }
       try {
         await fetchListing(state, plan);
       } catch (error) {
         if (error instanceof RateLimitedAbort) {
           report.rateLimited = true;
+          report.listingsDeferred = plans.length - index - 1;
           break;
         }
         throw error;

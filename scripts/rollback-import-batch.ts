@@ -10,6 +10,7 @@
  */
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
+import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -44,6 +45,8 @@ async function main() {
   const rolledBack = await rollbackImportBatch(prisma, user.id, batch.id);
   const remaining = await prisma.transaction.count({ where: { importBatchId: batch.id, userId: user.id } });
   console.log(`Batch ${rolledBack.id} is ${rolledBack.status}; ${remaining} transactions remain`);
+  const { valuation } = await rebuildAfterLedgerChange(prisma, user.id, { backfill: false });
+  console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
 
 main()

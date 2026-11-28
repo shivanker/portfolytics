@@ -92,7 +92,7 @@ export async function getHoldingDetail(
 }
 
 /**
- * The evidence strip for a page: valuation state, sync and reconciliation for the resolved
+ * The evidence strip for a page: valuation state and reconciliation for the resolved
  * account scope, and price coverage on `asOf`, the closing date of the period the page
  * analyses (UX review item 3). Pass the page's `query.accountIds` and `query.period.end`.
  * Without `asOf` coverage describes the latest valuation date. A date after the valuation

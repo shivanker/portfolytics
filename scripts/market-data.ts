@@ -11,8 +11,8 @@
  *
  * Network commands (resolve, refresh, link) need MARKET_DATA_ENABLED=true. Requests carry
  * tickers, identifiers, and date ranges only. Output never includes quantities, amounts, or
- * trade prices. `refresh` runs inline and does not enqueue valuation jobs; the 15-minute
- * valuation tick picks up changed listings through the inputs hash.
+ * trade prices. `refresh` runs without a time budget and rebuilds no valuation; changed
+ * listings make the affected valuations stale, and each user's next rebuild picks them up.
  */
 import { MarketLinkStatus, UserRole } from "@prisma/client";
 import { env } from "@/lib/env";
@@ -20,10 +20,10 @@ import { heldInstrumentIds } from "@/lib/market-data/ledger-facts";
 import { listMarketLinks, MarketLinkError, setManualMarketLink } from "@/lib/market-data/links";
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
+import { summarizeRefresh } from "@/lib/market-data/jobs";
 import { refreshMarketData } from "@/lib/market-data/refresh";
 import { describePriceCheck, resolveInstrumentLinks, type LinkResolutionResult, type PriceCheck } from "@/lib/market-data/resolution";
 import { prisma } from "@/lib/prisma";
-import { summarizeRefresh } from "@/worker/jobs/market-data";
 
 type Args = { positional: string[]; flags: Set<string>; values: Map<string, string[]> };
 
