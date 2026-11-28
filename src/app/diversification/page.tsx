@@ -8,6 +8,7 @@ import { BeforeInceptionState, EmptyScopeState, NotBuiltState } from "@/componen
 import { SectionErrorState } from "@/components/analytics/shared/states";
 import { DiversificationView } from "@/components/analytics/diversification/DiversificationView";
 import { parseColourMode, parseDimension } from "@/components/analytics/diversification/dimensions";
+import { log, safeError } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
@@ -31,7 +32,7 @@ export default async function DiversificationPage({ searchParams }: { searchPara
         </FallbackShell>
       );
     }
-    console.error("Diversification failed to load", error);
+    log.error("analytics.page_failed", { page: "diversification", error: safeError(error) });
     return (
       <FallbackShell user={ctx.identity} title="Diversification">
         <SectionErrorState name="diversification" error={{ message: "Something went wrong while loading your allocation.", lastSuccessfulAt: null }} />

@@ -9,6 +9,7 @@ import { BeforeInceptionState, EmptyScopeState, NotBuiltState } from "@/componen
 import { SectionErrorState } from "@/components/analytics/shared/states";
 import { PerformanceView } from "@/components/analytics/performance/PerformanceView";
 import { performancePageState } from "@/components/analytics/performance/logic";
+import { log, safeError } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +29,7 @@ export default async function PerformancePage({ searchParams }: { searchParams: 
         </FallbackShell>
       );
     }
-    console.error("Performance failed to load", error);
+    log.error("analytics.page_failed", { page: "performance", error: safeError(error) });
     return (
       <FallbackShell user={ctx.identity} title="Performance">
         <SectionErrorState name="performance" error={{ message: "Something went wrong while loading your returns.", lastSuccessfulAt: null }} />
@@ -44,7 +45,7 @@ export default async function PerformancePage({ searchParams }: { searchParams: 
   try {
     trust = await getTrustSummary(ctx.vault, query.accountIds, { asOf: query.period.end });
   } catch (error) {
-    if (!(error instanceof AnalyticsNotImplementedError)) console.error("Performance trust summary failed", error);
+    if (!(error instanceof AnalyticsNotImplementedError)) log.error("analytics.page_failed", { page: "performance_evidence", error: safeError(error) });
     trustError = "Valuation evidence could not be loaded.";
   }
 

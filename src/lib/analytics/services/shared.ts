@@ -6,8 +6,9 @@ import { moneyString, toStatFloat } from "@/lib/analytics/math/boundary";
 import { unavailableReturn } from "@/lib/analytics/math/returns";
 import { Decimal } from "@/lib/decimal";
 import type { ReturnFigure, SectionError } from "@/lib/analytics/types";
+import { log, safeError } from "@/lib/log";
 
-const SECTION_LABELS: Record<string, string> = {
+const SECTION_LABELS = {
   headline: "the headline figures",
   benchmark: "the benchmark comparison",
   growth: "portfolio growth",
@@ -35,15 +36,19 @@ const SECTION_LABELS: Record<string, string> = {
   priceSeries: "price history",
   positionSeries: "position history",
   transactions: "transactions"
-};
+} satisfies Record<string, string>;
+
+/** A page section's name: one of the labelled sections above. */
+export type SectionName = keyof typeof SECTION_LABELS;
 
 /** Runs one section; on failure records a SectionError and returns the fallback. */
-export async function section<T>(errors: SectionError[], name: string, fallback: () => T, fn: () => Promise<T> | T): Promise<T> {
+export async function section<T>(errors: SectionError[], name: SectionName, fallback: () => T, fn: () => Promise<T> | T): Promise<T> {
   try {
     return await fn();
   } catch (error) {
-    console.error(`analytics section "${name}" failed`, error);
-    errors.push({ section: name, message: `Couldn't load ${SECTION_LABELS[name] ?? name}.`, lastSuccessfulAt: null });
+    // The class and location only: an error message can carry values (rule 5).
+    log.error("analytics.section_failed", { section: name, error: safeError(error) });
+    errors.push({ section: name, message: `Couldn't load ${SECTION_LABELS[name]}.`, lastSuccessfulAt: null });
     return fallback();
   }
 }

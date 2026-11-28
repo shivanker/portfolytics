@@ -9,6 +9,7 @@ import { BeforeInceptionState, EmptyScopeState, NotBuiltState } from "@/componen
 import { SectionErrorState } from "@/components/analytics/shared/states";
 import { HoldingsView } from "@/components/analytics/holdings/HoldingsView";
 import { readRegisterState, statusForService } from "@/components/analytics/holdings/register";
+import { log, safeError } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
@@ -30,7 +31,7 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
         </FallbackShell>
       );
     }
-    console.error("Holdings failed to load", error);
+    log.error("analytics.page_failed", { page: "holdings", error: safeError(error) });
     return (
       <FallbackShell user={ctx.identity} title="Holdings">
         <SectionErrorState name="your holdings" error={{ message: "Something went wrong while loading your positions.", lastSuccessfulAt: null }} />
@@ -43,7 +44,7 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
   try {
     trust = await getTrustSummary(ctx.vault, data.query.accountIds, { asOf: data.query.period.end });
   } catch (error) {
-    console.error("Holdings evidence failed to load", error);
+    log.error("analytics.page_failed", { page: "holdings_evidence", error: safeError(error) });
   }
 
   const query = data.query;

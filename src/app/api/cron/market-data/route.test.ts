@@ -61,7 +61,7 @@ describe("GET /api/cron/market-data", () => {
     });
     const response = await call("Bearer synthetic-cron-secret-0123456789");
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(mocks.runScheduledMarketData).toHaveBeenCalledWith({ prisma: { marker: "prisma" } });
     const body = await response.json();
     expect(body).toMatchObject({

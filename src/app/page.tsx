@@ -7,6 +7,7 @@ import { accountNames, allAccountsHref, loadAnalyticsContext, loadLedgerHoldings
 import { BeforeInceptionState, EmptyScopeState, NotBuiltState } from "@/components/analytics/shared/ValuationStates";
 import { SectionErrorState } from "@/components/analytics/shared/states";
 import { OverviewView } from "@/components/analytics/overview/OverviewView";
+import { log, safeError } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +27,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
         </FallbackShell>
       );
     }
-    console.error("Overview failed to load", error);
+    log.error("analytics.page_failed", { page: "overview", error: safeError(error) });
     return (
       <FallbackShell user={ctx.identity} title="Overview">
         <SectionErrorState name="the overview" error={{ message: "Something went wrong while loading your portfolio.", lastSuccessfulAt: null }} />

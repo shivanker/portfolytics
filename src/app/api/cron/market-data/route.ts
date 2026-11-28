@@ -1,7 +1,7 @@
-import { NextResponse } from "next/server";
 import { isAuthorizedCronRequest } from "@/lib/api/cron-auth";
 import { noStoreJson } from "@/lib/api/response";
 import { env } from "@/lib/env";
+import { log, safeError } from "@/lib/log";
 import { runScheduledMarketData, summarizeRun } from "@/lib/market-data/jobs";
 import { prisma } from "@/lib/prisma";
 
@@ -13,17 +13,42 @@ export const dynamic = "force-dynamic";
  * fills FX gaps, and fetches due listings (stalest first) until its time budget is spent.
  * Safe to call repeatedly; a call after a PARTIAL one continues with what is still due.
  *
- * Touches shared reference data only and rebuilds no one's valuation. Answers counts and
- * statuses, never symbols, user ids, or provider messages.
+ * Touches shared reference data only and rebuilds no one's valuation. Answers and logs counts
+ * and statuses, never symbols, user ids, or provider messages.
  */
 export async function GET(request: Request) {
-  if (!env.CRON_SECRET) return NextResponse.json({ error: "Cron is not configured" }, { status: 503 });
-  if (!isAuthorizedCronRequest(request, env.CRON_SECRET)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!env.CRON_SECRET) {
+    log.warn("market_data.cron_refused", { reason: "not_configured" });
+    return noStoreJson({ error: "Cron is not configured" }, { status: 503 });
+  }
+  if (!isAuthorizedCronRequest(request, env.CRON_SECRET)) {
+    log.warn("market_data.cron_refused", { reason: "unauthorized" });
+    return noStoreJson({ error: "Unauthorized" }, { status: 401 });
+  }
   const started = Date.now();
   try {
     const { pruned, refresh } = await runScheduledMarketData({ prisma });
-    return noStoreJson({ pruned, refresh: summarizeRun(refresh), durationMs: Date.now() - started });
-  } catch {
-    return NextResponse.json({ error: "Market-data refresh failed" }, { status: 500 });
+    const summary = summarizeRun(refresh);
+    const durationMs = Date.now() - started;
+    log.event("market_data.cron_run", {
+      status: summary.status,
+      prunedCount: pruned,
+      linksResolvedCount: summary.linksResolved,
+      linksUnresolvedCount: summary.linksUnresolved,
+      instrumentsDeferredCount: summary.instrumentsDeferred,
+      listingsFetchedCount: summary.listingsFetched,
+      listingsSkippedCount: summary.listingsSkipped,
+      listingsDeferredCount: summary.listingsDeferred,
+      rowsWrittenCount: summary.rowsWritten,
+      fxRowsWrittenCount: summary.fxRowsWritten,
+      failureCount: summary.failures,
+      rateLimited: summary.rateLimited,
+      budgetExhausted: summary.budgetExhausted,
+      durationMs
+    });
+    return noStoreJson({ pruned, refresh: summary, durationMs });
+  } catch (error) {
+    log.error("market_data.cron_failed", { error: safeError(error), durationMs: Date.now() - started });
+    return noStoreJson({ error: "Market-data refresh failed" }, { status: 500 });
   }
 }

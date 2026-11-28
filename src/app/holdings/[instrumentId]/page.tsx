@@ -14,6 +14,7 @@ import { AccountFilter, DetailBreadcrumb } from "@/components/analytics/holdings
 import { accountsText, filterAccount } from "@/components/analytics/holdings/detail";
 import { PARAM } from "@/components/analytics/holdings/register";
 import { formatDateRange } from "@/lib/ui/format";
+import { log, safeError } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
@@ -61,7 +62,7 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
         </FallbackShell>
       );
     }
-    console.error("Holding detail failed to load", error);
+    log.error("analytics.page_failed", { page: "holding_detail", error: safeError(error) });
     return (
       <FallbackShell user={ctx.identity} title="Holding">
         <SectionErrorState name="this holding" error={{ message: "Something went wrong while loading this position.", lastSuccessfulAt: null }} />
@@ -76,7 +77,7 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
   try {
     trust = await getTrustSummary(ctx.vault, detail.query.accountIds, { asOf: detail.query.period.end });
   } catch (error) {
-    console.error("Holding evidence failed to load", error);
+    log.error("analytics.page_failed", { page: "holding_detail_evidence", error: safeError(error) });
   }
 
   const query = detail.query;

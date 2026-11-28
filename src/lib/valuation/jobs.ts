@@ -11,6 +11,7 @@ import type { PrismaClient } from "@prisma/client";
 import type { VaultContext } from "@/lib/vault/context";
 import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { backfillNewInstruments, summarizeRun, type MarketDataJobDeps, type MarketDataRunSummary } from "@/lib/market-data/jobs";
+import { log, safeError } from "@/lib/log";
 import { rebuildValuation, type RebuildStatus } from "@/lib/valuation/persist";
 
 export type LedgerChangeOutcome = {
@@ -31,6 +32,7 @@ export async function rebuildAfterLedgerChange(
   vault: VaultContext,
   options: { backfill: boolean; now?: () => Date; providers?: MarketDataJobDeps["providers"]; clock?: () => number; backfillBudgetMs?: number }
 ): Promise<LedgerChangeOutcome> {
+  const started = Date.now();
   let marketData: LedgerChangeOutcome["marketData"] = null;
   if (options.backfill) {
     try {
@@ -43,7 +45,8 @@ export async function rebuildAfterLedgerChange(
         { budgetMs: options.backfillBudgetMs }
       );
       marketData = summarizeRun(result);
-    } catch {
+    } catch (error) {
+      log.error("ledger.follow_up_market_data_failed", { userId: vault.userId, error: safeError(error) });
       marketData = { status: "FAILED" };
     }
   }
@@ -52,9 +55,20 @@ export async function rebuildAfterLedgerChange(
   try {
     const result = await rebuildValuation(prisma, vault, { now: options.now?.() });
     valuation = result.runId ? { status: result.status, runId: result.runId } : { status: result.status };
-  } catch {
+  } catch (error) {
     // rebuildValuation has already recorded the failure; the trust strip shows it.
+    log.error("ledger.follow_up_valuation_failed", { userId: vault.userId, error: safeError(error) });
     valuation = { status: "FAILED" };
   }
+  log.event("ledger.follow_up", {
+    userId: vault.userId,
+    backfill: options.backfill,
+    marketData: marketData?.status ?? null,
+    listingsFetchedCount: marketData && "listingsFetched" in marketData ? marketData.listingsFetched : null,
+    linksResolvedCount: marketData && "linksResolved" in marketData ? marketData.linksResolved : null,
+    valuation: valuation.status,
+    runId: "runId" in valuation ? (valuation.runId ?? null) : null,
+    durationMs: Date.now() - started
+  });
   return { marketData, valuation };
 }

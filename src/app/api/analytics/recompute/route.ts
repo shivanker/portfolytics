@@ -2,6 +2,7 @@ import { jsonError, noStoreJson } from "@/lib/api/response";
 import { getValuationStatus } from "@/lib/analytics/services";
 import { recomputeValuation } from "@/lib/analytics/services/recompute";
 import { env } from "@/lib/env";
+import { log, safeError } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 
@@ -12,10 +13,16 @@ import { requireApiVault } from "@/lib/security/auth";
  * 500 without details.
  */
 export async function POST() {
+  const started = Date.now();
+  let userId: string | null = null;
   try {
     const vault = await requireApiVault();
-    return noStoreJson(await recomputeValuation({ prisma, getValuationStatus, demo: env.ANALYTICS_DEMO_DATA }, vault));
+    userId = vault.userId;
+    const answer = await recomputeValuation({ prisma, getValuationStatus, demo: env.ANALYTICS_DEMO_DATA }, vault);
+    log.event("valuation.recompute", { userId, status: answer.result.status, runId: answer.result.runId ?? null, durationMs: Date.now() - started });
+    return noStoreJson(answer);
   } catch (error) {
+    if (userId) log.error("valuation.recompute_failed", { userId, error: safeError(error), durationMs: Date.now() - started });
     return jsonError(error);
   }
 }
