@@ -359,9 +359,78 @@ export function decimalOfScaled(value: bigint): Decimal {
   return D(`${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`);
 }
 
+/**
+ * An exact running sum of stored money values (at most 12 places): whole units and 10⁻¹²
+ * units are kept as two JavaScript integers, which stay exact while every term's whole part
+ * is below 10¹⁴ (any larger term switches the sum to BigInt). Several times faster than a
+ * Decimal or BigInt per term, and the result is the same exact value.
+ */
+export class ExactSum {
+  private whole = 0;
+  private fraction = 0;
+  private big: bigint | null = null;
+
+  add(text: string): void {
+    if (text === "0") return;
+    if (this.big !== null) {
+      this.big += scaledOf(text);
+      return;
+    }
+    const point = text.indexOf(".");
+    const wholeText = point < 0 ? text : text.slice(0, point);
+    if (wholeText.length > 15) {
+      this.big = this.scaled() + scaledOf(text);
+      return;
+    }
+    const whole = Number(wholeText);
+    const negative = text.charCodeAt(0) === 45;
+    let fraction = 0;
+    if (point >= 0) {
+      const digits = text.slice(point + 1);
+      fraction = Number(digits.length === 12 ? digits : digits.padEnd(12, "0"));
+      if (negative) fraction = -fraction;
+    }
+    this.whole += whole;
+    this.fraction += fraction;
+    if (Math.abs(this.whole) > 1e14 || Math.abs(this.fraction) > 1e15) this.big = this.scaled();
+  }
+
+  /** Adds another sum's value. */
+  addSum(other: ExactSum): void {
+    if (this.big === null && other.big === null) {
+      this.whole += other.whole;
+      this.fraction += other.fraction;
+      if (Math.abs(this.whole) <= 1e14 && Math.abs(this.fraction) <= 1e15) return;
+      this.big = this.scaled();
+      return;
+    }
+    this.big = this.scaled() + other.scaled();
+  }
+
+  /** Adds a `scaledOf` integer. */
+  addScaled(value: bigint): void {
+    this.big = this.scaled() + value;
+  }
+
+  scaled(): bigint {
+    if (this.big !== null) return this.big;
+    return BigInt(this.whole) * BigInt(1_000_000_000_000) + BigInt(this.fraction);
+  }
+
+  value(): Decimal {
+    if (this.big === null && this.whole === 0 && this.fraction === 0) return ZERO;
+    return decimalOfScaled(this.scaled());
+  }
+}
+
 /** A decimal column read lazily: text is split once, a Decimal made per access. */
 export class DecimalColumn {
   constructor(private readonly text: string[]) {}
+
+  /** The stored canonical text ("0" for zero, "" for null). */
+  textAt(index: number): string {
+    return this.text[index];
+  }
 
   /** The value as `scaledOf` units (money and quantity columns only). */
   scaledAt(index: number): bigint {

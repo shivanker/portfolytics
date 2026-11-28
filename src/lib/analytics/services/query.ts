@@ -9,11 +9,12 @@
  *   seeded default.
  */
 import type { PrismaClient } from "@prisma/client";
+import { cache } from "react";
 import { fromDbDate, todayIn } from "@/lib/analytics/dates";
 import { InvalidPeriodError, resolvePeriod } from "@/lib/analytics/math/periods";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
 import { analyticsDeps, type AnalyticsDeps, type ValuationStateSnapshot } from "@/lib/analytics/services/deps";
-import { requestMemo, requestValuationState } from "@/lib/analytics/services/request";
+import { requestMemo } from "@/lib/analytics/services/request";
 import { loadRawAccounts, resolveScope, toAccountInfos, type AccountInfo } from "@/lib/analytics/services/scope";
 import { DEFAULT_PERIOD, type AnalyticsQueryInput, type LocalDate, type ResolvedPeriod, type ResolvedQuery } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
@@ -108,16 +109,24 @@ export function resolveQueryPeriod(input: AnalyticsQueryInput, today: LocalDate,
   return resolvePeriod(key, { today, inception });
 }
 
+/**
+ * The reads every service call starts with, once per user and server request (a page calls
+ * two or three services). Outside a React server render each call reads afresh.
+ */
+const requestContextReads = cache((prisma: PrismaClient, userId: string, getState: AnalyticsDeps["getValuationState"]) =>
+  Promise.all([
+    prisma.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } }),
+    loadBenchmarks(prisma),
+    getState(prisma, userId),
+    prisma.userAnalyticsSettings.findUnique({ where: { userId } }),
+    loadRawAccounts(prisma, userId)
+  ])
+);
+
 export async function resolveAnalyticsContext(userId: string, input: AnalyticsQueryInput, deps: AnalyticsDeps = analyticsDeps()): Promise<AnalyticsContext> {
   const prisma = deps.prisma;
   // Every independent read in one round trip.
-  const [user, benchmarks, state, settingsRow, rawAccounts] = await Promise.all([
-    prisma.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } }),
-    loadBenchmarks(prisma),
-    requestValuationState(deps.getValuationState, prisma, userId),
-    prisma.userAnalyticsSettings.findUnique({ where: { userId } }),
-    loadRawAccounts(prisma, userId)
-  ]);
+  const [user, benchmarks, state, settingsRow, rawAccounts] = await requestContextReads(prisma, userId, deps.getValuationState);
   if (!user) throw Object.assign(new Error("Unauthorized"), { status: 401 });
   const settings = settingsFrom(settingsRow, benchmarks);
   const run = state.snapshot && state.snapshot.userId === userId ? state.snapshot : null;

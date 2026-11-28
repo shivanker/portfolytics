@@ -8,7 +8,7 @@
  * trust strip, sharing one request scope. React's `cache` provides that scope in a server
  * render; here it is emulated and reset before every page, so nothing carries over between
  * pages and every page is a cold request (there is no cross-request cache). Each page is
- * timed three times; the median is held to the target and the table is the measurement.
+ * timed five times; the median is held to the target and the table is the measurement.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dayList, seedLatencyPortfolio } from "./helpers/analytics-seed";
@@ -126,9 +126,10 @@ describe("page latency at about 50,000 position-days", () => {
     // Prime Prisma's connection and query engine once.
     await prisma.user.count();
     for (const [name, fn] of Object.entries(services)) {
-      const runs = [await time(fn), await time(fn), await time(fn)];
+      const runs: number[] = [];
+      for (let i = 0; i < 5; i++) runs.push(await time(fn));
       const sorted = [...runs].sort((a, b) => a - b);
-      results[name] = { first: runs[0], median: sorted[1], max: sorted[2] };
+      results[name] = { first: runs[0], median: sorted[2], max: sorted[4] };
     }
     console.log(`analytics page latency (ms) on ${counts.portfolioDays} account-days / ${counts.positionDays} position-days / ${counts.transactions} transactions`);
     console.table(results);

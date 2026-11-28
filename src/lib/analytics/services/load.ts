@@ -21,7 +21,7 @@ import { requestSnapshot, requestTransactions } from "@/lib/analytics/services/r
 import type { LocalDate, PriceSource } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
 import { LedgerStepper, type LedgerTransactionInput } from "@/lib/ledger/stepper";
-import { decimalOfScaled, type AccountSeries, type PositionSeries } from "@/lib/valuation/snapshot";
+import { ExactSum, type AccountSeries, type PositionSeries } from "@/lib/valuation/snapshot";
 import type { ValuationSnapshotView } from "@/lib/valuation/snapshot-store";
 
 const ZERO = new Decimal(0);
@@ -259,19 +259,19 @@ function grossOut(deposits: Decimal, withdrawals: Decimal, externalFlow: Decimal
   return withdrawals.plus(Decimal.max(deposits.minus(withdrawals).minus(externalFlow), ZERO));
 }
 
-type ScaledDay = {
+type DaySums = {
   date: LocalDate;
-  holdings: bigint;
-  cash: bigint;
-  total: bigint;
-  flow: bigint;
-  grossIn: bigint;
-  grossOut: bigint;
-  dividends: bigint;
-  interest: bigint;
-  fees: bigint;
-  fx: bigint;
-  marketPriced: bigint;
+  holdings: ExactSum;
+  cash: ExactSum;
+  total: ExactSum;
+  flow: ExactSum;
+  grossIn: ExactSum;
+  grossOut: ExactSum;
+  dividends: ExactSum;
+  interest: ExactSum;
+  fees: ExactSum;
+  fx: ExactSum;
+  marketPriced: ExactSum;
   unpriced: number;
 };
 
@@ -280,10 +280,10 @@ const bigMax = (a: bigint, b: bigint) => (a > b ? a : b);
 
 /**
  * Account-days summed by date over the given accounts, ascending (the old GROUP BY date).
- * Sums run on exact integers of 10⁻¹² units, then become Decimals once per date and field.
+ * Sums are exact (`ExactSum`) and become Decimals once per date and field.
  */
 function sumAccountDays(accounts: AccountSeries[]): SeriesInput[] {
-  const byDate = new Map<LocalDate, ScaledDay>();
+  const byDate = new Map<LocalDate, DaySums>();
   for (const a of accounts) {
     const holdings = a.column("holdingsValue");
     const cash = a.column("cashValue");
@@ -301,27 +301,41 @@ function sumAccountDays(accounts: AccountSeries[]): SeriesInput[] {
       const date = a.dates[i];
       let e = byDate.get(date);
       if (!e) {
-        e = { date, holdings: BIG_ZERO, cash: BIG_ZERO, total: BIG_ZERO, flow: BIG_ZERO, grossIn: BIG_ZERO, grossOut: BIG_ZERO, dividends: BIG_ZERO, interest: BIG_ZERO, fees: BIG_ZERO, fx: BIG_ZERO, marketPriced: BIG_ZERO, unpriced: 0 };
+        e = {
+          date,
+          holdings: new ExactSum(),
+          cash: new ExactSum(),
+          total: new ExactSum(),
+          flow: new ExactSum(),
+          grossIn: new ExactSum(),
+          grossOut: new ExactSum(),
+          dividends: new ExactSum(),
+          interest: new ExactSum(),
+          fees: new ExactSum(),
+          fx: new ExactSum(),
+          marketPriced: new ExactSum(),
+          unpriced: 0
+        };
         byDate.set(date, e);
       }
-      e.holdings += holdings.scaledAt(i);
-      e.cash += cash.scaledAt(i);
-      e.total += total.scaledAt(i);
-      e.marketPriced += marketPriced.scaledAt(i);
+      e.holdings.add(holdings.textAt(i));
+      e.cash.add(cash.textAt(i));
+      e.total.add(total.textAt(i));
+      e.marketPriced.add(marketPriced.textAt(i));
       e.unpriced += unpriced[i];
-      if (!dividends.isZero(i)) e.dividends += dividends.scaledAt(i);
-      if (!interest.isZero(i)) e.interest += interest.scaledAt(i);
-      if (!fees.isZero(i)) e.fees += fees.scaledAt(i);
-      if (!fx.isZero(i)) e.fx += fx.scaledAt(i);
+      e.dividends.add(dividends.textAt(i));
+      e.interest.add(interest.textAt(i));
+      e.fees.add(fees.textAt(i));
+      e.fx.add(fx.textAt(i));
       if (!flow.isZero(i) || !deposits.isZero(i) || !withdrawals.isZero(i)) {
         const d = deposits.scaledAt(i);
         const w = withdrawals.scaledAt(i);
         const f = flow.scaledAt(i);
-        e.flow += f;
+        e.flow.add(flow.textAt(i));
         // Gross in: deposits plus in-kind receipts; gross out: withdrawals plus in-kind
         // transfers out (BUILD_NOTES ruling 17), exactly as grossIn() and grossOut().
-        e.grossIn += d + bigMax(f - d + w, BIG_ZERO);
-        e.grossOut += w + bigMax(d - w - f, BIG_ZERO);
+        e.grossIn.addScaled(d + bigMax(f - d + w, BIG_ZERO));
+        e.grossOut.addScaled(w + bigMax(d - w - f, BIG_ZERO));
       }
     }
   }
@@ -329,17 +343,17 @@ function sumAccountDays(accounts: AccountSeries[]): SeriesInput[] {
     .sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0))
     .map((e) => ({
       date: e.date,
-      holdings: decimalOfScaled(e.holdings),
-      cash: decimalOfScaled(e.cash),
-      total: decimalOfScaled(e.total),
-      flow: decimalOfScaled(e.flow),
-      grossIn: decimalOfScaled(e.grossIn),
-      grossOut: decimalOfScaled(e.grossOut),
-      dividends: decimalOfScaled(e.dividends),
-      interest: decimalOfScaled(e.interest),
-      fees: decimalOfScaled(e.fees),
-      fx: decimalOfScaled(e.fx),
-      marketPriced: decimalOfScaled(e.marketPriced),
+      holdings: e.holdings.value(),
+      cash: e.cash.value(),
+      total: e.total.value(),
+      flow: e.flow.value(),
+      grossIn: e.grossIn.value(),
+      grossOut: e.grossOut.value(),
+      dividends: e.dividends.value(),
+      interest: e.interest.value(),
+      fees: e.fees.value(),
+      fx: e.fx.value(),
+      marketPriced: e.marketPriced.value(),
       unpriced: e.unpriced
     }));
 }
@@ -531,6 +545,16 @@ function accountIdentity(a: AccountDaily): number {
 }
 
 function combine(accounts: AccountDaily[]): ScopeSeries {
+  // One account's dates are already unique and ascending: the rows need no merge or sort.
+  if (accounts.length === 1) {
+    const a = accounts[0];
+    const rows: SeriesInput[] = new Array(a.dates.length);
+    for (let i = 0; i < a.dates.length; i++) {
+      const holdings = a.total[i].minus(a.cash[i]);
+      rows[i] = { date: a.dates[i], holdings, cash: a.cash[i], total: a.total[i], flow: a.flow[i], grossIn: ZERO, grossOut: ZERO, dividends: ZERO, interest: ZERO, fees: ZERO, fx: ZERO, marketPriced: holdings, unpriced: a.unpriced[i], flagEstimated: a.flagEstimated[i] ?? ZERO };
+    }
+    return seriesFrom(rows);
+  }
   const byDate = new Map<LocalDate, SeriesInput>();
   for (const a of accounts) {
     for (let i = 0; i < a.dates.length; i++) {

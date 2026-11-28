@@ -23,8 +23,3 @@ export const requestMemo = cache((userId: string): Map<string, Promise<unknown>>
   void userId;
   return new Map();
 });
-
-/** The valuation state (fingerprint included) once per user and request. */
-export const requestValuationState = cache(
-  <T>(get: (prisma: PrismaClient, userId: string) => Promise<T>, prisma: PrismaClient, userId: string): Promise<T> => get(prisma, userId)
-);
