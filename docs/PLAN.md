@@ -67,7 +67,7 @@ an unlocked script, never by an operator alone.
 | WP3 | In-memory analytics, valuation snapshot, shared market-data needs | done |
 | WP4 | Sign-up, sign-in, sessions, and the key ceremony | done |
 | WP5 | Encrypted schema, vault repositories, guardrail tests | done |
-| WP6 | Statement formats and upload flow | not started |
+| WP6 | Statement formats and upload flow | done |
 | WP7 | Vercel and Neon deployment | not started |
 | WP8 | Security review and hardening | not started |
 
@@ -629,6 +629,79 @@ figure in any valuation, analytics, reconciliation, or snapshot test changed.
 - Snowball exports and correction batches stay script-only for now, unlocked through the
   vault.
 - The Imports page explains what each broker's export is and where to get it.
+
+**Outcome (done 2026-11-28).** Built as specified; `docs/ARCHITECTURE.md` "Statement Formats",
+"Statement Upload", and "Evidence From A Statement" are the reference. 967 unit tests and 268
+Postgres integration tests (from 926 and 235); typecheck, lint, and build are green. No expected
+figure in any existing ledger, valuation, analytics, reconciliation, or snapshot test changed.
+
+- **Registry** (`src/lib/import/formats/`): `detectFormats(content, fileName)` (certain
+  detections first, then the generic CSV), `getFormat(id)`, and per format `detect` and
+  `parse(content, { account?, accountType? })` returning accounts, rows, held-out rows with
+  reasons, notes, period, period totals, opening position, evidence, and `check(rows)`. Formats:
+  Interactive Brokers activity statements (the existing parser, now holding rows out instead of
+  failing), Trading 212 history exports, and a generic CSV. Synthetic fixtures are in
+  `tests/fixtures/statements/`.
+- **Upload**: the browser gzips; the server caps the body at 4 MiB plus 64 KiB, requires gzip,
+  inflates at most 16 MiB (zlib `maxOutputLength`, so a bomb stops at the limit), requires
+  UTF-8, and stages at most 20,000 rows. Preview then commit, with reclassification at commit as
+  before. A failed self-check commits only with `acceptSelfCheckFailure: true`, sent after the
+  user confirms. The Imports page has per-broker guides and rollback.
+- **The evidence rule** (decided before the package): one statement payload backs one batch and
+  the snapshot sets parsed from it, written in its commit; rollback removes them and the stored
+  reconciliation runs that used them. Evidence is idempotent like rows (`STORED`, `DUPLICATE`,
+  `CONFLICT`, never replaced).
+- **Scripts.** Snowball exports and correction batches stay script-only, beside the registry
+  (they stage and commit through the same engine; neither is a registry format). Both were run
+  end to end against the development database: check, commit, a repeat that adds nothing,
+  rollback with `scripts/rollback-import-batch.ts`, and `scripts/valuation.ts verify` clean
+  afterwards. `scripts/check-ibkr-statement.ts` now runs the registry's format.
+- **Commit cost.** A 2,000-row file exceeded the commit's 30-second serializable transaction
+  (about 15 ms per row). Batch-wide identity lookups, remembered account and instrument
+  resolutions, chunked inserts, and bulk import-row updates (same decisions), plus building the
+  JSON payload schema's union once instead of at every node, bring a 20,000-row file to about
+  7 s of preview and 15 s of commit on the development host.
+- **Deviations from this plan**: the self-check is a function over rows (`check`) so it runs on
+  the staged rows after hold-outs; a period total overlapping another committed statement's
+  period is held out (it cannot be split by date); `ImportBatch` gains `heldOutCount`
+  (migration `20261128210000_import_held_out_count`) and its sealed payload an optional statement
+  summary; the Interactive Brokers parser holds out unknown sections and asset categories
+  (previously "problems" that failed the check outright; the check still catches any effect on
+  cash or positions), reports unknown columns, refuses several-account statements, holds out
+  corporate actions (none are supported), and uses institution `ibkr` (the catalogue's slug; the
+  offline script used `interactive-brokers`); Trading 212 rows record no `price` when the quoted
+  price is not in the cash currency (it stays in metadata); the generic CSV format is stricter
+  than the legacy `parseTransactionsCsv` (kept unchanged for existing callers and tests): it
+  reads only `YYYY-MM-DD` and `DD/MM/YYYY` dates, holds out transfers, vests, splits, and unknown
+  actions, and keys rows without an id by occurrence rather than position; rollback also deletes
+  stored reconciliation runs that used the removed evidence; the commit route accepts a JSON
+  body; the commit loop and `zJson` were reworked for speed (above).
+- **Tests rewritten** (no assertion weakened): the Interactive Brokers test that expected unknown
+  sections and categories in `problems` now expects them held out with their reasons and the
+  cells; the commit route test expects the commit options argument and gains cases for the
+  confirmation and the 409 code; the log canary drives the new upload contract (gzipped form,
+  account fields, explicit generic format for its canary CSV) and adds a canary statement, a
+  failed-check refusal and confirmed commit, a re-upload, a confirmed-evidence rollback refusal,
+  and the size and format refusals; the at-rest canary uploads a canary statement and finds its
+  evidence, held-out row, and file name nowhere in plaintext.
+- **For WP7**: set `maxDuration` for `POST /api/imports/[id]/commit` above "commit (about 15 s at
+  20,000 rows here, more over Neon's latency) plus the 10 s backfill plus the rebuild", and for
+  `POST /api/imports/preview` (about 7 s at 20,000 rows); measure a 20,000-row commit against
+  Neon and lower `MAX_STATEMENT_ROWS` (`src/lib/import/limits.ts`) if it nears the transaction's
+  30 s; the request cap (4 MiB + 64 KiB) is under the platform's 4.5 MB. The squash to one `init`
+  must keep `heldOutCount`. The export is still one response.
+- **For WP8**: the bounded body read and multipart parsing after it (`readBoundedBody`,
+  `formFromBody`), gzip inflation limits, and strict UTF-8; parser messages can quote a cell and
+  reach the user in a 4xx response and the sealed raw-payload error, never a log; the statement
+  summary and held-out text hold file content (sealed; the at-rest canary covers them);
+  `updateImportRows` is raw SQL scoped by the batch owner; the commit route's 1 KiB JSON body;
+  staged batches that are never committed, and `FAILED` raw payloads, are kept with no expiry.
+- **Not done**: no corporate action, option, future, or bond is imported from any format (held
+  out with reasons); Trading 212 splits, currency conversions, and card rows are held out; the
+  formats follow public descriptions of each export and synthetic fixtures (no real file was
+  used, by rule), so a real export may show columns or actions the importer reports as not read
+  or held out; the form was exercised through component tests and HTTP against the development
+  server, not in a browser.
 
 ## WP7: Vercel and Neon
 

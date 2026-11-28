@@ -1,7 +1,9 @@
 # Architecture
 
-> **Encryption at rest is built** (WP5). Statement and activity upload is the only data
-> source, and nothing runs in the background except a market-data cron. Every table holding a
+> **Encryption at rest is built** (WP5), and **statements are uploaded through a format
+> registry** (WP6: Trading 212 exports, Interactive Brokers activity statements, a generic
+> CSV). Statement and activity upload is the only data source, and nothing runs in the
+> background except a market-data cron. Every table holding a
 > user's rows (accounts, raw payloads, import batches and rows, transactions, broker evidence,
 > reconciliation runs, classification overrides, and the valuation snapshot) is sealed behind
 > a vault repository (see "Vault"); only metadata and blind indexes stay plaintext.
@@ -49,7 +51,9 @@ market value, per the rule in `AGENTS.md`. A zero-amount `TRANSFER_IN` or `VEST`
 would add shares at zero cost, so importers must not emit one.
 
 `src/lib/import/snowball.ts` is the importer for such sources (Snowball Analytics exports
-of accounts without a cash position). It emits a `DEPOSIT` before each `BUY`, a `WITHDRAWAL`
+of accounts without a cash position). It is script-only (`scripts/import-snowball.ts`, unlocked
+through the vault), beside the upload registry rather than in it, as are correction batches
+(`scripts/import-corrections.ts`); both stage and commit through the same engine. It emits a `DEPOSIT` before each `BUY`, a `WITHDRAWAL`
 after each `SELL` and each `DIVIDEND`, and nothing for Snowball's own cash rows, so the
 account's cash is always zero and every purchase is an external contribution on its date.
 Rows the file cannot support are returned as held out with a reason (a dividend on an
@@ -57,9 +61,11 @@ instrument the file never recorded buying, a split while nothing is held, custom
 points) and recorded in the raw payload's metadata. Row ids are derived from the row's own
 facts, so importing a newer export of the same account adds only its new rows.
 
-Broker evidence follows the same provenance rule as transaction imports. A validated
+Broker evidence follows the same provenance rule as transaction imports. A validated manual
 snapshot write consumes one raw occurrence and stores a normalized complete-set record plus
-all positions and cash balances in a single transaction. Completeness is recorded
+all positions and cash balances in a single transaction; an uploaded statement's evidence is
+the one deliberate exception, stored from the statement's own raw payload in its batch's commit
+(see "Evidence From A Statement"). Completeness is recorded
 independently for position and cash domains, so an explicit empty report remains distinct
 from missing evidence. The writer checks user, account, provider, and payload kind; database
 foreign keys preserve referential integrity. Deleting raw
@@ -87,7 +93,8 @@ the engine; nothing in the commit path assumes a file upload.
 1. Store a create-only raw occurrence, sealed, with provider metadata and SHA-256 hash (kept
    as a content-identity blind index). Identical bytes remain distinct occurrences; each
    import batch owns exactly one.
-2. Parse into canonical account/transaction/instrument DTOs.
+2. Parse into canonical account/transaction/instrument DTOs (for uploads, through a statement
+   format: see "Statement Formats").
 3. Run the dedupe/conflict engine in dry-run mode for preview.
 4. Reclassify every non-invalid row against current ledger state during a serializable
    commit. Insert only rows that are still `NEW`; skip exact duplicates and preserve
@@ -97,6 +104,123 @@ the engine; nothing in the commit path assumes a file upload.
    repeated import add nothing, and a row that lost a race is re-read by that index and
    compared.
 5. Manual corrections are represented as import/repair batches, not hidden transaction edits.
+
+**Cost of a commit.** Within one preview or commit the engine remembers what every row would
+otherwise look up again: the ledger account by key, the account's transactions with the
+batch's import identities (one query per account, kept current as rows are inserted), and
+account and instrument resolutions. NEW rows are inserted 1,000 per statement, flushed early
+when a row repeats an identity still pending so that row is classified against the one just
+inserted; import rows are updated 500 per statement. The decisions are the same as row by row.
+On the development host a 20,000-row file (the upload cap) previews in about 7 s and commits in
+about 15 s, inside the commit's 30-second serializable transaction; the commit route then also
+backfills market data and rebuilds the valuation.
+
+## Statement Formats
+
+`src/lib/import/formats/` is the registry: `detectFormats(content, fileName)` lists every format
+that recognises a file (a broker's own signature, `certain`, before the generic CSV,
+`possible`), and `getFormat(id)` returns one. A format is pure (no database, network, or
+logger) and implements `detect(content, fileName)` and `parse(content, options)`, returning
+canonical accounts and transactions, held-out rows with reasons, notes (rows deliberately not
+separate ledger rows, columns not read), the period, period totals, the opening position, the
+ending positions and cash it states as evidence, and `check(rows)`: its self-check over any
+subset of its rows, or null when the file states no totals.
+
+| Format | Detection | Account | Mapping | Held out | Self-check and evidence |
+|---|---|---|---|---|---|
+| `ibkr-activity-statement` (`ibkr-activity.ts` over `src/lib/import/ibkr-statement.ts`) | first record `Statement,Header,Field Name,Field Value` and `Title` = `Activity Statement` | named by the file: `ibkr:num:<account>`, base currency | trades in stocks and ETFs (commission inside the amount, trade currency), currency conversions as both legs plus a commission fee, deposits and withdrawals, dividends gross with withholding tax as `TAX` rows, interest, fees, and Cash Report `Sales Tax` as a period total | unknown sections (each row), corporate actions, other asset categories, unknown trade row kinds, unreadable cells; a statement with an `Account` column (several accounts) is refused | opening cash plus the staged rows against ending cash per currency, opening quantities plus staged trades against Open Positions; evidence: Open Positions (complete only when every row is a stock) and Cash Report ending cash, as of 23:59:59 on the last day in the statement's zone |
+| `trading212-csv` (`trading212.ts`) | header has `Action`, `Time` or `Time (UTC)`, `No. of shares`, `Price / share` | chosen by the user; Trading 212 accounts only | `Total` in `Currency (Total)` is the net amount, signed by the action (buys, sells, deposits, withdrawals, dividends as paid, interest); fee and tax columns are the breakdown when in the same currency; `Price / share` is the price only in that currency (pence of a pounds total divided by 100), else it and `Exchange rate` stay in metadata | stock splits, currency conversions, card spending, tax or return-of-capital or negative dividends, other actions, unreadable cells | none (the export states no balances) |
+| `generic-csv` (`generic-csv.ts`) | header has a date, an action, and an amount column (names in `fieldAliases`) | chosen by the user; any institution | action words decide the type; amount signed by type; currency from the amount-currency column, else price currency, else the account's; dates `YYYY-MM-DD` (optional UTC time) or `DD/MM/YYYY` | transfers, vests, splits, unknown actions, trades without a positive quantity or instrument, unreadable cells | none |
+
+- **Identity.** A row with the file's own id is keyed by it (numbered `#2`, `#3` when it repeats
+  in one file); a row without one by its facts and its occurrence among identical rows of the
+  file, never its position, so an overlapping later file adds only new rows. Interactive
+  Brokers ids are built from the row's facts (`ibkr:<account>:<kind>:...`).
+- **Cash semantics are unchanged.** Amounts are net; Trading 212 rows are already in the account
+  currency, so no conversion is involved; Interactive Brokers cash stays in the currency moved.
+  No broker was added to the settles-in-account-currency list.
+- **Nothing is skipped silently.** Every data row is a ledger row, a held-out row with its
+  reason, or a counted note (execution detail of an order); unknown columns are listed.
+- `scripts/check-ibkr-statement.ts` runs the same format offline and exits non-zero when a
+  figure disagrees or a row is held out.
+
+## Statement Upload
+
+`POST /api/imports/preview` → `previewStatementUpload` (`src/lib/import/statements.ts`), then
+`POST /api/imports/[id]/commit` and `POST /api/imports/[id]/rollback`
+(`src/lib/ledger/ingestion.ts`). The Imports page explains, per broker, which export to
+download and what happens to it, and lists recent imports with rollback.
+
+- **Sizes** (`src/lib/import/limits.ts`, enforced in `upload.ts`). The browser gzips the file
+  with `CompressionStream` (the platform refuses bodies above 4.5 MB) and refuses a file above
+  16 MiB or a compressed file above 4 MiB before sending. The server reads the body with a
+  running count and stops at 4 MiB plus 64 KiB of form overhead (a larger declared length is
+  refused unread), requires gzip, inflates with zlib's `maxOutputLength` at 16 MiB (a
+  decompression bomb stops at the limit; a 512 MiB bomb is refused without allocating its size),
+  and requires strict UTF-8 (a byte-order mark is kept). A file may stage at most 20,000 rows.
+  Refusals are 413 or 415 with a message about sizes, never content.
+- **Format.** The user's choice (which must still detect) or the most certain detection.
+- **Accounts.** A file that names its account (Interactive Brokers) is matched to an existing
+  ledger account through the account-identity index of `ibkr:num:<account>`, or creates one; it
+  is never merged into another account, and the preview says when the user has other accounts
+  at that broker. A file that does not name one goes to the account the user chose: an existing
+  one by id (a Trading 212 file only into a Trading 212 account), or a new one keyed
+  `num:<account number>` when the user gives a number (so the same number finds it again
+  through the index) and `upload:<random id>` otherwise. An existing account keeps its name and
+  wrapper label.
+- **Raw first.** Format and account are settled (refusals write nothing), then the file is
+  sealed as a raw payload, then parsed. A file that fails to parse leaves its payload `FAILED`
+  with the reason.
+- **Period totals.** A statement total for its whole period (Interactive Brokers `Sales Tax`)
+  is held out when another committed statement of the same format and account covers an
+  overlapping but different period: a total cannot be split by date, and importing both would
+  count the overlap twice. The self-check then shows the difference.
+- **Self-check on the staged rows.** The check runs on exactly the rows staged (after any hold
+  out), so it never claims a pass the ledger rows would not give. Commit refuses a failed check
+  (409, `code: "SELF_CHECK_FAILED"`) unless the request says `acceptSelfCheckFailure: true`,
+  which the form sends only after the user ticks that they have read the disagreeing figures.
+  Nothing is adjusted to make a check pass.
+- **Preview** (`StatementPreview`): format and why it was chosen, period, accounts (existing or
+  new), counts by disposition plus held-out, up to 500 rows (conflicts and invalid first; a
+  conflict lists each field with the ledger's and the file's value), up to 500 held-out rows,
+  the self-check's figures (opening, rows give, statement says, difference), the evidence and
+  what committing it would do, notes, and warnings: the same file uploaded before, rows of the
+  file already in another of the user's accounts (through the import-identity index), and a new
+  account whose statement opens with balances. Every amount and quantity is an exact decimal
+  string; the form shows them as given.
+- **Statement summary.** The batch's sealed payload keeps the format, the exact parse options
+  (so `replayStoredUpload` re-runs the format on the raw payload and checks it gives the staged
+  rows), the accounts, every held-out row, notes, warnings, the self-check, and the staged
+  evidence with its preview and commit outcomes. `heldOutCount` is a plaintext count.
+- **Idempotent and reversible.** The same file again adds no row and no evidence; an
+  overlapping later statement adds only its new rows; an economic difference is a conflict.
+  Rollback removes exactly the batch's rows and evidence (below).
+
+## Evidence From A Statement
+
+The rule (`storeStatementEvidence` in `src/lib/ledger/snapshots.ts`): **one uploaded statement
+is one raw payload, which backs exactly one import batch and may also back the snapshot sets
+parsed from that same file, written in the same commit.** Each batch still owns exactly one raw
+payload, and a manual-evidence payload still backs only evidence.
+
+- Commit (`commitStagedEvidence`, `src/lib/ledger/statement-evidence.ts`) runs after the batch's
+  rows in the same serializable transaction. Each staged set (one per account and as-of time)
+  creates its account if needed, resolves its instruments, and is compared with the account's
+  stored sets at that as-of time: none stores it (`STORED`, pointing at the batch's raw payload);
+  an identical one (as stored) adds nothing (`DUPLICATE`, naming the set); a different one is a
+  `CONFLICT` and is not stored. Stored evidence is never replaced.
+- `storeStatementEvidence` refuses unless the payload is the user's, of the source's kind, and
+  the one this batch owns, the batch is still `STAGED` (so a committed statement can never gain
+  evidence), and the account and instruments exist; the unique (raw payload, account, source,
+  as-of) index refuses a second set for one account and time from one file.
+- `storeBrokerSnapshots` (manual evidence) still refuses any payload that backs an import batch
+  and any payload already processed; a manual payload, once processed, cannot back a batch.
+- Rollback (`rollbackStatementEvidence`) deletes the sets from the batch's payload and every
+  stored reconciliation run that used one of them (runs are derived), in the rollback's
+  transaction; it is refused (409) while another committed upload's evidence matched one of
+  them as a duplicate, as a ledger rollback is refused while another batch confirms its rows.
+- Reconciliation therefore works from statements alone: the newest complete set per account
+  and domain, by as-of time, is the latest statement's.
 
 ## Identity
 
@@ -180,7 +304,7 @@ client or transaction; callers never see ciphertext.
 |---|---|---|---|---|
 | `Account` (`accounts.ts`) | id, userId, isActive, timestamps | institution slug, name, type, currency, ledger key, external ids (`payload`) | `identityIndex` (unique per user) | the identity index is recomputed from the key |
 | `RawPayload` (`raw-payloads.ts`) | id, userId, kind, replay status, size, createdAt | content, compressed (`content`); provider, source reference, SHA-256, metadata (`payload`); error (`errorMessage`) | `contentIndex` | kind |
-| `ImportBatch` (`import-batches.ts`) | id, userId, rawPayloadId, status, source, counts, timestamps | file name (`payload`) | | source, rawPayloadId |
+| `ImportBatch` (`import-batches.ts`) | id, userId, rawPayloadId, status, source, counts (including `heldOutCount`), timestamps | file name and, for an upload, the statement summary (`payload`) | | source, rawPayloadId |
 | `ImportRow` (`import-batches.ts`) | id, batch id, row number, disposition, transaction link, createdAt | canonical row, errors, dedupe key (`payload`; bound to the batch owner) | | batch id, row number, disposition |
 | `Transaction` (`transactions.ts`) | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps | instrument id, currency, quantity, price, amount, fees, taxes, FX rate, settle date, external id, description, metadata, dedupe key (`payload`) | `importIdentity` (unique per user and account), `instrumentIndex` | accountId, type, tradeDate, source; both indexes recomputed |
 | `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
@@ -252,7 +376,8 @@ production, and in production only for a user who switched debugging on.
 - **Log canary** (`tests/integration/log-canary.test.ts`). In production mode with the guard
   installed, one canary-laden user is driven through every API route method and page loader in
   `src/app` (the list comes from the tree, so a new route fails the test until it is driven)
-  and through forced failures: malformed uploads and evidence, Prisma and real Postgres errors
+  and through forced failures: malformed, uncompressed, non-text, oversized, and bomb uploads, a
+  several-account statement, a malformed commit body, and malformed evidence, Prisma and real Postgres errors
   whose messages embed canaries, a Decimal error, a decrypt failure, and an integrity failure.
   stdout, stderr, console, and every outbound request (a recording `fetch`; `http`/`https` are
   tripwires) are captured; no canary, key, cookie, recovery code, or server secret may appear,

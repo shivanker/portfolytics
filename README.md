@@ -16,8 +16,25 @@ The code was imported from a private self-hosted predecessor and is being re-arc
 Vercel and Neon: statement upload only, per-user encryption at rest, no background worker.
 [`docs/PLAN.md`](docs/PLAN.md) lists the work packages and their state. Statement upload is
 already the only data source, nothing runs in the background except a market-data cron, and
-every table holding a user's data is encrypted at rest (WP5). The statement formats and upload
-flow (WP6) and the Vercel and Neon deployment (WP7) come next.
+every table holding a user's data is encrypted at rest (WP5), and statements are uploaded
+through a format registry with each file's own self-check (WP6). The Vercel and Neon deployment
+(WP7) comes next.
+
+## Importing statements
+
+The Imports page takes a Trading 212 history export, an Interactive Brokers activity statement
+(CSV), or any transactions CSV with date, action, and amount columns, and explains per broker
+which file to download. The browser compresses the file (at most 16 MB, 4 MB compressed); the
+preview shows the rows that are new, already imported, conflicting, or held out with their
+reasons, and, for a statement that states its ending cash and positions, whether its rows
+reproduce them. A statement whose rows do not reproduce its own totals is committed only after
+you confirm. A statement's ending positions and cash are stored with the import and used by
+Reconciliation. Rolling back an import removes exactly its rows and evidence.
+
+Snowball Analytics exports and correction files are imported with
+`npx tsx scripts/import-snowball.ts` and `npx tsx scripts/import-corrections.ts` (each checks
+first and applies with `--commit`); `npx tsx scripts/check-ibkr-statement.ts --file <csv>`
+checks an Interactive Brokers statement offline.
 
 ## Stack
 

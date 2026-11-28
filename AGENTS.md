@@ -153,7 +153,10 @@ there; its header explains how.
   through the loader.
 - `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit;
   `SOURCE_PAYLOAD_KIND` maps each transaction source to the raw payload kind behind it. The
-  commit records shared market-data needs (`src/lib/market-data/needs.ts`).
+  commit records shared market-data needs (`src/lib/market-data/needs.ts`), refuses a statement
+  whose self-check failed unless `acceptSelfCheckFailure`, stores the statement's evidence, and
+  classifies a whole batch with one identity lookup per account and chunked inserts (see
+  `docs/ARCHITECTURE.md` "Ingestion Flow").
 - `src/lib/ledger/stepper.ts`: the one ledger stepper; holdings and valuation both run on it.
 - `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash (`loadLedgerInputs` joins the
   decrypted ledger with account and instrument names).
@@ -163,9 +166,21 @@ there; its header explains how.
   metadata and the instrument blind index, decrypted per listed row).
 - `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
 - `src/lib/ledger/reconciliation.ts`, `snapshots.ts`, `manual-snapshots.ts`: broker evidence
-  and its comparison with the ledger.
-- `src/lib/import/`: file parsers (generic and Trading 212 CSV, Interactive Brokers activity
-  statements, Snowball Analytics exports, manual correction batches).
+  and its comparison with the ledger. `snapshots.ts` also has `storeStatementEvidence`, the one
+  place a statement's raw payload may back evidence (inside its batch's commit);
+  `statement-evidence.ts` classifies, commits, and rolls back a statement's staged evidence.
+- `src/lib/import/formats/`: the statement format registry (`detectFormats`, `getFormat`) and
+  its formats: `ibkr-activity.ts` (over `src/lib/import/ibkr-statement.ts`), `trading212.ts`,
+  `generic-csv.ts`; `types.ts` is the contract, `values.ts` strict cell parsing. Formats are
+  pure: no database, network, or logging.
+- `src/lib/import/statements.ts`: the upload flow (`previewStatementUpload`: format, account
+  matching, raw-first storage, overlap hold-outs, self-check, staging, the preview DTO) and
+  `replayStoredUpload`; `statement-summary.ts` is the sealed statement summary's schema;
+  `upload.ts` the size limits, bounded body read, and gzip inflation (`limits.ts` holds the
+  limits for the browser too).
+- `src/lib/import/`: the other parsers: the legacy generic CSV (`csv.ts`, `parseTransactionsCsv`,
+  used by tests and fixtures), Snowball Analytics exports and manual correction batches (both
+  script-only).
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
   cross-check, un-adjustment, storage, refresh, FX, and pruning. No module here reads a
   user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
@@ -229,8 +244,13 @@ there; its header explains how.
 - `src/lib/vault/context.ts`: the request-scoped `VaultContext` and `unlockScriptVault()`
   for scripts.
 - `scripts/`: operations CLIs, run on the host with `npx tsx`; `bootstrap-user.ts` creates
-  the first user and prints the recovery code once; `test-integration.sh` is behind
+  the first user and prints the recovery code once; `check-ibkr-statement.ts` checks an
+  Interactive Brokers statement offline through the registry; `import-snowball.ts` and
+  `import-corrections.ts` are the script-only importers; `test-integration.sh` is behind
   `npm run test:integration`.
+- `src/components/ImportForm.tsx` (gzips the file, previews, commits with the self-check
+  confirmation), `BrokerGuides.tsx` (which export to download per broker), and
+  `RollbackImportButton.tsx`: the Imports page.
 
 Keep this map current when a work package moves or adds modules.
 
