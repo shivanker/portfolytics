@@ -59,9 +59,9 @@ export type BusyOutcome = { kind: "busy"; retryAfterSeconds: number };
  * Runs `work` holding a scrypt slot (`scrypt-gate.ts`); a full gate gives the busy outcome.
  * Take the slot before any throttle counter changes, so a refusal leaves no trace.
  */
-async function gated<T>(lane: ScryptLane, work: () => Promise<T>): Promise<T | BusyOutcome> {
+async function gated<T>(lane: ScryptLane, work: () => Promise<T>, account?: string): Promise<T | BusyOutcome> {
   try {
-    return await withScryptSlot(lane, work);
+    return await withScryptSlot(lane, work, account);
   } catch (error) {
     if (error instanceof ScryptBusyError) return { kind: "busy", retryAfterSeconds: error.retryAfterSeconds };
     throw error;
@@ -184,7 +184,7 @@ export async function signIn(
       rewrapped = updated.count === 1;
     }
     return { kind: "ok", user, dataKey: unlocked.dataKey, lane, rewrapped };
-  });
+  }, user.id);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -224,7 +224,7 @@ export async function changePassword(
     if (!unlocked.ok) return { kind: "invalid" } as const;
     if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
     return { kind: "unlocked", dataKey: unlocked.dataKey, columns: await passwordColumns(user.id, input.newPassword, unlocked.dataKey) } as const;
-  });
+  }, user.id);
   if (checked.kind !== "unlocked") return checked;
   const { columns } = checked;
   const unlocked = { dataKey: checked.dataKey };
@@ -277,7 +277,7 @@ export async function reissueRecoveryCode(
     if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
     await clearSignInFailures(db, user.id, "known-device");
     return { kind: "unlocked", dataKey: unlocked.dataKey } as const;
-  });
+  }, user.id);
   if (checked.kind !== "unlocked") return checked;
   try {
     const recovery = recoveryColumns(user.id, checked.dataKey);
@@ -320,7 +320,7 @@ export async function recoverAccount(db: Db, input: { email: string; recoveryCod
   if (!publicKeyMatches(user, dataKey)) throw new PublicKeyMismatchError();
 
   // Holding the code is proof enough for the reserved scrypt slot.
-  const password = await gated("trusted", () => passwordColumns(user.id, input.newPassword, dataKey));
+  const password = await gated("trusted", () => passwordColumns(user.id, input.newPassword, dataKey), user.id);
   if ("kind" in password) return password;
   const recovery = recoveryColumns(user.id, dataKey);
   const updated = await db.$transaction(async (tx) => {
