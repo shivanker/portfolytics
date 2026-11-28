@@ -16,8 +16,10 @@ The code was imported from a private self-hosted predecessor and is being re-arc
 Vercel and Neon: statement upload only, per-user encryption at rest, no background worker.
 [`docs/PLAN.md`](docs/PLAN.md) lists the work packages and their state. Statement upload is
 already the only data source, nothing runs in the background except a market-data cron, and
-every table holding a user's data is encrypted at rest (WP5), and statements are uploaded
-through a format registry with each file's own self-check (WP6). The Vercel and Neon deployment
+every table holding a user's data is encrypted at rest (WP5), statements are uploaded
+through a format registry with each file's own self-check (WP6), and the security review's
+findings are fixed (WP9: session rows, shared market data that holds nothing user-derived,
+instrument tokens in URLs, a Content-Security-Policy, and more). The Vercel and Neon deployment
 (WP7) comes next.
 
 ## Importing statements
@@ -29,7 +31,8 @@ preview shows the rows that are new, already imported, conflicting, or held out 
 reasons, and, for a statement that states its ending cash and positions, whether its rows
 reproduce them. A statement whose rows do not reproduce its own totals is committed only after
 you confirm. A statement's ending positions and cash are stored with the import and used by
-Reconciliation. Rolling back an import removes exactly its rows and evidence.
+Reconciliation. Rolling back an import removes exactly its rows and evidence; discarding a
+preview that was never committed deletes it and its uploaded file.
 
 Snowball Analytics exports and correction files are imported with
 `npx tsx scripts/import-snowball.ts` and `npx tsx scripts/import-corrections.ts` (each checks
@@ -53,11 +56,12 @@ docker compose -p portfolytics up -d --wait postgres        # development, port 
 cp .env.example .env                                        # placeholders; replace the secrets
 npm ci
 npx prisma migrate deploy
-npm run db:seed                                             # institutions
+npm run db:seed                                             # refresh institution names
 npm run dev                                                 # http://127.0.0.1:3101
 ```
 
-`npm run db:seed` seeds institutions only. Create the first user with
+The institution catalogue is inserted by a migration (`npm run db:seed` refreshes its names);
+an import never adds an institution. Create the first user with
 `npx tsx scripts/bootstrap-user.ts --email <email>`; it asks for a password and prints the
 recovery code once. Market data is fetched only with `MARKET_DATA_ENABLED=true`.
 
@@ -73,11 +77,16 @@ transactions, broker evidence, reconciliation runs, classification overrides, an
 snapshot. The migrations that encrypted them refuse to run over plaintext rows, so a development
 database created before them has to be reset (`npx prisma migrate reset`) and its user
 re-created with `scripts/bootstrap-user.ts`. A signed-in user can download everything they own,
-decrypted, from Settings (`GET /api/export`).
+decrypted, from Settings (`GET /api/export`, answered only to a same-origin request).
+
+Signing in creates a session row that holds the data key wrapped under a random key only the
+session cookie carries; signing out deletes the row, so the cookie opens nothing afterwards.
+Settings can issue a new recovery code after the password is re-entered. URLs name an
+instrument by the user's own instrument token, never its catalogue id.
 
 The market-data cron route can be exercised locally with
 `curl -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3101/api/cron/market-data`. It
-refreshes shared market data only. Finding a new instrument's listing needs a user's trades, so
+refreshes shared market data only, and deletes expired session rows. Finding a new instrument's listing needs a user's trades, so
 it happens in that user's request after an import (the import form drives
 `POST /api/market-data/prepare`), or with `npx tsx scripts/market-data.ts resolve --user <email>`.
 

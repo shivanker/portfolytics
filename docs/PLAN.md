@@ -69,8 +69,8 @@ an unlocked script, never by an operator alone.
 | WP5 | Encrypted schema, vault repositories, guardrail tests | done |
 | WP6 | Statement formats and upload flow | done |
 | WP7 | Vercel and Neon deployment | not started |
-| WP8 | Security review | first review done; second pass after WP9 |
-| WP9 | Fixes from the security review | not started |
+| WP8 | Security review | first review done; second pass next |
+| WP9 | Fixes from the security review | done |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -720,6 +720,29 @@ figure in any existing ledger, valuation, analytics, reconciliation, or snapshot
 - Deployment itself (creating the Vercel project and the Neon database, domains) waits for
   the owner's go-ahead.
 
+Checklist from the security review (WP9 rulings 5 and 7), to do on the first preview
+deployment and record here:
+
+- [ ] **Rate limits** on the platform (Vercel Firewall or equivalent), per address and globally:
+      `POST /api/auth/login` first, then `POST /api/auth/signup` (in open or invite mode),
+      `POST /api/auth/recover` and `POST /api/auth/recovery-code`; per user for the heavy
+      signed-in routes `GET /api/export`, `POST /api/analytics/recompute`,
+      `POST /api/imports/preview`, and `POST /api/market-data/prepare`. The in-process scrypt
+      cap (`src/lib/security/scrypt-gate.ts`) only protects one instance.
+- [ ] **Platform logging.** With a canary user: throw an error whose message holds a canary from a
+      page and from a route, and start a promise that rejects with one and is never awaited; read
+      the platform's log for the canary (including what the runtime prints before
+      `register()` has run on a cold start). The console guard covers every console method in
+      process; this checks what the platform itself prints.
+- [ ] **Caching through the CDN.** A private page answers `Cache-Control: private, no-store` (or
+      Next.js's `private, no-cache, no-store`) through the platform's CDN, and a second request
+      from another session never receives the first one's page.
+- [ ] **Headers through the CDN.** The Content-Security-Policy with a fresh nonce per page
+      response, `X-Content-Type-Options`, `Referrer-Policy`, and `X-Frame-Options` arrive, and
+      the pages work under them in a browser (checked locally on a production build in WP9).
+- [ ] **Session cookie.** `__Host-portfolytics_session` is set `Secure`, `HttpOnly`,
+      `SameSite=Lax`, path `/`, and sign-out deletes the session row.
+
 ## WP8: security review and hardening
 
 An independent review of WP2, WP4, and WP5 before the first deploy: key handling, the
@@ -766,6 +789,55 @@ Also in this package:
 
 The rules of every package apply: no expected figure changes, and every fix arrives with the
 test that would have caught the finding.
+
+**Outcome (2026-11-28).** Every ruling is built, each with the test that would have caught its
+finding; the guardrail additions, the privacy-model corrections, and the staged-upload discard
+are done. No expected figure in any ledger, valuation, analytics, reconciliation, or snapshot
+test changed. 1,008 unit tests and 311 Postgres integration tests pass; typecheck, lint, and a
+production build are clean, and the pages were checked in a browser under the new
+Content-Security-Policy on a local production build. Page latency on the 50,000 position-day
+portfolio did not regress (medians before, at host load 2.9 to 3.1 on 4 CPUs: overview 395 ms,
+performance 500, diversification 454 remeasured, holdings 277, holding detail 307; after, at
+load 1.9 to 1.8: 351, 435, 402, 240, 342).
+
+- **1** Shared links store status, method, listing, hints, `priceCheckPassed`, and fixed-text
+  candidates; figures go back in the response only; the cross-check's FX request starts at the
+  instrument's need less the 30-day lead every price request uses (not at `neededFrom` itself:
+  the lead keeps early-January trades checkable, and the date is still derived only from the
+  year). Test: `tests/integration/market-data-at-rest.test.ts`.
+- **2** Catalogue rows carry day-granular times only (`Instrument` and `InstrumentMarketLink` lose
+  `updatedAt`; `checkedAt`, `nextAttemptAt`, and `Institution.createdAt` are dates; the link's
+  retry time was found exact by the new test and made a day too). Institutions come only from
+  the seeded catalogue (a migration inserts it); a user-named broker lives only as the slug in
+  the sealed account payload and is shown made readable, as the created row's name was.
+- **3** `POST /api/auth/recovery-code` and Settings "New recovery code"; sign-up, recovery, and
+  Settings ask for the code's last two groups back.
+- **4** Every valuation cross-checks each market link against the valued user's own trades; a
+  failure values that user from ledger prices with a `USER_PRICE_CHECK_FAILED` issue. Identifier
+  candidates come first. Engine version 4.
+- **5** In-process scrypt cap: two general slots plus one reserved for proven callers, at most
+  250 ms of waiting and eight waiters, then 429 with `Retry-After: 1`. Health route errors
+  answer 503. The preview route already had its own size check (WP6); tests now prove it.
+  Platform rate limits are on WP7's checklist.
+- **6** Log id allow-list with UUID or cuid values; error codes in known shapes only.
+- **7** The console guard replaces every function-valued console property. Platform checks are on
+  WP7's checklist.
+- **8** The debug window's keyed tag (blind index domain `debug-window`); existing windows were
+  closed by the migration.
+- **9** `Session` rows: the cookie holds a session id and a random session key; the row holds the
+  data key wrapped under it (`data-key:session`). Existing cookies stop working on deploy.
+- **10** Ledger order is trade date then id (a probe across the whole integration suite found no
+  row that moved); the valuation meta seals a copy of the fingerprint; sign-in and recovery
+  check the public key.
+- **11** The export answers only `Sec-Fetch-Site: same-origin`; a nonce CSP with
+  `'strict-dynamic'`, nosniff, `Referrer-Policy: same-origin`, and `X-Frame-Options: DENY`.
+- **12** Instrument tokens (the user's instrument blind index) in every path and query; the
+  admin link route takes the instrument in the body.
+- **13** Exact-sum text and the JSON fast check.
+
+What WP9 did not change: rotating the data key at recovery (the privacy model says what that
+leaves open), detection of deleted or restored rows, and integrity of shared reference data and
+preferences. Existing sessions end when WP9 is deployed (the cookie format changed).
 
 ## Open questions for the owner
 

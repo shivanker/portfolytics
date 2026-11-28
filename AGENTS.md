@@ -140,7 +140,10 @@ prompt, or `--recovery-code`. Integration tests make users with real, cheap keys
 `tests/integration/helpers/ledger-seed.ts` and `evidence-seed.ts` (seeded valuation snapshots
 go through the snapshot store, `analytics-seed.ts`); never insert rows of a sealed model with
 Prisma. A new API route or page fails `tests/integration/log-canary.test.ts` until it is driven
-there; its header explains how.
+there; its header explains how. A new authenticated copy in the manifest fails
+`tests/integration/vault-tamper.test.ts` until it has a tamper case, and a new free-text or JSON
+field on a shared model fails the manifest test until it names its source. Links name
+instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 
 ## Code Map
 
@@ -161,7 +164,11 @@ there; its header explains how.
 - `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash (`loadLedgerInputs` joins the
   decrypted ledger with account and instrument names).
 - `src/lib/ledger/accounts.ts`: the ledger account key, `resolveAccount` for imports, and
-  `withAccounts`; `institutions.ts`: institution names from the shared catalogue.
+  `withAccounts`; `institutions.ts`: the seeded institution catalogue (`INSTITUTION_CATALOGUE`;
+  an import never adds to it) and display names.
+- `src/lib/ledger/instrument-token.ts`: instrument tokens, the form every URL and route
+  parameter names an instrument in (the user's instrument blind index, never the catalogue id),
+  and `resolveInstrumentToken`.
 - `src/lib/ledger/transaction-filter.ts`: the Transactions register (paged in the database on
   metadata and the instrument blind index, decrypted per listed row).
 - `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
@@ -182,7 +189,8 @@ there; its header explains how.
   used by tests and fixtures), Snowball Analytics exports and manual correction batches (both
   script-only).
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
-  cross-check, un-adjustment, storage, refresh, FX, and pruning. No module here reads a
+  cross-check (`cross-check.ts`, also run per user by the valuation), un-adjustment, storage,
+  refresh, FX, and pruning. A shared link stores outcomes only, never a user's figures. No module here reads a
   user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
   the shared needs (`needs.ts`: `InstrumentMarketLink.neededFrom`, `FxCurrencyNeed`). `jobs.ts`
   holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;
@@ -235,9 +243,13 @@ there; its header explains how.
   budgeted resolution and backfill step the import form drives. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
 - `src/lib/security/`: sign-up, sign-in, and sessions. `ceremony.ts` is the key ceremony,
-  `accounts.ts` the account operations, `session.ts` and `session-token.ts` the encrypted
-  session cookie, `throttle.ts` sign-in back-off, `config.ts` cookies and the sign-up gate,
-  `origin.ts` the cross-site check that `src/proxy.ts` applies. `auth.ts` has
+  `accounts.ts` the account operations (including the recovery-code reissue),
+  `session-store.ts` the `Session` rows (the data key wrapped under the cookie's session key),
+  `session-token.ts` the encrypted cookies, `session.ts` resolving and issuing sessions,
+  `scrypt-gate.ts` the in-process cap on password derivations, `throttle.ts` sign-in back-off,
+  `config.ts` cookies and the sign-up gate, `origin.ts` the cross-site check and `headers.ts`
+  the Content-Security-Policy (nonce per page) and static security headers that `src/proxy.ts`
+  and `next.config.mjs` apply. `auth.ts` has
   `requireVault()`, `requireApiVault()`, and `requirePageSession()` (the context and the
   identity) for anything that reads private rows, and `requireUser()` / `requireApiUser()`
   (the identity only) for the rest.
@@ -249,8 +261,9 @@ there; its header explains how.
   `import-corrections.ts` are the script-only importers; `test-integration.sh` is behind
   `npm run test:integration`.
 - `src/components/ImportForm.tsx` (gzips the file, previews, commits with the self-check
-  confirmation), `BrokerGuides.tsx` (which export to download per broker), and
-  `RollbackImportButton.tsx`: the Imports page.
+  confirmation), `BrokerGuides.tsx` (which export to download per broker),
+  `RollbackImportButton.tsx` (committed imports), and `DiscardImportButton.tsx` (staged
+  imports, `POST /api/imports/[id]/discard`): the Imports page.
 
 Keep this map current when a work package moves or adds modules.
 
