@@ -5,16 +5,20 @@ const mocks = vi.hoisted(() => ({
   requireApiVault: vi.fn(),
   commitImportBatch: vi.fn(),
   rollbackImportBatch: vi.fn(),
-  rebuildAfterLedgerChange: vi.fn()
+  rebuildAfterLedgerChange: vi.fn(),
+  previewStatementUpload: vi.fn()
 }));
 
 vi.mock("@/lib/security/auth", () => ({ requireApiVault: mocks.requireApiVault }));
 vi.mock("@/lib/prisma", () => ({ prisma: { marker: "prisma" } }));
 vi.mock("@/lib/ledger/ingestion", () => ({ commitImportBatch: mocks.commitImportBatch, rollbackImportBatch: mocks.rollbackImportBatch }));
 vi.mock("@/lib/valuation/jobs", () => ({ rebuildAfterLedgerChange: mocks.rebuildAfterLedgerChange }));
+vi.mock("@/lib/import/statements", () => ({ previewStatementUpload: mocks.previewStatementUpload }));
 
 import { POST as commit } from "@/app/api/imports/[id]/commit/route";
 import { POST as rollback } from "@/app/api/imports/[id]/rollback/route";
+import { POST as preview } from "@/app/api/imports/preview/route";
+import { MAX_UPLOAD_BODY_BYTES } from "@/lib/import/limits";
 
 const params = { params: Promise.resolve({ id: "batch-1" }) };
 const request = () => new Request("http://localhost/api/imports/batch-1", { method: "POST" });
@@ -78,5 +82,42 @@ describe("POST /api/imports/[id]/rollback", () => {
     expect(response.status).toBe(200);
     expect(mocks.rebuildAfterLedgerChange).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, { backfill: false });
     expect(await response.json()).toEqual({ id: "batch-1", status: "ROLLED_BACK", afterRollback: outcome });
+  });
+});
+
+// Review finding 5: the preview route enforces its own body limit, before parsing the form or
+// storing anything, whatever the body claims about its length.
+describe("POST /api/imports/preview size limit", () => {
+  const upload = (body: BodyInit, headers: Record<string, string> = {}) =>
+    new Request("http://localhost/api/imports/preview", { method: "POST", body, headers, duplex: "half" } as RequestInit);
+
+  it("refuses a declared length over the limit without reading the body", async () => {
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({ pull(controller) { pulled += 1; controller.enqueue(new Uint8Array(1024)); } });
+    const response = await preview(upload(stream, { "content-length": String(MAX_UPLOAD_BODY_BYTES + 1), "content-type": "multipart/form-data; boundary=x" }));
+    expect(response.status).toBe(413);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(pulled).toBeLessThanOrEqual(1);
+    expect(mocks.previewStatementUpload).not.toHaveBeenCalled();
+  });
+
+  it("cuts off a body with no length (or a false one) as soon as it passes the limit", async () => {
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 256 * 1024;
+        controller.enqueue(new Uint8Array(256 * 1024));
+      }
+    });
+    const response = await preview(upload(stream, { "content-length": "100", "content-type": "multipart/form-data; boundary=x" }));
+    expect(response.status).toBe(413);
+    expect(sent).toBeLessThan(MAX_UPLOAD_BODY_BYTES + 2 * 256 * 1024);
+    expect(mocks.previewStatementUpload).not.toHaveBeenCalled();
+  });
+
+  it("authenticates first", async () => {
+    mocks.requireApiVault.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
+    expect((await preview(upload("x"))).status).toBe(401);
+    expect(mocks.previewStatementUpload).not.toHaveBeenCalled();
   });
 });

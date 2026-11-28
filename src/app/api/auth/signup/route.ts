@@ -7,7 +7,7 @@ import { signUp } from "@/lib/security/accounts";
 import { PASSWORD_MAX_LENGTH } from "@/lib/security/ceremony";
 import { signUpPolicy } from "@/lib/security/config";
 import { readAuthJson } from "@/lib/security/request";
-import { issueSession, noStore } from "@/lib/security/session";
+import { busyResponse, issueSession, noStore } from "@/lib/security/session";
 
 export const dynamic = "force-dynamic";
 
@@ -37,6 +37,9 @@ export async function POST(request: Request) {
         log.event("auth.sign_up", { outcome: "ok", userId: outcome.user.id });
         return response;
       }
+      case "busy":
+        log.warn("auth.scrypt_busy", { operation: "sign_up" });
+        return busyResponse(outcome.retryAfterSeconds);
       case "closed":
         log.event("auth.sign_up", { outcome: "closed" });
         return refuse(403, "Sign-up is closed.");

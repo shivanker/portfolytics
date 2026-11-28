@@ -14,7 +14,7 @@
  *   5. build the `VaultContext` with `debug` from the user's `debugUntil`, honoured only when
  *      its keyed tag verifies under the user's index key and it ends at most 120 minutes ahead.
  */
-import type { NextResponse } from "next/server";
+import { NextResponse as NextResponseClass, type NextResponse } from "next/server";
 import type { PrismaClient, User } from "@prisma/client";
 import { PRIVATE_NO_STORE } from "@/lib/api/response";
 import { log } from "@/lib/log";
@@ -105,6 +105,16 @@ export async function issueSession(
 /** Expires the session cookie. The known-device cookie stays: it grants nothing. */
 export function clearSession(response: NextResponse): void {
   response.cookies.set(sessionCookieName(), "", { ...sessionCookieAttributes(), maxAge: 0 });
+}
+
+/** The answer when the scrypt gate is full (`scrypt-gate.ts`): 429 with a short Retry-After. */
+export function busyResponse(retryAfterSeconds: number): NextResponse {
+  return noStore(
+    NextResponseClass.json(
+      { error: "The service is busy. Try again in a moment.", retryAfterSeconds },
+      { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } }
+    )
+  );
 }
 
 /** Responses that carry session state must never be cached. */

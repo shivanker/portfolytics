@@ -7,7 +7,7 @@ import { changePassword } from "@/lib/security/accounts";
 import { requireApiSession } from "@/lib/security/auth";
 import { PASSWORD_MAX_LENGTH } from "@/lib/security/ceremony";
 import { readAuthJson } from "@/lib/security/request";
-import { issueSession, noStore } from "@/lib/security/session";
+import { busyResponse, issueSession, noStore } from "@/lib/security/session";
 
 export const dynamic = "force-dynamic";
 
@@ -37,6 +37,9 @@ export async function POST(request: Request) {
         log.event("auth.password_changed", { outcome: "ok", userId: user.id });
         return response;
       }
+      case "busy":
+        log.warn("auth.scrypt_busy", { operation: "password_change" });
+        return busyResponse(outcome.retryAfterSeconds);
       case "invalid":
         log.event("auth.password_changed", { outcome: "wrong_password", userId: user.id });
         return fail(400, "Your current password is not correct.");

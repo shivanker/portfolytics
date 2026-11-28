@@ -46,6 +46,8 @@ async function main() {
       throw new Error(`Password refused: ${outcome.message}`);
     case "email_taken":
       throw new Error("A user with that email already exists.");
+    case "busy":
+      throw new Error("Another password derivation is running; try again.");
     case "ok":
       outcome.dataKey.fill(0);
       console.log(`Created ${outcome.user.role} user ${outcome.user.email} (id ${outcome.user.id}).`);

@@ -25,6 +25,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { debugWindowTag } from "@/lib/vault/indexes";
 import type { SignUpPolicy } from "@/lib/security/config";
 import type { KnownDeviceClaims } from "@/lib/security/session-token";
+import { ScryptBusyError, withScryptSlot, type ScryptLane } from "@/lib/security/scrypt-gate";
 import { CLEARED_THROTTLE, claimSignInAttempt, clearSignInFailures, type ThrottleLane } from "@/lib/security/throttle";
 
 type Db = PrismaClient;
@@ -34,6 +35,22 @@ export class DamagedKeysError extends Error {
   constructor() {
     super("Stored keys for this account are inconsistent");
     this.name = "DamagedKeysError";
+  }
+}
+
+/** Every operation that derives a password key can be refused while the scrypt gate is full. */
+export type BusyOutcome = { kind: "busy"; retryAfterSeconds: number };
+
+/**
+ * Runs `work` holding a scrypt slot (`scrypt-gate.ts`); a full gate gives the busy outcome.
+ * Take the slot before any throttle counter changes, so a refusal leaves no trace.
+ */
+async function gated<T>(lane: ScryptLane, work: () => Promise<T>): Promise<T | BusyOutcome> {
+  try {
+    return await withScryptSlot(lane, work);
+  } catch (error) {
+    if (error instanceof ScryptBusyError) return { kind: "busy", retryAfterSeconds: error.retryAfterSeconds };
+    throw error;
   }
 }
 
@@ -55,7 +72,8 @@ export type CreateUserOutcome =
   | { kind: "ok"; user: User; dataKey: DataKey; recoveryCode: RecoveryCode }
   | { kind: "invalid_email" }
   | { kind: "weak_password"; message: string }
-  | { kind: "email_taken" };
+  | { kind: "email_taken" }
+  | BusyOutcome;
 
 export interface CreateUserInput {
   email: string;
@@ -77,7 +95,9 @@ export async function createUserWithKeys(db: Db, input: CreateUserInput): Promis
   if (await db.user.findUnique({ where: { email }, select: { id: true } })) return { kind: "email_taken" };
 
   const id = randomUUID();
-  const { columns, recoveryCode, dataKey } = await createAccountKeys(id, input.password);
+  const keys = await gated("general", () => createAccountKeys(id, input.password));
+  if ("kind" in keys) return keys;
+  const { columns, recoveryCode, dataKey } = keys;
   try {
     const user = await db.user.create({
       data: { id, email, role: input.role ?? "USER", baseCurrency: input.baseCurrency ?? "GBP", ...columns }
@@ -107,14 +127,16 @@ export async function signUp(db: Db, input: { email: string; password: string; i
 export type SignInOutcome =
   | { kind: "ok"; user: User; dataKey: DataKey; lane: ThrottleLane; rewrapped: boolean }
   | { kind: "invalid"; userId: string | null }
-  | { kind: "throttled"; userId: string; retryAfterSeconds: number };
+  | { kind: "throttled"; userId: string; retryAfterSeconds: number }
+  | BusyOutcome;
 
 /**
  * Sign-in: an unknown email costs the same scrypt derivation as a wrong password; a known one
  * claims a throttle slot (in the known-device lane when the browser's known-device cookie
  * names this account at its current epoch), checks the verifier, unwraps the data key, proves
  * it against the wrapped private key, and re-wraps under the current scrypt cost when the
- * stored parameters are weaker.
+ * stored parameters are weaker. The derivations hold a scrypt slot, taken before the throttle
+ * slot: the reserved one is open to a known-device sign-in (`scrypt-gate.ts`).
  */
 export async function signIn(
   db: Db,
@@ -124,28 +146,30 @@ export async function signIn(
   const email = normalizeEmail(input.email);
   const user = await db.user.findUnique({ where: { email } });
   if (!user) {
-    await unlockUnknownAccount(input.password);
-    return { kind: "invalid", userId: null };
+    const decoy = await gated("general", () => unlockUnknownAccount(input.password));
+    return "kind" in decoy ? decoy : { kind: "invalid", userId: null };
   }
 
   const known = input.knownDevice;
   const lane: ThrottleLane = known && known.userId === user.id && known.epoch === user.sessionEpoch ? "known-device" : "unknown-device";
-  const claim = await claimSignInAttempt(db, user.id, lane, now);
-  if (!claim.ok) return { kind: "throttled", userId: user.id, retryAfterSeconds: claim.retryAfterSeconds };
+  return gated(lane === "known-device" ? "trusted" : "general", async (): Promise<SignInOutcome> => {
+    const claim = await claimSignInAttempt(db, user.id, lane, now);
+    if (!claim.ok) return { kind: "throttled", userId: user.id, retryAfterSeconds: claim.retryAfterSeconds };
 
-  const unlocked = await unlockWithPassword(user, input.password);
-  if (!unlocked.ok) return { kind: "invalid", userId: user.id };
-  if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
+    const unlocked = await unlockWithPassword(user, input.password);
+    if (!unlocked.ok) return { kind: "invalid", userId: user.id };
+    if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
 
-  await clearSignInFailures(db, user.id, lane);
-  let rewrapped = false;
-  if (unlocked.needsRewrap) {
-    const columns = await passwordColumns(user.id, input.password, unlocked.dataKey);
-    // Conditional on the verifier, so a concurrent password change is never overwritten.
-    const updated = await db.user.updateMany({ where: { id: user.id, authVerifierHash: { equals: user.authVerifierHash } }, data: columns });
-    rewrapped = updated.count === 1;
-  }
-  return { kind: "ok", user, dataKey: unlocked.dataKey, lane, rewrapped };
+    await clearSignInFailures(db, user.id, lane);
+    let rewrapped = false;
+    if (unlocked.needsRewrap) {
+      const columns = await passwordColumns(user.id, input.password, unlocked.dataKey);
+      // Conditional on the verifier, so a concurrent password change is never overwritten.
+      const updated = await db.user.updateMany({ where: { id: user.id, authVerifierHash: { equals: user.authVerifierHash } }, data: columns });
+      rewrapped = updated.count === 1;
+    }
+    return { kind: "ok", user, dataKey: unlocked.dataKey, lane, rewrapped };
+  });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -158,7 +182,8 @@ export type ChangePasswordOutcome =
   | { kind: "weak_password"; message: string }
   | { kind: "invalid" }
   | { kind: "throttled"; retryAfterSeconds: number }
-  | { kind: "conflict" };
+  | { kind: "conflict" }
+  | BusyOutcome;
 
 /**
  * Password change for a signed-in user: re-checks the current password (throttled in the
@@ -177,13 +202,17 @@ export async function changePassword(
   const problem = newPasswordProblem(input.newPassword);
   if (problem) return { kind: "weak_password", message: problem };
 
-  const claim = await claimSignInAttempt(db, user.id, "known-device", now);
-  if (!claim.ok) return { kind: "throttled", retryAfterSeconds: claim.retryAfterSeconds };
-  const unlocked = await unlockWithPassword(user, input.currentPassword);
-  if (!unlocked.ok) return { kind: "invalid" };
-  if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
-
-  const columns = await passwordColumns(user.id, input.newPassword, unlocked.dataKey);
+  const checked = await gated("trusted", async () => {
+    const claim = await claimSignInAttempt(db, user.id, "known-device", now);
+    if (!claim.ok) return { kind: "throttled", retryAfterSeconds: claim.retryAfterSeconds } as const;
+    const unlocked = await unlockWithPassword(user, input.currentPassword);
+    if (!unlocked.ok) return { kind: "invalid" } as const;
+    if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
+    return { kind: "unlocked", dataKey: unlocked.dataKey, columns: await passwordColumns(user.id, input.newPassword, unlocked.dataKey) } as const;
+  });
+  if (checked.kind !== "unlocked") return checked;
+  const { columns } = checked;
+  const unlocked = { dataKey: checked.dataKey };
   const updated = await db.user.updateMany({
     where: { id: user.id, sessionEpoch: user.sessionEpoch, authVerifierHash: { equals: user.authVerifierHash } },
     data: { ...columns, ...CLEARED_THROTTLE, sessionEpoch: { increment: 1 } }
@@ -201,7 +230,8 @@ export type RecoverOutcome =
   | { kind: "ok"; user: User; dataKey: DataKey; recoveryCode: RecoveryCode }
   | { kind: "weak_password"; message: string }
   | { kind: "invalid"; userId: string | null }
-  | { kind: "conflict" };
+  | { kind: "conflict" }
+  | BusyOutcome;
 
 /**
  * Recovery after a forgotten password: the recovery code unwraps the data key, which is
@@ -218,7 +248,9 @@ export async function recoverAccount(db: Db, input: { email: string; recoveryCod
   if (!dataKey) return { kind: "invalid", userId: user.id };
   if (!verifyDataKey(user, dataKey)) throw new DamagedKeysError();
 
-  const password = await passwordColumns(user.id, input.newPassword, dataKey);
+  // Holding the code is proof enough for the reserved scrypt slot.
+  const password = await gated("trusted", () => passwordColumns(user.id, input.newPassword, dataKey));
+  if ("kind" in password) return password;
   const recovery = recoveryColumns(user.id, dataKey);
   const updated = await db.user.updateMany({
     where: { id: user.id, recoveryWrappedDataKey: { equals: user.recoveryWrappedDataKey } },

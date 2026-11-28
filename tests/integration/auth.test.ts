@@ -284,6 +284,44 @@ describe("sign-in throttling", () => {
   });
 });
 
+describe("scrypt concurrency cap (review finding 5)", () => {
+  it("refuses a flood fast with 429, changes no counter, and keeps a slot for the owner's known browser", async () => {
+    const { user } = await signUpUser("xavier");
+    const device = deviceOf(await login("xavier", PASSWORD));
+    const actual = vi.mocked(derivePasswordKeys).getMockImplementation()!;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    // Two anonymous sign-ins whose derivations hang hold both general slots.
+    vi.mocked(derivePasswordKeys)
+      .mockImplementationOnce(async (...args) => (await held, actual(...args)))
+      .mockImplementationOnce(async (...args) => (await held, actual(...args)));
+    const flood = [login("nobody-1", PASSWORD), login("nobody-2", PASSWORD)];
+    await vi.waitFor(() => expect(vi.mocked(derivePasswordKeys).mock.calls.length).toBeGreaterThanOrEqual(2));
+
+    const started = Date.now();
+    const [unknownAddress, knownAddress] = await Promise.all([login("nobody-3", PASSWORD), login("xavier", "synthetic wrong passphrase")]);
+    expect(Date.now() - started).toBeLessThan(2000);
+    for (const busy of [unknownAddress, knownAddress]) {
+      expect(busy.status).toBe(429);
+      expect(busy.headers.get("retry-after")).toBe("1");
+      expect(busy.headers.get("cache-control")).toBe("private, no-store");
+      expect(sessionOf(busy)).toBeUndefined();
+    }
+    // An unknown address and a known one are refused alike, and no failure was counted.
+    expect(await unknownAddress.json()).toEqual(await knownAddress.json());
+    const row = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    expect([row.signInFailures, row.knownDeviceSignInFailures]).toEqual([0, 0]);
+
+    // The owner's browser is in the reserved slot.
+    const owner = await login("xavier", PASSWORD, device);
+    expect(owner.status).toBe(200);
+
+    release();
+    expect((await Promise.all(flood)).map((r) => r.status)).toEqual([401, 401]);
+    expect((await login("xavier", PASSWORD)).status).toBe(200);
+  });
+});
+
 describe("sessions", () => {
   it("requireVault and requireUser accept the cookie; the old helpers keep their shape", async () => {
     const { user } = await signUpUser("heidi");

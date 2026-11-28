@@ -6,7 +6,7 @@ import { prisma } from "@/lib/prisma";
 import { recoverAccount } from "@/lib/security/accounts";
 import { PASSWORD_MAX_LENGTH } from "@/lib/security/ceremony";
 import { readAuthJson } from "@/lib/security/request";
-import { issueSession, noStore } from "@/lib/security/session";
+import { busyResponse, issueSession, noStore } from "@/lib/security/session";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +33,9 @@ export async function POST(request: Request) {
         log.event("auth.recovered", { outcome: "ok", userId: outcome.user.id });
         return response;
       }
+      case "busy":
+        log.warn("auth.scrypt_busy", { operation: "recover" });
+        return busyResponse(outcome.retryAfterSeconds);
       case "invalid":
         log.event("auth.recovered", { outcome: "invalid", userId: outcome.userId });
         return noStore(NextResponse.json({ error: "That email and recovery code do not match." }, { status: 401 }));

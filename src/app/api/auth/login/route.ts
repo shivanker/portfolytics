@@ -6,7 +6,7 @@ import { prisma } from "@/lib/prisma";
 import { signIn } from "@/lib/security/accounts";
 import { PASSWORD_MAX_LENGTH } from "@/lib/security/ceremony";
 import { readAuthJson } from "@/lib/security/request";
-import { issueSession, noStore, readKnownDevice } from "@/lib/security/session";
+import { busyResponse, issueSession, noStore, readKnownDevice } from "@/lib/security/session";
 
 export const dynamic = "force-dynamic";
 
@@ -36,6 +36,9 @@ export async function POST(request: Request) {
       case "invalid":
         log.event("auth.sign_in", { outcome: outcome.userId ? "wrong_password" : "unknown_email", userId: outcome.userId });
         return noStore(NextResponse.json({ error: "Invalid email or password" }, { status: 401 }));
+      case "busy":
+        log.warn("auth.scrypt_busy", { operation: "sign_in" });
+        return busyResponse(outcome.retryAfterSeconds);
       case "throttled":
         log.warn("auth.sign_in", { outcome: "throttled", userId: outcome.userId });
         return noStore(
