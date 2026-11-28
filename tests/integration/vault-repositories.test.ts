@@ -17,6 +17,7 @@ import { createImportBatch, getImportBatchWithRows, updateImportRow, type NewImp
 import type { JsonValue } from "@/lib/vault/repos/json";
 import { getSnapshotSet, insertSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { createReconciliationRun, listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
+import { deleteClassification, getClassification, listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
@@ -298,6 +299,30 @@ describe("reconciliation runs round-trip exactly", () => {
         for (const field of ["ledgerQuantity", "brokerQuantity", "ledgerAmount", "brokerAmount", "deltaQuantity", "deltaAmount"] as const) sameDecimal(item[field], items[k][field]);
       }
     }
+  });
+});
+
+describe("classification overrides round-trip exactly", () => {
+  it("random fields, replaced and deleted by instrument", async () => {
+    const r = rng(41);
+    const instruments = await Promise.all([0, 1, 2, 3].map((i) => prisma.instrument.create({ data: { name: `Classification round trip ${i}`, currency: "GBP" } })));
+    const expected = new Map<string, Record<string, string | null>>();
+    for (let i = 0; i < 20; i += 1) {
+      const instrumentId = pick(r, instruments).id;
+      const fields = { assetClass: nullable(r, () => text(r)), vehicle: nullable(r, () => text(r)), sector: nullable(r, () => text(r)), region: nullable(r, () => text(r)), country: nullable(r, () => pick(r, ["GB", "US", "IE"])) };
+      const saved = await saveClassification(prisma, vault, instrumentId, fields);
+      expect(saved).toMatchObject({ instrumentId, ...fields });
+      expect(await getClassification(prisma, vault, instrumentId)).toEqual(saved);
+      expected.set(instrumentId, fields);
+    }
+    const all = await listClassifications(prisma, vault);
+    expect(new Map(all.map(({ instrumentId, assetClass, vehicle, sector, region, country }) => [instrumentId, { assetClass, vehicle, sector, region, country }]))).toEqual(expected);
+    expect(all).toHaveLength(expected.size);
+    const [first] = expected.keys();
+    expect((await listClassifications(prisma, vault, [first])).map((c) => c.instrumentId)).toEqual([first]);
+    expect(await deleteClassification(prisma, vault, first)).toBe(true);
+    expect(await getClassification(prisma, vault, first)).toBeNull();
+    expect(await deleteClassification(prisma, vault, first)).toBe(false);
   });
 });
 

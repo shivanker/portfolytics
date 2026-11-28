@@ -22,6 +22,7 @@ import { VaultCryptoError } from "@/lib/vault/crypto";
 import { getAccount, getAccounts, listAccounts, ACCOUNT_PAYLOAD } from "@/lib/vault/repos/accounts";
 import { getSnapshotSet, listSnapshotSets, SNAPSHOT_SET_PAYLOAD } from "@/lib/vault/repos/broker-evidence";
 import { getImportBatchWithRows, listImportBatches } from "@/lib/vault/repos/import-batches";
+import { CLASSIFICATION_PAYLOAD, getClassification, listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
 import { createReconciliationRun, latestReconciliationRun, listReconciliationRuns, RECONCILIATION_RUN_PAYLOAD } from "@/lib/vault/repos/reconciliation-runs";
 import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, listLedger, TRANSACTION_PAYLOAD } from "@/lib/vault/repos/transactions";
@@ -296,5 +297,34 @@ describe("reconciliation runs", () => {
     await expectIntegrity(latestReconciliationRun(prisma, alice.vault), "status");
     await prisma.reconciliationRun.update({ where: { id: second.id }, data: { status: "MATCHED", asOf: new Date("2024-02-03T00:00:00.000Z") } });
     await expectIntegrity(latestReconciliationRun(prisma, alice.vault), "asOf");
+  });
+});
+
+describe("classification overrides", () => {
+  const fields = { assetClass: null, vehicle: null, sector: "ENERGY", region: "UK", country: null };
+
+  it("another user can neither find nor open an override, and the indexes do not correlate", async () => {
+    const instrument = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const saved = await saveClassification(prisma, alice.vault, instrument.id, fields);
+    await saveClassification(prisma, bob.vault, instrument.id, fields);
+    expect(await getClassification(prisma, bob.vault, instrument.id)).toMatchObject({ sector: "ENERGY" });
+    expect((await listClassifications(prisma, bob.vault)).map((c) => c.id)).not.toContain(saved.id);
+    const [a, b] = await Promise.all([alice, bob].map((user) => prisma.userInstrumentClassification.findFirstOrThrow({ where: { userId: user.id }, select: { instrumentIndex: true } })));
+    expect(a.instrumentIndex).not.toBe(b.instrumentIndex);
+    const stored = await prisma.userInstrumentClassification.findUniqueOrThrow({ where: { id: saved.id }, select: { payload: true } });
+    expect(() => openColumn(bob.vault, CLASSIFICATION_PAYLOAD, { table: "UserInstrumentClassification", column: "payload", rowId: saved.id }, stored.payload)).toThrow(VaultCryptoError);
+  });
+
+  it("an override moved to another instrument (index or payload) is detected", async () => {
+    const one = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const two = await prisma.instrument.create({ data: { name: "Integrity Two plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const first = await saveClassification(prisma, alice.vault, one.id, fields);
+    const second = await saveClassification(prisma, alice.vault, two.id, { ...fields, sector: "UTILITIES" });
+    const rows = await prisma.userInstrumentClassification.findMany({ where: { userId: alice.id }, select: { id: true, instrumentIndex: true, payload: true } });
+    const [r1, r2] = [rows.find((r) => r.id === first.id)!, rows.find((r) => r.id === second.id)!];
+    await prisma.userInstrumentClassification.update({ where: { id: r1.id }, data: { instrumentIndex: "AAAAAAAAAAAAAAAAAAAAAA" } });
+    await expectIntegrity(listClassifications(prisma, alice.vault), "instrumentIndex");
+    await prisma.userInstrumentClassification.update({ where: { id: r1.id }, data: { instrumentIndex: r1.instrumentIndex, payload: r2.payload } });
+    await expectCrypto(getClassification(prisma, alice.vault, one.id));
   });
 });
