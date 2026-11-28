@@ -302,7 +302,7 @@ every in-memory reader returns exactly what its SQL predecessor returned. Notes 
   private table.
 - **Per-request memoisation**: the module LRU is gone; React's `cache` shares the context
   reads, decoded snapshot, ledger, and memo map across one render's service calls.
-- **Latency** at about 50,000 position-days: page medians of 230 to 450 ms on an idle
+- **Latency** at about 50,000 position-days: page medians of about 100 to 450 ms on an idle
   development host, under 500 ms after at most one re-measurement with the host saturated by
   other work (`tests/integration/analytics-latency.test.ts`, which holds a 1.5 s bound only
   when the load average reaches the CPU count).

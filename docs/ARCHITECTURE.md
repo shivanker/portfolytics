@@ -436,7 +436,7 @@ is the seam where v2 look-through weights will replace that.
   reads, the decoded snapshot, and the ledger shared by every service call of one server
   render (a page calls the filters, its service, and the trust strip), and nothing outlives the
   request (`src/lib/analytics/services/request.ts`). There is no module-level cache of user
-  data. At about 50,000 position-days each analytics page measured 230 to 450 ms of server time
+  data. At about 50,000 position-days each analytics page measured about 100 to 450 ms of server time
   on the development host (`tests/integration/analytics-latency.test.ts`). API routes exist only for mutations and polling:
   `/api/analytics/status`, `/api/analytics/recompute`, `/api/cron/market-data` (shared data
   only, bearer secret),
