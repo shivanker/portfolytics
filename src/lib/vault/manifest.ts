@@ -13,23 +13,20 @@
  * - `private`: ciphertext. On a converted model, a `Bytes` column sealed by its repository;
  *   `sealed` lists what the payload holds. On `User`, the wrapped keys (ciphertext under a key
  *   only the user's password or recovery code opens).
- * - `notYetEncrypted`: a private model WP5b converts. Listed so the gap is visible, not
- *   hidden; 5b removes the class.
  *
  * A new field is private unless there is a recorded reason for it not to be.
  */
 
-export type FieldClass = "shared" | "metadata" | "index" | "private" | "notYetEncrypted";
+export type FieldClass = "shared" | "metadata" | "index" | "private";
 
 export type FieldEntry =
   | { readonly class: "shared" }
   | { readonly class: "metadata"; readonly reason: string }
   | { readonly class: "index"; readonly reason: string }
-  | { readonly class: "private"; readonly sealed?: readonly string[]; readonly reason?: string }
-  | { readonly class: "notYetEncrypted" };
+  | { readonly class: "private"; readonly sealed?: readonly string[]; readonly reason?: string };
 
-/** How a model is held: shared reference data, a private model, or one 5b still has to convert. */
-export type ModelKind = "shared" | "private" | "notYetEncrypted";
+/** How a model is held: shared reference data, or a private model (metadata, indexes, and sealed columns). */
+export type ModelKind = "shared" | "private";
 
 export interface ModelEntry {
   readonly kind: ModelKind;
@@ -38,7 +35,6 @@ export interface ModelEntry {
 }
 
 const shared = { class: "shared" } as const;
-const pending = { class: "notYetEncrypted" } as const;
 const metadata = (reason: string) => ({ class: "metadata", reason }) as const;
 const index = (reason: string) => ({ class: "index", reason }) as const;
 const sealedColumn = (...sealed: string[]) => ({ class: "private", sealed }) as const;
@@ -50,10 +46,6 @@ const UPDATED = metadata("timestamp: the valuation fingerprint");
 
 function sharedModel(reason: string, fields: string[]): ModelEntry {
   return { kind: "shared", reason, fields: Object.fromEntries(fields.map((field) => [field, shared])) };
-}
-
-function pendingModel(fields: string[]): ModelEntry {
-  return { kind: "notYetEncrypted", fields: Object.fromEntries(fields.map((field) => [field, pending])) };
 }
 
 export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
@@ -99,7 +91,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   },
 
   // ---------------------------------------------------------------------------------------
-  // Ledger (converted by WP5a, table by table)
+  // A user's rows: sealed behind the vault repositories (src/lib/vault/repos/)
   // ---------------------------------------------------------------------------------------
   Account: {
     kind: "private",
@@ -283,14 +275,6 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
 export function convertedPrivateModels(): string[] {
   return Object.entries(VAULT_MANIFEST)
     .filter(([, entry]) => entry.kind === "private" && Object.values(entry.fields).some((field) => field.class === "private" && "sealed" in field))
-    .map(([model]) => model)
-    .sort();
-}
-
-/** Private models still stored in plaintext: the gap WP5b closes. */
-export function notYetEncryptedModels(): string[] {
-  return Object.entries(VAULT_MANIFEST)
-    .filter(([, entry]) => entry.kind === "notYetEncrypted")
     .map(([model]) => model)
     .sort();
 }
