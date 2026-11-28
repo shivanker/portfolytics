@@ -454,25 +454,29 @@ enum MarketLinkStatus {
 
 /// How an instrument is priced. One row per instrument that appears in any transaction.
 model InstrumentMarketLink {
-  instrumentId   String           @id
-  marketSymbolId String?
-  status         MarketLinkStatus
-  method         String? // "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "manual"
-  candidates     Json // [{symbol, method, outcome, detail}] in the order tried
-  priceCheck     Json? // {anchors, withinBand, medianRatio, maxDeviation, currencyPath}
-  providerHints  Json? // {yahooInstrumentType, figiSecurityType, figiMarketSector, figiExchCode, figiName}
-  manualByUserId String? // admin who set a MANUAL / NO_MARKET_DATA link
-  note           String?
-  checkedAt      DateTime
-  nextAttemptAt  DateTime? // for UNRESOLVED
+  instrumentId     String           @id
+  marketSymbolId   String?
+  status           MarketLinkStatus
+  method           String? // "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "manual"
+  /// [{symbol, method, outcome, detail}] in the order tried. `detail` is fixed text or what the
+  /// provider said, never the resolving user's trade dates, prices, currencies, or ratios.
+  candidates       Json
+  /// Whether the resolving user's (or the admin's) trades passed the cross-check; null when
+  /// there were none. The figures themselves are returned to that request and never stored.
+  priceCheckPassed Boolean?
+  providerHints    Json? // {yahooInstrumentType, figiSecurityType, figiMarketSector, figiExchCode, figiName}
+  manualByUserId   String? // admin who set a MANUAL / NO_MARKET_DATA link
+  note             String?
+  checkedAt        DateTime
+  nextAttemptAt    DateTime? // for UNRESOLVED
   /// How far back prices are needed: 1 January of the earliest trade year any user imported.
   /// Lowered by import commits and resolution; the refresh plans from it (never raised).
-  neededFrom     DateTime?        @db.Date
+  neededFrom       DateTime?        @db.Date
   /// Day-granular (see Instrument.createdAt).
-  createdAt      DateTime         @default(dbgenerated("CURRENT_DATE")) @db.Date
-  updatedAt      DateTime         @updatedAt
-  instrument     Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
-  marketSymbol   MarketSymbol?    @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
+  createdAt        DateTime         @default(dbgenerated("CURRENT_DATE")) @db.Date
+  updatedAt        DateTime         @updatedAt
+  instrument       Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+  marketSymbol     MarketSymbol?    @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
 
   @@index([status, nextAttemptAt])
   @@index([marketSymbolId])

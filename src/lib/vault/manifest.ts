@@ -262,7 +262,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   MarketSplit: sharedModel("provider splits", ["marketSymbolId", "exDate", "numerator", "denominator", "firstSeenAt", "fetchId"]),
   FxRate: sharedModel("ECB reference rates", ["source", "base", "quote", "date", "rate", "fetchId", "fetchedAt"]),
   InstrumentMarketLink: sharedModel("how an instrument is priced; needs rounded to 1 January", [
-    "instrumentId", "marketSymbolId", "status", "method", "candidates", "priceCheck", "providerHints", "manualByUserId", "note", "checkedAt", "nextAttemptAt",
+    "instrumentId", "marketSymbolId", "status", "method", "candidates", "priceCheckPassed", "providerHints", "manualByUserId", "note", "checkedAt", "nextAttemptAt",
     "neededFrom", "createdAt", "updatedAt"
   ]),
   FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", ["currency", "neededFrom"]),

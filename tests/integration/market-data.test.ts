@@ -259,7 +259,8 @@ describe("market-data refresh", () => {
     expect(report.linksResolved).toBe(1);
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "ledger_symbol" });
-    expect(link.priceCheck).toMatchObject({ anchors: 2, withinBand: 2, passed: true });
+    // The shared link keeps whether the check passed; its figures went back to the request.
+    expect(link.priceCheckPassed).toBe(true);
     const listing = link.marketSymbol!;
     expect(listing).toMatchObject({ symbol: "XYZ", quoteCurrency: "USD", providerCurrencyRaw: "USD", status: MarketSymbolStatus.ACTIVE, exchangeTimezone: "America/New_York" });
     expect(fromDbDate(listing.historyFrom!)).toBe("2023-12-04");
@@ -478,7 +479,7 @@ describe("symbol resolution", () => {
     await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } });
     expect(link).toMatchObject({ status: MarketLinkStatus.PRICE_CHECK_FAILED, marketSymbolId: null });
-    expect(link.priceCheck).toMatchObject({ anchors: 1, withinBand: 0, passed: false });
+    expect(link.priceCheckPassed).toBe(false);
     expect(link.nextAttemptAt?.getTime()).toBe(NOW_1.getTime() + 7 * 86_400_000);
   });
 
@@ -524,7 +525,9 @@ describe("manual links", () => {
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.MANUAL, method: "manual", manualByUserId: admin.id, note: "primary listing" });
     expect(link.marketSymbol?.symbol).toBe("XYZ.ALT");
-    expect(link.priceCheck).toMatchObject({ passed: true });
+    expect(link.priceCheckPassed).toBe(true);
+    // The request's own answer carries the figures.
+    expect(result.priceCheck).toMatchObject({ anchors: 2, withinBand: 2, passed: true });
     expect(await prisma.marketPrice.count({ where: { marketSymbolId: link.marketSymbolId! } })).toBeGreaterThan(20);
 
     // MANUAL links are never re-resolved automatically.

@@ -146,7 +146,8 @@ async function commandStatus(args: Args) {
   const out = [header];
   for (const row of rows) {
     if (!args.flags.has("all") && row.link?.status === MarketLinkStatus.NO_MARKET_DATA && !held.has(row.instrumentId)) continue;
-    const check = (row.link?.priceCheck ?? null) as PriceCheck | null;
+    const passed = row.link?.priceCheckPassed ?? null;
+    const check = passed === null ? null : passed ? "cross-check passed" : "cross-check failed";
     out.push([
       row.symbol ?? row.name,
       !facts ? "-" : held.has(row.instrumentId) ? "open" : facts.has(row.instrumentId) ? "closed" : "-",
@@ -156,7 +157,7 @@ async function commandStatus(args: Args) {
       row.listing?.quoteCurrency ? `${row.listing.quoteCurrency}${row.listing.currencyInferred ? "*" : ""}` : "-",
       row.listing?.status ?? "-",
       row.listing?.historyFrom ? `${row.listing.historyFrom}..${row.listing.historyTo}` : "-",
-      row.listing?.lastError ?? (check ? checkText(check) : row.link?.note ?? "")
+      row.listing?.lastError ?? check ?? row.link?.note ?? ""
     ]);
   }
   console.log(table(out));

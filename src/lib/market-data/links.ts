@@ -2,7 +2,8 @@
  * Manual market links (TECH_PLAN 2.4 candidate 5, 2.8, 7.4). Instruments and links are global,
  * so only an ADMIN may set them. A manual symbol is fetched and cross-checked like any
  * candidate, against the acting admin's own trades in the instrument (no other user's ledger
- * is read); a failing check is refused unless forced, and the result is recorded either way.
+ * is read); a failing check is refused unless forced, and whether it passed is recorded
+ * either way. The figures go back in the response only; the shared link stores none of them.
  * Without such trades the symbol is fetched from the link's recorded need and linked
  * unverified.
  */
@@ -73,7 +74,7 @@ export async function setManualMarketLink(p: {
       marketSymbolId: null,
       status: MarketLinkStatus.NO_MARKET_DATA,
       method: "manual",
-      priceCheck: Prisma.DbNull,
+      priceCheckPassed: null,
       manualByUserId: p.actor.id,
       note,
       checkedAt: now,
@@ -133,7 +134,7 @@ export async function setManualMarketLink(p: {
   }
 
   const candidate = evaluation.record;
-  const priceCheck = evaluation.accepted ? evaluation.priceCheck : evaluation.priceCheck;
+  const priceCheck = evaluation.priceCheck;
   const hints: ProviderHints = {
     ...((existing?.providerHints ?? {}) as ProviderHints),
     ...(accepted.result.meta.instrumentType ? { yahooInstrumentType: accepted.result.meta.instrumentType } : {})
@@ -145,8 +146,8 @@ export async function setManualMarketLink(p: {
       marketSymbolId: stored.marketSymbolId,
       status: MarketLinkStatus.MANUAL,
       method: "manual",
-      candidates: [...previousCandidates.filter((entry) => entry.method !== "manual"), candidate] as unknown as Prisma.InputJsonValue,
-      priceCheck: (priceCheck ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
+      candidates: [...previousCandidates.filter((entry) => entry.method !== "manual"), evaluation.sharedRecord] as unknown as Prisma.InputJsonValue,
+      priceCheckPassed: priceCheck?.passed ?? null,
       providerHints: hints as Prisma.InputJsonValue,
       manualByUserId: p.actor.id,
       note,
@@ -178,7 +179,8 @@ export type MarketLinkRow = {
     checkedAt: string;
     nextAttemptAt: string | null;
     manual: boolean;
-    priceCheck: unknown;
+    /** Whether the cross-check passed for whoever resolved or set the link; null when unchecked. */
+    priceCheckPassed: boolean | null;
     candidates: unknown;
     providerHints: unknown;
   } | null;
@@ -226,7 +228,7 @@ export async function listMarketLinks(prisma: PrismaClient): Promise<MarketLinkR
             checkedAt: link.checkedAt.toISOString(),
             nextAttemptAt: link.nextAttemptAt?.toISOString() ?? null,
             manual: link.manualByUserId !== null,
-            priceCheck: link.priceCheck,
+            priceCheckPassed: link.priceCheckPassed,
             candidates: link.candidates,
             providerHints: link.providerHints
           }

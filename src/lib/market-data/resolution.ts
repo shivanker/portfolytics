@@ -38,7 +38,11 @@ export type CandidateOutcome =
   | "price_check_failed";
 export type CandidateRecord = { symbol: string; method: CandidateMethod; outcome: CandidateOutcome; detail: string | null };
 
-/** Stored in `InstrumentMarketLink.priceCheck`. Counts and ratios only, never trade prices. */
+/**
+ * The cross-check's figures, from one user's trades: returned in the response of the request
+ * that ran it and never stored. A shared link keeps only whether it passed
+ * (`InstrumentMarketLink.priceCheckPassed`; docs/PRIVACY_MODEL.md "Three classes of data").
+ */
 export type PriceCheck = {
   anchors: number;
   withinBand: number;
@@ -59,6 +63,26 @@ export const RETRY_UNRESOLVED_DAYS = 7;
 export const RETRY_AFTER_TRANSIENT_DAYS = 1;
 /** Margin around the ledger date range when deciding whether a listing covers it. */
 const LEDGER_RANGE_MARGIN_DAYS = 3;
+
+/**
+ * The candidate detail a shared link may store: fixed text, or what the provider said (its
+ * error, the span of closes a listing has). Never the resolving user's trade dates, prices,
+ * currencies, counts, or ratios; those stay in the full record the request returns.
+ */
+const SHARED_DETAIL: Partial<Record<CandidateOutcome, string>> = {
+  passed: "price check passed",
+  unverified: "no priced trades to check against",
+  price_check_failed: "price check failed",
+  no_currency: "provider gave no quote currency"
+};
+
+/** The record as a shared link stores it (see `SHARED_DETAIL`). */
+export function sharedCandidateRecord(record: CandidateRecord, providerDetail: string | null = null): CandidateRecord {
+  const fixed = SHARED_DETAIL[record.outcome];
+  if (fixed !== undefined) return { ...record, detail: fixed };
+  if (record.outcome === "no_bars_in_range") return { ...record, detail: providerDetail };
+  return record;
+}
 
 function median(values: Decimal[]): Decimal {
   const sorted = [...values].sort((a, b) => a.comparedTo(b));
@@ -330,6 +354,8 @@ export type CandidateEvaluation =
       accepted: true;
       status: "RESOLVED" | "RESOLVED_UNVERIFIED";
       record: CandidateRecord;
+      /** The record a shared link stores (`sharedCandidateRecord`). */
+      sharedRecord: CandidateRecord;
       result: OkBars;
       processed: ProcessedBars;
       range: { from: LocalDate; to: LocalDate };
@@ -341,6 +367,7 @@ export type CandidateEvaluation =
   | {
       accepted: false;
       record: CandidateRecord;
+      sharedRecord: CandidateRecord;
       failure: "not_found" | "transient" | "error" | "data" | "price_check";
       priceCheck: PriceCheck | null;
       /** Present when the listing fetched (a currency or cross-check failure). */
@@ -358,15 +385,12 @@ export async function evaluateCandidate(
   const { result, fetchId, range: fetchedRange } = await fetchCandidate(ctx, symbol, range);
   if (result.kind === "error" && result.rateLimited) throw new RateLimitedAbort("yahoo");
   if (result.kind === "not_found") {
-    return { accepted: false, failure: "not_found", priceCheck: null, record: { symbol, method, outcome: "not_found", detail: "provider has no data for this symbol" } };
+    const record: CandidateRecord = { symbol, method, outcome: "not_found", detail: "provider has no data for this symbol" };
+    return { accepted: false, failure: "not_found", priceCheck: null, record, sharedRecord: record };
   }
   if (result.kind === "error") {
-    return {
-      accepted: false,
-      failure: result.retryable ? "transient" : "error",
-      priceCheck: null,
-      record: { symbol, method, outcome: "error", detail: result.message.slice(0, 300) }
-    };
+    const record: CandidateRecord = { symbol, method, outcome: "error", detail: result.message.slice(0, 300) };
+    return { accepted: false, failure: result.retryable ? "transient" : "error", priceCheck: null, record, sharedRecord: record };
   }
 
   const processed = processDailyBars(result);
@@ -385,25 +409,23 @@ export async function evaluateCandidate(
   };
   if (inRange.length === 0) {
     const span = processed.closes.length ? `listing has closes ${processed.closes[0].date}..${processed.closes[processed.closes.length - 1].date}` : "listing returned no closes";
-    return {
-      accepted: false,
-      failure: "data",
-      priceCheck: null,
-      fetched,
-      record: { symbol, method, outcome: "no_bars_in_range", detail: `${span}; ledger activity ${ledgerFrom}..${ledgerTo}` }
-    };
+    const record: CandidateRecord = { symbol, method, outcome: "no_bars_in_range", detail: `${span}; ledger activity ${ledgerFrom}..${ledgerTo}` };
+    return { accepted: false, failure: "data", priceCheck: null, fetched, record, sharedRecord: sharedCandidateRecord(record, span) };
   }
   if (!currency.ok) {
     const detail = currency.reason === "mixed_trade_currencies" ? `provider currency null; ledger trades mix ${currency.currencies.join(", ")}` : "provider currency null and no priced trades to infer it from";
-    return { accepted: false, failure: "data", priceCheck: null, fetched, record: { symbol, method, outcome: "no_currency", detail } };
+    const record: CandidateRecord = { symbol, method, outcome: "no_currency", detail };
+    return { accepted: false, failure: "data", priceCheck: null, fetched, record, sharedRecord: sharedCandidateRecord(record) };
   }
 
   const quoteMajor = majorCurrency(currency.currency);
   const foreign = [...new Set(facts.trades.map((trade) => majorCurrency(normalizeQuoteCurrency(trade.currency) ?? trade.currency)))].filter(
     (code) => code !== quoteMajor
   );
+  // Rates from the instrument's need (1 January of the first trade year), less the price
+  // fetch's lead, never from a trade's own date: the request and its audit are shared.
   const fx = foreign.length > 0 && facts.trades.length > 0
-    ? await fxLookupFor(ctx, [...foreign, quoteMajor], todayIn("UTC", facts.trades[0].tradeDate))
+    ? await fxLookupFor(ctx, [...foreign, quoteMajor], range.from)
     : null;
   const priceCheck = crossCheckTrades({
     trades: facts.trades,
@@ -415,10 +437,12 @@ export async function evaluateCandidate(
   });
   const currencyNote = currency.inferred ? `; currency ${currency.currency} inferred from ledger trades` : "";
   if (priceCheck.anchors === 0) {
+    const record: CandidateRecord = { symbol, method, outcome: "unverified", detail: `${describePriceCheck(priceCheck)}${currencyNote}` };
     return {
       accepted: true,
       status: "RESOLVED_UNVERIFIED",
-      record: { symbol, method, outcome: "unverified", detail: `${describePriceCheck(priceCheck)}${currencyNote}` },
+      record,
+      sharedRecord: sharedCandidateRecord(record),
       result,
       processed,
       range: fetchedRange,
@@ -429,10 +453,12 @@ export async function evaluateCandidate(
     };
   }
   if (priceCheck.passed) {
+    const record: CandidateRecord = { symbol, method, outcome: "passed", detail: `${describePriceCheck(priceCheck)}${currencyNote}` };
     return {
       accepted: true,
       status: "RESOLVED",
-      record: { symbol, method, outcome: "passed", detail: `${describePriceCheck(priceCheck)}${currencyNote}` },
+      record,
+      sharedRecord: sharedCandidateRecord(record),
       result,
       processed,
       range: fetchedRange,
@@ -442,13 +468,8 @@ export async function evaluateCandidate(
       priceCheck
     };
   }
-  return {
-    accepted: false,
-    failure: "price_check",
-    priceCheck,
-    fetched,
-    record: { symbol, method, outcome: "price_check_failed", detail: `${describePriceCheck(priceCheck)}${currencyNote}` }
-  };
+  const record: CandidateRecord = { symbol, method, outcome: "price_check_failed", detail: `${describePriceCheck(priceCheck)}${currencyNote}` };
+  return { accepted: false, failure: "price_check", priceCheck, fetched, record, sharedRecord: sharedCandidateRecord(record) };
 }
 
 /**
@@ -533,7 +554,9 @@ export type LinkResolutionResult = {
   symbol: string | null;
   quoteCurrency: string | null;
   currencyInferred: boolean;
+  /** Every attempt with its full detail (this request's response only; the link stores less). */
   candidates: CandidateRecord[];
+  /** The cross-check's figures (this request's response only; the link stores pass or fail). */
   priceCheck: PriceCheck | null;
   providerHints: ProviderHints;
   /** False when the existing link was kept (a transient failure while re-checking a good link). */
@@ -565,7 +588,9 @@ const USABLE: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.
  * weekly retry. `instrumentIds` or `all` also re-check RESOLVED links. MANUAL and
  * NO_MARKET_DATA links are never touched. `dryRun` fetches but writes nothing. Candidates are
  * cross-checked against that user's trades only, and a written link's need (`neededFrom`) is
- * lowered to cover that user's first trade year.
+ * lowered to cover that user's first trade year. The shared link stores the outcome only (its
+ * status, method, listing, provider hints, whether the cross-check passed, and candidate
+ * details without the user's figures); the full figures are in the returned report.
  */
 export async function resolveInstrumentLinks(p: {
   prisma: PrismaClient;
@@ -666,6 +691,7 @@ export async function resolveInstrumentLinks(p: {
     const figiListings = figiByInstrument.get(instrument.id);
     const candidates = candidateSymbols(instrument, figiListings);
     const records: CandidateRecord[] = [];
+    const sharedRecords: CandidateRecord[] = [];
     let accepted: Extract<CandidateEvaluation, { accepted: true }> | null = null;
     let firstFailedCheck: PriceCheck | null = null;
     let sawTransient = false;
@@ -674,6 +700,7 @@ export async function resolveInstrumentLinks(p: {
       for (const candidate of candidates) {
         const evaluation = await evaluateCandidate(ctx, entry, candidate.symbol, candidate.method);
         records.push(evaluation.record);
+        sharedRecords.push(evaluation.sharedRecord);
         if (evaluation.accepted) {
           accepted = evaluation;
           yahooInstrumentType = evaluation.result.meta.instrumentType;
@@ -748,8 +775,8 @@ export async function resolveInstrumentLinks(p: {
           marketSymbolId,
           status,
           method: accepted ? accepted.record.method : null,
-          candidates: records as unknown as Prisma.InputJsonValue,
-          priceCheck: (result.priceCheck ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
+          candidates: sharedRecords as unknown as Prisma.InputJsonValue,
+          priceCheckPassed: result.priceCheck?.passed ?? null,
           providerHints: hints as Prisma.InputJsonValue,
           checkedAt: now,
           nextAttemptAt: accepted ? null : new Date(now.getTime() + retryDays * 86_400_000),
