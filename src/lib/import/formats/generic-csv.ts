@@ -23,9 +23,9 @@
  */
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
-import { fieldAliases, inferType, signedAmount } from "@/lib/import/csv";
+import { fieldAliases, inferType } from "@/lib/import/csv";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
-import { CellError, cellDecimal, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
+import { CellError, RowHeldOut, cellDecimal, heldOutReason, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, ukDate, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
 
 export const GENERIC_CSV_PROVIDER = "generic-csv";
@@ -60,6 +60,46 @@ function hasCore(columns: Partial<Record<Field, number[]>>): boolean {
   return Boolean(columns.date && columns.action && columns.total);
 }
 
+/** Types that bring cash in: a negative amount contradicts them. */
+const INFLOW = new Set<TransactionType>([TransactionType.DEPOSIT, TransactionType.SELL, TransactionType.DIVIDEND]);
+/** Types that take cash out: written negative, or positive in a file that writes every outflow as a positive amount. */
+const OUTFLOW = new Set<TransactionType>([TransactionType.BUY, TransactionType.WITHDRAWAL, TransactionType.FEE, TransactionType.TAX]);
+const NOUN: Partial<Record<TransactionType, string>> = {
+  [TransactionType.DEPOSIT]: "deposit",
+  [TransactionType.SELL]: "sale",
+  [TransactionType.DIVIDEND]: "dividend",
+  [TransactionType.BUY]: "purchase",
+  [TransactionType.WITHDRAWAL]: "withdrawal",
+  [TransactionType.FEE]: "fee",
+  [TransactionType.TAX]: "tax"
+};
+/** Actions that undo an earlier movement; their sign cannot be told from the action word. */
+const REVERSAL = /\b(refund(ed)?|revers(al|ed|e)|rebate|cancel(led|lation)?|correction)\b/i;
+
+/**
+ * The signed amount of a row: the cell as written when its sign agrees with the action, an outflow
+ * written as a positive amount negated only when the file writes every outflow that way, and
+ * interest as written (it runs both ways). A sign that contradicts the action holds the row out;
+ * nothing is flipped (review 2, finding 5).
+ */
+function directedAmount(type: TransactionType, total: Decimal, cell: string, column: string, outflowsNegative: boolean): Decimal {
+  if (type === TransactionType.INTEREST || total.isZero()) return total.isZero() ? new Decimal(0) : total;
+  const noun = NOUN[type] ?? type.toLowerCase();
+  if (INFLOW.has(type)) {
+    if (total.isNegative()) {
+      throw new RowHeldOut(`${column} "${cell}" is negative, but a ${noun} brings cash in. The importer never changes a sign: if the row reverses a ${noun}, record it as a correction.`);
+    }
+    return total;
+  }
+  if (total.isNegative()) return total;
+  if (outflowsNegative) {
+    throw new RowHeldOut(
+      `${column} "${cell}" is positive, but a ${noun} takes cash out and this file writes cash out as negative amounts. The importer never changes a sign: if the row is a refund, record it as a correction.`
+    );
+  }
+  return total.negated();
+}
+
 function readDate(value: string, column: string): Date {
   return value.includes("/") ? ukDate(value, column) : utcTime(value, column);
 }
@@ -89,19 +129,35 @@ export const genericCsv: StatementFormat = {
     const transactions: CanonicalTransaction[] = [];
     const heldOut: HeldOutRow[] = [];
     const ids = occurrenceCounter();
+    const getter = (cells: string[]) => (field: Field): string | undefined => {
+      for (const index of columns[field] ?? []) {
+        const value = (cells[index] ?? "").trim();
+        if (value !== "") return value;
+      }
+      return undefined;
+    };
+    // How the file writes cash out: when any outflow row is negative, every outflow must be.
+    let outflowsNegative = false;
+    let outflowsPositive = false;
+    for (const { cells } of rows) {
+      const get = getter(cells);
+      const type = inferType(get("action"));
+      if (!OUTFLOW.has(type) || REVERSAL.test(get("action") ?? "")) continue;
+      const cell = get("total") ?? "";
+      if (/^-\d/.test(cell)) outflowsNegative = true;
+      else if (/^\+?\d/.test(cell) && !/^\+?0*(\.0*)?$/.test(cell)) outflowsPositive = true;
+    }
 
     for (const { line, cells } of rows) {
-      const get = (field: Field): string | undefined => {
-        for (const index of columns[field] ?? []) {
-          const value = (cells[index] ?? "").trim();
-          if (value !== "") return value;
-        }
-        return undefined;
-      };
+      const get = getter(cells);
       const label = (field: Field) => header[(columns[field] ?? [0])[0]] ?? field;
       const hold = (reason: string) => heldOut.push({ location: `line ${line}`, reason, text: cells.join(", ") });
       try {
         const action = get("action");
+        if (action && REVERSAL.test(action)) {
+          hold(`The action "${action}" reverses or refunds an earlier movement, which the importer does not record from a generic CSV. Record it as a correction.`);
+          continue;
+        }
         const type = inferType(action);
         if (type === TransactionType.UNKNOWN) {
           hold(`The action "${action ?? ""}" is not recognised (an action must say buy, sell, deposit, withdrawal, dividend, interest, fee, or tax).`);
@@ -131,7 +187,7 @@ export const genericCsv: StatementFormat = {
         const price = trade && quotedPrice !== null && (priceCurrency === "" || priceCurrency === currency) ? quotedPrice : null;
         const fees = cellDecimal(get("fees"), label("fees"))?.abs() ?? new Decimal(0);
         const taxes = cellDecimal(get("taxes"), label("taxes"))?.abs() ?? new Decimal(0);
-        const amount = signedAmount(type, total);
+        const amount = directedAmount(type, total, get("total") ?? "", label("total"), outflowsNegative);
         const signedQuantity = trade ? (type === TransactionType.SELL ? quantity!.abs().negated() : quantity!.abs()) : null;
 
         const id = get("id");
@@ -166,10 +222,11 @@ export const genericCsv: StatementFormat = {
         });
       } catch (error) {
         if (!(error instanceof CellError)) throw error;
-        hold(`${error.message}; the row is not imported.`);
+        hold(heldOutReason(error));
       }
     }
 
+    if (outflowsPositive && !outflowsNegative) notes.push("This file writes buys, withdrawals, fees, and taxes as positive amounts; they are recorded as cash out.");
     numberOccurrences(transactions);
     transactions.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
     return {

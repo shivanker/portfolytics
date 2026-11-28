@@ -54,8 +54,16 @@ export function decimalString(value: Decimal): string {
   return value.toFixed();
 }
 
-/** A cell that cannot be read; the row is held out with this message. */
+/** A cell that cannot be read; the row is held out with this message (followed by "; the row is not imported."). */
 export class CellError extends Error {}
+
+/** A row held out with a complete reason of its own: the message is the reason as written. */
+export class RowHeldOut extends CellError {}
+
+/** The reason a held-out row is recorded with, from an error a format's row threw. */
+export function heldOutReason(error: CellError): string {
+  return error instanceof RowHeldOut ? error.message : `${error.message}; the row is not imported.`;
+}
 
 /**
  * Times written as `YYYY-MM-DD HH:MM:SS` (or with `T`), with optional fractional seconds and an

@@ -35,7 +35,7 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
-import { CellError, cellDecimal, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, utcTime } from "./values";
+import { CellError, RowHeldOut, cellDecimal, heldOutReason, csvHeader, decimalString, numberOccurrences, occurrenceCounter, readCsv, utcTime } from "./values";
 import { StatementFormatError, type HeldOutRow, type ParsedStatement, type StatementFormat } from "./types";
 
 export const TRADING212_INSTITUTION = "trading212";
@@ -59,6 +59,41 @@ const HELD_OUT_ACTIONS: Array<[RegExp, string]> = [
 ];
 
 type Column = { index: number; currency: string | null };
+
+const NEVER_FLIPPED = "The importer never changes a sign:";
+
+/**
+ * The signed amount of a row from its Total. Trading 212 writes deposits, sales, and purchases as
+ * positive amounts (a purchase's Total is the amount paid), withdrawals as negative amounts, and
+ * interest with its own sign. A Total whose sign contradicts that holds the row out; nothing is
+ * flipped (review 2, finding 5). A positive withdrawal is read as an amount paid out only in an
+ * export that writes no withdrawal as negative.
+ */
+function directedTotal(type: TransactionType, total: Decimal, cell: string, withdrawalsNegative: boolean): Decimal {
+  if (total.isZero()) return new Decimal(0);
+  const text = cell.trim();
+  if (type === TransactionType.DEPOSIT || type === TransactionType.SELL) {
+    const noun = type === TransactionType.DEPOSIT ? "deposit" : "sale";
+    if (total.isNegative()) throw new RowHeldOut(`Total "${text}" is negative, but a ${noun} brings cash in. ${NEVER_FLIPPED} if the row reverses a ${noun}, record it as a correction.`);
+    return total;
+  }
+  if (type === TransactionType.BUY) {
+    if (total.isNegative()) {
+      throw new RowHeldOut(`Total "${text}" is negative, but Trading 212 writes a purchase's Total as the positive amount paid. ${NEVER_FLIPPED} if the row reverses a purchase, record it as a correction.`);
+    }
+    return total.negated();
+  }
+  if (type === TransactionType.WITHDRAWAL) {
+    if (total.isNegative()) return total;
+    if (withdrawalsNegative) {
+      throw new RowHeldOut(
+        `Total "${text}" is positive, but a withdrawal takes cash out and this file writes withdrawals as negative amounts. ${NEVER_FLIPPED} if the row returns a withdrawal, record it as a correction.`
+      );
+    }
+    return total.negated();
+  }
+  return total;
+}
 
 /** The column of a name, with its currency: from a `Currency (<name>)` column, or from an old-style `<name> (GBP)` heading. */
 function columnsOf(header: string[]) {
@@ -120,6 +155,10 @@ export const trading212Csv: StatementFormat = {
     const heldOut: HeldOutRow[] = [];
     const ids = occurrenceCounter();
     const totalsCurrencies = new Set<string>();
+
+    // Trading 212 writes a withdrawal's Total as a negative amount; an export that does is held to it.
+    const actionIndex = header.indexOf("Action");
+    const withdrawalsNegative = rows.some(({ cells }) => /^withdrawal$/i.test((cells[actionIndex] ?? "").trim()) && /^-\d/.test((cells[total.index] ?? "").trim()));
 
     for (const { line, cells } of rows) {
       const cell = (name: string) => {
@@ -208,13 +247,7 @@ export const trading212Csv: StatementFormat = {
         const feeBreakdown = breakdown(fees);
         const taxBreakdown = breakdown(taxes, type === TransactionType.DIVIDEND ? [["Withholding tax", withholding]] : []);
 
-        const magnitude = totalValue.abs();
-        const amount =
-          type === TransactionType.BUY || type === TransactionType.WITHDRAWAL
-            ? magnitude.negated()
-            : type === TransactionType.SELL || type === TransactionType.DEPOSIT
-              ? magnitude
-              : totalValue;
+        const amount = directedTotal(type, totalValue, cells[total.index] ?? "", withdrawalsNegative);
 
         const id = cell("ID");
         const externalId = id ? (() => {
@@ -258,7 +291,7 @@ export const trading212Csv: StatementFormat = {
         });
       } catch (error) {
         if (!(error instanceof CellError)) throw error;
-        hold(`${error.message}; the row is not imported.`);
+        hold(heldOutReason(error));
       }
     }
 

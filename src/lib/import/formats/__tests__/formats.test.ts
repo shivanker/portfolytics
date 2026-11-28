@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { TransactionSource, TransactionType } from "@prisma/client";
+import { Decimal } from "@/lib/decimal";
 import { detectFormats, getFormat, StatementFormatError } from "@/lib/import/formats";
 import { computeDedupKey } from "@/lib/ledger/dedup";
 import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
@@ -132,6 +133,30 @@ describe("Trading 212 history exports", () => {
     expect(new Set(parsed.transactions.map(computeDedupKey)).size).toBe(2);
   });
 
+  it("holds out a row whose Total's sign contradicts its action, and never flips it (review 2, finding 5)", () => {
+    const header = T212.split("\n")[0];
+    const content = [
+      header,
+      "Deposit,2025-04-01 10:00:00,,,,,DEP-N,,,,,,,-50.00,GBP,,,,,,",
+      "Limit sell,2025-04-02 10:00:00,US99999XMP17,XMPL,Example Corp,,ORD-N,1,200.00,USD,1.25,,,-160.00,GBP,,,,,,",
+      "Market buy,2025-04-03 10:00:00,US99999XMP17,XMPL,Example Corp,,ORD-M,1,200.00,USD,1.25,,,-160.00,GBP,,,,,,",
+      "Withdrawal,2025-04-04 10:00:00,,,,,WD-N,,,,,,,-20.00,GBP,,,,,,",
+      "Withdrawal,2025-04-05 10:00:00,,,,,WD-P,,,,,,,20.00,GBP,,,,,,",
+      "Interest on cash,2025-04-06 10:00:00,,,,,INT-N,,,,,,,-0.10,GBP,,,,,,"
+    ].join("\n");
+    const parsed = parse(content);
+    expect(parsed.heldOut.map((r) => [r.location, r.reason])).toEqual([
+      ["line 2", 'Total "-50.00" is negative, but a deposit brings cash in. The importer never changes a sign: if the row reverses a deposit, record it as a correction.'],
+      ["line 3", 'Total "-160.00" is negative, but a sale brings cash in. The importer never changes a sign: if the row reverses a sale, record it as a correction.'],
+      ["line 4", 'Total "-160.00" is negative, but Trading 212 writes a purchase\'s Total as the positive amount paid. The importer never changes a sign: if the row reverses a purchase, record it as a correction.'],
+      ["line 6", 'Total "20.00" is positive, but a withdrawal takes cash out and this file writes withdrawals as negative amounts. The importer never changes a sign: if the row returns a withdrawal, record it as a correction.']
+    ]);
+    expect(parsed.transactions.map((tx) => [tx.type, tx.amount])).toEqual([
+      [TransactionType.WITHDRAWAL, "-20"],
+      [TransactionType.INTEREST, "-0.1"]
+    ]);
+  });
+
   it("reads old exports whose headings carry the currency, and Time (UTC)", () => {
     const content = ["Action,Time (UTC),ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Exchange rate,Total (GBP),Stamp duty (GBP),ID", "Market buy,2021-06-01 10:00:00,GB00SAMPLE01,SMPL,Sample,10,2500,GBX,1,251.25,1.25,OLD-1"].join("\n");
     const [buy] = parse(content).transactions;
@@ -202,6 +227,65 @@ describe("generic transactions CSV", () => {
       ["line 7", 'Amount "ten" is not a number; the row is not imported.'],
       ["line 8", 'The currency "POUNDS" is not a currency code; the row is not imported.']
     ]);
+  });
+
+  it("holds out a row whose amount's sign contradicts its action, and keeps interest's own sign (review 2, finding 5)", () => {
+    const parsed = parse(
+      [
+        "Date,Action,Symbol,Quantity,Amount,Currency",
+        "2025-01-02,Interest,,,-3.21,GBP",
+        "2025-01-03,Interest,,,0.50,GBP",
+        "2025-01-04,Deposit,,,-50,GBP",
+        "2025-01-05,Sell,ABC,1,-10,GBP",
+        "2025-01-06,Dividend,ABC,,-1.20,GBP",
+        "2025-01-07,Fee refund,,,2.00,GBP",
+        "2025-01-08,Buy,ABC,1,-10,GBP",
+        "2025-01-09,Account fee,,,1.50,GBP"
+      ].join("\n")
+    );
+    expect(parsed.transactions.map((tx) => [tx.type, tx.amount])).toEqual([
+      [TransactionType.INTEREST, "-3.21"],
+      [TransactionType.INTEREST, "0.5"],
+      [TransactionType.BUY, "-10"]
+    ]);
+    expect(parsed.heldOut.map((r) => [r.location, r.reason])).toEqual([
+      ["line 4", 'Amount "-50" is negative, but a deposit brings cash in. The importer never changes a sign: if the row reverses a deposit, record it as a correction.'],
+      ["line 5", 'Amount "-10" is negative, but a sale brings cash in. The importer never changes a sign: if the row reverses a sale, record it as a correction.'],
+      ["line 6", 'Amount "-1.20" is negative, but a dividend brings cash in. The importer never changes a sign: if the row reverses a dividend, record it as a correction.'],
+      ["line 7", 'The action "Fee refund" reverses or refunds an earlier movement, which the importer does not record from a generic CSV. Record it as a correction.'],
+      // This file writes cash out as negative amounts (the buy), so a positive fee is not a fee.
+      ["line 9", 'Amount "1.50" is positive, but a fee takes cash out and this file writes cash out as negative amounts. The importer never changes a sign: if the row is a refund, record it as a correction.']
+    ]);
+  });
+
+  it("records every outflow written as a positive amount as cash out only when the file writes all outflows that way", () => {
+    const parsed = parse(["Date,Action,Symbol,Quantity,Amount,Currency", "2025-01-08,Buy,ABC,1,10,GBP", "2025-01-09,Account fee,,,1.50,GBP", "2025-01-10,Withdrawal,,,5,GBP"].join("\n"));
+    expect(parsed.transactions.map((tx) => [tx.type, tx.amount])).toEqual([
+      [TransactionType.BUY, "-10"],
+      [TransactionType.FEE, "-1.5"],
+      [TransactionType.WITHDRAWAL, "-5"]
+    ]);
+    expect(parsed.notes).toContain("This file writes buys, withdrawals, fees, and taxes as positive amounts; they are recorded as cash out.");
+  });
+
+  it("never records an amount whose sign differs from its cell's, except an outflow in a file that writes outflows as positive amounts", () => {
+    const actions = ["Buy", "Sell", "Deposit", "Withdrawal", "Dividend", "Interest", "Fee", "Tax"];
+    for (const signs of [["-", "-"], ["", ""], ["-", ""]]) {
+      const lines = ["Date,Action,Symbol,Quantity,Amount,Currency"];
+      actions.forEach((action, index) => {
+        lines.push(`2025-01-${String(index + 1).padStart(2, "0")},${action},ABC,1,${signs[0]}7,GBP`);
+        lines.push(`2025-02-${String(index + 1).padStart(2, "0")},${action},ABC,1,${signs[1]}3,GBP`);
+      });
+      const parsed = parse(lines.join("\n"));
+      const outflowsPositive = parsed.notes.some((note) => note.startsWith("This file writes buys"));
+      for (const tx of parsed.transactions) {
+        const cell = (tx.metadata as { csv: { columns: Record<string, string> } }).csv.columns.Amount;
+        const sameSign = new Decimal(tx.amount as string).isNegative() === cell.startsWith("-");
+        const outflow = ([TransactionType.BUY, TransactionType.WITHDRAWAL, TransactionType.FEE, TransactionType.TAX] as TransactionType[]).includes(tx.type);
+        expect(sameSign || (outflow && outflowsPositive && !cell.startsWith("-"))).toBe(true);
+      }
+      expect(parsed.transactions.length + parsed.heldOut.length).toBe(actions.length * 2);
+    }
   });
 
   it("gives identical rows without an id distinct, position-independent identities", () => {
