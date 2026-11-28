@@ -47,7 +47,10 @@ the database to use, for example `npx tsx scripts/valuation.ts verify --user <em
 `npx tsx scripts/market-data.ts status`. Each script's header comment lists its commands.
 
 The market-data cron route can be exercised locally with
-`curl -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3101/api/cron/market-data`.
+`curl -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3101/api/cron/market-data`. It
+refreshes shared market data only. Finding a new instrument's listing needs a user's trades, so
+it happens in that user's request after an import (the import form drives
+`POST /api/market-data/prepare`), or with `npx tsx scripts/market-data.ts resolve --user <email>`.
 
 ## Checks
 

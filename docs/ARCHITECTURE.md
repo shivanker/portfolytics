@@ -2,9 +2,10 @@
 
 > **Encryption is not built yet.** Statement and activity upload is the only data source, and
 > nothing runs in the background except a market-data cron. Per-user encryption at rest
-> (`docs/PRIVACY_MODEL.md`) and the per-user valuation snapshot are still to come; `docs/PLAN.md`
-> has the order. Until then private tables are plaintext and valuations use the tables
-> described under "Valuation Cache". The cryptography they will use is in place: see "Vault".
+> (`docs/PRIVACY_MODEL.md`) is still to come; `docs/PLAN.md` has the order. Until then private
+> tables, and the valuation snapshot's blobs, are plaintext. The cryptography they will use is in
+> place (see "Vault"), and every read of a user's rows already goes through the one module WP5
+> converts (see "Ledger Loader").
 
 ## Core Principle
 
@@ -111,6 +112,26 @@ is asked for with the signed-in user's own rows. There are no per-user broker or
 API keys; a future live connection uses platform credentials (`docs/PRIVACY_MODEL.md` "Future
 live connections").
 
+## Ledger Loader
+
+`src/lib/ledger/loader.ts` is the one module through which valuation, analytics, and the
+market-data callers read a user's private rows: accounts, transactions (the whole ledger in
+stepper order: trade date, creation time, id), broker position evidence and newest complete
+evidence per account, the newest reconciliation run, classification overrides, first trade
+date per account, and the cheap aggregates the fingerprint uses. WP5 changes its source from
+Prisma rows to decrypted vault rows; its callers do not change. The only other valuation code
+that touches a private table is the snapshot store (`src/lib/valuation/snapshot-store.ts`).
+
+- Values come back exactly as Prisma returns them. Money and quantities are `Prisma.Decimal`,
+  a decimal.js clone with 20 significant digits, and the valuation engine has always computed
+  with those objects (for example `amount / fxRate` in `settledCash`). Analytics convert to the
+  project's `Decimal` (40 digits) with an exact copy, as the SQL readers' `numeric::text` did.
+  **WP5 must keep the engine's inputs on the same arithmetic**: if the vault decodes to the
+  project's `Decimal`, a division of an input value can differ in the 12th decimal place and
+  `verify` would report the stored snapshot as different from a fresh build.
+- `src/lib/ledger/instrument-facts.ts` builds one user's instrument facts (first and last
+  trade, priced trades, held now) for symbol resolution from the loader's rows.
+
 ## Vault
 
 `src/lib/vault/crypto.ts` holds every key and ciphertext format behind
@@ -146,38 +167,51 @@ debugging on.
 
 There is no background worker or job queue. Everything that touches a user's data runs inside that
 user's request (or an operations script); the only scheduled work is the shared market-data
-refresh.
+refresh, and it reads no user's rows.
 
 - **Market data** (`src/lib/market-data/jobs.ts`). `runScheduledMarketData` prunes retained
-  fetch bodies, resolves due links, fills FX gaps, and fetches due listings.
-  `backfillNewInstruments(userId)` runs after an import commit: when the user's ledger
-  references an instrument with no market link, it resolves links and backfills only listings
-  that still need their history; otherwise it makes no request. Both run under a time budget
-  (`src/lib/market-data/budget.ts`, 45 s and 10 s, each with a 4 s reserve) and the
-  interactive HTTP policy (no minute-long 429 back-off). A budgeted run checks before each
-  instrument resolution, the FX pass, and each listing fetch, stops cleanly when the budget is
-  spent, and reports `budgetExhausted` with the deferred counts; what did not start stays due.
-  A unit already started is never interrupted, so a slow provider can overrun by one unit.
-  Listings go important first (benchmarks and held listings), then stalest first.
+  fetch bodies, fills FX gaps, and fetches due listings. It resolves no symbols: resolution
+  cross-checks candidates against a user's trades, so it runs only in that user's request.
+  `backfillNewInstruments(deps, facts)` takes the signed-in user's instrument facts (loaded
+  through the ledger loader by the caller): when one of the user's instruments has no market
+  link, or an unresolved one whose weekly retry is due, it resolves those links against the
+  user's trades and backfills listings that still need their history; otherwise it makes no
+  request. Both run under a time budget (`src/lib/market-data/budget.ts`, 45 s and 10 s, each
+  with a 4 s reserve) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
+  run checks before each instrument resolution, the FX pass, and each listing fetch, stops
+  cleanly when the budget is spent, and reports `budgetExhausted` with the deferred counts; what
+  did not start stays due. A unit already started is never interrupted, so a slow provider can
+  overrun by one unit. Listings go benchmarks first, then stalest first.
 - **Cron route.** `GET /api/cron/market-data` with `Authorization: Bearer $CRON_SECRET`
   (refused with 503 while `CRON_SECRET` is unset, 401 on a wrong secret; constant-time
   comparison) runs `runScheduledMarketData` and answers counts and statuses only: no symbols,
-  user ids, or provider messages. It is safe to call repeatedly: resolution retries only links
-  whose retry date has passed, FX fetches only missing days, and a scheduled run skips
-  listings fetched in the last six hours, so a call after a `PARTIAL` one continues with what
-  is still due. It touches shared reference data and rebuilds no one's valuation.
+  user ids, or provider messages. It is safe to call repeatedly: FX fetches only missing days,
+  and a scheduled run skips listings fetched in the last six hours, so a call after a `PARTIAL`
+  one continues with what is still due. It touches shared reference data only (an integration
+  test runs it through a recording client and fails on any private table) and rebuilds no
+  one's valuation.
+- **Prepare.** `POST /api/market-data/prepare` (signed in) runs one short budgeted step (8 s,
+  4 s reserve) of `prepareMarketData` for the session user: resolve the user's pending
+  instruments against their own trades (with the FX fill), else backfill listings whose stored
+  history does not yet reach back to their need (without FX, so repeated calls make no needless
+  request). It answers `{ status: "WORKING" | "DONE" | "DISABLED", instrumentsPending,
+  listingsPending, run, valuation }`; once nothing is left it rebuilds the valuation if its
+  inputs changed. The import form calls it after a commit, showing progress, until it is done.
+  A listing that keeps failing backs off and stops counting, so the loop ends; a rate limit
+  answers DONE for now.
 - **Valuation** (`src/lib/valuation/jobs.ts`). `rebuildAfterLedgerChange` runs after an import
-  commit (backfill first, so the build can use new closes, then the rebuild) and after a
-  rollback (rebuild only). It never throws: the ledger change already stands, and the route
-  answers the follow-up's statuses as `afterCommit` / `afterRollback`. The ledger-changing
-  scripts (corrections, Snowball import, rollback, empty-account deletion) rebuild the same way
-  after `--commit`, without the market-data backfill.
+  commit (backfill first, with the user's facts, so the build can use new closes, then the
+  rebuild) and after a rollback (rebuild only). It never throws: the ledger change already
+  stands, and the route answers the follow-up's statuses as `afterCommit` / `afterRollback`. The
+  ledger-changing scripts (corrections, Snowball import, rollback, empty-account deletion)
+  rebuild the same way after `--commit`, without the market-data backfill.
 - **Update now.** `POST /api/analytics/recompute` forces a rebuild inline and answers
   `{ result: { status: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY", runId? }, valuation }`, where
-  `valuation` is what `GET /api/analytics/status` returns (state, run id, build time,
-  valuation date, latest price date; no job ids). `BUSY` means another request's build holds
-  the one-RUNNING-per-user index; the client then polls the status route until that run is
-  current. A failed build answers 500 without details and leaves a `FAILED` run.
+  `runId` is the stored build's id and `valuation` is what `GET /api/analytics/status` returns
+  (state, run id, build time, valuation date, latest price date; no job ids). `BUSY` means
+  another request's build holds the user's build lease; the client then polls the status route
+  until that build is stored. A failed build answers 500 without details, keeps the previous
+  build, and records the failure (the trust strip shows FAILED).
 - **Reconciliation** runs inline on demand (the Reconciliation page's button and
   `POST /api/reconciliation`). Nothing is scheduled.
 
@@ -211,6 +245,23 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   check catches a wrong listing, a pence/pound mix-up, and a split error. A link is
   `RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL` (set by an admin), `PRICE_CHECK_FAILED`,
   `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying).
+- **Resolution runs in a user's request with that user's trades.** `resolveInstrumentLinks`
+  takes the requesting user's instrument facts as an argument (`src/lib/market-data/facts.ts`,
+  built through the ledger loader); no market-data code reads `Transaction` or any other
+  private table. The cross-check therefore uses only that user's trades. An admin's manual link
+  is cross-checked against the admin's own trades in the instrument, or, with none, fetched from
+  the link's recorded need and stored unverified.
+- **Shared needs** (`src/lib/market-data/needs.ts`). Each market link records `neededFrom`: 1
+  January of the earliest trade year any user imported for the instrument. `FxCurrencyNeed`
+  records each currency some ledger moves cash in (transaction, account, and base currencies)
+  with the same granularity. An import commit lowers both, in its serializable transaction,
+  for the rows it inserted; resolution sets a new link's need from the importing user's first
+  trade year. Needs are never raised (a rollback leaves them). They are shared and plaintext
+  and carry no user id; the privacy model lists the year as a residual leak.
+- **Planning.** A refresh fetches each listing with a usable link from 30 days before its
+  earliest `neededFrom`, and benchmarks and FX from 30 days before the earliest need of any
+  link or currency. Listings go benchmarks first, then stalest first. Resolution fetches a
+  candidate over the same range, so an accepted listing's history already covers its plan.
 - **Closes are stored un-adjusted.** Yahoo's closes are split-adjusted; each fetch converts
   them back with the split events in the same response
   (`raw = adjusted × Π ratio of splits after that date`), so a stored close is the price that
@@ -261,33 +312,80 @@ FX uses ECB rates with EUR crosses, carried forward over non-publication days. W
 no rate at all for a currency, the rate a broker recorded on its own converted trades is
 used and flagged.
 
-### Valuation Cache
+### Valuation Snapshot
 
-`rebuildValuation()` replays a user's whole ledger day by day through `LedgerStepper` (the
-same stepper `computeLedgerHoldings()` runs on, so holdings rules live in one place) and
-writes one `PortfolioDay` row per account and day and one `PositionDay` row per position and
-day into a new `ValuationRun`. `ValuationState.activeRunId` is then swapped in one short
-transaction, and older runs are deleted. Readers only ever follow the active run.
+`rebuildValuation()` (`src/lib/valuation/persist.ts`) replays a user's whole ledger day by day
+through `LedgerStepper` (the same stepper `computeLedgerHoldings()` runs on, so holdings rules
+live in one place) with the pure `computeValuation(inputs)`, and stores the result as one
+`ValuationSnapshot` row per user.
 
 - Days are calendar days in the user's time zone (default Europe/London).
-- Each account-day stores value, cash, deposits, withdrawals, external flow, dividends,
-  interest, fees, FX effect, realised gain, cost basis, and market-priced value. For every
-  account and day the change in value equals external flow plus income minus fees plus FX
-  effect plus a market residual, exactly, on the stored rows.
-- A cheap fingerprint of the inputs (ledger rows, accounts, links, newest prices and FX,
-  broker snapshots, engine version) decides whether a rebuild is needed. Rebuilds run
-  in-request after an import commit or rollback, on `POST /api/analytics/recompute`, after a
-  ledger-changing script's `--commit`, and from `scripts/valuation.ts rebuild`.
-- A rebuild of the current ledger takes a few seconds. It is whole-user; incremental rebuild
-  is deferred.
-- Valuation tables are a derived cache. They are never evidence and are safe to drop.
+- Each account-day has value, cash, deposits, withdrawals, external flow, dividends, interest,
+  fees, FX effect, realised gain, cost basis, market-priced value, and its unpriced count. For
+  every account and day the change in value equals external flow plus income minus fees plus FX
+  effect plus a market residual, exactly, on the stored values.
+- Each position-day keeps every field the engine produces: quantity, price, price currency,
+  price date, price source, FX rate, value, trade cash, income, fees, FX effect, realised gain,
+  cost basis, and in-kind flow. The price source is what coverage figures, estimate labels,
+  `explain`, and `verify` read.
+
+**The row.** Engine version, inputs fingerprint, base currency and time zone, date range
+(first day, valuation date, latest market close used), build id (the `runId` routes and DTOs
+report; new on every build), build start and finish times, duration and compute time, three
+blobs, the build lease (`pendingBuildId`, `buildingSince`), and the time of the last failed
+build since the stored one.
+
+**The blobs** (`src/lib/valuation/snapshot.ts`). Each is made of payloads encoded with the
+vault codec's `definePayloadCodec` (`valuation.summary`, `valuation.accountDays`,
+`valuation.positionIndex`, `valuation.positionSeries`) and compressed with raw DEFLATE.
+
+| Blob | Content | Decoded |
+|---|---|---|
+| `summary` | format, date range, stats (counts, coverage by source, split check, issue counts, latest day), and the issues in the engine's order | whole, when a page shows issues |
+| `accountDays` | one series per account, ascending dates | whole (small: about 0.3 MB compressed for 19,500 account-days) |
+| `positionDays` | a 4-byte length, a compressed index (account, instrument, first and last date, row count, offset, length per position), then one separately compressed series per position | the index at once; each series on first use |
+
+Inside a series every field is a column, packed as text joined by commas: dates as
+`YYYY-MM-DD`, price sources and currencies as tokens, and money, quantities, prices, and rates as
+exact decimal text. Values are rounded on encode exactly as the predecessor's `numeric` columns
+rounded them (money and quantities to 12 places, prices and FX rates to 10), zero is always
+`0`, and null is empty. A reader keeps each column's text whole with an array of value
+boundaries: a zero or equality test compares characters, sums parse digits in place into an
+exact two-integer accumulator (`ExactSum`, BigInt past 10¹⁴), and a `Decimal` is made only for
+a value a page asks for. A page that needs one instrument (holding detail) or a few dates (the
+trust strip, diversification) inflates only the positions whose date range covers them.
+Encoding is deterministic: the same build always gives the same bytes. WP5 seals the same
+bytes; the position segments are already compressed, so sealing need not compress them again.
+
+**Building.** The fingerprint is checked first (`SKIPPED_UNCHANGED` when it matches, unless
+forced). The build then takes the user's lease in one statement (an insert or a conditional
+update of the row); a concurrent build answers `BUSY`, and a lease older than 15 minutes is
+taken over. Inputs are loaded, computed, and encoded outside any transaction, and the new build
+is stored and the lease released in one statement that checks the lease is still held, so
+readers see the old build or the new one, never a mixture. A failure releases the lease,
+records the time, keeps the previous build, and rethrows.
+
+**The fingerprint** (`src/lib/valuation/fingerprint.ts`) is a SHA-256 over cheap aggregates
+that stay plaintext under encryption: the engine version, the valuation date, the user's base
+currency and time zone, count and newest `updatedAt` of the user's transactions and accounts,
+count and newest `createdAt` of the user's broker snapshot sets (from the ledger loader), and a
+global market-data version (count and newest `updatedAt` of market links; for every listing its
+quote currency, `lastChangedAt`, newest close date, and split count; newest `fetchedAt` and
+count of FX rows). It changes wherever the previous per-row fingerprint did, and also when
+market data the user does not hold changes, so a valuation can be reported stale without a
+figure moving.
+
+- A rebuild of a few thousand transactions takes well under a second. It is whole-user;
+  incremental rebuild is deferred.
+- The snapshot is a derived cache. It is never evidence and is safe to drop.
 - `scripts/valuation.ts` has `rebuild`, `status`, `explain` (the price source chain for one
-  instrument and day), and `verify` (recomputes in memory and checks the identity, the last
-  day against `getLedgerHoldings()`, and the stored rows; writes nothing).
+  instrument and day, and the stored position-days), and `verify` (recomputes in memory and
+  checks the identity, the last day against `getLedgerHoldings()`, and that the stored snapshot
+  equals the recomputation, byte for byte and row by row; writes nothing).
 
 ### Performance Conventions
 
-Returns are computed per request from the persisted daily rows by pure functions in
+Returns are computed per request from the snapshot's daily series by pure functions in
 `src/lib/analytics/math/`.
 
 - **Decimal boundary.** Money, quantities, prices, and FX are Decimal end to end and cross the
@@ -332,7 +430,14 @@ is the seam where v2 look-through weights will replace that.
   `benchmark`) and are preserved across the four pages. An explicit account selection with no
   valid account shows an empty-scope state; it never widens to all accounts.
 - Every service intersects the requested accounts with the user's own and reads only the
-  user's active valuation run. API routes exist only for mutations and polling:
+  user's stored valuation build.
+- **Per-request memoisation only.** Each service call's context carries a memo map for loaded
+  data (`src/lib/analytics/services/memo.ts`). React's `cache` makes that map, the context
+  reads, the decoded snapshot, and the ledger shared by every service call of one server
+  render (a page calls the filters, its service, and the trust strip), and nothing outlives the
+  request (`src/lib/analytics/services/request.ts`). There is no module-level cache of user
+  data. At about 50,000 position-days each analytics page measured 230 to 450 ms of server time
+  on the development host (`tests/integration/analytics-latency.test.ts`). API routes exist only for mutations and polling:
   `/api/analytics/status`, `/api/analytics/recompute`, `/api/cron/market-data` (shared data
   only, bearer secret),
   `/api/analytics/classifications/[instrumentId]`, `/api/analytics/settings`,

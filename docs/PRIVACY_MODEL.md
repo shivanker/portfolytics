@@ -141,7 +141,8 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   import reveals that the user holds that instrument. Catalogue rows carry day-granular
   creation dates and no user id to blunt this; it is not eliminated.
 - **History depth.** Each market link records how far back prices are needed, rounded down
-  to 1 January, which reveals the year someone first traded an instrument.
+  to 1 January, which reveals the year someone first traded an instrument. The shared list of
+  currencies that need exchange rates (`FxCurrencyNeed`) does the same for currencies.
 - **Sizes and counts.** Ciphertext lengths, numbers of accounts, imports, and transactions.
 
 ## Rules for code

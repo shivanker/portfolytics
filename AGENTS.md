@@ -132,11 +132,21 @@ npm run test:integration                                    # migrates it, then 
 How to start the development database and the dev server is in `README.md`. Compose runs
 only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pass
 `-p portfolytics`. Operations scripts run on the host: `npx tsx scripts/<name>.ts`.
+Market-data commands that need a user's ledger (`resolve`, `refresh --user`, `status --user`)
+name the user with `--user <email>`.
 
 ## Code Map
 
+- `src/lib/ledger/loader.ts`: the ledger loader, the one module through which valuation,
+  analytics, and market-data callers read a user's private rows (accounts, transactions,
+  broker evidence, reconciliation, classification overrides, fingerprint aggregates). WP5
+  converts only this module. It returns Prisma's values unchanged (`Prisma.Decimal`, which the
+  engine computes with); see `docs/ARCHITECTURE.md` "Ledger Loader".
+- `src/lib/ledger/instrument-facts.ts`: one user's instrument facts for symbol resolution,
+  through the loader.
 - `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit;
-  `SOURCE_PAYLOAD_KIND` maps each transaction source to the raw payload kind behind it.
+  `SOURCE_PAYLOAD_KIND` maps each transaction source to the raw payload kind behind it. The
+  commit records shared market-data needs (`src/lib/market-data/needs.ts`).
 - `src/lib/ledger/stepper.ts`: the one ledger stepper; holdings and valuation both run on it.
 - `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash.
 - `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
@@ -145,13 +155,19 @@ only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pa
 - `src/lib/import/`: file parsers (generic and Trading 212 CSV, Interactive Brokers activity
   statements, Snowball Analytics exports, manual correction batches).
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
-  cross-check, un-adjustment, storage, refresh, FX, and pruning. `jobs.ts` holds the entry
-  points (the scheduled refresh behind the cron route and the post-import backfill), and
+  cross-check, un-adjustment, storage, refresh, FX, and pruning. No module here reads a
+  user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
+  the shared needs (`needs.ts`: `InstrumentMarketLink.neededFrom`, `FxCurrencyNeed`). `jobs.ts`
+  holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;
+  the post-import backfill; `prepareMarketData` behind `POST /api/market-data/prepare`), and
   `budget.ts` the time budgets they run under.
 - `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
-  `rebuildValuation`; `jobs.ts` has `rebuildAfterLedgerChange`, which the import commit and
-  rollback routes and the ledger-changing scripts call.
+  `rebuildValuation` (lease-guarded build of the snapshot) and `getValuationState`;
+  `fingerprint.ts` the inputs fingerprint; `snapshot.ts` the snapshot's byte format and lazy
+  readers; `snapshot-store.ts` the `ValuationSnapshot` row (read, write, lease). `jobs.ts` has
+  `rebuildAfterLedgerChange`, which the import commit and rollback routes and the
+  ledger-changing scripts call.
 - `src/lib/vault/crypto.ts`: the key hierarchy and ciphertext formats (scrypt, HKDF,
   AES-256-GCM envelopes bound by `payloadAad`, blind indexes, X25519 sealed boxes). Formats
   are pinned by regression vectors; changing one breaks stored data.
@@ -163,12 +179,15 @@ only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pa
   holding returns, concentration. Pure functions.
 - `src/lib/analytics/classification/`: taxonomy, curated seed, per-field resolution.
 - `src/lib/analytics/services/`: the only entry point pages use to read analytics.
-  `recompute.ts` is the inline Update-now rebuild.
+  `load.ts` holds the in-memory readers over the snapshot and the ledger; `memo.ts` and
+  `request.ts` the per-request memoisation (no cross-request cache); `recompute.ts` is the
+  inline Update-now rebuild.
 - `src/lib/analytics/fixtures/demo.ts`: synthetic demo DTOs for development and component
   tests.
 - `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)
   and API routes. `api/cron/market-data` is the bearer-authorised market-data cron;
-  `src/lib/api/cron-auth.ts` checks its secret. `src/components/analytics/` holds the shell, shared primitives, and
+  `src/lib/api/cron-auth.ts` checks its secret. `api/market-data/prepare` is the signed-in,
+  budgeted resolution and backfill step the import form drives. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
 - `scripts/`: operations CLIs, run on the host with `npx tsx`; `test-integration.sh` behind
   `npm run test:integration`.
