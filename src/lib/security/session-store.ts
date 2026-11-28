@@ -7,9 +7,14 @@
  * Every path that touches a row:
  *
  * - **Create**: `createSession`, at sign-in, sign-up, recovery, and password change (the current
- *   browser's new session). It first sweeps the user's own expired rows.
+ *   browser's new session). In one transaction it locks the user row (`FOR SHARE`) and refuses
+ *   when the epoch is not the one going into the cookie, so a sign-in that overlaps sign-out
+ *   everywhere, a password change, or recovery cannot leave a row behind (those update the user
+ *   row before deleting rows, so the two cannot interleave; review 2, finding 6). It sweeps the
+ *   user's expired rows and keeps at most `MAX_LIVE_SESSIONS` live rows, oldest deleted first
+ *   (review 2, finding 9).
  * - **Read**: `openSession`, on every signed-in request (`resolveSessionToken`). An expired row
- *   is refused and deleted there.
+ *   is refused and deleted there, and so is a row whose cookie carries a stale epoch.
  * - **Delete one**: `deleteSession`, at sign-out. The cookie and AUTH_SECRET together then yield
  *   a key that wraps nothing.
  * - **Delete all of a user's**: `deleteUserSessions`, at sign-out everywhere, password change,
@@ -35,18 +40,52 @@ function bytes(value: Uint8Array): Uint8Array<ArrayBuffer> {
 
 export type NewSession = { sessionId: string; sessionKey: SessionKey; expiresAt: Date };
 
+/** The most live sessions one user keeps; a new one beyond it deletes the oldest (review 2, finding 9). */
+export const MAX_LIVE_SESSIONS = 20;
+
+/** The user's sessions were ended (an epoch bump) after the password was checked: no row was made. */
+export class SessionEndedError extends Error {
+  readonly status = 409;
+  constructor() {
+    super("Your sessions were ended while you were signing in. Sign in again.");
+    this.name = "SessionEndedError";
+  }
+}
+
 /**
- * A new session for `userId` holding `dataKey`: a random id and key, the data key wrapped under
- * the key, and a row expiring with the cookie. Returns the id and key for the cookie (the caller
- * zeroes the key once the cookie is sealed). Sweeps the user's expired rows first.
+ * A new session for `userId` holding `dataKey`, for a cookie carrying `epoch`: a random id and
+ * key, the data key wrapped under the key, and a row expiring with the cookie. Returns the id and
+ * key for the cookie (the caller zeroes the key once the cookie is sealed).
+ *
+ * One transaction: lock the user row `FOR SHARE` and refuse (`SessionEndedError`, nothing
+ * written) unless its epoch is still `epoch`; sweep the user's expired rows; insert; delete the
+ * oldest live rows beyond `MAX_LIVE_SESSIONS`. Every ending updates the user row before deleting
+ * rows, so an ending either commits first (and this refuses) or waits for this to commit (and
+ * then deletes the new row with the rest).
  */
-export async function createSession(db: Db, userId: string, dataKey: DataKey, now = new Date()): Promise<NewSession> {
-  await db.session.deleteMany({ where: { userId, expiresAt: { lte: now } } });
+export async function createSession(db: PrismaClient, userId: string, dataKey: DataKey, epoch: number, now = new Date()): Promise<NewSession> {
   const sessionId = randomUUID();
   const sessionKey = generateSessionKey();
   const expiresAt = new Date(now.getTime() + SESSION_MAX_AGE_SECONDS * 1000);
   const wrappedDataKey = bytes(wrapKey(sessionKey, dataKey, { purpose: "data-key:session", userId }));
-  await db.session.create({ data: { id: sessionId, userId, wrappedDataKey, expiresAt } });
+  try {
+    await db.$transaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<Array<{ sessionEpoch: number }>>`SELECT "sessionEpoch" FROM "User" WHERE id = ${userId} FOR SHARE`;
+      if (!locked || locked.sessionEpoch !== epoch) throw new SessionEndedError();
+      await tx.session.deleteMany({ where: { userId, expiresAt: { lte: now } } });
+      await tx.session.create({ data: { id: sessionId, userId, wrappedDataKey, expiresAt, createdAt: now } });
+      const beyond = await tx.session.findMany({
+        where: { userId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        skip: MAX_LIVE_SESSIONS,
+        select: { id: true }
+      });
+      if (beyond.length) await tx.session.deleteMany({ where: { userId, id: { in: beyond.map((row) => row.id) } } });
+    });
+  } catch (error) {
+    sessionKey.fill(0);
+    throw error;
+  }
   return { sessionId, sessionKey, expiresAt };
 }
 

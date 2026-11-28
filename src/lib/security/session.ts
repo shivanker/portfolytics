@@ -9,7 +9,7 @@
  *      everywhere, never issued) or an expired one (deleted on the spot) is refused, and the
  *      row's wrapped data key must unwrap under the cookie's session key;
  *   3. require the cookie's epoch to equal the row's `sessionEpoch` (defence in depth: every
- *      epoch bump also deletes the user's session rows);
+ *      epoch bump also deletes the user's session rows), deleting the session row otherwise;
  *   4. derive the subkeys from the data key and prove them by unwrapping the user's private key
  *      (`verifyDataKey`);
  *   5. build the `VaultContext` with `debug` from the user's `debugUntil`, honoured only when
@@ -50,7 +50,11 @@ export async function resolveSessionToken(db: PrismaClient, token: string | unde
     if (!opened.ok) return reject(opened.reason, opened.userId);
     const { user, dataKey } = opened;
     try {
-      if (user.sessionEpoch !== claims.epoch) return reject("stale_epoch", user.id);
+      if (user.sessionEpoch !== claims.epoch) {
+        // A row the epoch no longer admits opens nothing: delete it (review 2, finding 6).
+        await deleteSession(db, user.id, claims.sessionId);
+        return reject("stale_epoch", user.id);
+      }
       const keys = verifyDataKey(user, dataKey);
       if (!keys) return reject("key_mismatch", user.id);
       return { ok: true, user, context: new VaultContext({ userId: user.id, role: user.role, keys, debug: debugActive(user, keys.indexKey, now) }) };
@@ -108,7 +112,7 @@ export async function issueSession(
   dataKey: DataKey,
   now = new Date()
 ): Promise<void> {
-  const created = await createSession(db, user.id, dataKey, now);
+  const created = await createSession(db, user.id, dataKey, user.sessionEpoch, now);
   try {
     const session = await sealSessionToken({ userId: user.id, sessionId: created.sessionId, epoch: user.sessionEpoch, sessionKey: created.sessionKey }, sessionCookieKey(), now);
     const device = await sealKnownDeviceToken({ userId: user.id, epoch: user.sessionEpoch }, knownDeviceCookieKey(), now);

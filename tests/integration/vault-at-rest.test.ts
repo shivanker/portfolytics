@@ -218,7 +218,8 @@ beforeAll(async () => {
   // A signed-in session (review finding 9): its row holds the data key wrapped under a session
   // key that exists only in the cookie; neither key may appear at rest.
   const sessionDataKey = generateDataKey();
-  const session = await createSession(prisma, vault.userId, sessionDataKey);
+  const { sessionEpoch } = await prisma.user.findUniqueOrThrow({ where: { id: vault.userId }, select: { sessionEpoch: true } });
+  const session = await createSession(prisma, vault.userId, sessionDataKey, sessionEpoch);
   sessionSecrets.push(sessionDataKey.toString("hex"), session.sessionKey.toString("hex"), session.sessionKey.toString("base64url"));
 
   dump = await dumpEveryTable();

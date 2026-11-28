@@ -5,7 +5,7 @@
  * production code path. Synthetic credentials only.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { NextResponse } from "next/server";
+import { NextResponse as NextResponseClass, type NextResponse } from "next/server";
 import { POST as debugRoute } from "@/app/api/auth/debug/route";
 import { POST as loginRoute } from "@/app/api/auth/login/route";
 import { POST as logoutEverywhereRoute } from "@/app/api/auth/logout-everywhere/route";
@@ -16,12 +16,12 @@ import { POST as recoveryCodeRoute } from "@/app/api/auth/recovery-code/route";
 import { POST as signupRoute } from "@/app/api/auth/signup/route";
 import { log, setLogSink } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
-import { createUserWithKeys } from "@/lib/security/accounts";
+import { changePassword, createUserWithKeys, recoverAccount, signIn, signOutEverywhere } from "@/lib/security/accounts";
 import { requireApiUser, requireApiVault, requireUser, requireVault } from "@/lib/security/auth";
 import { knownDeviceCookieName, sessionCookieKey, sessionCookieName } from "@/lib/security/config";
-import { resolveSessionToken } from "@/lib/security/session";
+import { issueSession, resolveSessionToken } from "@/lib/security/session";
 import { sealSessionToken } from "@/lib/security/session-token";
-import { sweepExpiredSessions } from "@/lib/security/session-store";
+import { createSession, MAX_LIVE_SESSIONS, SessionEndedError, sweepExpiredSessions } from "@/lib/security/session-store";
 import { unlockWithPassword } from "@/lib/security/ceremony";
 import { randomUUID } from "node:crypto";
 import { jwtDecrypt } from "jose";
@@ -454,6 +454,72 @@ describe("sessions", () => {
     const deleted = await sealSessionToken({ userId: "user-that-does-not-exist", sessionId: randomUUID(), epoch: 0, sessionKey: generateSessionKey() }, sessionCookieKey());
     expect(await contextFor(deleted)).toEqual({ ok: false, reason: "unknown_user" });
   });
+
+  // Review 2, finding 6: sign-in read the user (and its epoch) before the derivation and created
+  // the row afterwards, so an ending that committed in between left a row behind.
+  it("a sign-in that overlaps sign-out everywhere, a password change, or recovery leaves no session row", async () => {
+    const endings: Array<[string, (user: { id: string; sessionEpoch: number }, recoveryCode: string) => Promise<unknown>]> = [
+      ["sign-out everywhere", (user) => signOutEverywhere(prisma, user.id)],
+      ["password change", (user) => changePassword(prisma, { userId: user.id, epoch: user.sessionEpoch }, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD })],
+      ["recovery", (_user, recoveryCode) => recoverAccount(prisma, { email: email("overlap-recovery"), recoveryCode, newPassword: NEW_PASSWORD })]
+    ];
+    for (const [name, end] of endings) {
+      const { user, recoveryCode } = await signUpUser(name === "recovery" ? "overlap-recovery" : `overlap-${name.replaceAll(" ", "-")}`);
+      const signedIn = await signIn(prisma, { email: user.email, password: PASSWORD, knownDevice: null });
+      if (signedIn.kind !== "ok") throw new Error("setup");
+      await end(user, recoveryCode);
+      const before = await prisma.session.count({ where: { userId: user.id } });
+      const response = NextResponseClass.json({ ok: true });
+      await expect(issueSession(prisma, response, signedIn.user, signedIn.dataKey), name).rejects.toBeInstanceOf(SessionEndedError);
+      expect(await prisma.session.count({ where: { userId: user.id } }), name).toBe(before);
+      expect(sessionOf(response), name).toBeUndefined();
+    }
+  });
+
+  it("a session row is never created while an ending is committing, whichever commits first", async () => {
+    const { user } = await signUpUser("overlap-live");
+    const dataKey = await unlockForTest(user, PASSWORD);
+    let updated!: () => void;
+    let release!: () => void;
+    const didUpdate = new Promise<void>((resolve) => (updated = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    // An ending that has bumped the epoch but not yet deleted rows or committed.
+    const ending = prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: user.id }, data: { sessionEpoch: { increment: 1 } } });
+      updated();
+      await gate;
+      await tx.session.deleteMany({ where: { userId: user.id } });
+    });
+    await didUpdate;
+    const creating = createSession(prisma, user.id, dataKey, user.sessionEpoch);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    release();
+    await ending;
+    await expect(creating).rejects.toBeInstanceOf(SessionEndedError);
+    expect(await prisma.session.count({ where: { userId: user.id } })).toBe(0);
+  });
+
+  it("a request refused for a stale epoch deletes its session row", async () => {
+    const { user } = await signUpUser("stale-epoch");
+    const token = sessionOf(await login("stale-epoch", PASSWORD))!;
+    // An epoch bump whose row deletion did not happen (a database writer, or an older build).
+    await prisma.user.update({ where: { id: user.id }, data: { sessionEpoch: { increment: 1 } } });
+    expect(await prisma.session.count({ where: { userId: user.id } })).toBe(1);
+    expect(await contextFor(token)).toEqual({ ok: false, reason: "stale_epoch" });
+    expect(await prisma.session.count({ where: { userId: user.id } })).toBe(0);
+  });
+
+  // Review 2, finding 9: rows were bounded only by expiry.
+  it("keeps at most twenty live sessions per user, deleting the oldest first", async () => {
+    const { user } = await signUpUser("many-sessions");
+    const tokens: string[] = [];
+    for (let i = 0; i < MAX_LIVE_SESSIONS + 1; i += 1) tokens.push(sessionOf(await login("many-sessions", PASSWORD))!);
+    expect(MAX_LIVE_SESSIONS).toBe(20);
+    expect(await prisma.session.count({ where: { userId: user.id } })).toBe(20);
+    expect(await contextFor(tokens[0])).toEqual({ ok: false, reason: "no_session" });
+    expect((await contextFor(tokens[1])).ok).toBe(true);
+    expect((await contextFor(tokens[20])).ok).toBe(true);
+  }, 60_000);
 
   it("an expired cookie fails", async () => {
     await signUpUser("ken");
