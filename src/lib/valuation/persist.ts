@@ -5,6 +5,8 @@ import { computeValuation, type ValuationResult } from "@/lib/valuation/engine";
 import { PRICE_DECIMALS } from "@/lib/valuation/fallback";
 import { computeValuationInputsHash } from "@/lib/valuation/fingerprint";
 import { loadValuationInputs, loadValuationSettings } from "@/lib/valuation/inputs";
+import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
+import { bytes } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 
 /** A RUNNING run older than this is treated as abandoned by a crashed or restarted worker. */
@@ -221,6 +223,26 @@ export async function rebuildValuation(
       })
     ]);
     await prisma.valuationRun.deleteMany({ where: { userId, id: { not: run.id }, status: { not: "RUNNING" } } });
+    // Transitional: the snapshot written alongside the tables it replaces.
+    const blobs = encodeValuationSnapshot(result);
+    const content = {
+      buildId: run.id,
+      engineVersion: VALUATION_ENGINE_VERSION,
+      inputsHash,
+      baseCurrency,
+      timeZone,
+      fromDate: dbDate(result.fromDate),
+      toDate: toDbDate(result.toDate),
+      latestPriceDate: dbDate(result.latestPriceDate),
+      buildStartedAt: new Date(started),
+      builtAt: new Date(),
+      durationMs,
+      computeMs,
+      summary: bytes(blobs.summary),
+      accountDays: bytes(blobs.accountDays),
+      positionDays: bytes(blobs.positionDays)
+    };
+    await prisma.valuationSnapshot.upsert({ where: { userId }, create: { userId, ...content }, update: content });
     return { status: "BUILT", runId: run.id };
   } catch (error) {
     try {

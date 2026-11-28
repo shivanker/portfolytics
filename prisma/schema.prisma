@@ -100,6 +100,7 @@ model User {
   analyticsSettings         UserAnalyticsSettings?
   valuationRuns             ValuationRun[]
   valuationState            ValuationState?
+  valuationSnapshot         ValuationSnapshot?
 }
 
 model Institution {
@@ -560,6 +561,38 @@ model UserAnalyticsSettings {
 
 // User-scoped derived valuation cache: disposable, rebuildable from the ledger plus
 // reference data, never evidence or truth, and never read back into the ledger.
+
+/// One user's valuation cache (docs/ARCHITECTURE.md "Valuation Snapshot"): the engine's output
+/// as three compressed blobs encoded with the vault payload codec, plus the build lease. Derived
+/// and disposable; rebuilt in-request; never evidence. Plaintext until WP5 seals the blobs.
+model ValuationSnapshot {
+  userId          String    @id
+  /// Changes on every successful build; the "run id" pages and routes report.
+  buildId         String?
+  engineVersion   Int?
+  inputsHash      String?
+  baseCurrency    String?
+  timeZone        String?
+  fromDate        DateTime? @db.Date
+  toDate          DateTime? @db.Date // valuation date (today in the user's zone)
+  latestPriceDate DateTime? @db.Date
+  buildStartedAt  DateTime?
+  builtAt         DateTime?
+  durationMs      Int?
+  computeMs       Int?
+  /// Stats and issues.
+  summary         Bytes?
+  /// One series per account and calendar day.
+  accountDays     Bytes?
+  /// Position-days grouped by position, each group compressed on its own (lazy decoding).
+  positionDays    Bytes?
+  /// The build lease: at most one build per user; a lease older than 15 minutes is abandoned.
+  pendingBuildId  String?
+  buildingSince   DateTime?
+  /// The last build that failed after the current content was built (cleared by a success).
+  lastFailedAt    DateTime?
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
 
 enum ValuationRunStatus {
   RUNNING

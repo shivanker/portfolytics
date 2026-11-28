@@ -1,0 +1,587 @@
+/**
+ * The valuation snapshot's byte format (docs/ARCHITECTURE.md "Valuation Snapshot"): the engine's
+ * result as three blobs, each made of payloads encoded with `definePayloadCodec`
+ * (`src/lib/vault/codec.ts`) and compressed with raw DEFLATE. Pure: no I/O.
+ *
+ * - **summary**: stats and issues, one compressed payload.
+ * - **accountDays**: one series per account (ascending dates), one compressed payload.
+ * - **positionDays**: a small index followed by one compressed payload per position
+ *   (account × instrument), so a page that needs one instrument or a few dates inflates and
+ *   parses only those positions.
+ *
+ * Inside a series every field is a column. Money, quantities, prices, and rates are stored
+ * as exact decimal text joined by commas, so decoding a series is a string split and a
+ * Decimal is made only for a value a reader asks for. Values are rounded on encode exactly as
+ * the predecessor's `numeric` columns rounded them (money and quantities to 12 places, prices
+ * and FX rates to 10), so every figure read back equals what the valuation tables returned.
+ * Zero is written "0", so equal values have equal text and "no activity" is a string test.
+ *
+ * Encoding is deterministic: the same `ValuationResult` gives the same bytes. Nothing here
+ * encrypts; WP5 seals these bytes.
+ */
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { z } from "zod";
+import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
+import { PRICE_SOURCES, VALUATION_ISSUE_KINDS } from "@/lib/analytics/types";
+import { D, Decimal } from "@/lib/decimal";
+import type { PortfolioDayRow, PositionDayRow, ValuationResult, ValuationStats } from "@/lib/valuation/engine";
+import { PRICE_DECIMALS } from "@/lib/valuation/fallback";
+import type { ValuationIssueRow } from "@/lib/valuation/issues";
+import { definePayloadCodec } from "@/lib/vault/codec";
+
+/** Scale of the money and quantity columns (the predecessor's `Decimal(36, 12)`). */
+export const SNAPSHOT_MONEY_DECIMALS = 12;
+/** Format version written into each blob's payloads. */
+export const SNAPSHOT_FORMAT = 1;
+
+const SEPARATOR = ",";
+const ZERO = new Decimal(0);
+
+export class SnapshotFormatError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SnapshotFormatError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+/** Canonical exact text: "0" for zero (never "-0"), otherwise `toFixed()` (no exponent). */
+export function decimalText(value: Decimal, places: number): string {
+  if (!value.isFinite()) throw new SnapshotFormatError("A snapshot value is not finite");
+  const rounded = value.toDecimalPlaces(places);
+  return rounded.isZero() ? "0" : rounded.toFixed();
+}
+
+function packDecimals(values: Decimal[], places: number): string {
+  return values.map((value) => decimalText(value, places)).join(SEPARATOR);
+}
+
+function packNullableDecimals(values: Array<Decimal | null>, places: number): string {
+  return values.map((value) => (value === null ? "" : decimalText(value, places))).join(SEPARATOR);
+}
+
+const TOKEN = /^[A-Za-z0-9_.:-]+$/;
+
+function packTokens(values: Array<string | null>): string {
+  return values
+    .map((value) => {
+      if (value === null) return "";
+      if (!TOKEN.test(value)) throw new SnapshotFormatError("A snapshot text value cannot be packed");
+      return value;
+    })
+    .join(SEPARATOR);
+}
+
+function packInts(values: number[]): string {
+  return values
+    .map((value) => {
+      if (!Number.isSafeInteger(value)) throw new SnapshotFormatError("A snapshot count is not an integer");
+      return String(value);
+    })
+    .join(SEPARATOR);
+}
+
+function unpack(column: string, rows: number): string[] {
+  if (rows === 0) {
+    if (column !== "") throw new SnapshotFormatError("A snapshot column does not match its row count");
+    return [];
+  }
+  const values = column.split(SEPARATOR);
+  if (values.length !== rows) throw new SnapshotFormatError("A snapshot column does not match its row count");
+  return values;
+}
+
+// ---------------------------------------------------------------------------
+// Schemas and codecs
+// ---------------------------------------------------------------------------
+
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+const zJson: z.ZodType<JsonValue, z.ZodTypeDef, JsonValue> = z.lazy(() =>
+  z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(zJson), z.record(zJson)])
+);
+
+/** What the predecessor's `Json` columns did to a value: a JSON round trip. */
+function toJsonValue(value: unknown): JsonValue {
+  return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+const zLocalDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+const zIssue = z
+  .object({
+    kind: z.string(),
+    severity: z.string(),
+    accountId: z.string().nullable(),
+    instrumentId: z.string().nullable(),
+    date: zLocalDate.nullable(),
+    detail: zJson
+  })
+  .strict();
+
+export type SnapshotIssue = z.infer<typeof zIssue>;
+
+const zSummary = z
+  .object({
+    format: z.literal(SNAPSHOT_FORMAT),
+    fromDate: zLocalDate.nullable(),
+    toDate: zLocalDate,
+    latestPriceDate: zLocalDate.nullable(),
+    stats: zJson,
+    issues: z.array(zIssue)
+  })
+  .strict();
+
+export type SnapshotSummary = z.infer<typeof zSummary>;
+
+const ACCOUNT_DECIMAL_FIELDS = [
+  "holdingsValue",
+  "cashValue",
+  "totalValue",
+  "deposits",
+  "withdrawals",
+  "externalFlow",
+  "dividends",
+  "interest",
+  "fees",
+  "fxEffect",
+  "realisedGain",
+  "costBasis",
+  "marketPricedValue"
+] as const;
+export type AccountDecimalField = (typeof ACCOUNT_DECIMAL_FIELDS)[number];
+
+const zAccountColumns = z
+  .object({
+    date: z.string(),
+    unpricedPositions: z.string(),
+    ...Object.fromEntries(ACCOUNT_DECIMAL_FIELDS.map((field) => [field, z.string()]))
+  } as { date: z.ZodString; unpricedPositions: z.ZodString } & Record<AccountDecimalField, z.ZodString>)
+  .strict();
+
+const zAccountSeries = z.object({ accountId: z.string(), rows: z.number().int().nonnegative(), columns: zAccountColumns }).strict();
+
+const zAccountDays = z.object({ format: z.literal(SNAPSHOT_FORMAT), accounts: z.array(zAccountSeries) }).strict();
+
+const POSITION_MONEY_FIELDS = ["quantity", "value", "tradeCash", "income", "fees", "fxEffect", "realisedGain", "costBasis", "inKindFlow"] as const;
+export type PositionMoneyField = (typeof POSITION_MONEY_FIELDS)[number];
+
+const zPositionColumns = z
+  .object({
+    date: z.string(),
+    price: z.string(),
+    priceCurrency: z.string(),
+    priceDate: z.string(),
+    priceSource: z.string(),
+    fxRate: z.string(),
+    ...Object.fromEntries(POSITION_MONEY_FIELDS.map((field) => [field, z.string()]))
+  } as {
+    date: z.ZodString;
+    price: z.ZodString;
+    priceCurrency: z.ZodString;
+    priceDate: z.ZodString;
+    priceSource: z.ZodString;
+    fxRate: z.ZodString;
+  } & Record<PositionMoneyField, z.ZodString>)
+  .strict();
+
+const zPositionSeries = z
+  .object({ accountId: z.string(), instrumentId: z.string(), rows: z.number().int().nonnegative(), columns: zPositionColumns })
+  .strict();
+
+const zPositionIndexEntry = z
+  .object({
+    accountId: z.string(),
+    instrumentId: z.string(),
+    firstDate: zLocalDate,
+    lastDate: zLocalDate,
+    rows: z.number().int().positive(),
+    offset: z.number().int().nonnegative(),
+    length: z.number().int().positive()
+  })
+  .strict();
+
+export type PositionIndexEntry = z.infer<typeof zPositionIndexEntry>;
+
+const zPositionIndex = z.object({ format: z.literal(SNAPSHOT_FORMAT), positions: z.array(zPositionIndexEntry) }).strict();
+
+const summaryCodec = definePayloadCodec("valuation.summary", zSummary);
+const accountDaysCodec = definePayloadCodec("valuation.accountDays", zAccountDays);
+const positionIndexCodec = definePayloadCodec("valuation.positionIndex", zPositionIndex);
+const positionSeriesCodec = definePayloadCodec("valuation.positionSeries", zPositionSeries);
+
+function compress(bytes: Buffer): Buffer {
+  return deflateRawSync(bytes);
+}
+
+/** Inflated payloads are capped, as `open` caps them, so a corrupt blob cannot exhaust memory. */
+const MAX_INFLATED_BYTES = 256 * 1024 * 1024;
+
+function inflate(bytes: Uint8Array): Buffer {
+  try {
+    return inflateRawSync(bytes, { maxOutputLength: MAX_INFLATED_BYTES });
+  } catch {
+    throw new SnapshotFormatError("A snapshot payload does not inflate");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Encode
+// ---------------------------------------------------------------------------
+
+export type EncodedSnapshot = { summary: Buffer; accountDays: Buffer; positionDays: Buffer };
+
+const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function groupSorted<T extends { date: LocalDate }>(rows: T[], key: (row: T) => string): Array<[string, T[]]> {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const k = key(row);
+    let list = groups.get(k);
+    if (!list) {
+      list = [];
+      groups.set(k, list);
+    }
+    list.push(row);
+  }
+  const out = [...groups.entries()].sort(([a], [b]) => compareText(a, b));
+  for (const [, list] of out) {
+    list.sort((a, b) => compareText(a.date, b.date));
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].date === list[i - 1].date) throw new SnapshotFormatError("A snapshot series has two rows for one day");
+    }
+  }
+  return out;
+}
+
+function encodeAccountSeries(accountId: string, rows: PortfolioDayRow[]): z.infer<typeof zAccountSeries> {
+  const columns = {
+    date: packTokens(rows.map((row) => row.date)),
+    unpricedPositions: packInts(rows.map((row) => row.unpricedPositions))
+  } as z.infer<typeof zAccountColumns>;
+  for (const field of ACCOUNT_DECIMAL_FIELDS) columns[field] = packDecimals(rows.map((row) => row[field]), SNAPSHOT_MONEY_DECIMALS);
+  return { accountId, rows: rows.length, columns };
+}
+
+function encodePositionSeries(accountId: string, instrumentId: string, rows: PositionDayRow[]): z.infer<typeof zPositionSeries> {
+  const columns = {
+    date: packTokens(rows.map((row) => row.date)),
+    price: packNullableDecimals(rows.map((row) => row.price), PRICE_DECIMALS),
+    priceCurrency: packTokens(rows.map((row) => row.priceCurrency)),
+    priceDate: packTokens(rows.map((row) => row.priceDate)),
+    priceSource: packTokens(rows.map((row) => row.priceSource)),
+    fxRate: packNullableDecimals(rows.map((row) => row.fxRate), PRICE_DECIMALS)
+  } as z.infer<typeof zPositionColumns>;
+  for (const field of POSITION_MONEY_FIELDS) columns[field] = packDecimals(rows.map((row) => row[field]), SNAPSHOT_MONEY_DECIMALS);
+  return { accountId, instrumentId, rows: rows.length, columns };
+}
+
+function issueOf(issue: ValuationIssueRow): SnapshotIssue {
+  return {
+    kind: issue.kind,
+    severity: issue.severity,
+    accountId: issue.accountId,
+    instrumentId: issue.instrumentId,
+    date: issue.date,
+    detail: toJsonValue(issue.detail)
+  };
+}
+
+/** Encodes one build. The same result always encodes to the same bytes. */
+export function encodeValuationSnapshot(result: Pick<ValuationResult, "fromDate" | "toDate" | "latestPriceDate" | "portfolioDays" | "positionDays" | "issues" | "stats">): EncodedSnapshot {
+  const summary = summaryCodec.encode({
+    format: SNAPSHOT_FORMAT,
+    fromDate: result.fromDate,
+    toDate: result.toDate,
+    latestPriceDate: result.latestPriceDate,
+    stats: toJsonValue(result.stats),
+    issues: result.issues.map(issueOf)
+  });
+
+  const accountDays = accountDaysCodec.encode({
+    format: SNAPSHOT_FORMAT,
+    accounts: groupSorted(result.portfolioDays, (row) => row.accountId).map(([accountId, rows]) => encodeAccountSeries(accountId, rows))
+  });
+
+  const segments: Buffer[] = [];
+  const positions: PositionIndexEntry[] = [];
+  let offset = 0;
+  for (const [key, rows] of groupSorted(result.positionDays, (row) => `${row.accountId}\u0000${row.instrumentId}`)) {
+    const [accountId, instrumentId] = key.split("\u0000");
+    const segment = compress(positionSeriesCodec.encode(encodePositionSeries(accountId, instrumentId, rows)));
+    positions.push({ accountId, instrumentId, firstDate: rows[0].date, lastDate: rows[rows.length - 1].date, rows: rows.length, offset, length: segment.length });
+    segments.push(segment);
+    offset += segment.length;
+  }
+  const index = compress(positionIndexCodec.encode({ format: SNAPSHOT_FORMAT, positions }));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(index.length, 0);
+
+  return {
+    summary: compress(summary),
+    accountDays: compress(accountDays),
+    positionDays: Buffer.concat([header, index, ...segments])
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Decode
+// ---------------------------------------------------------------------------
+
+const PRICE_SOURCE_SET = new Set<string>(PRICE_SOURCES);
+const ISSUE_KIND_SET = new Set<string>(VALUATION_ISSUE_KINDS);
+
+/** A decimal column read lazily: text is split once, a Decimal made per access. */
+export class DecimalColumn {
+  constructor(private readonly text: string[]) {}
+
+  get length(): number {
+    return this.text.length;
+  }
+
+  at(index: number): Decimal {
+    const value = this.text[index];
+    return value === "0" ? ZERO : D(value);
+  }
+
+  /** "" is null (nullable columns only). */
+  nullableAt(index: number): Decimal | null {
+    const value = this.text[index];
+    return value === "" ? null : value === "0" ? ZERO : D(value);
+  }
+
+  isZero(index: number): boolean {
+    return this.text[index] === "0";
+  }
+
+  /** Exact equality of two stored values (canonical text). */
+  sameAs(index: number, other: number): boolean {
+    return this.text[index] === this.text[other];
+  }
+}
+
+/** One account's daily series. Dates ascend; every field is in the base currency. */
+export class AccountSeries {
+  readonly dates: LocalDate[];
+  private readonly columns: z.infer<typeof zAccountColumns>;
+  private readonly cache = new Map<string, DecimalColumn>();
+  private unpriced: number[] | null = null;
+
+  constructor(
+    readonly accountId: string,
+    readonly length: number,
+    columns: z.infer<typeof zAccountColumns>
+  ) {
+    this.columns = columns;
+    this.dates = unpack(columns.date, length);
+  }
+
+  column(field: AccountDecimalField): DecimalColumn {
+    let column = this.cache.get(field);
+    if (!column) {
+      column = new DecimalColumn(unpack(this.columns[field], this.length));
+      this.cache.set(field, column);
+    }
+    return column;
+  }
+
+  unpricedPositions(): number[] {
+    if (!this.unpriced) this.unpriced = unpack(this.columns.unpricedPositions, this.length).map((value) => Number(value));
+    return this.unpriced;
+  }
+
+  /** Index of `date`, or −1. */
+  indexOf(date: LocalDate): number {
+    return binarySearch(this.dates, date);
+  }
+
+  row(index: number): PortfolioDayRow {
+    const out = { accountId: this.accountId, date: this.dates[index], unpricedPositions: this.unpricedPositions()[index], otherCash: ZERO } as PortfolioDayRow;
+    for (const field of ACCOUNT_DECIMAL_FIELDS) out[field] = this.column(field).at(index);
+    return out;
+  }
+}
+
+/** One position's position-days. Dates ascend; the series has gaps while nothing is held. */
+export class PositionSeries {
+  readonly dates: LocalDate[];
+  private readonly columns: z.infer<typeof zPositionColumns>;
+  private readonly cache = new Map<string, DecimalColumn>();
+  private texts = new Map<string, string[]>();
+
+  constructor(
+    readonly accountId: string,
+    readonly instrumentId: string,
+    readonly length: number,
+    columns: z.infer<typeof zPositionColumns>
+  ) {
+    this.columns = columns;
+    this.dates = unpack(columns.date, length);
+  }
+
+  get key(): string {
+    return `${this.accountId}:${this.instrumentId}`;
+  }
+
+  column(field: PositionMoneyField | "price" | "fxRate"): DecimalColumn {
+    let column = this.cache.get(field);
+    if (!column) {
+      column = new DecimalColumn(unpack(this.columns[field], this.length));
+      this.cache.set(field, column);
+    }
+    return column;
+  }
+
+  private text(field: "priceCurrency" | "priceDate" | "priceSource"): string[] {
+    let values = this.texts.get(field);
+    if (!values) {
+      values = unpack(this.columns[field], this.length);
+      if (field === "priceSource" && values.some((value) => !PRICE_SOURCE_SET.has(value))) throw new SnapshotFormatError("Unknown price source in a snapshot");
+      this.texts.set(field, values);
+    }
+    return values;
+  }
+
+  priceSource(index: number): PriceSource {
+    return this.text("priceSource")[index] as PriceSource;
+  }
+
+  priceCurrency(index: number): string | null {
+    return this.text("priceCurrency")[index] || null;
+  }
+
+  priceDate(index: number): LocalDate | null {
+    return this.text("priceDate")[index] || null;
+  }
+
+  /** Index of `date`, or −1. */
+  indexOf(date: LocalDate): number {
+    return binarySearch(this.dates, date);
+  }
+
+  /** First index with a date ≥ `date` (the length when none). */
+  lowerBound(date: LocalDate): number {
+    let lo = 0;
+    let hi = this.dates.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.dates[mid] < date) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  row(index: number): PositionDayRow {
+    const out = {
+      accountId: this.accountId,
+      instrumentId: this.instrumentId,
+      date: this.dates[index],
+      price: this.column("price").nullableAt(index),
+      priceCurrency: this.priceCurrency(index),
+      priceDate: this.priceDate(index),
+      priceSource: this.priceSource(index),
+      fxRate: this.column("fxRate").nullableAt(index)
+    } as PositionDayRow;
+    for (const field of POSITION_MONEY_FIELDS) out[field] = this.column(field).at(index);
+    return out;
+  }
+}
+
+function binarySearch(dates: LocalDate[], date: LocalDate): number {
+  let lo = 0;
+  let hi = dates.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (dates[mid] === date) return mid;
+    if (dates[mid] < date) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
+}
+
+export type DecodedIssue = ValuationIssueRow & { detail: JsonValue };
+
+export function decodeSummary(bytes: Uint8Array): { fromDate: LocalDate | null; toDate: LocalDate; latestPriceDate: LocalDate | null; stats: ValuationStats; issues: DecodedIssue[] } {
+  const summary = summaryCodec.decode(inflate(bytes));
+  return {
+    fromDate: summary.fromDate,
+    toDate: summary.toDate,
+    latestPriceDate: summary.latestPriceDate,
+    stats: summary.stats as unknown as ValuationStats,
+    issues: summary.issues
+      .filter((issue) => ISSUE_KIND_SET.has(issue.kind))
+      .map((issue) => ({
+        kind: issue.kind as ValuationIssueKind,
+        severity: issue.severity as ValuationIssueSeverity,
+        accountId: issue.accountId,
+        instrumentId: issue.instrumentId,
+        date: issue.date,
+        detail: issue.detail as DecodedIssue["detail"]
+      }))
+  };
+}
+
+/** Every account's series, keyed by account id (ascending). */
+export function decodeAccountDays(bytes: Uint8Array): Map<string, AccountSeries> {
+  const decoded = accountDaysCodec.decode(inflate(bytes));
+  return new Map(decoded.accounts.map((account) => [account.accountId, new AccountSeries(account.accountId, account.rows, account.columns)]));
+}
+
+/** The position-days blob: the index is decoded at once, each series on first use. */
+export class PositionDaysBlob {
+  readonly index: PositionIndexEntry[];
+  private readonly body: Uint8Array;
+  private readonly decoded = new Map<number, PositionSeries>();
+
+  constructor(bytes: Uint8Array) {
+    if (bytes.length < 4) throw new SnapshotFormatError("A position-days blob is truncated");
+    const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const indexLength = view.readUInt32BE(0);
+    if (4 + indexLength > view.length) throw new SnapshotFormatError("A position-days blob is truncated");
+    this.index = positionIndexCodec.decode(inflate(view.subarray(4, 4 + indexLength))).positions;
+    this.body = view.subarray(4 + indexLength);
+    for (const entry of this.index) {
+      if (entry.offset + entry.length > this.body.length) throw new SnapshotFormatError("A position-days blob is truncated");
+    }
+  }
+
+  /** The series at `index[i]`, inflated and parsed on first use. */
+  series(i: number): PositionSeries {
+    let series = this.decoded.get(i);
+    if (!series) {
+      const entry = this.index[i];
+      const decoded = positionSeriesCodec.decode(inflate(this.body.subarray(entry.offset, entry.offset + entry.length)));
+      if (decoded.accountId !== entry.accountId || decoded.instrumentId !== entry.instrumentId || decoded.rows !== entry.rows) {
+        throw new SnapshotFormatError("A position series does not match its index entry");
+      }
+      series = new PositionSeries(decoded.accountId, decoded.instrumentId, decoded.rows, decoded.columns);
+      this.decoded.set(i, series);
+    }
+    return series;
+  }
+
+  /** Index positions (ascending account, then instrument) matching a filter. */
+  select(filter: (entry: PositionIndexEntry) => boolean): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < this.index.length; i++) if (filter(this.index[i])) out.push(i);
+    return out;
+  }
+}
+
+/** Every row of a decoded snapshot, as the engine produced them (rounded as stored). */
+export function decodeAllRows(blobs: EncodedSnapshot): { portfolioDays: PortfolioDayRow[]; positionDays: PositionDayRow[]; summary: ReturnType<typeof decodeSummary> } {
+  const portfolioDays: PortfolioDayRow[] = [];
+  for (const series of decodeAccountDays(blobs.accountDays).values()) {
+    for (let i = 0; i < series.length; i++) portfolioDays.push(series.row(i));
+  }
+  const positionDays: PositionDayRow[] = [];
+  const blob = new PositionDaysBlob(blobs.positionDays);
+  for (let i = 0; i < blob.index.length; i++) {
+    const series = blob.series(i);
+    for (let j = 0; j < series.length; j++) positionDays.push(series.row(j));
+  }
+  return { portfolioDays, positionDays, summary: decodeSummary(blobs.summary) };
+}
