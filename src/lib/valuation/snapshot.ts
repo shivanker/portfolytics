@@ -371,24 +371,50 @@ export class ExactSum {
   private big: bigint | null = null;
 
   add(text: string): void {
-    if (text === "0") return;
+    this.addRange(text, 0, text.length);
+  }
+
+  /**
+   * Adds the stored value `text.slice(start, end)`, parsed in place: the digits are read with
+   * `charCodeAt`, so no substring is made.
+   */
+  addRange(text: string, start: number, end: number): void {
+    if (end - start === 1 && text.charCodeAt(start) === 48) return;
     if (this.big !== null) {
-      this.big += scaledOf(text);
+      this.big += scaledOf(text.slice(start, end));
       return;
     }
-    const point = text.indexOf(".");
-    const wholeText = point < 0 ? text : text.slice(0, point);
-    if (wholeText.length > 15) {
-      this.big = this.scaled() + scaledOf(text);
+    let i = start;
+    const negative = text.charCodeAt(i) === 45;
+    if (negative) i += 1;
+    let whole = 0;
+    let wholeDigits = 0;
+    for (; i < end; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 46) break;
+      if (code < 48 || code > 57) throw new SnapshotFormatError("A money value is not decimal text");
+      whole = whole * 10 + (code - 48);
+      wholeDigits += 1;
+    }
+    if (wholeDigits === 0 || wholeDigits > 14) {
+      this.big = this.scaled() + scaledOf(text.slice(start, end));
       return;
     }
-    const whole = Number(wholeText);
-    const negative = text.charCodeAt(0) === 45;
     let fraction = 0;
-    if (point >= 0) {
-      const digits = text.slice(point + 1);
-      fraction = Number(digits.length === 12 ? digits : digits.padEnd(12, "0"));
-      if (negative) fraction = -fraction;
+    let fractionDigits = 0;
+    if (i < end) {
+      for (i += 1; i < end; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 48 || code > 57) throw new SnapshotFormatError("A money value is not decimal text");
+        fraction = fraction * 10 + (code - 48);
+        fractionDigits += 1;
+      }
+      if (fractionDigits === 0 || fractionDigits > SNAPSHOT_MONEY_DECIMALS) throw new SnapshotFormatError("A money value has more than 12 places");
+      fraction *= 10 ** (SNAPSHOT_MONEY_DECIMALS - fractionDigits);
+    }
+    if (negative) {
+      whole = -whole;
+      fraction = -fraction;
     }
     this.whole += whole;
     this.fraction += fraction;
@@ -423,42 +449,84 @@ export class ExactSum {
   }
 }
 
-/** A decimal column read lazily: text is split once, a Decimal made per access. */
+/**
+ * A decimal column read lazily. The packed text is kept whole; value boundaries are found once
+ * (an Int32Array, no substrings), zero and equality tests compare characters, and a Decimal or
+ * substring is made only for a value a reader asks for. A page scans tens of thousands of
+ * values per column, so not allocating a string per value matters.
+ */
 export class DecimalColumn {
-  constructor(private readonly text: string[]) {}
+  private readonly ends: Int32Array;
+
+  constructor(
+    private readonly text: string,
+    rows: number
+  ) {
+    if (rows === 0) {
+      if (text !== "") throw new SnapshotFormatError("A snapshot column does not match its row count");
+      this.ends = new Int32Array(0);
+      return;
+    }
+    const ends = new Int32Array(rows);
+    let position = 0;
+    for (let i = 0; i < rows - 1; i++) {
+      const comma = text.indexOf(SEPARATOR, position);
+      if (comma < 0) throw new SnapshotFormatError("A snapshot column does not match its row count");
+      ends[i] = comma;
+      position = comma + 1;
+    }
+    if (text.indexOf(SEPARATOR, position) >= 0) throw new SnapshotFormatError("A snapshot column does not match its row count");
+    ends[rows - 1] = text.length;
+    this.ends = ends;
+  }
+
+  get length(): number {
+    return this.ends.length;
+  }
+
+  private start(index: number): number {
+    return index === 0 ? 0 : this.ends[index - 1] + 1;
+  }
 
   /** The stored canonical text ("0" for zero, "" for null). */
   textAt(index: number): string {
-    return this.text[index];
+    return this.text.slice(this.start(index), this.ends[index]);
+  }
+
+  /** Adds the value at `index` to an exact sum without making a substring. */
+  addTo(sum: ExactSum, index: number): void {
+    sum.addRange(this.text, this.start(index), this.ends[index]);
   }
 
   /** The value as `scaledOf` units (money and quantity columns only). */
   scaledAt(index: number): bigint {
-    return scaledOf(this.text[index]);
-  }
-
-  get length(): number {
-    return this.text.length;
+    return scaledOf(this.textAt(index));
   }
 
   at(index: number): Decimal {
-    const value = this.text[index];
-    return value === "0" ? ZERO : D(value);
+    return this.isZero(index) ? ZERO : D(this.textAt(index));
   }
 
   /** "" is null (nullable columns only). */
   nullableAt(index: number): Decimal | null {
-    const value = this.text[index];
-    return value === "" ? null : value === "0" ? ZERO : D(value);
+    const start = this.start(index);
+    if (this.ends[index] === start) return null;
+    return this.isZero(index) ? ZERO : D(this.text.slice(start, this.ends[index]));
   }
 
   isZero(index: number): boolean {
-    return this.text[index] === "0";
+    const start = this.start(index);
+    return this.ends[index] - start === 1 && this.text.charCodeAt(start) === 48;
   }
 
   /** Exact equality of two stored values (canonical text). */
   sameAs(index: number, other: number): boolean {
-    return this.text[index] === this.text[other];
+    const a = this.start(index);
+    const b = this.start(other);
+    const length = this.ends[index] - a;
+    if (length !== this.ends[other] - b) return false;
+    for (let k = 0; k < length; k++) if (this.text.charCodeAt(a + k) !== this.text.charCodeAt(b + k)) return false;
+    return true;
   }
 }
 
@@ -481,7 +549,7 @@ export class AccountSeries {
   column(field: AccountDecimalField): DecimalColumn {
     let column = this.cache.get(field);
     if (!column) {
-      column = new DecimalColumn(unpack(this.columns[field], this.length));
+      column = new DecimalColumn(this.columns[field], this.length);
       this.cache.set(field, column);
     }
     return column;
@@ -528,7 +596,7 @@ export class PositionSeries {
   column(field: PositionMoneyField | "price" | "fxRate"): DecimalColumn {
     let column = this.cache.get(field);
     if (!column) {
-      column = new DecimalColumn(unpack(this.columns[field], this.length));
+      column = new DecimalColumn(this.columns[field], this.length);
       this.cache.set(field, column);
     }
     return column;

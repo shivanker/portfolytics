@@ -318,20 +318,20 @@ function sumAccountDays(accounts: AccountSeries[]): SeriesInput[] {
         };
         byDate.set(date, e);
       }
-      e.holdings.add(holdings.textAt(i));
-      e.cash.add(cash.textAt(i));
-      e.total.add(total.textAt(i));
-      e.marketPriced.add(marketPriced.textAt(i));
+      holdings.addTo(e.holdings, i);
+      cash.addTo(e.cash, i);
+      total.addTo(e.total, i);
+      marketPriced.addTo(e.marketPriced, i);
       e.unpriced += unpriced[i];
-      e.dividends.add(dividends.textAt(i));
-      e.interest.add(interest.textAt(i));
-      e.fees.add(fees.textAt(i));
-      e.fx.add(fx.textAt(i));
+      dividends.addTo(e.dividends, i);
+      interest.addTo(e.interest, i);
+      fees.addTo(e.fees, i);
+      fx.addTo(e.fx, i);
       if (!flow.isZero(i) || !deposits.isZero(i) || !withdrawals.isZero(i)) {
         const d = deposits.scaledAt(i);
         const w = withdrawals.scaledAt(i);
         const f = flow.scaledAt(i);
-        e.flow.add(flow.textAt(i));
+        flow.addTo(e.flow, i);
         // Gross in: deposits plus in-kind receipts; gross out: withdrawals plus in-kind
         // transfers out (BUILD_NOTES ruling 17), exactly as grossIn() and grossOut().
         e.grossIn.addScaled(d + bigMax(f - d + w, BIG_ZERO));
