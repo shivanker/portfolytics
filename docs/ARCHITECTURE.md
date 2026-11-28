@@ -163,6 +163,55 @@ types are restricted by key, so a value or an error message cannot be logged by 
 unrestricted detail outside production, and in production only for a user who switched
 debugging on.
 
+## Authentication And Sessions
+
+`src/lib/security/` turns a password into a signed-in request with the user's keys, as
+`docs/PRIVACY_MODEL.md` "Keys" and "Session" specify. All cryptography comes from
+`src/lib/vault/crypto.ts`; the cookies use `jose`.
+
+- **Ceremony** (`ceremony.ts`, pure). Sign-up makes a random data key, wraps it under the
+  password's wrapping key and under a one-time recovery code, and makes the user's X25519 key
+  pair with the private half wrapped under a data-key subkey. Sign-in derives the password
+  keys with the stored salt and parameters, compares the verifier hash in constant time, and
+  unwraps the data key. Password change and recovery re-wrap the same data key; nothing is
+  re-encrypted. `User` stores only salts, parameters, the verifier hash, the public key, and
+  wrapped keys.
+- **Accounts** (`accounts.ts`). The database side: user ids are generated before the keys
+  (every wrapped key is bound to its user id), writes that replace keys are conditional on
+  the old verifier or wrapped key so concurrent operations cannot overwrite each other, and
+  password change, recovery, and sign-out everywhere bump `sessionEpoch`. An unknown email
+  runs the same scrypt derivation as a wrong password. Stored parameters weaker than the
+  default are re-wrapped at the next sign-in.
+- **Session cookie** (`session-token.ts`, `session.ts`). A JWE (`dir`, `A256GCM`) with the
+  user id, role, epoch, and data key, keyed by HKDF of `AUTH_SECRET`; `HttpOnly`,
+  `SameSite=Lax`, seven days, `Secure` and `__Host-` prefixed in production. Each request
+  opens it, loads the user, requires the epoch to match, and proves the data key by unwrapping
+  the user's private key, so a cookie forged with `AUTH_SECRET` alone does not authenticate.
+  The role used is the row's. `AUTH_SECRET` protects cookies only: rotating it signs everyone
+  out and loses nothing.
+- **Vault context** (`src/lib/vault/context.ts`). `requireVault()` (pages) and
+  `requireApiVault()` (routes) in `src/lib/security/auth.ts` return a frozen `VaultContext`
+  `{ userId, role, keys, debug }`, memoised per request only. Its keys live in a private
+  field, so serialising or inspecting it never shows them. `requireUser()` and
+  `requireApiUser()` verify the same cookie and return the user row for call sites not yet
+  converted. Scripts unlock with `unlockScriptVault()` (`--user <email>` and the password or
+  recovery code); there is no operator bypass.
+- **Throttling** (`throttle.ts`). A claim before each password check counts it as a failure
+  in advance (compare-and-swap on the counter, so concurrent guesses cannot slip through);
+  after five consecutive failures attempts are refused, without scrypt, for 1 s doubling to
+  15 minutes. Browsers holding a known-device cookie for the account (set at each sign-in,
+  user id and epoch only) use a separate counter, so a stranger's guesses cannot lock the
+  owner out of a browser they have used before; recovery is not throttled (160-bit code) and
+  clears both counters.
+- **Sign-up gate** (`config.ts`). `SIGNUP_MODE` is `closed` (default), `invite` (with
+  `SIGNUP_INVITE_CODE`, compared in constant time), or `open`. `scripts/bootstrap-user.ts`
+  runs the same ceremony regardless and prints the recovery code once.
+- **Debug switch.** `User.debugUntil`, set only by the user from Settings (30 minutes by
+  default, at most 120), becomes the context's `debug` flag, which `log.debug` reads.
+- **Cross-site requests.** `src/proxy.ts` (Next.js 16's middleware) refuses every
+  POST, PUT, PATCH, or DELETE under `/api/` whose `Origin` is missing or is not the
+  deployment's own origin (`src/lib/security/origin.ts`).
+
 ## Inline Jobs And The Cron Route
 
 There is no background worker or job queue. Everything that touches a user's data runs inside that
