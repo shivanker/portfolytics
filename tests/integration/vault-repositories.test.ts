@@ -1,0 +1,256 @@
+/**
+ * Property-style round trips through each vault repository against Postgres: random values
+ * (deterministic seeds) are written and read back, and must come back exactly. Decimals with
+ * many places, large and tiny magnitudes, negatives, and zero; dates to the millisecond; null
+ * versus absent; nested metadata. Also checks that a transaction's stored numbers are what a
+ * `numeric(36,12)` column stored (Postgres does the reference rounding), and that an import can
+ * be replayed from its stored raw payload. All values are synthetic.
+ */
+import { AccountType, ImportRowDisposition, PrismaClient, RawPayloadKind, TransactionSource, TransactionType } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Decimal } from "@/lib/decimal";
+import { parseTransactionsCsv } from "@/lib/import/csv";
+import { commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import type { VaultContext } from "@/lib/vault/context";
+import { getAccount, upsertImportedAccount } from "@/lib/vault/repos/accounts";
+import { createImportBatch, getImportBatchWithRows, updateImportRow, type NewImportRow } from "@/lib/vault/repos/import-batches";
+import type { JsonValue } from "@/lib/vault/repos/json";
+import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
+import { storedNumeric } from "@/lib/vault/rows";
+import { createVaultUser } from "./helpers/vault-user";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
+if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
+
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+const EMAIL = "vault-round-trip@example.test";
+let vault: VaultContext;
+
+/** mulberry32: a failing case can be replayed from its seed. */
+function rng(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+type Random = ReturnType<typeof rng>;
+const int = (r: Random, n: number) => Math.floor(r() * n);
+const pick = <T,>(r: Random, list: readonly T[]): T => list[int(r, list.length)];
+const digits = (r: Random, n: number) => Array.from({ length: n }, () => String(int(r, 10))).join("");
+
+/** A decimal that `numeric(36,12)` holds exactly: up to 24 integer digits and 12 places, signed. */
+function exactDecimal(r: Random): string {
+  const shape = int(r, 6);
+  if (shape === 0) return "0";
+  if (shape === 1) return `${r() < 0.5 ? "-" : ""}0.${"0".repeat(11)}1`;
+  if (shape === 2) return `${r() < 0.5 ? "-" : ""}${"9".repeat(24)}.${"9".repeat(12)}`;
+  const integer = digits(r, 1 + int(r, 24)).replace(/^0+(?=\d)/, "");
+  const fraction = digits(r, int(r, 13));
+  return `${r() < 0.4 ? "-" : ""}${integer}${fraction ? `.${fraction}` : ""}`;
+}
+
+/** Any decimal, including more places than the column kept. */
+function wideDecimal(r: Random): string {
+  const integer = digits(r, 1 + int(r, 20)).replace(/^0+(?=\d)/, "");
+  return `${r() < 0.5 ? "-" : ""}${integer}.${digits(r, 13 + int(r, 10))}`;
+}
+
+const text = (r: Random) => pick(r, ["", "plain", "ünïcödé £€ 漢字", "quote \" and \\ backslash", "$dollar-key", "line\nbreak", "emoji 🙂"]) + digits(r, 3);
+const nullable = <T,>(r: Random, value: () => T): T | null => (r() < 0.3 ? null : value());
+const instant = (r: Random) => new Date(Date.UTC(2000 + int(r, 30), int(r, 12), 1 + int(r, 28), int(r, 24), int(r, 60), int(r, 60), int(r, 1000)));
+
+function json(r: Random, depth = 0): JsonValue {
+  const kind = depth > 2 ? int(r, 4) : int(r, 6);
+  if (kind === 0) return text(r);
+  if (kind === 1) return pick(r, [0, 1, -1, 1.5, 123456789, -0.000123, 1e21]);
+  if (kind === 2) return r() < 0.5;
+  if (kind === 3) return null;
+  if (kind === 4) return Array.from({ length: int(r, 4) }, () => json(r, depth + 1));
+  return Object.fromEntries(Array.from({ length: int(r, 4) }, () => [pick(r, ["a", "$b", "$$c", "__proto__x", "nested key", "ü"]) + digits(r, 2), json(r, depth + 1)]));
+}
+
+function sameDecimal(actual: Decimal | null, expected: string | null) {
+  if (expected === null) return expect(actual).toBeNull();
+  expect(actual).toBeInstanceOf(Decimal);
+  expect(actual!.eq(expected)).toBe(true);
+  expect(actual!.toString()).toBe(new Decimal(expected).toString());
+  if (actual!.isZero()) expect(actual!.isNegative()).toBe(false);
+}
+
+let accountId: string;
+let rawPayloadId: string;
+
+beforeAll(async () => {
+  await prisma.user.deleteMany({ where: { email: EMAIL } });
+  vault = (await createVaultUser(prisma, { email: EMAIL })).vault;
+  const account = await prisma.$transaction((tx) => upsertImportedAccount(tx, vault, { institutionSlug: "round-trip", durableKey: "round-trip:main", name: "Main" }));
+  accountId = account.id;
+  rawPayloadId = (await createRawPayload(prisma, vault, { kind: RawPayloadKind.CSV_TEXT, provider: "round-trip", content: "x" })).id;
+});
+
+afterAll(async () => {
+  await prisma.user.deleteMany({ where: { email: EMAIL } });
+  await prisma.institution.deleteMany({ where: { slug: { in: ["round-trip", "replay-broker"] } } });
+  await prisma.instrument.deleteMany({ where: { isin: "XS0REPLAY0001" } });
+  await prisma.$disconnect();
+});
+
+describe("transactions round-trip exactly", () => {
+  it.each([1, 2, 3])("random transactions (seed %i)", async (seed) => {
+    const r = rng(seed);
+    const instruments = await Promise.all([0, 1].map((i) => prisma.instrument.create({ data: { name: `Round trip ${seed}-${i}`, currency: "GBP" } })));
+    const inputs = Array.from({ length: 60 }, (_, i) => {
+      const quantity = nullable(r, () => exactDecimal(r));
+      return {
+        accountId,
+        rawPayloadId,
+        source: pick(r, [TransactionSource.CSV, TransactionSource.MANUAL]),
+        type: pick(r, Object.values(TransactionType)),
+        tradeDate: instant(r),
+        settleDate: nullable(r, () => instant(r)),
+        currency: pick(r, ["GBP", "USD", "GBX", "EUR"]),
+        instrumentId: nullable(r, () => pick(r, instruments).id),
+        quantity,
+        price: nullable(r, () => exactDecimal(r)),
+        amount: exactDecimal(r),
+        fees: exactDecimal(r),
+        taxes: exactDecimal(r),
+        fxRate: nullable(r, () => exactDecimal(r)),
+        externalId: nullable(r, () => text(r)),
+        description: nullable(r, () => text(r)),
+        metadata: r() < 0.3 ? null : (json(r) as Record<string, unknown>),
+        dedupKey: `round-trip-${seed}-${i}`
+      } satisfies NewTransaction;
+    });
+    const ids = await insertTransactions(prisma, vault, inputs);
+    for (const [index, id] of ids.entries()) {
+      const input = inputs[index];
+      const stored = (await getTransaction(prisma, vault, id))!;
+      expect(stored).toMatchObject({ accountId, rawPayloadId, source: input.source, type: input.type, currency: input.currency, instrumentId: input.instrumentId, externalId: input.externalId, description: input.description, dedupKey: input.dedupKey });
+      expect(stored.tradeDate.getTime()).toBe(input.tradeDate.getTime());
+      expect(stored.settleDate?.getTime() ?? null).toBe(input.settleDate?.getTime() ?? null);
+      expect(stored.metadata).toEqual(input.metadata === null ? null : JSON.parse(JSON.stringify(input.metadata)));
+      for (const field of ["quantity", "price", "fxRate", "amount", "fees", "taxes"] as const) sameDecimal(stored[field], input[field]);
+    }
+  });
+
+  it("stores each number exactly as numeric(36,12) stored it (Postgres rounds the reference)", async () => {
+    const r = rng(42);
+    const values = [...Array.from({ length: 300 }, () => wideDecimal(r)), "0.0000000000005", "-0.0000000000005", "0.0000000000004999", "-0.0000000000001", "-0", "123.4560000000000"];
+    const reference = await prisma.$queryRawUnsafe<Array<{ value: string }>>(
+      `SELECT v::numeric(36,12)::text AS value FROM unnest($1::text[]) WITH ORDINALITY AS t(v, n) ORDER BY n`,
+      values
+    );
+    for (const [index, value] of values.entries()) {
+      expect(storedNumeric(value, "x").eq(reference[index].value), value).toBe(true);
+    }
+    const ids = await insertTransactions(
+      prisma,
+      vault,
+      values.slice(0, 50).map((value, i) => ({ accountId, source: TransactionSource.MANUAL, type: TransactionType.ADJUSTMENT, tradeDate: new Date("2024-01-01T00:00:00Z"), currency: "GBP", quantity: value, amount: value, dedupKey: `numeric-${i}` }))
+    );
+    for (const [index, id] of ids.entries()) {
+      const stored = (await getTransaction(prisma, vault, id))!;
+      expect(stored.amount.eq(reference[index].value)).toBe(true);
+      expect(stored.quantity!.eq(reference[index].value)).toBe(true);
+    }
+  });
+});
+
+describe("accounts round-trip exactly", () => {
+  it("random accounts, and absent fields keep their stored values", async () => {
+    const r = rng(7);
+    for (let i = 0; i < 25; i += 1) {
+      const input = {
+        institutionSlug: "round-trip",
+        durableKey: `round-trip:${text(r)}-${i}`,
+        name: text(r),
+        accountType: pick(r, Object.values(AccountType)),
+        currency: r() < 0.3 ? undefined : pick(r, ["GBP", "USD"]),
+        externalId: r() < 0.3 ? undefined : text(r),
+        brokerAccountRef: r() < 0.3 ? undefined : text(r)
+      };
+      const created = await prisma.$transaction((tx) => upsertImportedAccount(tx, vault, input));
+      expect(await getAccount(prisma, vault, created.id)).toEqual({ ...created });
+      expect(created).toMatchObject({ name: input.name, accountType: input.accountType, currency: input.currency ?? null, externalId: input.externalId ?? null, brokerAccountRef: input.brokerAccountRef ?? null, durableKey: input.durableKey });
+      const renamed = await prisma.$transaction((tx) => upsertImportedAccount(tx, vault, { institutionSlug: input.institutionSlug, durableKey: input.durableKey, name: `${input.name} renamed` }));
+      expect(renamed).toMatchObject({ id: created.id, name: `${input.name} renamed`, accountType: created.accountType, currency: created.currency, externalId: created.externalId, brokerAccountRef: created.brokerAccountRef });
+    }
+  });
+});
+
+describe("raw payloads round-trip exactly", () => {
+  it("random content and metadata, and a sealed failure reason", async () => {
+    const r = rng(11);
+    for (let i = 0; i < 20; i += 1) {
+      const content = i === 0 ? "" : i === 1 ? "a".repeat(2_000_000) : Array.from({ length: int(r, 50) }, () => text(r)).join(",");
+      const metadata = r() < 0.2 ? undefined : (json(r, 1) as Record<string, unknown>);
+      const sourceRef = r() < 0.3 ? undefined : text(r);
+      const stored = await createRawPayload(prisma, vault, { kind: pick(r, Object.values(RawPayloadKind)), provider: text(r), sourceRef, content, metadata });
+      const read = (await getRawPayloadWithContent(prisma, vault, stored.id))!;
+      expect(read).toEqual(stored);
+      expect(read.content).toBe(content);
+      expect(read.sourceRef).toBe(sourceRef ?? null);
+      expect(read.metadata).toEqual(metadata === undefined ? null : JSON.parse(JSON.stringify(metadata)));
+      expect(read.sizeBytes).toBe(Buffer.byteLength(content, "utf8"));
+    }
+    const failing = await createRawPayload(prisma, vault, { kind: RawPayloadKind.MANUAL_JSON, provider: "manual", content: "{" });
+    expect(await failRawPayload(prisma, vault, failing.id, "Request body must be valid JSON ü")).toBe(true);
+    expect(await getRawPayload(prisma, vault, failing.id)).toMatchObject({ replayStatus: "FAILED", errorMessage: "Request body must be valid JSON ü" });
+    expect(await failRawPayload(prisma, vault, failing.id, "again")).toBe(false);
+  });
+});
+
+describe("import batches and rows round-trip exactly", () => {
+  it("random canonical rows, errors, and dedupe keys, through a commit-time update", async () => {
+    const r = rng(13);
+    const raw = await createRawPayload(prisma, vault, { kind: RawPayloadKind.CSV_TEXT, provider: "round-trip", content: "rows" });
+    const rows: NewImportRow[] = Array.from({ length: 30 }, (_, i) => ({
+      rowNumber: i + 1,
+      disposition: pick(r, Object.values(ImportRowDisposition)),
+      canonical: json(r),
+      errors: r() < 0.5 ? null : [text(r), text(r)],
+      dedupKey: r() < 0.2 ? null : `h:${digits(r, 16)}`,
+      transactionId: null
+    }));
+    const filename = r() < 0.5 ? null : text(r);
+    const created = await createImportBatch(prisma, vault, { rawPayloadId: raw.id, source: TransactionSource.CSV, filename, counts: { insertedCount: 1, duplicateCount: 2, conflictCount: 3, errorCount: 4 }, rows });
+    const read = (await getImportBatchWithRows(prisma, vault, created.id))!;
+    expect(read).toEqual(created);
+    expect(read.filename).toBe(filename);
+    expect(read.rows.map(({ rowNumber, disposition, canonical, errors, dedupKey, transactionId }) => ({ rowNumber, disposition, canonical, errors, dedupKey, transactionId }))).toEqual(rows);
+    await updateImportRow(prisma, vault, read.rows[0], { disposition: ImportRowDisposition.CONFLICT, dedupKey: "e:changed", transactionId: null, errors: ["amount"] });
+    expect((await getImportBatchWithRows(prisma, vault, created.id))!.rows[0]).toMatchObject({ disposition: "CONFLICT", dedupKey: "e:changed", errors: ["amount"], canonical: rows[0].canonical });
+  });
+});
+
+describe("replay from the stored raw payload", () => {
+  it("re-parsing the stored content stages every row as a duplicate of the ledger it built", async () => {
+    const csv = [
+      "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
+      "Deposit,2024-05-01T09:00:00Z,,,,,,GBP,1000.123456789012,GBP,rp-0",
+      "Market buy,2024-05-02T10:00:00.123Z,XS0REPLAY0001,RPLY,Replay plc,3.333333333333,123.456789,GBP,370.37036,GBP,rp-1"
+    ].join("\n");
+    const options = { institutionSlug: "replay-broker", accountName: "Replay ISA", accountType: AccountType.ISA, accountCurrency: "GBP", durableAccountKey: "replay-isa" };
+    const raw = await createRawPayload(prisma, vault, { kind: RawPayloadKind.CSV_TEXT, provider: "replay-broker", sourceRef: "replay.csv", content: csv });
+    const preview = await createImportPreview({ prisma, vault, filename: "replay.csv", rawPayloadId: raw.id, provider: "replay-broker", source: TransactionSource.CSV, transactions: parseTransactionsCsv(csv, options) });
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    expect(committed.insertedCount).toBe(2);
+    const before = (await listLedger(prisma, vault)).length;
+
+    const stored = (await getRawPayloadWithContent(prisma, vault, committed.rawPayloadId))!;
+    expect(stored.content).toBe(csv);
+    const again = await createRawPayload(prisma, vault, { kind: stored.kind, provider: stored.provider, sourceRef: "replay-again.csv", content: stored.content });
+    const replay = await createImportPreview({ prisma, vault, filename: "replay-again.csv", rawPayloadId: again.id, provider: stored.provider, source: TransactionSource.CSV, transactions: parseTransactionsCsv(stored.content, options) });
+    expect(replay.rows.map((row) => row.disposition)).toEqual(["DUPLICATE", "DUPLICATE"]);
+    expect((await commitImportBatch(prisma, vault, replay.id)).insertedCount).toBe(0);
+    expect((await listLedger(prisma, vault)).length).toBe(before);
+  });
+});

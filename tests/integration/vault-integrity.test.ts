@@ -1,0 +1,215 @@
+/**
+ * Integrity guardrails for the converted tables (docs/PRIVACY_MODEL.md "Integrity", PLAN WP5
+ * "Tests"):
+ *
+ * - One user's key cannot open another user's rows: the repositories never return them, and
+ *   opening the ciphertext with the other user's key fails.
+ * - A ciphertext moved to another row, another column, or another user fails to open.
+ * - A changed plaintext column with economic meaning (a transaction's type, trade date,
+ *   account, or source; a batch's source or raw payload; a raw payload's kind; a row's
+ *   disposition) or a changed blind index is detected on read.
+ *
+ * Rows are written through the real import path. All values are synthetic.
+ */
+import { AccountType, PrismaClient, RawPayloadKind, TransactionSource } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { parseTransactionsCsv } from "@/lib/import/csv";
+import { loadTransactions } from "@/lib/ledger/loader";
+import { commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { storeRawPayload } from "@/lib/raw-payloads";
+import type { VaultContext } from "@/lib/vault/context";
+import { VaultCryptoError } from "@/lib/vault/crypto";
+import { getAccount, getAccounts, listAccounts, ACCOUNT_PAYLOAD } from "@/lib/vault/repos/accounts";
+import { getImportBatchWithRows, listImportBatches } from "@/lib/vault/repos/import-batches";
+import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+import { getTransaction, listLedger, TRANSACTION_PAYLOAD } from "@/lib/vault/repos/transactions";
+import { openColumn, VaultIntegrityError } from "@/lib/vault/rows";
+import { seedAccount } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
+if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
+
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+const fixture = [
+  "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
+  "Deposit,2024-01-01T09:00:00Z,,,,,,GBP,1000,GBP,int-0",
+  "Market buy,2024-01-02T10:00:00Z,XS0INTEGRITY1,INTG,Integrity Holdings plc,10,90,GBP,900,GBP,int-1"
+].join("\n");
+
+type User = { id: string; vault: VaultContext };
+
+async function importFor(user: User, durableKey: string) {
+  const raw = await storeRawPayload({ prisma, vault: user.vault, kind: RawPayloadKind.CSV_TEXT, provider: "integrity-broker", sourceRef: `${durableKey}.csv`, content: fixture });
+  const transactions = parseTransactionsCsv(fixture, { institutionSlug: "integrity-broker", accountName: `Integrity ${durableKey}`, accountType: AccountType.ISA, accountCurrency: "GBP", durableAccountKey: durableKey });
+  const preview = await createImportPreview({ prisma, vault: user.vault, filename: `${durableKey}.csv`, rawPayloadId: raw.id, provider: "integrity-broker", source: TransactionSource.CSV, transactions });
+  return commitImportBatch(prisma, user.vault, preview.id);
+}
+
+let alice: User;
+let bob: User;
+
+async function reset() {
+  await prisma.user.deleteMany({ where: { email: { in: ["integrity-alice@example.test", "integrity-bob@example.test"] } } });
+  await prisma.instrument.deleteMany({ where: { isin: "XS0INTEGRITY1" } });
+  await prisma.institution.deleteMany({ where: { slug: "integrity-broker" } });
+}
+
+beforeAll(async () => {
+  await prisma.$connect();
+});
+
+beforeEach(async () => {
+  await reset();
+  const a = await createVaultUser(prisma, { email: "integrity-alice@example.test" });
+  const b = await createVaultUser(prisma, { email: "integrity-bob@example.test" });
+  alice = { id: a.user.id, vault: a.vault };
+  bob = { id: b.user.id, vault: b.vault };
+});
+
+afterAll(async () => {
+  await reset();
+  await prisma.$disconnect();
+});
+
+async function expectCrypto(promise: Promise<unknown>) {
+  await expect(promise).rejects.toBeInstanceOf(VaultCryptoError);
+}
+
+async function expectIntegrity(promise: Promise<unknown>, field: string) {
+  await expect(promise).rejects.toBeInstanceOf(VaultIntegrityError);
+  await expect(promise).rejects.toMatchObject({ field });
+}
+
+describe("one user's key cannot open another user's rows", () => {
+  it("the repositories return nothing of another user's", async () => {
+    const batch = await importFor(alice, "alice-isa");
+    const [tx] = await listLedger(prisma, alice.vault);
+    const [account] = await listAccounts(prisma, alice.vault);
+    expect(await getTransaction(prisma, bob.vault, tx.id)).toBeNull();
+    expect(await getAccount(prisma, bob.vault, account.id)).toBeNull();
+    expect(await getAccounts(prisma, bob.vault, [account.id])).toEqual([]);
+    expect(await getRawPayload(prisma, bob.vault, batch.rawPayloadId)).toBeNull();
+    expect(await getImportBatchWithRows(prisma, bob.vault, batch.id)).toBeNull();
+    expect(await listLedger(prisma, bob.vault)).toEqual([]);
+    expect(await listImportBatches(prisma, bob.vault)).toEqual([]);
+  });
+
+  it("opening the ciphertext with another user's key fails", async () => {
+    await importFor(alice, "alice-isa");
+    const stored = await prisma.transaction.findFirstOrThrow({ where: { userId: alice.id }, select: { id: true, payload: true } });
+    expect(openColumn(alice.vault, TRANSACTION_PAYLOAD, { table: "Transaction", column: "payload", rowId: stored.id }, stored.payload).dedupKey).toMatch(/^e:/);
+    expect(() => openColumn(bob.vault, TRANSACTION_PAYLOAD, { table: "Transaction", column: "payload", rowId: stored.id }, stored.payload)).toThrow(VaultCryptoError);
+    const account = await prisma.account.findFirstOrThrow({ where: { userId: alice.id }, select: { id: true, payload: true } });
+    expect(() => openColumn(bob.vault, ACCOUNT_PAYLOAD, { table: "Account", column: "payload", rowId: account.id }, account.payload)).toThrow(VaultCryptoError);
+  });
+
+  it("two users importing the same file neither collide nor correlate", async () => {
+    await importFor(alice, "same-key");
+    await importFor(bob, "same-key");
+    const [a, b] = await Promise.all([alice, bob].map((user) => prisma.transaction.findMany({ where: { userId: user.id }, select: { importIdentity: true, instrumentIndex: true }, orderBy: { tradeDate: "asc" } })));
+    expect(a).toHaveLength(2);
+    expect(b).toHaveLength(2);
+    const aValues = new Set(a.flatMap((row) => [row.importIdentity, row.instrumentIndex]).filter(Boolean));
+    expect(b.flatMap((row) => [row.importIdentity, row.instrumentIndex]).filter((value) => value && aValues.has(value))).toEqual([]);
+    const [aAccount, bAccount] = await Promise.all([alice, bob].map((user) => prisma.account.findFirstOrThrow({ where: { userId: user.id }, select: { identityIndex: true } })));
+    expect(aAccount.identityIndex).not.toBe(bAccount.identityIndex);
+    const [aRaw, bRaw] = await Promise.all([alice, bob].map((user) => prisma.rawPayload.findFirstOrThrow({ where: { userId: user.id }, select: { contentIndex: true } })));
+    expect(aRaw.contentIndex).not.toBe(bRaw.contentIndex);
+  });
+});
+
+describe("a moved ciphertext fails to open", () => {
+  it("to another row", async () => {
+    await importFor(alice, "alice-isa");
+    const [first, second] = await prisma.transaction.findMany({ where: { userId: alice.id }, select: { id: true, payload: true }, orderBy: { tradeDate: "asc" } });
+    await prisma.transaction.update({ where: { id: second.id }, data: { payload: first.payload } });
+    await expectCrypto(getTransaction(prisma, alice.vault, second.id));
+    await expectCrypto(loadTransactions(prisma, alice.vault));
+  });
+
+  it("to another column", async () => {
+    const batch = await importFor(alice, "alice-isa");
+    const stored = await prisma.rawPayload.findUniqueOrThrow({ where: { id: batch.rawPayloadId }, select: { payload: true, content: true } });
+    await prisma.rawPayload.update({ where: { id: batch.rawPayloadId }, data: { content: stored.payload } });
+    await expectCrypto(getRawPayloadWithContent(prisma, alice.vault, batch.rawPayloadId));
+    await prisma.rawPayload.update({ where: { id: batch.rawPayloadId }, data: { content: stored.content, payload: stored.content } });
+    await expectCrypto(getRawPayload(prisma, alice.vault, batch.rawPayloadId));
+  });
+
+  it("to another user", async () => {
+    await importFor(alice, "alice-isa");
+    const bobAccount = await seedAccount(prisma, bob.vault, { institutionSlug: "integrity-broker", name: "Bob ISA", durableKey: "integrity-broker:bob" });
+    const moved = await prisma.transaction.findFirstOrThrow({ where: { userId: alice.id }, select: { id: true } });
+    await prisma.transaction.update({ where: { id: moved.id }, data: { userId: bob.id, accountId: bobAccount.id, importBatchId: null, rawPayloadId: null } });
+    await expectCrypto(getTransaction(prisma, bob.vault, moved.id));
+    await expectCrypto(listLedger(prisma, bob.vault));
+  });
+});
+
+describe("a tampered plaintext column is detected through its authenticated copy", () => {
+  async function firstBuy(user: User) {
+    return prisma.transaction.findFirstOrThrow({ where: { userId: user.id, type: "BUY" }, select: { id: true } });
+  }
+
+  it("a transaction's type", async () => {
+    await importFor(alice, "alice-isa");
+    const { id } = await firstBuy(alice);
+    await prisma.transaction.update({ where: { id }, data: { type: "SELL" } });
+    await expectIntegrity(getTransaction(prisma, alice.vault, id), "type");
+    await expectIntegrity(loadTransactions(prisma, alice.vault), "type");
+  });
+
+  it("a transaction's trade date", async () => {
+    await importFor(alice, "alice-isa");
+    const { id } = await firstBuy(alice);
+    await prisma.transaction.update({ where: { id }, data: { tradeDate: new Date("2024-01-02T10:00:00.001Z") } });
+    await expectIntegrity(getTransaction(prisma, alice.vault, id), "tradeDate");
+  });
+
+  it("a transaction's account", async () => {
+    await importFor(alice, "alice-isa");
+    const other = await seedAccount(prisma, alice.vault, { institutionSlug: "integrity-broker", name: "Alice GIA", durableKey: "integrity-broker:alice-gia" });
+    const { id } = await firstBuy(alice);
+    await prisma.transaction.update({ where: { id }, data: { accountId: other.id } });
+    await expectIntegrity(getTransaction(prisma, alice.vault, id), "accountId");
+  });
+
+  it("a transaction's source", async () => {
+    await importFor(alice, "alice-isa");
+    const { id } = await firstBuy(alice);
+    await prisma.transaction.update({ where: { id }, data: { source: "MANUAL" } });
+    await expectIntegrity(getTransaction(prisma, alice.vault, id), "source");
+  });
+
+  it("a transaction's blind indexes", async () => {
+    await importFor(alice, "alice-isa");
+    const [deposit, buy] = await prisma.transaction.findMany({ where: { userId: alice.id }, select: { id: true, instrumentIndex: true, importIdentity: true }, orderBy: { tradeDate: "asc" } });
+    await prisma.transaction.update({ where: { id: deposit.id }, data: { instrumentIndex: buy.instrumentIndex } });
+    await expectIntegrity(getTransaction(prisma, alice.vault, deposit.id), "instrumentIndex");
+    await prisma.transaction.update({ where: { id: deposit.id }, data: { instrumentIndex: null, importIdentity: "AAAAAAAAAAAAAAAAAAAAAA" } });
+    await expectIntegrity(getTransaction(prisma, alice.vault, deposit.id), "importIdentity");
+  });
+
+  it("an account's identity index", async () => {
+    await importFor(alice, "alice-isa");
+    const account = await prisma.account.findFirstOrThrow({ where: { userId: alice.id }, select: { id: true } });
+    await prisma.account.update({ where: { id: account.id }, data: { identityIndex: "AAAAAAAAAAAAAAAAAAAAAA" } });
+    await expectIntegrity(getAccount(prisma, alice.vault, account.id), "identityIndex");
+  });
+
+  it("a raw payload's kind and an import batch's source", async () => {
+    const batch = await importFor(alice, "alice-isa");
+    await prisma.rawPayload.update({ where: { id: batch.rawPayloadId }, data: { kind: "MANUAL_JSON" } });
+    await expectIntegrity(getRawPayload(prisma, alice.vault, batch.rawPayloadId), "kind");
+    await prisma.importBatch.update({ where: { id: batch.id }, data: { source: "MANUAL" } });
+    await expectIntegrity(getImportBatchWithRows(prisma, alice.vault, batch.id), "source");
+  });
+
+  it("an import row's disposition", async () => {
+    const batch = await importFor(alice, "alice-isa");
+    await prisma.importRow.update({ where: { id: batch.rows[0].id }, data: { disposition: "INVALID" } });
+    await expectIntegrity(getImportBatchWithRows(prisma, alice.vault, batch.id), "disposition");
+  });
+});
