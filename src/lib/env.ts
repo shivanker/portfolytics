@@ -22,8 +22,6 @@ const envSchema = z.object({
     .default("postgresql://portfolytics:portfolytics@localhost:5442/portfolytics?schema=public"),
   /** Bearer secret for `GET /api/cron/market-data`; without it the route refuses every call. */
   CRON_SECRET: optionalString(z.string().min(16)),
-  BOOTSTRAP_EMAIL: z.string().email().optional(),
-  BOOTSTRAP_PASSWORD: z.string().optional(),
 
   // Market data (docs/analytics/TECH_PLAN.md section 10.1). Outbound fetches happen only
   // when MARKET_DATA_ENABLED is exactly "true"; compose sets it, other contexts default off.
@@ -47,8 +45,6 @@ export const env = envSchema.parse({
   AUTH_SECRET: process.env.AUTH_SECRET,
   DATABASE_URL: process.env.DATABASE_URL,
   CRON_SECRET: process.env.CRON_SECRET,
-  BOOTSTRAP_EMAIL: process.env.BOOTSTRAP_EMAIL,
-  BOOTSTRAP_PASSWORD: process.env.BOOTSTRAP_PASSWORD,
   MARKET_DATA_ENABLED: process.env.MARKET_DATA_ENABLED,
   MARKET_DATA_ALLOW_NETWORK_IN_TESTS: process.env.MARKET_DATA_ALLOW_NETWORK_IN_TESTS,
   YAHOO_CHART_BASE_URL: process.env.YAHOO_CHART_BASE_URL,
@@ -59,6 +55,16 @@ export const env = envSchema.parse({
   MARKET_DATA_MIN_INTERVAL_MS: process.env.MARKET_DATA_MIN_INTERVAL_MS,
   ANALYTICS_DEMO_DATA: process.env.ANALYTICS_DEMO_DATA
 });
+
+/**
+ * The sign-up settings (`src/lib/security/config.ts` interprets them). Read on every call,
+ * not at module load, so a changed environment (or a test's stub) takes effect at once.
+ */
+export type SignUpEnv = { SIGNUP_MODE?: string; SIGNUP_INVITE_CODE?: string };
+
+export function readSignUpEnv(source: Readonly<Record<string, string | undefined>> = process.env): SignUpEnv {
+  return { SIGNUP_MODE: source.SIGNUP_MODE, SIGNUP_INVITE_CODE: source.SIGNUP_INVITE_CODE };
+}
 
 /** The market-data settings WP1's `createDefaultMarketDataProviders(env)` consumes. */
 export type MarketDataEnv = Pick<

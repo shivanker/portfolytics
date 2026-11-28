@@ -7,13 +7,13 @@
  * - `AUTH_SECRET` (at least 32 characters; via `src/lib/env.ts`): the cookie keys are derived
  *   from it. A production server refuses the development default. See `session-token.ts` for
  *   rotation.
- * - `SIGNUP_MODE`: `closed` (default; only `scripts/bootstrap-user.ts` creates users),
+ * - `SIGNUP_MODE` (via `readSignUpEnv` in `src/lib/env.ts`): `closed` (default; only `scripts/bootstrap-user.ts` creates users),
  *   `invite` (sign-up needs `SIGNUP_INVITE_CODE`), or `open`.
  * - `SIGNUP_INVITE_CODE`: the shared invite code for `invite` mode, at least 16 characters.
  *   Invite mode without a valid code behaves as closed.
  */
 import { z } from "zod";
-import { env } from "@/lib/env";
+import { env, readSignUpEnv, type SignUpEnv } from "@/lib/env";
 import { serverSecretKey, type ServerSecretKey } from "@/lib/vault/crypto";
 import { KNOWN_DEVICE_MAX_AGE_SECONDS, SESSION_MAX_AGE_SECONDS } from "@/lib/security/session-token";
 
@@ -86,7 +86,7 @@ export interface SignUpPolicy {
 const modeSchema = z.preprocess((value) => (value === "" ? undefined : value), z.enum(["closed", "invite", "open"]).default("closed"));
 
 /** The configured sign-up policy. A malformed `SIGNUP_MODE` reads as closed. */
-export function signUpPolicy(source: Readonly<Record<string, string | undefined>> = process.env): SignUpPolicy {
+export function signUpPolicy(source: SignUpEnv = readSignUpEnv()): SignUpPolicy {
   const parsed = modeSchema.safeParse(source.SIGNUP_MODE);
   const mode: SignUpMode = parsed.success ? parsed.data : "closed";
   if (mode !== "invite") return { mode, inviteCode: null };
