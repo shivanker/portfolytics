@@ -822,7 +822,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     } else if (link.status === "PRICE_CHECK_FAILED") {
       kind = "PRICE_CHECK_FAILED";
       severity = "warn";
-      reason = "PRICE_CHECK_FAILED";
+      reason = link.userPriceCheck === "FAILED" ? "USER_PRICE_CHECK_FAILED" : "PRICE_CHECK_FAILED";
     } else if (isMarketLink(link) && (!link.quoteCurrency || !(inputs.prices.get(link.marketSymbolId)?.length))) {
       kind = "UNRESOLVED_SYMBOL";
       reason = link.quoteCurrency ? "LISTING_HAS_NO_CLOSES" : "LISTING_HAS_NO_CURRENCY";
@@ -830,7 +830,9 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     if (!kind) continue;
     const label = instrumentLabel(instrumentId);
     const message =
-      kind === "PRICE_CHECK_FAILED"
+      reason === "USER_PRICE_CHECK_FAILED"
+        ? `${label}: the market listing it is linked to disagrees with your own trade prices, so it is valued from ledger prices (an estimate).`
+        : kind === "PRICE_CHECK_FAILED"
         ? `${label}: the candidate market listing disagrees with the ledger's trade prices, so it is valued from ledger prices.`
         : reason === "NO_LINK"
           ? `${label} has not been matched to a market listing yet, so it is valued from ledger prices.`

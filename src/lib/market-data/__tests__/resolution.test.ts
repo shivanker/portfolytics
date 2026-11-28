@@ -118,31 +118,40 @@ describe("OpenFIGI exchange codes", () => {
 describe("candidate order", () => {
   const listings: FigiListing[] = [{ ticker: "ROG", exchCode: "SW", name: "ROCHE HOLDING AG-GENUSSCHEIN", securityType: "Common Stock", marketSector: "Equity" }];
 
-  it("tries ledger symbol, then exchange suffix, then OpenFIGI by FIGI", () => {
+  // Review finding 4: the strong identifier's listings come before the symbol the file gave.
+  it("tries OpenFIGI by FIGI first, then the ledger symbol, then the exchange suffix", () => {
     const candidates = candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", figi: "BBG000000001" }), listings);
     expect(candidates).toEqual([
+      { symbol: "ROG.SW", method: "openfigi_figi" },
       { symbol: "ROP.SE", method: "ledger_symbol" },
-      { symbol: "ROP.SW", method: "exchange_suffix" },
-      { symbol: "ROG.SW", method: "openfigi_figi" }
+      { symbol: "ROP.SW", method: "exchange_suffix" }
     ]);
   });
 
-  it("uses OpenFIGI by ISIN only when there is no FIGI", () => {
+  it("without OpenFIGI listings, tries the ledger symbol, then the exchange suffix", () => {
+    const candidates = candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", figi: "BBG000000001" }), []);
+    expect(candidates).toEqual([
+      { symbol: "ROP.SE", method: "ledger_symbol" },
+      { symbol: "ROP.SW", method: "exchange_suffix" }
+    ]);
+  });
+
+  it("uses OpenFIGI by ISIN only when there is no FIGI, still before the file's symbol", () => {
     const withIsin = candidateSymbols(instrument({ symbol: "FUND", currency: "CHF", isin: "CH0000000001" }), listings);
     expect(withIsin).toEqual([
-      { symbol: "FUND", method: "ledger_symbol" },
-      { symbol: "ROG.SW", method: "openfigi_isin" }
+      { symbol: "ROG.SW", method: "openfigi_isin" },
+      { symbol: "FUND", method: "ledger_symbol" }
     ]);
     expect(figiJobFor(instrument({ figi: "BBG1", isin: "X" }))).toEqual({ idType: "ID_BB_GLOBAL", idValue: "BBG1" });
     expect(figiJobFor(instrument({ isin: "IE00BK5BQT80" }))).toEqual({ idType: "ID_ISIN", idValue: "IE00BK5BQT80" });
     expect(figiJobFor(instrument({}))).toBeNull();
   });
 
-  it("skips duplicate candidates", () => {
+  it("skips duplicate candidates (the identifier's method wins)", () => {
     const candidates = candidateSymbols(instrument({ symbol: "NVDA", exchange: "XNAS", figi: "BBG000BBJQV0" }), [
       { ticker: "NVDA", exchCode: "US", name: null, securityType: null, marketSector: null }
     ]);
-    expect(candidates).toEqual([{ symbol: "NVDA", method: "ledger_symbol" }]);
+    expect(candidates).toEqual([{ symbol: "NVDA", method: "openfigi_figi" }]);
   });
 });
 

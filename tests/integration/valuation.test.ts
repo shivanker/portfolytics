@@ -209,6 +209,43 @@ describe.sequential("valuation against Postgres", () => {
     expect(day.value.toString()).toBe("712.5");
   });
 
+  // Review finding 4: a link someone else resolved is a market price for this user only when
+  // this user's own priced trades agree with it.
+  it("values a user from a shared link only when their own trades pass the cross-check", async () => {
+    const shared = await createInstrument("SHRD", "GBP");
+    await createListing("test-wp9-mkt-SHRD", "SHRD.L", "GBP", { "2024-01-02": "100", "2024-01-03": "101", "2024-01-04": "102", "2024-01-05": "103", "2024-01-08": "104", "2024-01-09": "105" });
+    await linkInstrument(shared.id, "test-wp9-mkt-SHRD");
+    const buyer = async (email: string, price: string | null, type: TransactionType = "BUY") => {
+      const user = await createUser(email);
+      const account = await createT212Account(user.vault);
+      const base = { vault: user.vault, accountId: account.id };
+      await addTransaction({ ...base, type: "DEPOSIT", date: "2024-01-02", amount: "5000" });
+      await addTransaction({ ...base, instrumentId: shared.id, type, date: "2024-01-03", quantity: "10", price, amount: price ? `-${Number(price) * 10}` : "0" });
+      const result = await rebuildValuation(prisma, user.vault, { now: NOW });
+      return (await storedRows(user.vault, result.runId))!;
+    };
+
+    // The user whose trades agree (as the resolving user's did) is valued at market.
+    const agrees = await buyer("shared-agrees@example.com", "101.4");
+    expect(agrees.positions.find((row) => row.date === "2024-01-09")).toMatchObject({ priceSource: "MARKET" });
+    expect(agrees.positions.find((row) => row.date === "2024-01-09")!.price?.toString()).toBe("105");
+    expect(agrees.issues.filter((issue) => issue.kind === "PRICE_CHECK_FAILED")).toEqual([]);
+
+    // A user whose own trades say the listing is another security: an estimate with an issue.
+    const disagrees = await buyer("shared-disagrees@example.com", "252.5");
+    const last = disagrees.positions.find((row) => row.date === "2024-01-09")!;
+    expect(last.priceSource).not.toBe("MARKET");
+    expect(last.price?.toString()).toBe("252.5");
+    const issue = disagrees.issues.find((entry) => entry.kind === "PRICE_CHECK_FAILED")!;
+    expect(issue).toMatchObject({ severity: "warn", instrumentId: shared.id, detail: expect.objectContaining({ reason: "USER_PRICE_CHECK_FAILED", linkStatus: "PRICE_CHECK_FAILED" }) });
+    // The shared link itself is unchanged for everyone else.
+    expect((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: shared.id } })).status).toBe("RESOLVED");
+
+    // With no priced trade to compare (shares transferred in), the link is used as before.
+    const transferred = await buyer("shared-transferred@example.com", null, "TRANSFER_IN");
+    expect(transferred.positions.find((row) => row.date === "2024-01-09")).toMatchObject({ priceSource: "MARKET" });
+  });
+
   it("builds the golden portfolio through rebuildValuation and stores the unit expectations", async () => {
     const { user, xyz } = await seedGolden();
     const result = await rebuildValuation(prisma, user.vault, { now: NOW });

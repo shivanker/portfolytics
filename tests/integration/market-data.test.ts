@@ -425,7 +425,8 @@ describe("market-data refresh", () => {
 });
 
 describe("symbol resolution", () => {
-  it("falls through ledger symbol → exchange suffix → OpenFIGI", async () => {
+  // Review finding 4: the FIGI's listing is tried before the symbol the file gave.
+  it("tries OpenFIGI's listing for the FIGI before the ledger symbol and its exchange suffix", async () => {
     const { prices, ids, providers } = fakeProviders();
     const context = await createContext();
     const instrument = await createInstrument({ symbol: "ABC", exchange: null, currency: "GBP", figi: "BBG00TESTABC" });
@@ -438,11 +439,8 @@ describe("symbol resolution", () => {
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_figi" });
     expect(link.marketSymbol).toMatchObject({ symbol: "ABCD.L", quoteCurrency: "GBX" });
-    expect((link.candidates as Array<{ symbol: string; outcome: string }>).map((candidate) => `${candidate.symbol}:${candidate.outcome}`)).toEqual([
-      "ABC:not_found",
-      "ABC.L:not_found",
-      "ABCD.L:passed"
-    ]);
+    expect((link.candidates as Array<{ symbol: string; outcome: string }>).map((candidate) => `${candidate.symbol}:${candidate.outcome}`)).toEqual(["ABCD.L:passed"]);
+    expect(prices.calls.map((call) => call.symbol)).toEqual(["ABCD.L"]);
     expect(link.providerHints).toEqual({ figiSecurityType: "ETP", figiMarketSector: "Equity", figiExchCode: "LN", figiName: "ABC TEST PLC", yahooInstrumentType: "EQUITY" });
     // Only identifiers left the host.
     expect(ids.calls).toEqual([[{ idType: "ID_BB_GLOBAL", idValue: "BBG00TESTABC" }]]);

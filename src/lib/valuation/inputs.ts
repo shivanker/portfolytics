@@ -3,6 +3,9 @@ import type { LocalDate } from "@/lib/analytics/types";
 import { fromDbDate, todayIn, toDbDate, toLocalDate } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
 import { loadAccounts, loadPositionEvidence, loadTransactions } from "@/lib/ledger/loader";
+import { crossCheckTrades } from "@/lib/market-data/cross-check";
+import type { PricedTrade } from "@/lib/market-data/facts";
+import { createEcbLookup } from "@/lib/market-data/fx";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
 
@@ -34,6 +37,12 @@ export type ValuationLink = {
   quoteCurrency: string | null;
   /** The provider symbol of the linked listing (for issue text and `explain`). */
   symbol?: string | null;
+  /**
+   * Set when this user's own priced trades disagree with the listing a shared link names (the
+   * link's status is then reported as PRICE_CHECK_FAILED for this user only, so the position is
+   * valued from ledger prices, an estimate, with an issue). See `applyUserPriceChecks`.
+   */
+  userPriceCheck?: "FAILED";
 };
 
 export type ValuationInputs = {
@@ -159,10 +168,11 @@ export async function loadValuationInputs(
   const linkRows = instrumentIds.length
     ? await prisma.instrumentMarketLink.findMany({
         where: { instrumentId: { in: instrumentIds } },
-        include: { marketSymbol: { select: { symbol: true, quoteCurrency: true } } }
+        include: { marketSymbol: { select: { symbol: true, quoteCurrency: true, exchangeTimezone: true } } }
       })
     : [];
   const links = new Map<string, ValuationLink>();
+  const exchangeTimeZones = new Map<string, string | null>();
   for (const link of linkRows) {
     links.set(link.instrumentId, {
       marketSymbolId: link.marketSymbolId,
@@ -170,6 +180,7 @@ export async function loadValuationInputs(
       quoteCurrency: link.marketSymbol?.quoteCurrency ?? null,
       symbol: link.marketSymbol?.symbol ?? null
     });
+    if (link.marketSymbolId) exchangeTimeZones.set(link.marketSymbolId, link.marketSymbol?.exchangeTimezone ?? null);
   }
 
   const listingIds = [
@@ -232,6 +243,9 @@ export async function loadValuationInputs(
     if (!existing || (ecb && !existing.ecb)) fxByKey.set(key, { date, quote: row.quote, rate: D(row.rate), ecb });
   }
 
+  const fxRowList = [...fxByKey.values()].map(({ date, quote, rate }) => ({ date, quote, rate }));
+  applyUserPriceChecks({ links, prices, exchangeTimeZones, fxRows: fxRowList, transactions: rows });
+
   // Latest broker evidence per instrument and day.
   const anchorsByKey = new Map<string, { instrumentId: string; date: LocalDate; price: Decimal; currency: string; asOf: number }>();
   for (const row of snapshotRows) {
@@ -259,9 +273,55 @@ export async function loadValuationInputs(
     links,
     prices,
     providerSplits,
-    fxRows: [...fxByKey.values()].map(({ date, quote, rate }) => ({ date, quote, rate })),
+    fxRows: fxRowList,
     snapshotAnchors: [...anchorsByKey.values()]
       .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.instrumentId < b.instrumentId ? -1 : 1))
       .map(({ instrumentId, date, price, currency }) => ({ instrumentId, date, price, currency }))
   };
+}
+
+/**
+ * Review finding 4: a shared link is resolved once, by whichever user imported the instrument
+ * first, and cross-checked against that user's trades only. So for every user it values, the
+ * valuation runs the same cross-check against this user's own priced trades (BUY and SELL with
+ * a positive price) and the listing's stored closes, in this user's request. When the check
+ * fails, the link counts as PRICE_CHECK_FAILED for this user: the position is valued from ledger
+ * prices (an estimate) with an issue, never from the listing's closes. A user whose trades agree,
+ * or who has no priced trades to compare, is valued from the link as before.
+ *
+ * Stored closes carry no session range, so each trade's deviation is its distance from the close
+ * (the resolution check, with a provider's range, can only be more lenient).
+ */
+export function applyUserPriceChecks(params: {
+  links: Map<string, ValuationLink>;
+  prices: Map<string, Array<{ date: LocalDate; close: Decimal }>>;
+  exchangeTimeZones: Map<string, string | null>;
+  fxRows: Array<{ date: LocalDate; quote: string; rate: Decimal }>;
+  transactions: ReadonlyArray<{ instrumentId: string | null; type: string; tradeDate: Date; price: Decimal | null; currency: string }>;
+}): void {
+  const trades = new Map<string, PricedTrade[]>();
+  for (const tx of params.transactions) {
+    if (!tx.instrumentId || (tx.type !== "BUY" && tx.type !== "SELL") || !tx.price || !tx.price.gt(0)) continue;
+    const link = params.links.get(tx.instrumentId);
+    if (!isMarketLink(link)) continue;
+    let list = trades.get(tx.instrumentId);
+    if (!list) trades.set(tx.instrumentId, (list = []));
+    list.push({ tradeDate: tx.tradeDate, price: tx.price.toString(), currency: tx.currency });
+  }
+  if (trades.size === 0) return;
+  let fx: ReturnType<typeof createEcbLookup> | null = null;
+  for (const [instrumentId, list] of trades) {
+    const link = params.links.get(instrumentId);
+    if (!isMarketLink(link) || !link.quoteCurrency) continue;
+    const closes = params.prices.get(link.marketSymbolId);
+    if (!closes?.length) continue;
+    const check = crossCheckTrades({
+      trades: list,
+      closes,
+      quoteCurrency: link.quoteCurrency,
+      timeZone: params.exchangeTimeZones.get(link.marketSymbolId) ?? "UTC",
+      fx: (fx ??= createEcbLookup(params.fxRows))
+    });
+    if (check.passed === false) params.links.set(instrumentId, { ...link, status: "PRICE_CHECK_FAILED", userPriceCheck: "FAILED" });
+  }
 }
