@@ -64,7 +64,7 @@ an unlocked script, never by an operator alone.
 | WP0 | Repository bootstrap, scrubbed import, plan | done |
 | WP1 | Strip to a statement-only core without a worker | done |
 | WP2 | Vault crypto library and logger | done |
-| WP3 | In-memory analytics, valuation snapshot, shared market-data needs | not started |
+| WP3 | In-memory analytics, valuation snapshot, shared market-data needs | done |
 | WP4 | Sign-up, sign-in, sessions, and the key ceremony | not started |
 | WP5 | Encrypted schema, vault repositories, guardrail tests | not started |
 | WP6 | Statement formats and upload flow | not started |
@@ -264,6 +264,57 @@ same facts on the snapshot.
 **Acceptance**: every valuation and analytics test passes with its original expected values;
 the latency target holds; no raw SQL or Prisma query outside the loader module reads a
 private table from valuation, analytics, or market-data code; all checks green.
+
+**Outcome (done 2026-11-28).** Built as specified; `docs/ARCHITECTURE.md` "Ledger Loader",
+"Valuation Snapshot", "Market Data", and "Inline Jobs And The Cron Route" are the reference.
+Every valuation and analytics test kept its expected figures; tests that read the dropped
+tables assert the same facts on the decoded snapshot. Two temporary tests (in the history of
+this package) proved the decoded snapshot equals the old table rows field for field and that
+every in-memory reader returns exactly what its SQL predecessor returned. Notes for WP5:
+
+- **Loader** (`src/lib/ledger/loader.ts`): `loadAccounts`, `loadTransactions` (whole ledger,
+  trade date, creation, id), `loadPositionEvidence`, `loadLatestEvidence`,
+  `loadLatestReconciliation`, `loadClassificationOverrides` (also inside a transaction),
+  `loadFirstTradeDates`, `hasInstrumentTransactions`, `ownsAccount`, `loadLedgerAggregates`.
+  All take `(db, userId, ...)`. Callers: `src/lib/valuation/inputs.ts`, the analytics services
+  (`load.ts`, `scope.ts`, `trust.ts`, `instruments.ts`, `mutations.ts` reads, via `request.ts`),
+  `src/lib/ledger/instrument-facts.ts`, and the fingerprint. It returns `Prisma.Decimal`
+  (20 significant digits), which the engine computes with; keep the engine's inputs on that
+  arithmetic when the vault decodes, or `verify` will find stored and fresh builds differing in
+  the 12th place.
+- **Snapshot store** (`src/lib/valuation/snapshot-store.ts`) is the only other valuation code
+  that touches a private table. Blobs are written by `storeBuild` and read by
+  `readSnapshotBlobs`, `openSnapshot`, and `snapshotHasInstrument`; seal and open there. The
+  position blob's segments are compressed individually (lazy decoding), so seal it without
+  compression; the date range and fingerprint are plain columns today and move into sealed
+  data or a keyed hash per the WP5 table.
+- **Fingerprint** (`src/lib/valuation/fingerprint.ts`): the user part comes from
+  `loadLedgerAggregates` (counts and newest timestamps, metadata under encryption); the market
+  part reads shared tables only.
+- **Build lease** replaces the one-RUNNING-run index: `pendingBuildId` and `buildingSince` on
+  the snapshot row; BUSY stays in the recompute contract. A failure records `lastFailedAt`
+  (no error message is stored; the route answers 500 without details).
+- **Market data** reads no private table. Symbol resolution takes one user's facts
+  (`loadUserInstrumentFacts`); the cron resolves nothing. Needs are shared:
+  `InstrumentMarketLink.neededFrom` and `FxCurrencyNeed` (an addition to this plan: FX
+  currencies otherwise came from every user's transactions and accounts), recorded by the
+  import commit. A test runs the cron through a recording Prisma client and fails on any
+  private table.
+- **Per-request memoisation**: the module LRU is gone; React's `cache` shares the context
+  reads, decoded snapshot, ledger, and memo map across one render's service calls.
+- **Latency** at about 50,000 position-days: page medians of 230 to 450 ms on an idle
+  development host, under 500 ms after at most one re-measurement with the host saturated by
+  other work (`tests/integration/analytics-latency.test.ts`, which holds a 1.5 s bound only
+  when the load average reaches the CPU count).
+- Deviations: a `FxCurrencyNeed` table; the snapshot row also holds the build lease and the
+  last failure time; ledger order now breaks ties on id (rows created by one statement share
+  a creation time; ids are generated in insertion order); per-position lists the snapshot
+  returns (for example the trust strip's unpriced positions) are in account and instrument
+  order, where the old SQL had no defined order; the market-data refresh no longer reports
+  affected users, no longer distinguishes held from unheld listings (no recheck interval for
+  unheld ones), and fetches history from 1 January of the earliest needed year; the post-import
+  backfill resolves only the importing user's instruments, and also runs when one of their
+  unresolved links has a weekly retry due (the cron no longer retries them).
 
 ## WP4: sign-up, sign-in, sessions, and the key ceremony
 
