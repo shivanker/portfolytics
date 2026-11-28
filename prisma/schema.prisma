@@ -13,31 +13,12 @@ enum UserRole {
   USER
 }
 
-enum SnapTradeAuthMode {
-  COMMERCIAL
-  PERSONAL
-}
-
 enum AccountType {
   ISA
   GIA
   PENSION
   EQUITY_COMP
   OTHER
-}
-
-enum ConnectionMethod {
-  SNAPTRADE
-  CSV
-  MANUAL
-}
-
-enum ConnectionStatus {
-  NEEDS_SETUP
-  ACTIVE
-  STALE
-  BROKEN
-  DISABLED
 }
 
 enum RawPayloadKind {
@@ -60,13 +41,6 @@ enum ImportBatchStatus {
   FAILED
 }
 
-enum SyncRunStatus {
-  RUNNING
-  SUCCEEDED
-  FAILED
-  PARTIAL
-}
-
 enum TransactionType {
   BUY
   SELL
@@ -86,7 +60,6 @@ enum TransactionType {
 }
 
 enum TransactionSource {
-  SNAPTRADE
   CSV
   MANUAL
 }
@@ -115,20 +88,13 @@ model User {
   passwordHash              String
   role                      UserRole                       @default(USER)
   baseCurrency              String                         @default("GBP")
-  snapTradeAuthMode         SnapTradeAuthMode              @default(COMMERCIAL)
-  snapTradeClientIdEnc      String?
-  snapTradeConsumerKeyEnc   String?
-  snapTradeUserId           String?
-  snapTradeUserSecretEnc    String?
   createdAt                 DateTime                       @default(now())
   updatedAt                 DateTime                       @updatedAt
   accounts                  Account[]
-  brokerConnections         BrokerConnection[]
   rawPayloads               RawPayload[]
   importBatches             ImportBatch[]
   transactions              Transaction[]
   brokerSnapshotSets        BrokerSnapshotSet[]
-  syncRuns                  SyncRun[]
   reconciliationRuns        ReconciliationRun[]
   instrumentClassifications UserInstrumentClassification[]
   analyticsSettings         UserAnalyticsSettings?
@@ -137,46 +103,18 @@ model User {
 }
 
 model Institution {
-  id          String             @id @default(cuid())
-  slug        String             @unique
-  name        String
-  country     String?
-  createdAt   DateTime           @default(now())
-  connections BrokerConnection[]
-  accounts    Account[]
-}
-
-model BrokerConnection {
-  id                  String           @id @default(cuid())
-  userId              String
-  institutionId       String
-  method              ConnectionMethod
-  status              ConnectionStatus @default(NEEDS_SETUP)
-  displayName         String
-  externalId          String?
-  encryptedConfig     String?
-  lastSyncedAt        DateTime?
-  consecutiveFailures Int              @default(0)
-  credentialsExpireAt DateTime?
-  syncCursor          Json?
-  createdAt           DateTime         @default(now())
-  updatedAt           DateTime         @updatedAt
-  user                User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  institution         Institution      @relation(fields: [institutionId], references: [id])
-  accounts            Account[]
-  rawPayloads         RawPayload[]
-  importBatches       ImportBatch[]
-  syncRuns            SyncRun[]
-
-  @@unique([userId, institutionId, method, externalId])
-  @@index([userId, status])
+  id        String    @id @default(cuid())
+  slug      String    @unique
+  name      String
+  country   String?
+  createdAt DateTime  @default(now())
+  accounts  Account[]
 }
 
 model Account {
   id                  String               @id @default(cuid())
   userId              String
   institutionId       String
-  connectionId        String?
   name                String
   accountType         AccountType          @default(OTHER)
   currency            String?
@@ -188,7 +126,6 @@ model Account {
   updatedAt           DateTime             @updatedAt
   user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   institution         Institution          @relation(fields: [institutionId], references: [id])
-  connection          BrokerConnection?    @relation(fields: [connectionId], references: [id], onDelete: SetNull)
   transactions        Transaction[]
   brokerSnapshotSets  BrokerSnapshotSet[]
   reconciliationItems ReconciliationItem[]
@@ -242,8 +179,6 @@ model InstrumentAlias {
 model RawPayload {
   id                 String              @id @default(cuid())
   userId             String
-  connectionId       String?
-  syncRunId          String?
   kind               RawPayloadKind
   provider           String
   sourceRef          String?
@@ -254,9 +189,7 @@ model RawPayload {
   errorMessage       String?
   createdAt          DateTime            @default(now())
   user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  connection         BrokerConnection?   @relation(fields: [connectionId], references: [id], onDelete: SetNull)
   importBatch        ImportBatch?
-  syncRun            SyncRun?            @relation(fields: [syncRunId], references: [id], onDelete: SetNull)
   transactions       Transaction[]
   brokerSnapshotSets BrokerSnapshotSet[]
 
@@ -267,7 +200,6 @@ model RawPayload {
 model ImportBatch {
   id             String            @id @default(cuid())
   userId         String
-  connectionId   String?
   rawPayloadId   String            @unique
   status         ImportBatchStatus @default(STAGED)
   source         TransactionSource
@@ -283,7 +215,6 @@ model ImportBatch {
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  connection     BrokerConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
   rawPayload     RawPayload        @relation(fields: [rawPayloadId], references: [id], onDelete: NoAction)
   rows           ImportRow[]
   transactions   Transaction[]
@@ -306,30 +237,6 @@ model ImportRow {
 
   @@unique([importBatchId, rowNumber])
   @@index([importBatchId, disposition])
-}
-
-model SyncRun {
-  id                 String            @id @default(cuid())
-  userId             String
-  connectionId       String?
-  status             SyncRunStatus     @default(RUNNING)
-  startedAt          DateTime          @default(now())
-  finishedAt         DateTime?
-  durationMs         Int?
-  cursorBefore       Json?
-  cursorAfter        Json?
-  providerRequestIds Json?
-  insertedCount      Int               @default(0)
-  skippedCount       Int               @default(0)
-  duplicateCount     Int               @default(0)
-  conflictCount      Int               @default(0)
-  errorCount         Int               @default(0)
-  errorMessage       String?
-  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  connection         BrokerConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
-  rawPayloads        RawPayload[]
-
-  @@index([userId, status, startedAt])
 }
 
 model Transaction {

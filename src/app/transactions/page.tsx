@@ -7,7 +7,7 @@ import { formatDate, formatMoney } from "@/lib/ui/format";
 
 export const dynamic = "force-dynamic";
 
-const SOURCE_LABELS: Record<string, string> = { SNAPTRADE: "SnapTrade sync", CSV: "CSV import", MANUAL: "Manual entry" };
+const SOURCE_LABELS: Record<string, string> = { CSV: "CSV import", MANUAL: "Manual entry" };
 
 /**
  * The ledger's transactions, newest first. Optional `instrumentId` and `accountId` narrow it to

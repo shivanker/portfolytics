@@ -24,8 +24,6 @@ export type AnalyticsPageContext = {
   linkQuery: string;
   /** The services are serving synthetic demo fixtures. */
   demo: boolean;
-  /** The user has SnapTrade credentials (the evidence strip embeds the sync panel). */
-  snapTrade: boolean;
 };
 
 export function recordToParams(record: SearchParamsRecord): URLSearchParams {
@@ -47,8 +45,7 @@ export async function loadAnalyticsContext(searchParams: Promise<SearchParamsRec
     params,
     input: parseAnalyticsSearchParams(record),
     linkQuery: pickGlobalParams(params).toString(),
-    demo: env.ANALYTICS_DEMO_DATA,
-    snapTrade: Boolean(user.snapTradeClientIdEnc)
+    demo: env.ANALYTICS_DEMO_DATA
   };
 }
 

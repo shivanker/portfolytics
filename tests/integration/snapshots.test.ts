@@ -1,6 +1,5 @@
 import {
   AccountType,
-  ConnectionMethod,
   PrismaClient,
   RawPayloadKind,
   TransactionSource,
@@ -38,8 +37,6 @@ async function createUser(email: string) {
 
 async function createContext(params: {
   email: string;
-  connectionLabel?: string;
-  connectionMethod?: ConnectionMethod;
   accountLabel?: string;
 }) {
   const user = await createUser(params.email);
@@ -48,29 +45,17 @@ async function createContext(params: {
     update: {},
     create: { slug: "snapshot-test", name: "Snapshot Test" },
   });
-  const connection = params.connectionLabel
-    ? await prisma.brokerConnection.create({
-        data: {
-          userId: user.id,
-          institutionId: institution.id,
-          method: params.connectionMethod ?? ConnectionMethod.MANUAL,
-          displayName: params.connectionLabel,
-          externalId: params.connectionLabel,
-        },
-      })
-    : null;
   const account = await prisma.account.create({
     data: {
       userId: user.id,
       institutionId: institution.id,
-      connectionId: connection?.id,
       name: params.accountLabel ?? "Snapshot account",
       accountType: AccountType.ISA,
       currency: "GBP",
       durableKey: `${institution.slug}:${params.accountLabel ?? params.email}`,
     },
   });
-  return { user, institution, connection, account };
+  return { user, institution, account };
 }
 
 async function createInstrument() {
@@ -355,25 +340,14 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
     expect(await prisma.cashBalanceSnapshot.count()).toBe(0);
   });
 
-  it("rejects connection, provider, kind, and sync-context mismatches", async () => {
+  it("rejects provider and kind mismatches", async () => {
     const first = await createContext({
       email: "snapshot-context@example.com",
-      connectionLabel: "first-connection",
-    });
-    const secondConnection = await prisma.brokerConnection.create({
-      data: {
-        userId: first.user.id,
-        institutionId: first.institution.id,
-        method: ConnectionMethod.MANUAL,
-        displayName: "second-connection",
-        externalId: "second-connection",
-      },
     });
     const instrument = await createInstrument();
     const raw = await storeRawPayload({
       prisma,
       userId: first.user.id,
-      connectionId: secondConnection.id,
       kind: RawPayloadKind.MANUAL_JSON,
       provider: "manual",
       content: "{}",
@@ -396,9 +370,6 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       ],
       cashBalances: [],
     };
-    await expect(storeBrokerSnapshots(base)).rejects.toMatchObject({
-      status: 400,
-    });
     await expect(
       storeBrokerSnapshots({ ...base, provider: "wrong-provider" }),
     ).rejects.toMatchObject({ status: 400 });
@@ -406,87 +377,6 @@ describe.sequential("broker snapshot provenance against Postgres", () => {
       storeBrokerSnapshots({ ...base, source: TransactionSource.CSV }),
     ).rejects.toMatchObject({ status: 400 });
     expect(await prisma.positionSnapshot.count()).toBe(0);
-  });
-
-  it("requires SnapTrade payloads to retain a SnapTrade connection and sync run", async () => {
-    const valid = await createContext({
-      email: "snapshot-snaptrade@example.com",
-      connectionLabel: "snaptrade-connection",
-      connectionMethod: ConnectionMethod.SNAPTRADE,
-    });
-    const instrument = await createInstrument();
-    const syncRun = await prisma.syncRun.create({
-      data: { userId: valid.user.id, connectionId: valid.connection?.id },
-    });
-    const validRaw = await storeRawPayload({
-      prisma,
-      userId: valid.user.id,
-      connectionId: valid.connection?.id,
-      syncRunId: syncRun.id,
-      kind: RawPayloadKind.API_JSON,
-      provider: "snaptrade",
-      content: "{}",
-    });
-    const validInput = {
-      prisma,
-      userId: valid.user.id,
-      rawPayloadId: validRaw.id,
-      provider: "snaptrade",
-      source: TransactionSource.SNAPTRADE,
-      accountId: valid.account.id,
-      asOf: new Date("2026-08-13T12:00:00.000Z"),
-      positionsComplete: true,
-      cashComplete: false,
-      positions: [
-        {
-          instrumentId: instrument.id,
-          quantity: "2",
-        },
-      ],
-      cashBalances: [],
-    };
-
-    await expect(storeBrokerSnapshots(validInput)).resolves.toMatchObject({
-      snapshotSet: { source: TransactionSource.SNAPTRADE },
-      positions: [{ quantity: expect.anything() }],
-    });
-
-    const missingRunRaw = await storeRawPayload({
-      prisma,
-      userId: valid.user.id,
-      connectionId: valid.connection?.id,
-      kind: RawPayloadKind.API_JSON,
-      provider: "snaptrade",
-      content: "{}",
-    });
-    await expect(
-      storeBrokerSnapshots({ ...validInput, rawPayloadId: missingRunRaw.id }),
-    ).rejects.toMatchObject({ status: 400 });
-
-    const manual = await createContext({
-      email: "snapshot-wrong-method@example.com",
-      connectionLabel: "manual-connection",
-    });
-    const manualRun = await prisma.syncRun.create({
-      data: { userId: manual.user.id, connectionId: manual.connection?.id },
-    });
-    const wrongMethodRaw = await storeRawPayload({
-      prisma,
-      userId: manual.user.id,
-      connectionId: manual.connection?.id,
-      syncRunId: manualRun.id,
-      kind: RawPayloadKind.API_JSON,
-      provider: "snaptrade",
-      content: "{}",
-    });
-    await expect(
-      storeBrokerSnapshots({
-        ...validInput,
-        userId: manual.user.id,
-        rawPayloadId: wrongMethodRaw.id,
-        accountId: manual.account.id,
-      }),
-    ).rejects.toMatchObject({ status: 400 });
   });
 
   it("enforces payload foreign keys and preserves snapshots when evidence is deleted", async () => {

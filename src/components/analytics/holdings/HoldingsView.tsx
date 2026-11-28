@@ -14,14 +14,12 @@ import { PositionsTable } from "@/components/analytics/holdings/PositionsTable";
 export function HoldingsView({
   data,
   trust,
-  linkQuery,
-  snapTrade
+  linkQuery
 }: {
   data: HoldingsData;
   trust: TrustSummary | null;
   /** Global parameters for links into holding detail. */
   linkQuery: string;
-  snapTrade: boolean;
 }) {
   const summaryError = sectionError(data.errors, "summary");
   return (
@@ -43,7 +41,7 @@ export function HoldingsView({
         error={sectionError(data.errors, "rows")}
       />
       {trust ? (
-        <EvidenceStrip trust={trust} snapTrade={snapTrade} />
+        <EvidenceStrip trust={trust} />
       ) : (
         <div className="my-3">
           <SectionErrorState name="valuation evidence" error={null} />

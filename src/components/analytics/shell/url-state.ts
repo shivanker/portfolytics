@@ -25,7 +25,7 @@ export const LEDGER_ROUTES = [
   { href: "/imports", label: "Imports", description: "CSV imports and sync batches" },
   { href: "/transactions", label: "Transactions", description: "Every ledger entry" },
   { href: "/reconciliation", label: "Reconciliation", description: "Broker evidence and mismatches" },
-  { href: "/settings", label: "Settings", description: "SnapTrade, export and preferences" }
+  { href: "/settings", label: "Settings", description: "Accounts, export and preferences" }
 ] as const;
 
 type ParamsLike = { get(name: string): string | null; forEach(callback: (value: string, key: string) => void): void };

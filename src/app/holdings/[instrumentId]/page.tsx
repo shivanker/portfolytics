@@ -108,5 +108,5 @@ export default async function HoldingDetailPage({ params, searchParams }: { para
   if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref(`/holdings/${encodeURIComponent(instrumentId)}`, ctx.params)} />);
   if (query.period.beforeInception) return shell(<BeforeInceptionState period={query.period} inception={filters.inception} />);
 
-  return shell(<HoldingDetailView detail={detail} trust={trust} accountNames={names} snapTrade={ctx.snapTrade} outsideScopeAccount={outsideName} />);
+  return shell(<HoldingDetailView detail={detail} trust={trust} accountNames={names} outsideScopeAccount={outsideName} />);
 }

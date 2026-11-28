@@ -68,5 +68,5 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
   if (query.scope.empty) return shell(<EmptyScopeState allAccountsHref={allAccountsHref("/holdings", ctx.params)} />);
   if (query.period.beforeInception) return shell(<BeforeInceptionState period={query.period} inception={filters.inception} />);
 
-  return shell(<HoldingsView data={data} trust={trust} linkQuery={ctx.linkQuery} snapTrade={ctx.snapTrade} />);
+  return shell(<HoldingsView data={data} trust={trust} linkQuery={ctx.linkQuery} />);
 }

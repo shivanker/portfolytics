@@ -28,7 +28,6 @@ vi.mock("next/navigation", () => ({
   // Read the live URL so page-local parameters set before render are honoured.
   useSearchParams: () => new URLSearchParams(window.location.search)
 }));
-vi.mock("@/components/SnapTradeSyncPanel", () => ({ SnapTradeSyncPanel: () => null }));
 
 beforeEach(() => window.history.replaceState(null, "", "/performance"));
 afterEach(() => cleanup());
@@ -37,7 +36,7 @@ afterEach(() => cleanup());
 const txt = (s: string) => s.replace(/\s/g, " ");
 const names = Object.fromEntries(demoFilters.accounts.map((a) => [a.id, a.name]));
 const view = (data: PerformanceData) =>
-  render(<PerformanceView data={data} filters={demoFilters} trust={demoTrust} trustError={null} accountNames={names} linkQuery="period=ALL" snapTrade={false} />);
+  render(<PerformanceView data={data} filters={demoFilters} trust={demoTrust} trustError={null} accountNames={names} linkQuery="period=ALL" />);
 
 describe("Performance page", () => {
   it("renders every section in design order with in-page links to the four anchors", () => {

@@ -12,7 +12,6 @@ export const connection = {
   maxRetriesPerRequest: null
 };
 
-export const syncQueue = new Queue("sync", { connection });
 export const reconciliationQueue = new Queue("reconciliation", { connection });
 export const marketDataQueue = new Queue<MarketDataJob>(MARKET_DATA_QUEUE, { connection });
 export const valuationQueue = new Queue<ValuationJob>(VALUATION_QUEUE, { connection });

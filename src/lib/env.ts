@@ -16,7 +16,6 @@ export const DEFAULT_YAHOO_USER_AGENT =
 const envSchema = z.object({
   APP_URL: z.string().url().default("http://localhost:3000"),
   AUTH_SECRET: z.string().min(32).default("development-auth-secret-change-me-please"),
-  SECRETS_ENCRYPTION_KEY: z.string().min(32).default("development-encryption-secret-change-me"),
   DATABASE_URL: z
     .string()
     .min(1)
@@ -45,7 +44,6 @@ const envSchema = z.object({
 export const env = envSchema.parse({
   APP_URL: process.env.APP_URL,
   AUTH_SECRET: process.env.AUTH_SECRET,
-  SECRETS_ENCRYPTION_KEY: process.env.SECRETS_ENCRYPTION_KEY,
   DATABASE_URL: process.env.DATABASE_URL,
   REDIS_URL: process.env.REDIS_URL,
   BOOTSTRAP_EMAIL: process.env.BOOTSTRAP_EMAIL,

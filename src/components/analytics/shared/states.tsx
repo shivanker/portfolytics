@@ -112,7 +112,7 @@ export function EstimatedMark({ label = "Estimated" }: { label?: string }) {
   );
 }
 
-/** "Add transactions to see your portfolio" with Imports and Settings actions. */
+/** "Add transactions to see your portfolio" with an Imports action. */
 export function EmptyLedgerState() {
   return (
     <EmptyState
@@ -122,13 +122,10 @@ export function EmptyLedgerState() {
           <Link href="/imports" className="btn btn-solid">
             Import transactions
           </Link>
-          <Link href="/settings" className="btn">
-            Connect a broker in Settings
-          </Link>
         </>
       }
     >
-      Portfolytics builds every figure from your ledger. Import a CSV or connect SnapTrade to start.
+      Portfolytics builds every figure from your ledger. Import a CSV of your transactions to start.
     </EmptyState>
   );
 }

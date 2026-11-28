@@ -57,7 +57,6 @@ async function main() {
   if (counts.transactions) blockers.push(`${counts.transactions} transactions`);
   if (counts.brokerSnapshotSets) blockers.push(`${counts.brokerSnapshotSets} broker snapshots`);
   if (evidencedItems) blockers.push(`${evidencedItems} reconciliation results against broker evidence`);
-  if (account.connectionId) blockers.push("a broker connection");
   if (blockers.length) throw new Error(`Refusing to delete: the account still has ${blockers.join(", ")}`);
 
   if (!process.argv.includes("--commit")) {
@@ -70,7 +69,6 @@ async function main() {
     where: {
       id: account.id,
       userId: user.id,
-      connectionId: null,
       transactions: { none: {} },
       brokerSnapshotSets: { none: {} },
       reconciliationItems: { none: { brokerSnapshotSetId: { not: null } } }

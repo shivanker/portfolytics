@@ -62,7 +62,6 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
       data={overview}
       filters={filters}
       accountNames={accountNames(filters)}
-      snapTrade={ctx.snapTrade}
       links={{
         linkQuery: ctx.linkQuery,
         performance: pageHref("/performance", ctx.linkQuery),

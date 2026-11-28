@@ -10,7 +10,6 @@ import type { TrustSummary } from "@/lib/analytics/types";
 
 const nav = vi.hoisted(() => ({ refresh: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: nav.refresh, push: vi.fn(), replace: vi.fn() }) }));
-vi.mock("@/components/SnapTradeSyncPanel", () => ({ SnapTradeSyncPanel: () => null }));
 
 type V = TrustSummary["valuation"];
 const stale: V = { state: "STALE", runId: "run-1", builtAt: "2026-11-20T05:00:00.000Z", valuationDate: "2026-11-20", latestPriceDate: "2026-11-19" };

@@ -28,14 +28,12 @@ export function DiversificationView({
   trust,
   accountNames,
   linkQuery,
-  snapTrade,
   initial
 }: {
   data: DiversificationData;
   trust: TrustSummary;
   accountNames: Record<string, string>;
   linkQuery: string;
-  snapTrade: boolean;
   initial: { slice: string | null; colour: ColourMode; edit: string | null };
 }) {
   const errors = data.errors;
@@ -73,7 +71,7 @@ export function DiversificationView({
           <SectionErrorState name="valuation evidence" error={trustError} />
         </div>
       ) : (
-        <EvidenceStrip trust={trust} snapTrade={snapTrade} />
+        <EvidenceStrip trust={trust} />
       )}
     </DiversificationProvider>
   );

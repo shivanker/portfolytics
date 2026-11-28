@@ -184,15 +184,16 @@ type DemoAccount = {
   usdCash: boolean;
   fxFeeRate: number; // on USD trades, of the GBP value
   commissionUsd: number;
-  connected: boolean;
+  /** The broker's statements carry ending positions and cash: broker evidence, external ids. */
+  brokerEvidence: boolean;
 };
 
 const ACCOUNTS: DemoAccount[] = [
-  { id: "demo-acc-t212-isa", name: "Trading 212 ISA", wrapper: "ISA", broker: { slug: "trading212", name: "Trading 212" }, currency: "GBP", archived: false, funding: "roundup", usdCash: false, fxFeeRate: 0.0015, commissionUsd: 0, connected: true },
-  { id: "demo-acc-ibkr-gia", name: "IBKR GIA", wrapper: "GIA", broker: { slug: "interactive-brokers", name: "Interactive Brokers" }, currency: "GBP", archived: false, funding: "roundup", usdCash: true, fxFeeRate: 0, commissionUsd: 1, connected: true },
-  { id: "demo-acc-pension", name: "Workplace pension", wrapper: "PENSION", broker: { slug: "workplace-pension", name: "Workplace pension" }, currency: "GBP", archived: false, funding: "cashless", usdCash: false, fxFeeRate: 0, commissionUsd: 0, connected: false },
-  { id: "demo-acc-schwab-rsu", name: "Schwab equity comp", wrapper: "EQUITY_COMP", broker: { slug: "schwab", name: "Charles Schwab" }, currency: "USD", archived: false, funding: "cashless", usdCash: true, fxFeeRate: 0, commissionUsd: 0, connected: false },
-  { id: "demo-acc-freetrade-gia", name: "Freetrade GIA", wrapper: "GIA", broker: { slug: "freetrade", name: "Freetrade" }, currency: "GBP", archived: true, funding: "explicit", usdCash: false, fxFeeRate: 0.0099, commissionUsd: 0, connected: false }
+  { id: "demo-acc-t212-isa", name: "Trading 212 ISA", wrapper: "ISA", broker: { slug: "trading212", name: "Trading 212" }, currency: "GBP", archived: false, funding: "roundup", usdCash: false, fxFeeRate: 0.0015, commissionUsd: 0, brokerEvidence: true },
+  { id: "demo-acc-ibkr-gia", name: "IBKR GIA", wrapper: "GIA", broker: { slug: "interactive-brokers", name: "Interactive Brokers" }, currency: "GBP", archived: false, funding: "roundup", usdCash: true, fxFeeRate: 0, commissionUsd: 1, brokerEvidence: true },
+  { id: "demo-acc-pension", name: "Workplace pension", wrapper: "PENSION", broker: { slug: "workplace-pension", name: "Workplace pension" }, currency: "GBP", archived: false, funding: "cashless", usdCash: false, fxFeeRate: 0, commissionUsd: 0, brokerEvidence: false },
+  { id: "demo-acc-schwab-rsu", name: "Schwab equity comp", wrapper: "EQUITY_COMP", broker: { slug: "schwab", name: "Charles Schwab" }, currency: "USD", archived: false, funding: "cashless", usdCash: true, fxFeeRate: 0, commissionUsd: 0, brokerEvidence: false },
+  { id: "demo-acc-freetrade-gia", name: "Freetrade GIA", wrapper: "GIA", broker: { slug: "freetrade", name: "Freetrade" }, currency: "GBP", archived: true, funding: "explicit", usdCash: false, fxFeeRate: 0.0099, commissionUsd: 0, brokerEvidence: false }
 ];
 const [T212, IBKR, PENSION, SCHWAB, FREETRADE] = ACCOUNTS.map((a) => a.id);
 const accountById = new Map(ACCOUNTS.map((a) => [a.id, a]));
@@ -580,8 +581,8 @@ function record(tx: Omit<TxRecord, "id" | "source" | "externalId">) {
   const account = accountById.get(tx.accountId)!;
   transactions.push({
     id: nextTxId(),
-    source: account.connected ? "SNAPTRADE" : "CSV",
-    externalId: account.connected ? `ext-${txCounter}` : null,
+    source: "CSV",
+    externalId: account.brokerEvidence ? `ext-${txCounter}` : null,
     ...tx
   });
   if (!firstActivity.has(tx.accountId)) firstActivity.set(tx.accountId, tx.date);
@@ -1125,7 +1126,7 @@ const DEMO_ISSUES: ValuationIssueSummary[] = [
   }
 ];
 
-const SYNC_AT = "2026-11-20T05:10:04.000Z";
+const EVIDENCE_AT = "2026-11-20T05:10:04.000Z";
 
 export const demoTrust: TrustSummary = {
   valuation: { state: "CURRENT", runId: RUN_ID, builtAt: BUILT_AT, valuationDate: END, latestPriceDate: LATEST_PRICE_DATE },
@@ -1152,22 +1153,15 @@ export const demoTrust: TrustSummary = {
     complete: true
   },
   issues: DEMO_ISSUES,
-  reconciliation: { status: "MATCHED", asOf: SYNC_AT, mismatches: 0 },
-  sync: { lastSyncedAt: SYNC_AT, connectionStatus: "ACTIVE", latestAttemptAt: "2026-11-20T05:09:51.000Z", latestRunStatus: "SUCCEEDED", jobState: null, providerHistoryPending: false },
+  reconciliation: { status: "MATCHED", asOf: EVIDENCE_AT, mismatches: 0 },
   accounts: ACCOUNTS.map((a) => ({
     accountId: a.id,
     name: a.name,
     wrapper: a.wrapper,
     broker: a.broker,
     archived: a.archived,
-    isManual: !a.connected,
-    connectionStatus: a.connected ? "ACTIVE" : null,
-    lastSyncedAt: a.connected ? SYNC_AT : null,
-    latestAttemptAt: a.connected ? "2026-11-20T05:09:51.000Z" : null,
-    latestRunStatus: a.connected ? "SUCCEEDED" : null,
-    providerHistoryPending: false,
-    evidenceAt: a.connected ? SYNC_AT : null,
-    reconciliation: a.connected ? "MATCHED" : "NONE",
+    evidenceAt: a.brokerEvidence ? EVIDENCE_AT : null,
+    reconciliation: a.brokerEvidence ? "MATCHED" : "NONE",
     mismatches: 0
   }))
 };

@@ -4,7 +4,6 @@ export async function buildUserExport(prisma: PrismaClient, userId: string) {
   const [
     user,
     accounts,
-    brokerConnections,
     transactions,
     instruments,
     aliases,
@@ -16,20 +15,6 @@ export async function buildUserExport(prisma: PrismaClient, userId: string) {
       select: { id: true, email: true, baseCurrency: true, role: true, createdAt: true }
     }),
     prisma.account.findMany({ where: { userId }, include: { institution: true } }),
-    prisma.brokerConnection.findMany({
-      where: { userId },
-      select: {
-        id: true,
-        institutionId: true,
-        method: true,
-        status: true,
-        displayName: true,
-        externalId: true,
-        lastSyncedAt: true,
-        createdAt: true,
-        updatedAt: true
-      }
-    }),
     prisma.transaction.findMany({ where: { userId }, include: { account: true, instrument: true } }),
     prisma.instrument.findMany({ where: { transactions: { some: { userId } } } }),
     prisma.instrumentAlias.findMany({
@@ -43,7 +28,6 @@ export async function buildUserExport(prisma: PrismaClient, userId: string) {
     exportedAt: new Date().toISOString(),
     user,
     accounts,
-    brokerConnections,
     transactions,
     instruments,
     aliases,

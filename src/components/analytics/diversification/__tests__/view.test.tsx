@@ -15,7 +15,6 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/diversification",
   useSearchParams: () => new URLSearchParams()
 }));
-vi.mock("@/components/SnapTradeSyncPanel", () => ({ SnapTradeSyncPanel: () => null }));
 // Charts measure their container; give them a desktop width in jsdom.
 vi.mock("@/components/analytics/shared/useElementWidth", () => ({ useElementWidth: () => ({ ref: { current: null }, width: 700 }) }));
 
@@ -34,7 +33,7 @@ function view(data: DiversificationData = demoDiversification, trust: TrustSumma
       trust={trust}
       accountNames={names}
       linkQuery="period=1Y"
-      snapTrade={false}
+     
       initial={{ slice: initial.slice ?? null, colour: initial.colour ?? "category", edit: initial.edit ?? null }}
     />
   );

@@ -1,7 +1,7 @@
 /**
  * Wording for the valuation evidence strip (DESIGN_SPEC "Valuation evidence"). Pure.
- * Keeps three things separate: computed price coverage for this scope and date, broker
- * reconciliation evidence, and operational sync state.
+ * Keeps three things separate: computed price coverage for this scope and date, the state of
+ * the latest valuation build, and broker reconciliation evidence.
  */
 import type { TrustAccountRow, TrustSummary } from "@/lib/analytics/types";
 import { formatCount, formatInstant, formatLocalDate, formatWeight, plural, type Tone } from "@/lib/ui/format";
@@ -43,27 +43,6 @@ export function reconciliationItem(trust: TrustSummary): EvidenceItem {
   }
 }
 
-/** Sync state in the existing sync panel's vocabulary. */
-export function syncText(sync: Pick<TrustSummary["sync"], "jobState" | "latestRunStatus" | "connectionStatus" | "providerHistoryPending" | "latestAttemptAt" | "lastSyncedAt">, allManual: boolean): { text: string; tone: Tone | "warn" } {
-  if (sync.jobState === "queued") return { text: "Sync queued", tone: "neutral" };
-  if (sync.jobState === "running" || sync.latestRunStatus === "RUNNING") return { text: "Syncing…", tone: "neutral" };
-  if (sync.connectionStatus === "DISABLED") return { text: "Sync disabled", tone: "warn" };
-  if (sync.connectionStatus === "BROKEN") return { text: "Connection needs attention", tone: "loss" };
-  if (sync.jobState === "failed" || sync.latestRunStatus === "FAILED") return { text: "Last sync failed", tone: "loss" };
-  if (sync.latestRunStatus === "PARTIAL") return { text: "Last sync needs review", tone: "warn" };
-  if (sync.providerHistoryPending) return { text: "Waiting for initial history", tone: "warn" };
-  if (sync.connectionStatus === null && allManual) return { text: "Manual imports only", tone: "neutral" };
-  if (sync.latestRunStatus === "SUCCEEDED") return { text: "Sync complete", tone: "neutral" };
-  if (!sync.latestAttemptAt && !sync.lastSyncedAt) return { text: "Not synced yet", tone: "neutral" };
-  return { text: "Sync status unknown", tone: "neutral" };
-}
-
-export function syncItem(trust: TrustSummary): EvidenceItem {
-  const allManual = trust.accounts.length > 0 && trust.accounts.every((a) => a.isManual);
-  const { text, tone } = syncText(trust.sync, allManual);
-  return { key: "sync", icon: "", text, tone };
-}
-
 /**
  * The latest valuation build, an operational fact kept apart from the coverage date: its
  * state when it is not current, and its date when the page analyses an earlier close.
@@ -85,26 +64,8 @@ export function evidenceSummary(trust: TrustSummary): EvidenceItem[] {
   return [
     coverageItem(trust),
     ...(valuation ? [{ key: "valuation", icon: "", text: valuation, tone: (trust.valuation.state === "FAILED" ? "loss" : trust.valuation.state === "STALE" ? "warn" : "neutral") as EvidenceItem["tone"] }] : []),
-    reconciliationItem(trust),
-    syncItem(trust)
+    reconciliationItem(trust)
   ];
-}
-
-/** One account's sync column. */
-export function accountSyncText(account: TrustAccountRow): string {
-  if (account.isManual) return "Manual imports";
-  const { text } = syncText(
-    {
-      jobState: null,
-      latestRunStatus: account.latestRunStatus,
-      connectionStatus: account.connectionStatus,
-      providerHistoryPending: account.providerHistoryPending,
-      latestAttemptAt: account.latestAttemptAt,
-      lastSyncedAt: account.lastSyncedAt
-    },
-    false
-  );
-  return text;
 }
 
 export function accountEvidenceText(account: TrustAccountRow): string {

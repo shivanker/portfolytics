@@ -49,8 +49,8 @@ function netRatio(rows: LedgerSplitRow[]): Decimal | null {
  * Reconciles ledger SPLIT rows with provider split events (TECH_PLAN 3.2) for every account ×
  * instrument priced from a market listing. A provider event is compared with the net ratio of
  * every ledger SPLIT row nearest to it within the window, not with one row: a broker may
- * report one split as several rows (SnapTrade sends Trading 212's as the old quantity out and
- * the new quantity in), and a split entered twice must not pass because one copy matches. Fallback-priced instruments are not checked: their
+ * report one split as several rows (an aggregator feed sent one broker's as the old quantity out
+ * and the new quantity in), and a split entered twice must not pass because one copy matches. Fallback-priced instruments are not checked: their
  * anchors are ledger prices in units that already match the ledger quantity. Provider splits
  * outside holding periods are ignored (un-adjustment handled them at fetch time). Nothing is
  * corrected: the result only reports.

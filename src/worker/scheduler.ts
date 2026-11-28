@@ -1,11 +1,9 @@
-import { ConnectionMethod, ConnectionStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import type { MarketDataJob } from "@/lib/analytics/types";
 import {
   marketDataJobRetention,
   marketDataQueue,
   reconciliationQueue,
-  syncQueue,
   valuationJobRetention,
   valuationQueue,
 } from "@/worker/queues";
@@ -19,30 +17,6 @@ const marketDataWindows: Array<{ window: "am" | "pm" | "prune"; job: MarketDataJ
 
 async function enqueueScheduledJobs() {
   const scheduledAt = Date.now();
-  const activeConnections = await prisma.brokerConnection.findMany({
-    // SnapTrade connections exist only once BYOK credentials are saved, so
-    // NEEDS_SETUP means "never synced" and the first scheduled run bootstraps it.
-    where: {
-      method: ConnectionMethod.SNAPTRADE,
-      status: {
-        in: [ConnectionStatus.NEEDS_SETUP, ConnectionStatus.ACTIVE, ConnectionStatus.STALE]
-      }
-    },
-    select: { id: true, userId: true }
-  });
-
-  for (const connection of activeConnections) {
-    await syncQueue.add(
-      "scheduled-sync",
-      { userId: connection.userId, connectionId: connection.id },
-      {
-        jobId: scheduledJobId("sync", connection.id, scheduledAt),
-        removeOnComplete: 100,
-        removeOnFail: 100,
-      },
-    );
-  }
-
   const users = await prisma.user.findMany({ select: { id: true } });
   for (const user of users) {
     await reconciliationQueue.add(

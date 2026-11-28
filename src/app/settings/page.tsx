@@ -1,5 +1,3 @@
-import { SnapTradeForm } from "@/components/SnapTradeForm";
-import { SnapTradeSyncPanel } from "@/components/SnapTradeSyncPanel";
 import { Nav } from "@/components/Nav";
 import { AccountWrapperList } from "@/components/settings/AccountWrapperList";
 import { AnalyticsSettingsForm } from "@/components/settings/AnalyticsSettingsForm";
@@ -46,11 +44,6 @@ export default async function SettingsPage() {
       <main className="mx-auto max-w-7xl px-6 py-8">
         <h1 className="text-3xl font-semibold">Settings</h1>
         <div className="mt-6 grid gap-6">
-          {user.snapTradeClientIdEnc ? <SnapTradeSyncPanel /> : null}
-          <SnapTradeForm
-            configured={Boolean(user.snapTradeClientIdEnc)}
-            authMode={user.snapTradeClientIdEnc ? user.snapTradeAuthMode : "PERSONAL"}
-          />
           <AccountWrapperList
             accounts={accounts.map((a) => ({
               id: a.id,

@@ -26,14 +26,12 @@ export function OverviewView({
   data,
   filters,
   accountNames,
-  links,
-  snapTrade
+  links
 }: {
   data: OverviewData;
   filters: AnalyticsFilters;
   accountNames: Record<string, string>;
   links: OverviewLinks;
-  snapTrade: boolean;
 }) {
   const errors = data.errors;
   const headlineError = sectionError(errors, "headline");
@@ -49,7 +47,7 @@ export function OverviewView({
           <SummaryStrip data={data} performanceHref={links.performance} />
         </>
       )}
-      {trustError ? <div className="my-3"><SectionErrorState name="valuation evidence" error={trustError} /></div> : <EvidenceStrip trust={data.trust} snapTrade={snapTrade} />}
+      {trustError ? <div className="my-3"><SectionErrorState name="valuation evidence" error={trustError} /></div> : <EvidenceStrip trust={data.trust} />}
       <div className="my-4 grid grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] gap-4 max-[1100px]:grid-cols-[minmax(0,1.24fr)_minmax(0,1fr)] max-laptop:grid-cols-1 max-sm:my-3 max-sm:gap-3">
         <WhatChanged data={data} error={sectionError(errors, "waterfall")} />
         <ShadowCard data={data} filters={filters} performanceHref={links.performance} />

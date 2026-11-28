@@ -88,7 +88,7 @@ describe("checkSplits", () => {
   });
 
   it("matches one split the broker reports as the old quantity out and the new quantity in", () => {
-    // SnapTrade's Sandisk 8:1 on 7.83712618 shares: +62.69700944, then -7.83712618.
+    // An 8:1 split on 7.83712618 shares reported as +62.69700944, then -7.83712618.
     const rowIn = ledgerSplit("2026-11-20", "7.83712618", "62.69700944");
     const rowOut = { ...ledgerSplit("2026-11-20", "70.53413562", "-7.83712618"), transactionId: "split-out" };
     const result = run({ ledger: [rowIn, rowOut], provider: [{ exDate: "2026-11-20", ratio: 8 }], quantity: held("2026-01-01", null, "7.83712618") });

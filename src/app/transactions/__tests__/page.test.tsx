@@ -46,14 +46,14 @@ describe("Transactions page filter", () => {
 
   it("shows a selected event older than the newest 500 with its date, account and source", async () => {
     const newer = Array.from({ length: 500 }, (_, i) => ({ ...row, id: `tx-new-${i}` }));
-    const old = { ...row, id: "tx-old", tradeDate: new Date("2019-03-04T12:00:00Z"), source: "SNAPTRADE", externalId: "ext-77", account: { name: "Old GIA" }, instrument: { name: "Old Corp", symbol: "OLD" } };
+    const old = { ...row, id: "tx-old", tradeDate: new Date("2019-03-04T12:00:00Z"), source: "MANUAL", externalId: "ext-77", account: { name: "Old GIA" }, instrument: { name: "Old Corp", symbol: "OLD" } };
     db.findMany.mockResolvedValue(newer);
     db.txFindFirst.mockImplementation(async ({ where }: { where: { id?: string; userId: string } }) => (where.id === "tx-old" && where.userId === "user-1" ? old : null));
     render(await TransactionsPage({ searchParams: Promise.resolve({ event: "tx-old" }) }));
     expect(db.txFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "tx-old", userId: "user-1" } }));
     const panel = screen.getByRole("region", { name: "Selected ledger event" });
     expect(within(panel).getByText("Old GIA")).toBeInTheDocument();
-    expect(within(panel).getByText("SnapTrade sync")).toBeInTheDocument();
+    expect(within(panel).getByText("Manual entry")).toBeInTheDocument();
     expect(within(panel).getByText("ext-77")).toBeInTheDocument();
     expect(within(panel).getByText(/4 Mar 2019/)).toBeInTheDocument();
     expect(within(panel).getByText("It is not among the 500 most recent rows listed below.")).toBeInTheDocument();

@@ -6,7 +6,7 @@
  *   widens to all accounts. Unknown or foreign ids are dropped silently in page queries.
  * - Routes answer 404 for another tenant's account or instrument ids.
  */
-import type { AccountType, ConnectionMethod, ConnectionStatus, PrismaClient } from "@prisma/client";
+import type { AccountType, PrismaClient } from "@prisma/client";
 import { LABELS } from "@/lib/analytics/classification/taxonomy";
 import { toLocalDate } from "@/lib/analytics/dates";
 import type { AccountScopeInput, LocalDate, ResolvedQuery } from "@/lib/analytics/types";
@@ -19,7 +19,6 @@ export type AccountInfo = {
   currency: string | null;
   archived: boolean;
   createdAt: Date;
-  connection: { id: string; method: ConnectionMethod; status: ConnectionStatus; lastSyncedAt: Date | null } | null;
   firstActivity: LocalDate | null;
 };
 
@@ -36,7 +35,6 @@ export type RawAccounts = {
     isActive: boolean;
     createdAt: Date;
     institution: { slug: string; name: string };
-    connection: AccountInfo["connection"];
   }>;
   firstInstants: Map<string, Date | null>;
 };
@@ -53,8 +51,7 @@ export async function loadRawAccounts(prisma: PrismaClient, userId: string): Pro
         currency: true,
         isActive: true,
         createdAt: true,
-        institution: { select: { slug: true, name: true } },
-        connection: { select: { id: true, method: true, status: true, lastSyncedAt: true } }
+        institution: { select: { slug: true, name: true } }
       },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }]
     }),
@@ -75,7 +72,6 @@ export function toAccountInfos(raw: RawAccounts, timeZone: string): AccountInfo[
       currency: a.currency,
       archived: !a.isActive,
       createdAt: a.createdAt,
-      connection: a.connection,
       firstActivity: first ? toLocalDate(first, timeZone) : null
     };
   });

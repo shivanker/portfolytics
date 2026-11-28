@@ -6,7 +6,7 @@ import { allocatePennies } from "@/lib/analytics/services/shared";
 import { D } from "@/lib/decimal";
 
 function account(id: string, wrapper: AccountInfo["wrapper"], slug: string, name = id): AccountInfo {
-  return { id, name, wrapper, broker: { slug, name: slug === "trading212" ? "Trading 212" : "Interactive Brokers" }, currency: "GBP", archived: false, createdAt: new Date(0), connection: null, firstActivity: "2021-01-04" };
+  return { id, name, wrapper, broker: { slug, name: slug === "trading212" ? "Trading 212" : "Interactive Brokers" }, currency: "GBP", archived: false, createdAt: new Date(0), firstActivity: "2021-01-04" };
 }
 
 const accounts = [account("acc-t212", "ISA", "trading212", "Trading 212 ISA"), account("acc-ibkr-isa", "ISA", "ibkr"), account("acc-ibkr-gia", "GIA", "ibkr")];

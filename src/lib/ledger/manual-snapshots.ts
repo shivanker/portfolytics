@@ -161,14 +161,13 @@ export async function ingestManualSnapshot(params: {
 
   const account = await prisma.account.findFirst({
     where: { id: accountId, userId },
-    select: { id: true, connectionId: true },
+    select: { id: true },
   });
   if (!account) throw statusError("Account not found", 404);
 
   const raw = await storeRawPayload({
     prisma,
     userId,
-    connectionId: account.connectionId,
     kind: RawPayloadKind.MANUAL_JSON,
     provider: "manual",
     sourceRef: `manual-snapshot:${account.id}.json`,

@@ -1,6 +1,5 @@
 import type { PrismaClient, Transaction } from "@prisma/client";
 import {
-  ConnectionMethod,
   ImportRowDisposition,
   ImportBatchStatus,
   Prisma,
@@ -142,36 +141,25 @@ export async function classifyCanonicalTransaction(
   };
 }
 
+/**
+ * The raw payload kind each transaction source must be backed by. A future live connection
+ * adds its own source here (backed by `API_JSON`); nothing below assumes a file upload.
+ */
+export const SOURCE_PAYLOAD_KIND: Record<TransactionSource, RawPayloadKind> = {
+  [TransactionSource.CSV]: RawPayloadKind.CSV_TEXT,
+  [TransactionSource.MANUAL]: RawPayloadKind.MANUAL_JSON
+};
+
 export async function createImportPreview(params: {
   prisma: PrismaClient;
   userId: string;
-  connectionId?: string | null;
   filename?: string;
   rawPayloadId: string;
   provider: string;
   source: TransactionSource;
   transactions: CanonicalTransaction[];
 }) {
-  const { prisma, userId, connectionId, filename, rawPayloadId, provider, source, transactions } =
-    params;
-
-  const connection = connectionId
-    ? await prisma.brokerConnection.findFirst({
-        where: { id: connectionId, userId },
-        select: { id: true, method: true }
-      })
-    : null;
-  if (connectionId && !connection) {
-    throw Object.assign(new Error("Broker connection not found"), { status: 404 });
-  }
-  if (
-    source === TransactionSource.SNAPTRADE &&
-    connection?.method !== ConnectionMethod.SNAPTRADE
-  ) {
-    throw Object.assign(new Error("SnapTrade imports require a SnapTrade connection"), {
-      status: 400
-    });
-  }
+  const { prisma, userId, filename, rawPayloadId, provider, source, transactions } = params;
 
   const rawPayload = await prisma.rawPayload.findFirst({
     where: { id: rawPayloadId, userId },
@@ -188,36 +176,14 @@ export async function createImportPreview(params: {
   if (rawPayload.replayStatus !== ReplayStatus.PENDING) {
     throw Object.assign(new Error("Raw payload has already been processed"), { status: 409 });
   }
-  // SnapTrade activity payloads keep their sync-run provenance while riding
-  // the same replayable import engine; other sources must stay sync-free.
-  if (source === TransactionSource.SNAPTRADE) {
-    if (!rawPayload.syncRunId) {
-      throw Object.assign(new Error("SnapTrade imports require a sync-run payload"), {
-        status: 400
-      });
-    }
-  } else if (rawPayload.syncRunId) {
-    throw Object.assign(new Error("Sync payloads cannot be attached to import batches"), {
-      status: 400
-    });
-  }
   if (rawPayload.provider !== provider) {
     throw Object.assign(new Error("Raw payload provider does not match the import"), {
       status: 400
     });
   }
-  const expectedKind = {
-    [TransactionSource.CSV]: RawPayloadKind.CSV_TEXT,
-    [TransactionSource.MANUAL]: RawPayloadKind.MANUAL_JSON,
-    [TransactionSource.SNAPTRADE]: RawPayloadKind.API_JSON
-  }[source];
+  const expectedKind = SOURCE_PAYLOAD_KIND[source];
   if (rawPayload.kind !== expectedKind) {
     throw Object.assign(new Error("Raw payload kind does not match the import source"), {
-      status: 400
-    });
-  }
-  if ((rawPayload.connectionId ?? null) !== (connectionId ?? null)) {
-    throw Object.assign(new Error("Raw payload connection does not match the import"), {
       status: 400
     });
   }
@@ -250,7 +216,6 @@ export async function createImportPreview(params: {
       return tx.importBatch.create({
         data: {
           userId,
-          connectionId: connectionId ?? undefined,
           rawPayloadId,
           filename: filename ?? rawPayload.sourceRef,
           source,
@@ -444,7 +409,7 @@ export async function commitImportBatch(prisma: PrismaClient, userId: string, im
         continue;
       }
 
-      const account = await resolveAccount(tx, userId, canonical.account, batch.connectionId);
+      const account = await resolveAccount(tx, userId, canonical.account);
       const instrument = await resolveInstrument(tx, canonical.instrument);
 
       const inserted = await tx.transaction.createManyAndReturn({

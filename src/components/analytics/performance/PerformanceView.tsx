@@ -77,8 +77,7 @@ export function PerformanceView({
   trust,
   trustError,
   accountNames,
-  linkQuery,
-  snapTrade
+  linkQuery
 }: {
   data: PerformanceData;
   filters: AnalyticsFilters;
@@ -86,7 +85,6 @@ export function PerformanceView({
   trustError: string | null;
   accountNames: Record<string, string>;
   linkQuery: string;
-  snapTrade: boolean;
 }) {
   const errors = data.errors;
   const duel = data.benchmarkDuel;
@@ -191,7 +189,7 @@ export function PerformanceView({
       </div>
 
       {trust ? (
-        <EvidenceStrip trust={trust} snapTrade={snapTrade} className="my-4" />
+        <EvidenceStrip trust={trust} className="my-4" />
       ) : (
         <div className={FULL}>
           <SectionErrorState name="valuation evidence" error={{ message: trustError ?? "Valuation evidence is unavailable.", lastSuccessfulAt: null }} />

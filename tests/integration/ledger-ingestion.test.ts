@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AccountType,
-  ConnectionMethod,
   PrismaClient,
   RawPayloadKind,
   ReplayStatus,
@@ -928,96 +927,20 @@ describe.sequential("ledger ingestion against Postgres", () => {
       })
     ).rejects.toMatchObject({ status: 400 });
 
-    const syncRun = await prisma.syncRun.create({ data: { userId: other.id } });
-    const syncRaw = await storeRawPayload({
+    // An API payload cannot back a file import, whatever its provider.
+    const apiRaw = await storeRawPayload({
       prisma,
       userId: other.id,
-      syncRunId: syncRun.id,
       kind: RawPayloadKind.API_JSON,
-      provider: "snaptrade",
-      sourceRef: "sync.json",
+      provider: "trading212",
+      sourceRef: "api.json",
       content: "{}"
     });
     await expect(
-      createImportPreview({
-        ...base,
-        rawPayloadId: syncRaw.id,
-        filename: "sync.json",
-        provider: "snaptrade",
-        source: TransactionSource.SNAPTRADE,
-        transactions: transactions().map((transaction) => ({
-          ...transaction,
-          source: TransactionSource.SNAPTRADE
-        }))
-      })
+      createImportPreview({ ...base, rawPayloadId: apiRaw.id, filename: "api.json" })
     ).rejects.toMatchObject({ status: 400 });
 
     expect(await prisma.importBatch.count()).toBe(0);
     expect(await prisma.importRow.count()).toBe(0);
-  });
-
-  it("rejects cross-user and mismatched connection associations", async () => {
-    const owner = await createUser("connection-owner@example.com");
-    const other = await createUser("connection-other@example.com");
-    const institution = await prisma.institution.create({
-      data: { slug: "integration-broker", name: "Integration Broker" }
-    });
-    const ownerConnection = await prisma.brokerConnection.create({
-      data: {
-        userId: owner.id,
-        institutionId: institution.id,
-        method: ConnectionMethod.CSV,
-        displayName: "Owner CSV",
-        externalId: "owner-csv"
-      }
-    });
-    const otherConnection = await prisma.brokerConnection.create({
-      data: {
-        userId: other.id,
-        institutionId: institution.id,
-        method: ConnectionMethod.CSV,
-        displayName: "Other CSV",
-        externalId: "other-csv"
-      }
-    });
-
-    await expect(
-      storeRawPayload({
-        prisma,
-        userId: other.id,
-        connectionId: ownerConnection.id,
-        kind: RawPayloadKind.CSV_TEXT,
-        provider: "trading212",
-        content: fixture
-      })
-    ).rejects.toMatchObject({ status: 404 });
-
-    const raw = await storeRawPayload({
-      prisma,
-      userId: other.id,
-      connectionId: otherConnection.id,
-      kind: RawPayloadKind.CSV_TEXT,
-      provider: "trading212",
-      sourceRef: "connected.csv",
-      content: fixture
-    });
-    const params = {
-      prisma,
-      userId: other.id,
-      connectionId: ownerConnection.id,
-      filename: "connected.csv",
-      rawPayloadId: raw.id,
-      provider: "trading212",
-      source: TransactionSource.CSV,
-      transactions: transactions()
-    };
-    await expect(createImportPreview(params)).rejects.toMatchObject({ status: 404 });
-    await expect(
-      createImportPreview({ ...params, connectionId: null })
-    ).rejects.toMatchObject({ status: 400 });
-    const valid = await createImportPreview({ ...params, connectionId: otherConnection.id });
-    expect(valid.connectionId).toBe(otherConnection.id);
-    expect(valid.rawPayloadId).toBe(raw.id);
-    expect(await prisma.importBatch.count()).toBe(1);
   });
 });

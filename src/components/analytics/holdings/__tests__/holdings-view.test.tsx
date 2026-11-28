@@ -16,7 +16,6 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/holdings",
   useSearchParams: () => nav.params
 }));
-vi.mock("@/components/SnapTradeSyncPanel", () => ({ SnapTradeSyncPanel: () => null }));
 
 beforeEach(() => {
   nav.params = new URLSearchParams();
@@ -26,7 +25,7 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 const names = Object.fromEntries(demoFilters.accounts.map((a) => [a.id, a.name]));
-const view = (data: HoldingsData, linkQuery = "period=1Y") => render(<HoldingsView data={data} trust={demoTrust} linkQuery={linkQuery} snapTrade={false} />);
+const view = (data: HoldingsData, linkQuery = "period=1Y") => render(<HoldingsView data={data} trust={demoTrust} linkQuery={linkQuery} />);
 const table = () => within(screen.getByRole("region", { name: "Positions table" })).getByRole("table");
 const bodyRows = () => within(table()).getAllByRole("row").slice(1);
 
@@ -189,7 +188,7 @@ describe("Holdings page", () => {
 });
 
 describe("Holding detail", () => {
-  const detailView = (detail = demoHoldingDetail) => render(<HoldingDetailView detail={detail} trust={demoTrust} accountNames={names} snapTrade={false} />);
+  const detailView = (detail = demoHoldingDetail) => render(<HoldingDetailView detail={detail} trust={demoTrust} accountNames={names} />);
 
   it("leads with the holding IRR, status and contribution, then the snapshot", () => {
     detailView();

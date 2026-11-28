@@ -1,6 +1,5 @@
 import {
   AccountType,
-  ConnectionMethod,
   PrismaClient,
   TransactionSource,
   TransactionType,
@@ -32,7 +31,7 @@ async function resetDatabase() {
   await prisma.institution.deleteMany();
 }
 
-async function createContext(email: string, withConnection = true) {
+async function createContext(email: string) {
   const user = await prisma.user.create({
     data: { email, passwordHash: "integration-test-only" },
   });
@@ -41,29 +40,17 @@ async function createContext(email: string, withConnection = true) {
     update: {},
     create: { slug: "manual-snapshot-test", name: "Manual Snapshot Test" },
   });
-  const connection = withConnection
-    ? await prisma.brokerConnection.create({
-        data: {
-          userId: user.id,
-          institutionId: institution.id,
-          method: ConnectionMethod.MANUAL,
-          displayName: "Manual snapshot test",
-          externalId: email,
-        },
-      })
-    : null;
   const account = await prisma.account.create({
     data: {
       userId: user.id,
       institutionId: institution.id,
-      connectionId: connection?.id,
       name: "Test ISA",
       accountType: AccountType.ISA,
       currency: "GBP",
       durableKey: `${institution.slug}:${email}`,
     },
   });
-  return { user, institution, connection, account };
+  return { user, institution, account };
 }
 
 async function createVisibleInstrument(params: {
@@ -117,7 +104,7 @@ afterAll(async () => {
 
 describe.sequential("manual broker snapshot ingestion against Postgres", () => {
   it("stores the exact body before linked position and cash evidence", async () => {
-    const { user, connection, account } = await createContext(
+    const { user, account } = await createContext(
       "manual-snapshot@example.com",
     );
     const instrument = await createVisibleInstrument({
@@ -164,7 +151,6 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
     });
     expect(raw).toMatchObject({
       userId: user.id,
-      connectionId: connection?.id,
       kind: "MANUAL_JSON",
       provider: "manual",
       content,
@@ -433,27 +419,6 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       }),
     ).rejects.toMatchObject({ status: 404 });
     expect(await prisma.brokerSnapshotSet.count()).toBe(0);
-  });
-
-  it("supports owned accounts without a broker connection", async () => {
-    const { user, account } = await createContext(
-      "manual-no-connection@example.com",
-      false,
-    );
-
-    const result = await ingestManualSnapshot({
-      prisma,
-      userId: user.id,
-      accountId: account.id,
-      content: JSON.stringify({
-        asOf: "2026-08-13T12:00:00.000Z",
-        cashBalances: [],
-      }),
-    });
-
-    await expect(
-      prisma.rawPayload.findUniqueOrThrow({ where: { id: result.rawPayloadId } }),
-    ).resolves.toMatchObject({ connectionId: null, replayStatus: "PARSED" });
   });
 
   it("retains a materially future timestamp as failed evidence", async () => {

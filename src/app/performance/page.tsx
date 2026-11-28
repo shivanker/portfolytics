@@ -78,7 +78,6 @@ export default async function PerformancePage({ searchParams }: { searchParams: 
       trustError={trustError}
       accountNames={accountNames(filters)}
       linkQuery={ctx.linkQuery}
-      snapTrade={ctx.snapTrade}
     />
   );
 }

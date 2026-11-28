@@ -1,5 +1,4 @@
 import {
-  ConnectionMethod,
   Prisma,
   RawPayloadKind,
   ReplayStatus,
@@ -25,7 +24,6 @@ export type CashSnapshotInput = {
 const expectedRawKind: Record<TransactionSource, RawPayloadKind> = {
   [TransactionSource.CSV]: RawPayloadKind.CSV_TEXT,
   [TransactionSource.MANUAL]: RawPayloadKind.MANUAL_JSON,
-  [TransactionSource.SNAPTRADE]: RawPayloadKind.API_JSON,
 };
 
 function unique(values: string[]): string[] {
@@ -117,9 +115,7 @@ export async function storeBrokerSnapshots(params: {
       const rawPayload = await tx.rawPayload.findFirst({
         where: { id: rawPayloadId, userId },
         include: {
-          connection: { select: { userId: true, method: true } },
           importBatch: { select: { id: true } },
-          syncRun: { select: { userId: true, connectionId: true } },
           _count: { select: { brokerSnapshotSets: true } },
         },
       });
@@ -142,36 +138,9 @@ export async function storeBrokerSnapshots(params: {
           status: 409,
         });
       }
-      if (rawPayload.connection && rawPayload.connection.userId !== userId) {
-        throw Object.assign(
-          new Error("Raw payload connection belongs to another user"),
-          {
-            status: 409,
-          },
-        );
-      }
-      if (
-        rawPayload.syncRun &&
-        (rawPayload.syncRun.userId !== userId ||
-          (rawPayload.syncRun.connectionId ?? null) !==
-            (rawPayload.connectionId ?? null))
-      ) {
-        throw Object.assign(
-          new Error("Raw payload sync context is inconsistent"),
-          { status: 409 },
-        );
-      }
       if (rawPayload.provider !== provider) {
         throw Object.assign(
           new Error("Raw payload provider does not match the snapshots"),
-          {
-            status: 400,
-          },
-        );
-      }
-      if (source === TransactionSource.SNAPTRADE && provider !== "snaptrade") {
-        throw Object.assign(
-          new Error("SnapTrade snapshots require the snaptrade provider"),
           {
             status: 400,
           },
@@ -185,52 +154,13 @@ export async function storeBrokerSnapshots(params: {
           },
         );
       }
-      if (source === TransactionSource.SNAPTRADE && !rawPayload.syncRun) {
-        throw Object.assign(
-          new Error("SnapTrade snapshots must belong to a sync run"),
-          {
-            status: 400,
-          },
-        );
-      }
-      if (
-        source === TransactionSource.SNAPTRADE &&
-        (!rawPayload.connection ||
-          rawPayload.connection.method !== ConnectionMethod.SNAPTRADE)
-      ) {
-        throw Object.assign(
-          new Error("SnapTrade snapshots require a SnapTrade connection"),
-          {
-            status: 400,
-          },
-        );
-      }
-      if (source !== TransactionSource.SNAPTRADE && rawPayload.syncRun) {
-        throw Object.assign(
-          new Error("Only SnapTrade snapshots can use a sync payload"),
-          {
-            status: 400,
-          },
-        );
-      }
 
       const accounts = await tx.account.findMany({
         where: { id: accountId, userId },
-        select: { id: true, connectionId: true },
+        select: { id: true },
       });
       if (accounts.length !== 1) {
         throw Object.assign(new Error("Account not found"), { status: 404 });
-      }
-      if (
-        (accounts[0].connectionId ?? null) !==
-        (rawPayload.connectionId ?? null)
-      ) {
-        throw Object.assign(
-          new Error("Snapshot account connection does not match the raw payload"),
-          {
-            status: 400,
-          },
-        );
       }
 
       const instrumentIds = unique(

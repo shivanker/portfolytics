@@ -287,7 +287,7 @@ describe("demo trust, filters, and holding detail", () => {
     eq(c.cashValue, overview.headline.cashValue);
     expect(c.estimated.length).toBeGreaterThan(0);
     expect(trust.issues.length).toBeGreaterThan(0);
-    expect(trust.accounts.some((a) => a.isManual) && trust.accounts.some((a) => !a.isManual)).toBe(true);
+    expect(trust.accounts.some((a) => a.reconciliation === "NONE") && trust.accounts.some((a) => a.reconciliation === "MATCHED")).toBe(true);
   });
 
   it("filters list every account, archived ones included", () => {

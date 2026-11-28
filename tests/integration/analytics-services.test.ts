@@ -572,9 +572,9 @@ describe("trust, filters, and states", () => {
       ["UNRESOLVED_SYMBOL", "info", 1]
     ]);
     expect(trust.issues[0].examples[0]).toMatchObject({ instrumentId: ids.beta, name: "Beta Industries plc", date: "2025-03-01", message: "Value fell 10% with no activity." });
-    expect(trust.accounts.map((a) => [a.accountId, a.isManual, a.reconciliation])).toEqual([
-      [ids.t, true, "NONE"],
-      [ids.g, true, "NONE"]
+    expect(trust.accounts.map((a) => [a.accountId, a.reconciliation])).toEqual([
+      [ids.t, "NONE"],
+      [ids.g, "NONE"]
     ]);
     const scoped = await getTrustSummary(ids.userA, [ids.t]);
     expect(scoped.issues.map((i) => i.kind)).toEqual(["UNRESOLVED_SYMBOL"]);

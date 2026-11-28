@@ -15,13 +15,12 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/",
   useSearchParams: () => new URLSearchParams()
 }));
-vi.mock("@/components/SnapTradeSyncPanel", () => ({ SnapTradeSyncPanel: () => null }));
 
 afterEach(() => cleanup());
 
 const links = { linkQuery: "", performance: "/performance", holdings: "/holdings", diversification: "/diversification" };
 const names = Object.fromEntries(demoFilters.accounts.map((a) => [a.id, a.name]));
-const view = (data: OverviewData) => render(<OverviewView data={data} filters={demoFilters} accountNames={names} links={links} snapTrade={false} />);
+const view = (data: OverviewData) => render(<OverviewView data={data} filters={demoFilters} accountNames={names} links={links} />);
 
 describe("Overview", () => {
   it("renders every section from the demo DTO with ordered headings", () => {
@@ -158,11 +157,11 @@ describe("page states", () => {
     expect(within(table).getByText("£26,859.12")).toBeInTheDocument();
   });
 
-  it("a new ledger shows the add-transactions actions", () => {
+  it("a new ledger shows the import action and no broker connection", () => {
     render(<NotBuiltState hasTransactions={false} valuation={null} holdings={[]} />);
     expect(screen.getByText("Add transactions to see your portfolio")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Import transactions" })).toHaveAttribute("href", "/imports");
-    expect(screen.getByRole("link", { name: /Settings/ })).toHaveAttribute("href", "/settings");
+    expect(screen.queryByRole("link", { name: /Connect a broker/ })).not.toBeInTheDocument();
   });
 
   it("empty scope and before-inception states offer a way out with dates", () => {

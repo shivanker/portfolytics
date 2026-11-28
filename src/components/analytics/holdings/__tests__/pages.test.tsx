@@ -43,8 +43,7 @@ vi.mock("@/components/analytics/shell/server-context", async () => {
         params,
         input: parseAnalyticsSearchParams(Object.fromEntries(params)),
         linkQuery: pickGlobalParams(params).toString(),
-        demo: true,
-        snapTrade: false
+        demo: true
       };
     },
     accountNames: (filters: typeof demoFilters) => Object.fromEntries(filters.accounts.map((a) => [a.id, a.name])),

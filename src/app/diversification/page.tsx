@@ -60,7 +60,6 @@ export default async function DiversificationPage({ searchParams }: { searchPara
       trust={trust}
       accountNames={accountNames(filters)}
       linkQuery={ctx.linkQuery}
-      snapTrade={ctx.snapTrade}
       initial={{ slice: ctx.params.get("slice"), colour: parseColourMode(ctx.params.get("colour")), edit: ctx.params.get("edit") }}
     />
   );

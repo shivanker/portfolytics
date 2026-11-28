@@ -18,10 +18,8 @@
  */
 import type {
   AccountType,
-  ConnectionStatus,
   MarketLinkStatus,
   PriceSource as PrismaPriceSource,
-  SyncRunStatus,
   TransactionSource,
   TransactionType
 } from "@prisma/client";
@@ -289,7 +287,6 @@ export type ValuationIssueSummary = {
 };
 
 export type ReconciliationState = "MATCHED" | "MISMATCHED" | "STALE" | "NONE";
-export type SyncJobState = "queued" | "running" | "completed" | "failed" | "unknown";
 
 export type CoveragePosition = {
   instrumentId: string;
@@ -307,13 +304,6 @@ export type TrustAccountRow = {
   wrapper: AccountType;
   broker: { slug: string; name: string };
   archived: boolean; // Account.isActive === false
-  /** No SnapTrade connection: evidence and transactions come from manual or CSV imports. */
-  isManual: boolean;
-  connectionStatus: ConnectionStatus | null;
-  lastSyncedAt: Instant | null; // last successful sync
-  latestAttemptAt: Instant | null; // start of the latest sync run, whatever its outcome
-  latestRunStatus: SyncRunStatus | null;
-  providerHistoryPending: boolean; // provider has not finished its initial history fetch
   evidenceAt: Instant | null; // asOf of the latest complete broker snapshot set
   reconciliation: ReconciliationState; // NONE: no broker evidence
   mismatches: number;
@@ -345,14 +335,6 @@ export type TrustSummary = {
   };
   issues: ValuationIssueSummary[];
   reconciliation: { status: ReconciliationState; asOf: Instant | null; mismatches: number };
-  sync: {
-    lastSyncedAt: Instant | null;
-    connectionStatus: ConnectionStatus | null;
-    latestAttemptAt: Instant | null;
-    latestRunStatus: SyncRunStatus | null;
-    jobState: SyncJobState | null; // null when the queue was not consulted
-    providerHistoryPending: boolean;
-  };
   accounts: TrustAccountRow[]; // accounts in scope
 };
 

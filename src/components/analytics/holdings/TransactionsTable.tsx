@@ -12,7 +12,7 @@ import { formatAmount, formatGbp, formatLocalDate, formatPrice, formatQuantity }
 type Tx = HoldingDetail["transactions"][number];
 type TransactionSource = Tx["source"];
 
-const SOURCE_LABELS: Record<TransactionSource, string> = { SNAPTRADE: "SnapTrade sync", CSV: "CSV import", MANUAL: "Manual entry" };
+const SOURCE_LABELS: Record<TransactionSource, string> = { CSV: "CSV import", MANUAL: "Manual entry" };
 
 /** Decimal places a decimal string carries, so raw values print at their full precision. */
 function places(value: string): number {

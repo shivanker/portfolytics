@@ -7,7 +7,7 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
 /**
  * Interactive Brokers activity statements in CSV form (Client Portal: Performance & Reports
  * -> Statements -> Activity -> CSV). IBKR's own statement is the complete record of an
- * account: unlike the SnapTrade feed it has currency conversions, exact trade times, and
+ * account: unlike an aggregator feed it has currency conversions, exact trade times, and
  * history back to the account's opening.
  *
  * Every cash-moving row becomes one ledger row in the currency IBKR moved it in:

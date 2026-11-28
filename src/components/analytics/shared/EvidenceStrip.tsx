@@ -3,9 +3,8 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { CoveragePosition, PriceSource, TrustSummary, ValuationIssueKind } from "@/lib/analytics/types";
-import { SnapTradeSyncPanel } from "@/components/SnapTradeSyncPanel";
 import { UpdateNowButton } from "@/components/analytics/shared/UpdateNow";
-import { accountEvidenceText, accountSyncText, evidenceSummary, issueExamples, type EvidenceItem } from "@/components/analytics/shared/evidence";
+import { accountEvidenceText, evidenceSummary, issueExamples, type EvidenceItem } from "@/components/analytics/shared/evidence";
 import { formatGbp, formatInstant, formatLocalDate, plural } from "@/lib/ui/format";
 
 export const PRICE_SOURCE_LABELS: Record<PriceSource, string> = {
@@ -61,13 +60,12 @@ function PositionList({ positions, label }: { positions: readonly CoveragePositi
 /**
  * Valuation evidence (DESIGN_SPEC "Valuation evidence"): a compact strip with the price
  * coverage labelled with the closing date it describes ("Prices at <date> · 99.5%
- * market-priced"), the valuation state when it matters, reconciliation and sync state; the
- * latest build, sync and broker-evidence dates are labelled separately (UX review item 3).
- * Expands to coverage values,
- * estimated and unpriced positions, per-account sync and broker evidence, the SnapTrade
- * sync panel, and links to Reconciliation and Settings.
+ * market-priced"), the valuation state when it matters, and reconciliation; the latest build
+ * and broker-evidence dates are labelled separately (UX review item 3). Expands to coverage
+ * values, estimated and unpriced positions, broker evidence per account, and links to
+ * Reconciliation and Settings.
  */
-export function EvidenceStrip({ trust, snapTrade = false, className = "" }: { trust: TrustSummary; snapTrade?: boolean; className?: string }) {
+export function EvidenceStrip({ trust, className = "" }: { trust: TrustSummary; className?: string }) {
   const [open, setOpen] = useState(false);
   const items = evidenceSummary(trust);
   const c = trust.coverage;
@@ -121,10 +119,6 @@ export function EvidenceStrip({ trust, snapTrade = false, className = "" }: { tr
             {v.valuationDate ? <>, valued to {formatLocalDate(v.valuationDate)}</> : null}
             {v.latestPriceDate ? <>, market prices to {formatLocalDate(v.latestPriceDate)}</> : null}
           </dd>
-          <dt className="font-[600] text-ink">Last successful sync</dt>
-          <dd className="m-0 max-sm:mb-1">{trust.sync.lastSyncedAt ? formatInstant(trust.sync.lastSyncedAt) : "None"}</dd>
-          <dt className="font-[600] text-ink">Latest sync attempt</dt>
-          <dd className="m-0 max-sm:mb-1">{trust.sync.latestAttemptAt ? formatInstant(trust.sync.latestAttemptAt) : "None"}</dd>
           <dt className="font-[600] text-ink">Broker evidence</dt>
           <dd className="m-0">{trust.reconciliation.asOf ? `Latest reconciliation ${formatInstant(trust.reconciliation.asOf)}; by account below` : "By account below"}</dd>
         </dl>
@@ -150,19 +144,11 @@ export function EvidenceStrip({ trust, snapTrade = false, className = "" }: { tr
         ) : null}
 
         {trust.accounts.length ? (
-          <div className="scroll-region rounded-md border border-line bg-panel" role="region" tabIndex={0} aria-label="Sync and broker evidence by account">
+          <div className="scroll-region rounded-md border border-line bg-panel" role="region" tabIndex={0} aria-label="Broker evidence by account">
             <table className="data-table">
               <thead>
                 <tr>
                   <th scope="col">Account</th>
-                  <th scope="col" className="is-left">
-                    Sync
-                  </th>
-                  <th scope="col">Last successful sync</th>
-                  <th scope="col">Latest attempt</th>
-                  <th scope="col" className="is-left">
-                    Provider
-                  </th>
                   <th scope="col" className="is-left">
                     Broker evidence
                   </th>
@@ -178,10 +164,6 @@ export function EvidenceStrip({ trust, snapTrade = false, className = "" }: { tr
                         {account.archived ? " · closed" : ""}
                       </small>
                     </th>
-                    <td className="is-left">{accountSyncText(account)}</td>
-                    <td>{account.isManual ? "—" : formatInstant(account.lastSyncedAt)}</td>
-                    <td>{account.isManual ? "—" : formatInstant(account.latestAttemptAt)}</td>
-                    <td className="is-left">{account.isManual ? "—" : account.providerHistoryPending ? "Initial history pending" : "Ready"}</td>
                     <td className="is-left">{accountEvidenceText(account)}</td>
                   </tr>
                 ))}
@@ -189,8 +171,6 @@ export function EvidenceStrip({ trust, snapTrade = false, className = "" }: { tr
             </table>
           </div>
         ) : null}
-
-        {snapTrade && open ? <SnapTradeSyncPanel /> : null}
 
         <p className="flex flex-wrap gap-4">
           <Link href="/reconciliation" className="link-action">

@@ -300,13 +300,11 @@ export function HoldingDetailView({
   detail,
   trust,
   accountNames,
-  snapTrade,
   outsideScopeAccount
 }: {
   detail: HoldingDetail;
   trust: TrustSummary | null;
   accountNames: Record<string, string>;
-  snapTrade: boolean;
   /** An `account` filter that is outside the selected scope (the page shows every account instead). */
   outsideScopeAccount?: string | null;
 }) {
@@ -429,7 +427,7 @@ export function HoldingDetailView({
         )}
       </section>
       {trust ? (
-        <EvidenceStrip trust={trust} snapTrade={snapTrade} />
+        <EvidenceStrip trust={trust} />
       ) : (
         <div className="my-3">
           <SectionErrorState name="valuation evidence" error={null} />

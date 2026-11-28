@@ -1,10 +1,10 @@
 /**
  * Trust summary (TECH_PLAN 7.2, BUILD_NOTES section 3 "TrustSummary", DESIGN_SPEC "Valuation
  * evidence"): valuation state, price coverage for the scope on its closing date, valuation
- * issues, reconciliation, and sync state per account. Not memoised: sync and reconciliation
- * change independently of the valuation run.
+ * issues, and reconciliation per account. Not memoised: reconciliation changes independently
+ * of the valuation run.
  */
-import type { ConnectionStatus, Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { fromDbDate } from "@/lib/analytics/dates";
 import { moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { loadCashRows } from "@/lib/analytics/services/allocation";
@@ -26,7 +26,6 @@ import {
   type ValuationIssueSummary
 } from "@/lib/analytics/types";
 import { Decimal } from "@/lib/decimal";
-import { getProviderSyncStatus, isProviderSyncPending } from "@/lib/snaptrade/provider-status";
 
 const ZERO = new Decimal(0);
 
@@ -47,7 +46,6 @@ const ISSUE_MESSAGES: Record<ValuationIssueKind, string> = {
 };
 
 const SEVERITY_RANK: Record<ValuationIssueSeverity, number> = { info: 0, warn: 1, error: 2 };
-const CONNECTION_RANK: Record<ConnectionStatus, number> = { BROKEN: 4, STALE: 3, NEEDS_SETUP: 2, DISABLED: 1, ACTIVE: 0 };
 const RECONCILIATION_RANK: Record<ReconciliationState, number> = { MISMATCHED: 3, STALE: 2, MATCHED: 1, NONE: 0 };
 
 function detailMessage(detail: Prisma.JsonValue): string | null {
@@ -176,8 +174,7 @@ async function accountRows(ctx: AnalyticsContext): Promise<TrustAccountRow[]> {
   const accounts = ctx.scopeAccounts;
   if (accounts.length === 0) return [];
   const ids = accounts.map((a) => a.id);
-  const connectionIds = [...new Set(accounts.filter((a) => a.connection?.method === "SNAPTRADE").map((a) => a.connection!.id))];
-  const [latestRun, evidence, syncRuns, providers] = await Promise.all([
+  const [latestRun, evidence] = await Promise.all([
     ctx.prisma.reconciliationRun.findFirst({
       where: { userId: ctx.userId },
       orderBy: [{ asOf: "desc" }, { createdAt: "desc" }],
@@ -188,20 +185,9 @@ async function accountRows(ctx: AnalyticsContext): Promise<TrustAccountRow[]> {
       orderBy: [{ accountId: "asc" }, { asOf: "desc" }],
       distinct: ["accountId"],
       select: { accountId: true, asOf: true }
-    }),
-    connectionIds.length
-      ? ctx.prisma.syncRun.findMany({
-          where: { userId: ctx.userId, connectionId: { in: connectionIds } },
-          orderBy: [{ connectionId: "asc" }, { startedAt: "desc" }],
-          distinct: ["connectionId"],
-          select: { connectionId: true, status: true, startedAt: true }
-        })
-      : Promise.resolve([]),
-    Promise.all(connectionIds.map(async (id) => [id, await getProviderSyncStatus(ctx.prisma, ctx.userId, id).catch(() => null)] as const))
+    })
   ]);
   const evidenceBy = new Map(evidence.map((e) => [e.accountId, e.asOf]));
-  const runBy = new Map(syncRuns.map((r) => [r.connectionId as string, r]));
-  const pendingBy = new Map(providers.map(([id, status]) => [id, isProviderSyncPending(status)]));
   return accounts.map((a) => {
     const items = latestRun?.items.filter((i) => i.accountId === a.id) ?? [];
     let reconciliation: ReconciliationState = "NONE";
@@ -209,20 +195,12 @@ async function accountRows(ctx: AnalyticsContext): Promise<TrustAccountRow[]> {
       const state: ReconciliationState = item.status;
       if (RECONCILIATION_RANK[state] > RECONCILIATION_RANK[reconciliation]) reconciliation = state;
     }
-    const snaptrade = a.connection?.method === "SNAPTRADE" ? a.connection : null;
-    const run = snaptrade ? runBy.get(snaptrade.id) : undefined;
     return {
       accountId: a.id,
       name: a.name,
       wrapper: a.wrapper,
       broker: a.broker,
       archived: a.archived,
-      isManual: snaptrade === null,
-      connectionStatus: snaptrade?.status ?? null,
-      lastSyncedAt: snaptrade?.lastSyncedAt?.toISOString() ?? null,
-      latestAttemptAt: run?.startedAt.toISOString() ?? null,
-      latestRunStatus: run?.status ?? null,
-      providerHistoryPending: snaptrade ? pendingBy.get(snaptrade.id) ?? false : false,
       evidenceAt: evidenceBy.get(a.id)?.toISOString() ?? null,
       reconciliation,
       mismatches: items.filter((i) => i.status === "MISMATCHED").length
@@ -255,10 +233,6 @@ export async function buildTrust(ctx: AnalyticsContext, asOf: LocalDate | null, 
   ]);
   let reconciliation: ReconciliationState = "NONE";
   for (const a of accounts) if (RECONCILIATION_RANK[a.reconciliation] > RECONCILIATION_RANK[reconciliation]) reconciliation = a.reconciliation;
-  const connected = accounts.filter((a) => !a.isManual);
-  const latestAttempt = [...connected].sort((x, y) => (y.latestAttemptAt ?? "").localeCompare(x.latestAttemptAt ?? ""))[0];
-  const worst = [...connected].filter((a) => a.connectionStatus).sort((x, y) => CONNECTION_RANK[y.connectionStatus!] - CONNECTION_RANK[x.connectionStatus!])[0];
-  const lastSynced = connected.map((a) => a.lastSyncedAt).filter((x): x is string => x !== null).sort().pop() ?? null;
   return {
     valuation,
     coverage: cov,
@@ -267,14 +241,6 @@ export async function buildTrust(ctx: AnalyticsContext, asOf: LocalDate | null, 
       status: reconciliation,
       asOf: reconciliation === "NONE" ? null : latestReconciliation?.asOf.toISOString() ?? null,
       mismatches: accounts.reduce((s, a) => s + a.mismatches, 0)
-    },
-    sync: {
-      lastSyncedAt: lastSynced,
-      connectionStatus: worst?.connectionStatus ?? null,
-      latestAttemptAt: latestAttempt?.latestAttemptAt ?? null,
-      latestRunStatus: latestAttempt?.latestRunStatus ?? null,
-      jobState: null,
-      providerHistoryPending: connected.some((a) => a.providerHistoryPending)
     },
     accounts
   };

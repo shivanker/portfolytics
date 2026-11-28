@@ -120,7 +120,7 @@ describe("Interactive Brokers activity statements", () => {
 
   it("uses the caller's identity for a symbol so rows join an instrument a feed created", () => {
     const result = parse(LINES, {
-      instruments: { ABC: { symbol: "ABC.L", figi: "BBG000000001", aliases: [{ source: "snaptrade", aliasType: "symbol", aliasValue: "ABC.L" }] } }
+      instruments: { ABC: { symbol: "ABC.L", figi: "BBG000000001", aliases: [{ source: "aggregator", aliasType: "symbol", aliasValue: "ABC.L" }] } }
     });
 
     expect(result.transactions.find((tx) => tx.type === TransactionType.BUY)?.instrument).toMatchObject({
@@ -128,7 +128,7 @@ describe("Interactive Brokers activity statements", () => {
       figi: "BBG000000001",
       aliases: [
         { source: "ibkr", aliasType: "conid", aliasValue: "111" },
-        { source: "snaptrade", aliasType: "symbol", aliasValue: "ABC.L" }
+        { source: "aggregator", aliasType: "symbol", aliasValue: "ABC.L" }
       ]
     });
   });

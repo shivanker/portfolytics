@@ -51,7 +51,7 @@ export async function PlaceholderPage({
           shows returns, growth and allocation for this selection.
         </p>
       </Panel>
-      <EvidenceStrip trust={trust} snapTrade={ctx.snapTrade} />
+      <EvidenceStrip trust={trust} />
     </AnalyticsShell>
   );
 }
