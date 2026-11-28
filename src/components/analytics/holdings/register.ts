@@ -62,7 +62,6 @@ export const DEFAULT_SORT: SortKey = "value";
 /** Page-local parameter names (BUILD_NOTES ruling 1: extra query parameters owned by the page). */
 export const PARAM = {
   status: "status",
-  search: "q",
   group: "group",
   columns: "cols",
   sort: "sort",
@@ -81,6 +80,13 @@ export type RegisterState = {
 
 export const DEFAULT_STATE: RegisterState = { status: "open", search: "", group: "none", columns: "returns", sort: DEFAULT_SORT, direction: "desc" };
 
+/**
+ * The query parameter older builds kept the search text in. The search is never written to a URL
+ * (review 2, finding 7: what a user types is usually a holding's name, and a query string reaches
+ * the hosting platform's access log with the next navigation); this name is only removed.
+ */
+export const LEGACY_SEARCH_PARAM = "q";
+
 type ParamsLike = { get(name: string): string | null; forEach(callback: (value: string, key: string) => void): void };
 
 function pick<V extends string>(raw: string | null, allowed: readonly V[], fallback: V): V {
@@ -93,7 +99,11 @@ export function cleanSearch(raw: string | null | undefined): string {
   return (raw ?? "").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 80);
 }
 
-/** Reads the register state from the URL. Unknown values fall back to the defaults. */
+/**
+ * Reads the register state from the URL. Unknown values fall back to the defaults. The search is
+ * never in the URL, so it is always empty here; the page keeps it in component state and session
+ * storage (`useRegisterState`).
+ */
 export function readRegisterState(params: ParamsLike): RegisterState {
   const sortRaw = params.get(PARAM.sort);
   const sort = sortRaw !== null && (SORT_KEYS as readonly string[]).includes(sortRaw) ? (sortRaw as SortKey) : DEFAULT_SORT;
@@ -101,7 +111,7 @@ export function readRegisterState(params: ParamsLike): RegisterState {
   const direction: SortDirection = dirRaw === "asc" || dirRaw === "desc" ? dirRaw : sortRaw === null ? DEFAULT_STATE.direction : ASCENDING_FIRST.includes(sort) ? "asc" : "desc";
   return {
     status: pick(params.get(PARAM.status), STATUS_TABS, DEFAULT_STATE.status),
-    search: cleanSearch(params.get(PARAM.search)),
+    search: "",
     group: pick(params.get(PARAM.group), GROUP_OPTIONS, DEFAULT_STATE.group),
     columns: pick(params.get(PARAM.columns), COLUMN_SETS, DEFAULT_STATE.columns),
     sort,
@@ -111,11 +121,12 @@ export function readRegisterState(params: ParamsLike): RegisterState {
 
 /**
  * Writes the register state onto the current parameters, keeping global and other page
- * parameters. Defaults are omitted, so the plain page stays `/holdings`.
+ * parameters. Defaults are omitted, so the plain page stays `/holdings`. The search is never
+ * written, and a search parameter an older link carries is removed.
  */
-export function writeRegisterState(current: ParamsLike, state: RegisterState): URLSearchParams {
+export function writeRegisterState(current: ParamsLike, state: Omit<RegisterState, "search"> & { search?: string }): URLSearchParams {
   let next = withLocalParam(current, PARAM.status, state.status === DEFAULT_STATE.status ? null : state.status);
-  next = withLocalParam(next, PARAM.search, state.search.trim() ? state.search : null);
+  next = withLocalParam(next, LEGACY_SEARCH_PARAM, null);
   next = withLocalParam(next, PARAM.group, state.group === DEFAULT_STATE.group ? null : state.group);
   next = withLocalParam(next, PARAM.columns, state.columns === DEFAULT_STATE.columns ? null : state.columns);
   const defaultSort = state.sort === DEFAULT_SORT && state.direction === DEFAULT_STATE.direction;
@@ -142,7 +153,7 @@ export function nextSort(state: Pick<RegisterState, "sort" | "direction">, key: 
 /** The register's local parameters only (to restore them from the detail page's breadcrumb). */
 export function localRegisterParams(params: ParamsLike): URLSearchParams {
   const out = new URLSearchParams();
-  for (const key of [PARAM.status, PARAM.search, PARAM.group, PARAM.columns, PARAM.sort, PARAM.direction]) {
+  for (const key of [PARAM.status, PARAM.group, PARAM.columns, PARAM.sort, PARAM.direction]) {
     const value = params.get(key);
     if (value !== null && value !== "") out.set(key, value);
   }

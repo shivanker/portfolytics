@@ -122,11 +122,44 @@ describe("Holdings page", () => {
     fireEvent.change(search, { target: { value: "vanguard" } });
     expect(bodyRows()).toHaveLength(4);
     expect(screen.getByRole("status", { name: "" })).toHaveTextContent("Showing 4 of 22 positions");
-    expect(replace).toHaveBeenLastCalledWith(null, "", "/holdings?q=vanguard");
+    // Review 2, finding 7: the search stays out of the URL (it used to be written as ?q=).
+    expect(replace.mock.calls.some((call) => String(call[2] ?? "").includes("vanguard"))).toBe(false);
+    expect(window.sessionStorage.getItem("portfolytics:holdings-search")).toBe("vanguard");
     fireEvent.change(search, { target: { value: "no such thing" } });
     expect(screen.queryByRole("region", { name: "Positions table" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(bodyRows()).toHaveLength(22);
+    replace.mockRestore();
+  });
+
+  // Review 2, finding 7: the search box wrote what the user typed into the query string, which the
+  // next navigation (a status tab, a reload) carried to the server.
+  it("keeps the search out of every URL: typing, a status tab, and the way back from a holding", () => {
+    window.sessionStorage.clear();
+    const replace = vi.spyOn(window.history, "replaceState");
+    const data = demoHoldingsFor("OPEN");
+    const { unmount } = view(data);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Find a holding by name or symbol" }), { target: { value: "vanguard" } });
+    fireEvent.click(within(screen.getByRole("group", { name: "Position status at the period end" })).getByRole("button", { name: `Closed ${data.summary.closedCount}` }));
+    const urls = [...replace.mock.calls.map((call) => String(call[2] ?? "")), ...nav.push.mock.calls.map((call) => String(call[0])), ...nav.replace.mock.calls.map((call) => String(call[0]))];
+    expect(urls.length).toBeGreaterThan(0);
+    for (const url of urls) expect(url).not.toContain("vanguard");
+    expect(window.sessionStorage.getItem("portfolytics:holdings-register") ?? "").not.toContain("vanguard");
+    unmount();
+    // Coming back (a new mount in the same tab) restores the search from session storage.
+    view(demoHoldingsFor("OPEN"));
+    expect(screen.getByRole("searchbox", { name: "Find a holding by name or symbol" })).toHaveValue("vanguard");
+    expect(bodyRows()).toHaveLength(4);
+    replace.mockRestore();
+    window.sessionStorage.clear();
+  });
+
+  it("removes a search parameter an older link carries from the address bar", () => {
+    const replace = vi.spyOn(window.history, "replaceState");
+    nav.params = new URLSearchParams("q=nvidia&period=1Y");
+    view(demoHoldingsFor("OPEN"));
+    expect(replace).toHaveBeenCalledWith(null, "", "/holdings?period=1Y");
+    expect(screen.getByRole("searchbox", { name: "Find a holding by name or symbol" })).toHaveValue("");
     replace.mockRestore();
   });
 

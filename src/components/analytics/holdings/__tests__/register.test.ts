@@ -130,16 +130,24 @@ describe("filtering, grouping and counts", () => {
 });
 
 describe("page-local URL state", () => {
-  it("round-trips every field and keeps the global and other parameters", () => {
+  it("round-trips every field but the search, and keeps the global and other parameters", () => {
     const state: RegisterState = { status: "closed", search: "nvidia ", group: "type", columns: "valuation", sort: "price", direction: "asc" };
     const current = new URLSearchParams("accounts=a,b&period=1Y&growth=gain");
     const written = writeRegisterState(current, state);
     expect(written.get("accounts")).toBe("a,b");
     expect(written.get("period")).toBe("1Y");
     expect(written.get("growth")).toBe("gain");
-    expect(readRegisterState(written)).toEqual(state);
+    // Review 2, finding 7: the search text never reaches a URL.
+    expect(written.toString()).not.toContain("nvidia");
+    expect(readRegisterState(written)).toEqual({ ...state, search: "" });
     // Through a real URL string too.
-    expect(readRegisterState(new URLSearchParams(written.toString()))).toEqual(state);
+    expect(readRegisterState(new URLSearchParams(written.toString()))).toEqual({ ...state, search: "" });
+  });
+
+  it("never reads a search from a URL, and removes one an older link carries", () => {
+    expect(readRegisterState(new URLSearchParams("q=nvidia")).search).toBe("");
+    expect(writeRegisterState(new URLSearchParams("q=nvidia&period=1Y"), DEFAULT_STATE).toString()).toBe("period=1Y");
+    expect(holdingsReturnHref("period=1Y", "q=nvidia&status=closed")).toBe("/holdings?period=1Y&status=closed");
   });
 
   it("omits defaults so the plain page stays clean", () => {

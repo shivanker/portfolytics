@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useId, useMemo, type ReactNode } from "react";
 import type { HoldingRow, HoldingsData, LocalDate } from "@/lib/analytics/types";
 import { PanelHeader } from "@/components/analytics/shared/Panel";
 import { SegmentedControl } from "@/components/analytics/shared/SegmentedControl";
@@ -178,7 +178,8 @@ export function cellContent(row: HoldingRow, key: ColumnKey): ReactNode {
  * Closed and All tabs with whole-scope counts; search by name or symbol; grouping by
  * account or instrument type; return and valuation column sets sharing the identity
  * columns; every numeric column sortable on its underlying number with unknowns last.
- * Filters, sort, grouping, column set and tab live in page-local URL parameters.
+ * Sort, grouping, column set and tab live in page-local URL parameters; the search text lives in
+ * component state and session storage only, never in a URL.
  */
 export function PositionsTable({
   rows,
@@ -197,7 +198,8 @@ export function PositionsTable({
   error?: SectionError | null;
 }) {
   const { state, update, setStatus } = useRegisterState();
-  const [search, setSearch] = useState(state.search);
+  // The search text is the register state's (component state and session storage, never a URL).
+  const search = state.search;
   const titleId = useId();
   const statusId = useId();
   const counts = tabCounts(summary);
@@ -237,9 +239,7 @@ export function PositionsTable({
           value={search}
           maxLength={80}
           onChange={(event) => {
-            const next = cleanSearch(event.target.value);
-            setSearch(next);
-            update({ search: next });
+            update({ search: cleanSearch(event.target.value) });
           }}
         />
         <select className="select max-sm:min-w-0 max-sm:flex-1" aria-label="Group positions" value={state.group} onChange={(event) => update({ group: event.target.value as GroupBy })}>
@@ -285,10 +285,7 @@ export function PositionsTable({
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => {
-                    setSearch("");
-                    update({ search: "" });
-                  }}
+                  onClick={() => update({ search: "" })}
                 >
                   Clear search
                 </button>
