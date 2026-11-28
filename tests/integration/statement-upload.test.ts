@@ -9,6 +9,7 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { ImportBatchStatus, PrismaClient, RawPayloadKind, ReplayStatus, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Decimal } from "@/lib/decimal";
 import { readStatementSummary, type StatementSummary } from "@/lib/import/statement-summary";
 import { previewStatementUpload, replayStoredUpload, type StatementUpload } from "@/lib/import/statements";
 import { inflateUpload } from "@/lib/import/upload";
@@ -437,4 +438,46 @@ describe("the evidence rule", () => {
     expect(set.cashBalances[0].balance.toFixed()).toBe("5");
     expect(await prisma.transaction.count({ where: { userId: vault.userId, type: TransactionType.DEPOSIT } })).toBe(0);
   });
+});
+
+describe("the commit at scale", () => {
+  it("classifies a repeated identity within one batch against the row the batch just inserted", async () => {
+    const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "scale-test", content: "repeated identities" });
+    const account = { institutionSlug: "scale-broker", durableKey: "num:R-1", name: "Repeated", currency: "GBP" };
+    const row = (amount: string, externalId: string) => ({ source: TransactionSource.CSV, account, type: TransactionType.DEPOSIT, tradeDate: new Date("2025-01-02T00:00:00Z"), currency: "GBP", amount, externalId });
+    const batch = await createImportPreview({ prisma, vault, rawPayloadId: raw.id, provider: "scale-test", source: TransactionSource.CSV, transactions: [row("10", "X-1"), row("11", "X-2"), row("10", "X-1"), row("12", "X-1"), row("11", "X-2")] });
+    expect(batch.rows.map((r) => r.disposition)).toEqual(["NEW", "NEW", "NEW", "NEW", "NEW"]); // preview compares with the ledger only
+    const committed = await commitImportBatch(prisma, vault, batch.id);
+    expect(committed).toMatchObject({ insertedCount: 2, duplicateCount: 2, conflictCount: 1 });
+    const rows = committed.rows;
+    expect(rows.map((r) => r.disposition)).toEqual(["NEW", "NEW", "DUPLICATE", "CONFLICT", "DUPLICATE"]);
+    expect(rows[2].transactionId).toBe(rows[0].transactionId);
+    expect(rows[3].transactionId).toBe(rows[0].transactionId);
+    expect(rows[3].errors).toEqual(["amount"]);
+    expect(rows[4].transactionId).toBe(rows[1].transactionId);
+    expect(await countTransactions(prisma, vault)).toBe(2);
+  });
+
+  it("commits a batch larger than one insert chunk, linking every import row to its transaction", async () => {
+    const lines = ["Date,Action,Amount,Currency,Reference"];
+    for (let i = 0; i < 2600; i += 1) lines.push(`2024-${String((i % 12) + 1).padStart(2, "0")}-01,Deposit,${(i % 50) + 1}.5,GBP,S-${i}`);
+    const content = lines.join("\n");
+    const preview = await upload(content, "scale.csv", { account: { mode: "new", institutionSlug: "manual", name: "Scale", currency: "GBP" } });
+    expect(preview.counts).toMatchObject({ rows: 2600, new: 2600 });
+    expect(preview.rows).toHaveLength(500);
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    expect(committed.insertedCount).toBe(2600);
+    expect(new Set(committed.rows.map((r) => r.transactionId)).size).toBe(2600);
+    expect(committed.rows.every((r) => r.disposition === "NEW" && r.transactionId !== null)).toBe(true);
+    const linked = await prisma.transaction.count({ where: { userId: vault.userId, importBatchId: preview.id } });
+    expect(linked).toBe(2600);
+    const holdings = await getLedgerHoldings(prisma, vault);
+    const expected = Array.from({ length: 2600 }, (_, i) => new Decimal(`${(i % 50) + 1}.5`)).reduce((a, b) => a.plus(b), new Decimal(0));
+    expect(holdings.cash[0].balance.toFixed()).toBe(expected.toFixed());
+
+    const again = await upload(content, "scale-again.csv", { account: { mode: "existing", accountId: (await listAccounts(prisma, vault))[0].id } });
+    expect(again.counts).toMatchObject({ new: 0, duplicate: 2600 });
+    expect((await commitImportBatch(prisma, vault, again.id)).duplicateCount).toBe(2600);
+    expect(await countTransactions(prisma, vault)).toBe(2600);
+  }, 60_000);
 });
