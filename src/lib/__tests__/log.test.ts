@@ -6,6 +6,10 @@ import { installConsoleGuard, log, safeError, setLogSink, type LogLevel } from "
 // All values are synthetic. CANARY strings stand in for private data that must never appear.
 
 const CANARY = "CANARY-synthetic-55501.25-ACC-0001";
+// Ids shaped like the ones the system makes (a UUID from randomUUID or newRowId, a cuid).
+const BATCH_ID = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
+const USER_ID = "4b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
+const CUID = "cm3x9k2p40000abcdefghijkl";
 
 let lines: Array<{ line: string; level: LogLevel }>;
 let restore: () => void;
@@ -37,8 +41,8 @@ const untyped = log as unknown as {
 describe("log.event", () => {
   it("writes one JSON line with the event and allowed fields", () => {
     log.event("import.committed", {
-      batchId: "batch_123",
-      userId: "user_abc",
+      batchId: BATCH_ID,
+      userId: USER_ID,
       status: "committed",
       rowCount: 42,
       durationMs: 12.5,
@@ -53,8 +57,8 @@ describe("log.event", () => {
     expect(record).toMatchObject({
       level: "info",
       event: "import.committed",
-      batchId: "batch_123",
-      userId: "user_abc",
+      batchId: BATCH_ID,
+      userId: USER_ID,
       status: "committed",
       rowCount: 42,
       durationMs: 12.5,
@@ -82,13 +86,13 @@ describe("log.event", () => {
 
   it("refuses to serialise an Error, in any field", () => {
     const error = new Error(`Unique constraint failed on amount ${CANARY}`);
-    untyped.event("import.failed", { error, cause: error, batchId: "b1" });
+    untyped.event("import.failed", { error, cause: error, batchId: BATCH_ID });
     untyped.event("import.failed", error);
     const text = output();
     expect(text).not.toContain(CANARY);
     expect(text).not.toContain("Unique constraint");
     const [first, second] = records();
-    expect(first).toMatchObject({ error: "[rejected]", cause: "[rejected]", batchId: "b1", logRejected: ["error", "cause"] });
+    expect(first).toMatchObject({ error: "[rejected]", cause: "[rejected]", batchId: BATCH_ID, logRejected: ["error", "cause"] });
     expect(second).toMatchObject({ logRejected: ["fields"] });
   });
 
@@ -120,6 +124,28 @@ describe("log.event", () => {
     ]);
   });
 
+  it("accepts ids only under the allow-listed keys and only shaped like the ids the system makes (review finding 6)", () => {
+    log.event("import.committed", { userId: USER_ID, batchId: CUID, runId: null });
+    expect(records()[0]).toMatchObject({ userId: USER_ID, batchId: CUID, runId: null });
+    expect(records()[0].logRejected).toBeUndefined();
+
+    untyped.event("import.row", {
+      // A sealed transaction field whose name ends in "Id", a catalogue instrument id, an ISIN
+      // under an id key, a date, a digit string, and short free text.
+      externalId: "T212-ORDER-55501",
+      instrumentId: CUID,
+      accountId: "US0378331005",
+      batchId: "2019-04-05",
+      runId: "5550125",
+      userId: "user_abc",
+      id: USER_ID,
+      sessionId: USER_ID.toUpperCase()
+    });
+    const record = records()[1];
+    expect(record.logRejected).toEqual(["externalId", "instrumentId", "accountId", "batchId", "runId", "userId", "id", "sessionId"]);
+    for (const value of ["T212-ORDER-55501", "US0378331005", "5550125", "user_abc", "2019-04-05"]) expect(output()).not.toContain(value);
+  });
+
   it("refuses reserved, malformed, and non-camelCase keys and bad event names", () => {
     untyped.event("Import Failed!", { level: "debug", event: "x", ts: "y", "bad key": "z", [CANARY]: "v", ok: true });
     const [record] = records();
@@ -141,7 +167,7 @@ describe("log.event", () => {
     setLogSink(() => {
       throw new Error("sink down");
     });
-    expect(() => log.event("import.failed", { batchId: "b" })).not.toThrow();
+    expect(() => log.event("import.failed", { batchId: BATCH_ID })).not.toThrow();
     expect(() => log.debug(null, "import.detail", { a: 1 })).not.toThrow();
   });
 
@@ -164,6 +190,12 @@ describe("log.event", () => {
       log.event("importfailed");
       // @ts-expect-error an event name must be a literal
       log.event(message);
+      // @ts-expect-error a key ending in "Id" that is not on the allow-list is never loggable
+      log.event("import.failed", { instrumentId: message });
+      // @ts-expect-error not even a closed-set literal
+      log.event("import.failed", { externalId: "synthetic" });
+      // @ts-expect-error "id" alone is not an allow-listed key
+      log.event("import.failed", { id: message });
     };
     // Allowed forms compile.
     const allowed = (id: string, count: number) => {
@@ -191,7 +223,19 @@ describe("safeError", () => {
     const safe = safeError(Object.assign(new ParserError("x"), { code: `bad code ${CANARY}` }));
     expect(safe.class).toBe("ParserError");
     expect(safe.code).toBeUndefined();
-    expect(safeError(Object.assign(new Error("x"), { code: 404 })).code).toBe("404");
+    // A number could be a value (an amount, a quantity); only known string shapes are kept.
+    expect(safeError(Object.assign(new Error("x"), { code: 404 })).code).toBeUndefined();
+  });
+
+  it("keeps an error code only in a known shape (review finding 6)", () => {
+    const codeOf = (code: unknown) => safeError(Object.assign(new Error("x"), { code })).code;
+    for (const code of ["P2002", "P1001", "ENOENT", "ECONNREFUSED", "ERR_INVALID_ARG_TYPE", "ERR_JWE_DECRYPTION_FAILED", "23505", "0A000", "P0001", "XX000", "COPY_MISMATCH", "SELF_CHECK_FAILED", "DECRYPT_FAILED"]) {
+      expect(codeOf(code), code).toBe(code);
+    }
+    // A ticker, an ISIN, a currency, a date, an amount, a lower-case word, a long constant.
+    for (const code of ["GOOGL", "AAPL", "US0378331005", "GBP", "EUR", "2026-11-28", "55501.25", "abc_def", "Error", "ENOTACODE", `A_${"B".repeat(40)}`, 5550125, 23505]) {
+      expect(codeOf(code), String(code)).toBeUndefined();
+    }
   });
 
   it("prefers an error's own name (it survives minification), but only an identifier on an Error", () => {
@@ -256,12 +300,12 @@ describe("log.debug", () => {
 
   it("writes in production only when the user's context has debug on", () => {
     vi.stubEnv("NODE_ENV", "production");
-    log.debug({ userId: "user_a", debug: false }, "valuation.detail", { note: CANARY });
+    log.debug({ userId: USER_ID, debug: false }, "valuation.detail", { note: CANARY });
     log.debug(null, "valuation.detail", { note: CANARY });
-    log.debug({ userId: "user_a" }, "valuation.detail", { note: CANARY });
+    log.debug({ userId: USER_ID }, "valuation.detail", { note: CANARY });
     expect(lines).toHaveLength(0);
-    log.debug({ userId: "user_a", debug: true }, "valuation.detail", { note: "user opted in" });
-    expect(records()).toEqual([expect.objectContaining({ userId: "user_a", detail: { note: "user opted in" } })]);
+    log.debug({ userId: USER_ID, debug: true }, "valuation.detail", { note: "user opted in" });
+    expect(records()).toEqual([expect.objectContaining({ userId: USER_ID, detail: { note: "user opted in" } })]);
   });
 
   it("ignores every global debug environment variable in production", () => {
@@ -271,7 +315,7 @@ describe("log.debug", () => {
     }
     vi.stubEnv("DEBUG", "*");
     log.debug(null, "valuation.detail", { note: CANARY });
-    log.debug({ userId: "user_a", debug: false }, "valuation.detail", { note: CANARY });
+    log.debug({ userId: USER_ID, debug: false }, "valuation.detail", { note: CANARY });
     expect(lines).toHaveLength(0);
   });
 
@@ -284,13 +328,13 @@ describe("log.debug", () => {
   it("never prints key bytes or the context itself", () => {
     vi.stubEnv("NODE_ENV", "production");
     const key = Buffer.from("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "hex");
-    const context = { userId: "user_a", debug: true, keys: { payloadKey: key }, secret: CANARY };
+    const context = { userId: USER_ID, debug: true, keys: { payloadKey: key }, secret: CANARY };
     log.debug(context, "vault.detail", { key, nested: { bytes: new Uint8Array(key) } });
     const text = output();
     expect(text).not.toContain(key.toString("hex"));
     expect(text).not.toContain(key.toString("base64"));
     expect(text).not.toContain(CANARY);
-    expect(records()[0]).toMatchObject({ userId: "user_a", detail: { key: "[32 bytes]", nested: { bytes: "[32 bytes]" } } });
+    expect(records()[0]).toMatchObject({ userId: USER_ID, detail: { key: "[32 bytes]", nested: { bytes: "[32 bytes]" } } });
   });
 
   it("renders errors, cycles, bigints, and deep nesting safely", () => {
@@ -359,6 +403,38 @@ describe("installConsoleGuard", () => {
     restoreConsole();
     target.log("restored");
     expect(calls).toEqual([["restored"]]);
+  });
+
+  it("covers every function-valued property of a real Console, dir and dirxml included (review finding 7)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const { Writable } = await import("node:stream");
+    const { Console } = await import("node:console");
+    let written = "";
+    const sinkStream = () => new Writable({ write(chunk: Buffer, _encoding, done) { written += chunk.toString(); done(); } });
+    const target = new Console({ stdout: sinkStream(), stderr: sinkStream() });
+    const restoreConsole = installConsoleGuard(target);
+    const value = { account: CANARY };
+    target.dir(value);
+    target.dirxml(value);
+    target.table([value]);
+    target.group(CANARY);
+    target.groupEnd();
+    target.count(CANARY);
+    target.time(CANARY);
+    target.timeLog(CANARY, value);
+    target.timeEnd(CANARY);
+    target.assert(false, CANARY);
+    target.assert(true, CANARY);
+    target.trace(CANARY);
+    expect(written).toBe("");
+    expect(output()).not.toContain(CANARY);
+    const methods = records().map((r) => r.method);
+    expect(methods).toEqual(expect.arrayContaining(["dir", "dirxml", "table", "group", "count", "timeLog", "timeEnd", "assert", "trace"]));
+    // A passing assertion prints nothing, so it writes no line either.
+    expect(methods.filter((m) => m === "assert")).toHaveLength(1);
+    restoreConsole();
+    target.dir({ restored: true });
+    expect(written).toContain("restored");
   });
 
   it("changes nothing outside production", () => {

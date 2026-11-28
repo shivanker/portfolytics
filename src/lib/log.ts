@@ -8,7 +8,12 @@
  * A line carries an event name and a flat set of fields. What a field may hold depends on its
  * key, checked both by the type system and again at run time:
  *
- *   key "id" or ending in "Id"                    an id: [A-Za-z0-9_-]{1,64}
+ *   an id key (`LOG_ID_KEYS`: userId, sessionId,   an id the system made: a UUID or a cuid
+ *     runId, batchId, accountId, buildId,
+ *     rawPayloadId)
+ *   any other key ending in "Id"                  nothing: refused (an instrument id, an
+ *                                                 external id, or a field named like an id
+ *                                                 may hold a value or name a holding)
  *   key "count", "attempt", "httpStatus", or
  *     ending in "Count", "Ms", or "Bytes"          a finite number (counts, durations, sizes)
  *   key "error" or ending in "Error"              a `SafeError` from `safeError()`
@@ -25,8 +30,10 @@
  * `any`) is replaced by "[rejected]" and its key is listed under `logRejected`; the logger
  * never throws and never serialises the rejected value.
  *
- * `safeError(error)` keeps an error's class name, its `code` when that looks like a constant,
- * and the location of its first stack frame. Never its message: Prisma, Decimal, and parser
+ * `safeError(error)` keeps an error's class name, its `code` when it has one of the known
+ * shapes (`errorCode` below: Prisma's P1234, Node's system codes and ERR_ constants, SQLSTATE,
+ * and upper-snake constants such as the project's own), and the location of its first stack
+ * frame. Never its message: Prisma, Decimal, and parser
  * errors embed values in their messages.
  *
  * ## `log.debug`: verbose, but only where allowed
@@ -52,10 +59,11 @@
  *
  * Code outside `src/` still writes through `console`: Next.js prints an error that escapes a
  * page or route (message included), React and libraries print warnings. In production,
- * `src/instrumentation.ts` calls `installConsoleGuard()` at server start, which replaces the
- * console methods so that every such call becomes one redacted line: the method, the number
- * of arguments, and `safeError` of the first error among them. Strings and objects are
- * dropped unread. Outside production it does nothing.
+ * `src/instrumentation.ts` calls `installConsoleGuard()` at server start, which replaces every
+ * function-valued property of the console (`dir`, `dirxml`, and `table` included) so that every
+ * such call becomes one redacted line: the method, the number of arguments, and `safeError` of
+ * the first error among them. Strings and objects are dropped unread. Outside production it
+ * does nothing.
  */
 
 import Decimal from "decimal.js";
@@ -132,7 +140,28 @@ export interface SafeError {
 const safeErrors = new WeakSet<object>();
 
 const CLASS_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
-const CODE_PATTERN = /^[A-Za-z0-9_.-]{1,40}$/;
+/**
+ * The shapes an error `code` may have to be logged. Anything else (a free string, a number, a
+ * ticker, an ISIN, a currency) is dropped, because an error object could carry a value there.
+ *
+ *   P1234                      Prisma
+ *   ERR_SOMETHING, A_B_C       Node's ERR_ constants, jose's, and the project's upper-snake
+ *                              codes (at least one underscore, so a bare ticker never matches)
+ *   ENOENT and the like        Node's system error codes, from a fixed list
+ *   23505, 0A000, P0001, XX000 SQLSTATE: a known class (two characters), then three more
+ */
+const CODE_PATTERNS: readonly RegExp[] = [
+  /^P\d{4}$/,
+  /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/,
+  /^(?:[0-9][0-9A-Z]|F0|HV|P0|XX)[0-9A-Z]{3}$/
+];
+const NODE_SYSTEM_CODES: ReadonlySet<string> = new Set([
+  "EACCES", "EADDRINUSE", "EADDRNOTAVAIL", "EAGAIN", "EBADF", "EBUSY", "ECANCELED", "ECONNABORTED", "ECONNREFUSED",
+  "ECONNRESET", "EEXIST", "EHOSTUNREACH", "EINVAL", "EIO", "EISDIR", "EMFILE", "ENAMETOOLONG", "ENETDOWN", "ENETUNREACH",
+  "ENFILE", "ENOBUFS", "ENOENT", "ENOMEM", "ENOSPC", "ENOTCONN", "ENOTDIR", "ENOTEMPTY", "ENOTFOUND", "ENOTSUP", "EPERM",
+  "EPIPE", "EPROTO", "ERANGE", "EROFS", "ESHUTDOWN", "ESRCH", "ETIMEDOUT", "EXDEV"
+]);
+const CODE_MAX_LENGTH = 40;
 const FRAME_PATTERN = /^\s+at\s+(?:.*?\(([^()]+)\)|([^\s()]+))\s*$/;
 const LOCATION_PATTERN = /^(.*?):(\d+):(\d+)$/;
 
@@ -158,10 +187,12 @@ function errorClass(error: object): string {
   return typeof name === "string" && CLASS_PATTERN.test(name) ? name : "Error";
 }
 
+/** The error's `code`, only when it has one of the known shapes (`CODE_PATTERNS`). */
 function errorCode(error: object): string | undefined {
   const code = guarded(() => (error as { code?: unknown }).code);
-  if (typeof code === "number" && Number.isSafeInteger(code)) return String(code);
-  return typeof code === "string" && CODE_PATTERN.test(code) ? code : undefined;
+  if (typeof code !== "string" || code.length === 0 || code.length > CODE_MAX_LENGTH) return undefined;
+  if (NODE_SYSTEM_CODES.has(code)) return code;
+  return CODE_PATTERNS.some((pattern) => pattern.test(code)) ? code : undefined;
 }
 
 function relativeLocation(file: string): string {
@@ -220,7 +251,16 @@ export function safeError(error: unknown): SafeError {
 // Field rules
 // ---------------------------------------------------------------------------------------
 
-type IdKey = "id" | `${string}Id`;
+/**
+ * The keys that may carry an id: each names a row id the system generated (a UUID or a cuid),
+ * which resolves to nothing outside the database. Catalogue instrument ids are deliberately
+ * absent: one resolves to a name through the shared catalogue, so next to a `userId` it names a
+ * holding (docs/PRIVACY_MODEL.md "Rules for code" rule 3).
+ */
+export const LOG_ID_KEYS = ["userId", "sessionId", "runId", "batchId", "accountId", "buildId", "rawPayloadId"] as const;
+type IdKey = (typeof LOG_ID_KEYS)[number];
+/** Any other key shaped like an id: refused, whatever its value. */
+type OtherIdKey = "id" | `${string}Id`;
 type NumericKey = "count" | "attempt" | "httpStatus" | `${string}Count` | `${string}Ms` | `${string}Bytes`;
 type ErrorKey = "error" | `${string}Error`;
 type ReservedKey = "ts" | "level" | "event" | "logRejected";
@@ -232,15 +272,17 @@ type AllowedField<K, V> = K extends ReservedKey
   ? never
   : K extends IdKey
     ? string | null
-    : K extends NumericKey
-      ? number | null
-      : K extends ErrorKey
-        ? SafeError | null
-        : V extends null
-          ? null
-          : V extends boolean
-            ? boolean
-            : ClosedSetString<V>;
+    : K extends OtherIdKey
+      ? never
+      : K extends NumericKey
+        ? number | null
+        : K extends ErrorKey
+          ? SafeError | null
+          : V extends null
+            ? null
+            : V extends boolean
+              ? boolean
+              : ClosedSetString<V>;
 
 /** Fields `F` checked key by key; a disallowed field's type becomes `never`. */
 export type LogFields<F> = { readonly [K in keyof F]: AllowedField<K, F[K]> };
@@ -250,14 +292,17 @@ export type EventName<N extends string> = string extends N ? never : N extends `
 
 const EVENT_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+$/;
 const KEY_PATTERN = /^[a-z][A-Za-z0-9]{0,47}$/;
-const ID_VALUE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/** A UUID (any version, lower case as `randomUUID` and `newRowId` write it) or a cuid. */
+const ID_VALUE_PATTERN = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|c[a-z0-9]{24})$/;
+const ID_KEYS: ReadonlySet<string> = new Set<string>(LOG_ID_KEYS);
 const CLOSED_SET_VALUE_PATTERN = /^[A-Za-z0-9_.:/-]{1,80}$/;
 const RESERVED_KEYS: ReadonlySet<string> = new Set<ReservedKey>(["ts", "level", "event", "logRejected"]);
 const NUMERIC_EXACT_KEYS: ReadonlySet<string> = new Set(["count", "attempt", "httpStatus"]);
 const REJECTED = "[rejected]";
 
-function fieldKind(key: string): "id" | "number" | "error" | "value" {
-  if (key === "id" || key.endsWith("Id")) return "id";
+function fieldKind(key: string): "id" | "refused" | "number" | "error" | "value" {
+  if (ID_KEYS.has(key)) return "id";
+  if (key === "id" || key.endsWith("Id")) return "refused";
   if (NUMERIC_EXACT_KEYS.has(key) || key.endsWith("Count") || key.endsWith("Ms") || key.endsWith("Bytes")) return "number";
   if (key === "error" || key.endsWith("Error")) return "error";
   return "value";
@@ -268,6 +313,8 @@ function acceptField(key: string, value: unknown): boolean {
   switch (fieldKind(key)) {
     case "id":
       return typeof value === "string" && ID_VALUE_PATTERN.test(value);
+    case "refused":
+      return false;
     case "number":
       return typeof value === "number" && Number.isFinite(value);
     case "error":
@@ -386,40 +433,77 @@ function writeEvent(level: Exclude<LogLevel, "debug">, name: string, fields: unk
   }
 }
 
-const CONSOLE_METHODS = ["log", "info", "debug", "trace", "warn", "error"] as const;
-type ConsoleMethod = (typeof CONSOLE_METHODS)[number];
-const CONSOLE_LEVELS: Readonly<Record<ConsoleMethod, Exclude<LogLevel, "debug">>> = {
-  log: "info",
-  info: "info",
-  debug: "info",
+/** Console methods whose output goes to stderr, logged at error or warn level. */
+const CONSOLE_LEVELS: Readonly<Record<string, Exclude<LogLevel, "debug">>> = {
+  error: "error",
   trace: "error",
-  warn: "warn",
-  error: "error"
+  assert: "error",
+  warn: "warn"
 };
+/** Methods that print nothing: replaced with a no-op, so they write no line either. */
+const SILENT_CONSOLE_METHODS: ReadonlySet<string> = new Set(["time", "groupEnd", "countReset", "profile", "profileEnd", "timeStamp"]);
+/** Function-valued properties that are not printing methods. */
+const NOT_CONSOLE_METHODS: ReadonlySet<string> = new Set(["Console", "constructor"]);
+
+/** Every string-keyed function on the console and its prototypes (not Object.prototype's). */
+function consoleMethodNames(target: Console): string[] {
+  const names = new Set<string>();
+  for (let object: object | null = target; object !== null && object !== Object.prototype; object = Object.getPrototypeOf(object)) {
+    for (const name of Object.getOwnPropertyNames(object)) {
+      if (NOT_CONSOLE_METHODS.has(name)) continue;
+      const value = guarded(() => (target as unknown as Record<string, unknown>)[name]);
+      if (typeof value === "function") names.add(name);
+    }
+  }
+  return [...names];
+}
 
 /**
- * In production, replaces the console's methods so anything written through `console` (by
- * Next.js, React, Prisma, or any other library) becomes one redacted line: `console.redacted`
- * with the method, the argument count, and `safeError` of the first error argument. Strings
- * and other objects are never read. Returns a function that restores the console. Outside
- * production it changes nothing.
+ * In production, replaces every function-valued property of the console (log, info, debug,
+ * warn, error, trace, dir, dirxml, table, assert, group, count, timeLog, timeEnd, and any
+ * other the runtime adds) so anything written through `console` (by Next.js, React, Prisma,
+ * or any other library) becomes one redacted line: `console.redacted` with the method, the
+ * argument count, and `safeError` of the first error argument. Strings and other objects are
+ * never read. A passing `assert` and the methods that print nothing write no line. Returns a
+ * function that restores the console. Outside production it changes nothing.
+ *
+ * Not covered (docs/PRIVACY_MODEL.md "Rules for code" rule 5): a module that captured a console
+ * method before this ran, direct `process.stdout.write`, worker threads and the Edge runtime
+ * (the application uses neither), and the hosting platform's own logging.
  */
 export function installConsoleGuard(target: Console = console): () => void {
   if (!isProduction()) return () => undefined;
-  const originals = new Map<ConsoleMethod, Console[ConsoleMethod]>();
-  for (const method of CONSOLE_METHODS) {
-    originals.set(method, target[method]);
-    target[method] = (...args: unknown[]) => {
-      const firstError = args.find((arg) => arg instanceof Error);
-      writeEvent(CONSOLE_LEVELS[method], "console.redacted", {
-        method,
-        argCount: args.length,
-        error: firstError === undefined ? null : safeError(firstError)
-      });
-    };
+  const writable = target as unknown as Record<string, unknown>;
+  const originals = new Map<string, { own: boolean; value: unknown }>();
+  for (const method of consoleMethodNames(target)) {
+    originals.set(method, { own: Object.prototype.hasOwnProperty.call(target, method), value: writable[method] });
+    const level = CONSOLE_LEVELS[method] ?? "info";
+    const replacement = SILENT_CONSOLE_METHODS.has(method)
+      ? () => undefined
+      : (...args: unknown[]) => {
+          if (method === "assert" && args[0]) return;
+          const firstError = args.find((arg) => arg instanceof Error);
+          writeEvent(level, "console.redacted", {
+            method,
+            argCount: args.length,
+            error: firstError === undefined ? null : safeError(firstError)
+          });
+        };
+    try {
+      writable[method] = replacement;
+    } catch {
+      // A non-writable property; nothing the application uses.
+    }
   }
   return () => {
-    for (const [method, original] of originals) target[method] = original;
+    for (const [method, original] of originals) {
+      try {
+        if (original.own) writable[method] = original.value;
+        else delete writable[method];
+      } catch {
+        // As above.
+      }
+    }
   };
 }
 
