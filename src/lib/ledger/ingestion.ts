@@ -41,6 +41,7 @@ import {
   resolveInstrument,
 } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction, ClassifiedTransaction, IngestionCounts } from "@/lib/ledger/types";
+import { UNFINISHED_UPLOAD_MINUTES } from "@/lib/import/limits";
 import { readStatementSummary } from "@/lib/import/statement-summary";
 import { commitStagedEvidence, rollbackStatementEvidence } from "@/lib/ledger/statement-evidence";
 import type { JsonValue } from "@/lib/vault/repos/json";
@@ -707,6 +708,11 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
     const batch = await getImportBatch(tx, vault, importBatchId);
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status === ImportBatchStatus.ROLLED_BACK) return batch;
+    // A preview never committed added nothing to roll back; marking it rolled back would leave its
+    // rows and file where discard can no longer reach them (review 2, finding 8).
+    if (batch.status !== ImportBatchStatus.COMMITTED) {
+      throw Object.assign(new Error("Only a committed import can be rolled back. A preview that was never committed is discarded instead."), { status: 409 });
+    }
 
     const transactionIds = await transactionIdsOfBatch(tx, vault, importBatchId);
     const committedDuplicateReferences = await countConfirmingDuplicates(tx, vault, transactionIds, importBatchId);
@@ -725,6 +731,29 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
     const rolledBack = await getImportBatch(tx, vault, importBatchId);
     if (!rolledBack) throw new Error("A rolled-back batch could not be read back");
     return rolledBack;
+  });
+}
+
+/**
+ * Deletes one of the user's uploads that no import uses (review 2, finding 8): a file that failed
+ * to parse, or one whose staging never finished (older than `UNFINISHED_UPLOAD_MINUTES`). 404 for
+ * an upload that is not the user's; 409 for one an import or evidence uses (discard or roll back
+ * that import instead) or one still being staged. The ledger is unchanged.
+ */
+export async function deleteUnimportedUpload(prisma: PrismaClient, vault: VaultContext, rawPayloadId: string, now = new Date()): Promise<{ id: string; status: "DELETED" }> {
+  return withSerializableRetry(prisma, async (tx) => {
+    const payload = await getRawPayloadForClaim(tx, vault, rawPayloadId);
+    if (!payload) throw Object.assign(new Error("Upload not found"), { status: 404 });
+    if (payload.importBatchId || payload.snapshotSetCount > 0 || payload.replayStatus === ReplayStatus.PARSED) {
+      throw Object.assign(new Error("This upload belongs to an import. Discard the preview, or roll back the import, instead."), { status: 409 });
+    }
+    if (payload.replayStatus === ReplayStatus.PENDING && now.getTime() - payload.createdAt.getTime() < UNFINISHED_UPLOAD_MINUTES * 60_000) {
+      throw Object.assign(new Error("This upload is still being read. Try again in a few minutes."), { status: 409 });
+    }
+    if (!(await deleteRawPayloadIfUnreferenced(tx, vault, rawPayloadId))) {
+      throw Object.assign(new Error("This upload belongs to an import. Discard the preview, or roll back the import, instead."), { status: 409 });
+    }
+    return { id: rawPayloadId, status: "DELETED" as const };
   });
 }
 

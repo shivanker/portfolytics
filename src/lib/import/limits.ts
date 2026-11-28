@@ -19,3 +19,14 @@ export const MAX_STATEMENT_ROWS = 20_000;
  * that gzip to 16 KiB and exhaust memory in the parser (review 2, finding 1).
  */
 export const MAX_FILE_LINES = 10 * MAX_STATEMENT_ROWS;
+/**
+ * The most upload text one user may keep stored, summed over every upload (inflated sizes; the
+ * files are stored compressed). Years of statements from several brokers come to a few tens of
+ * MiB, so a real user never meets it; it bounds what one account can make the database hold
+ * (review 2, finding 8).
+ */
+export const MAX_STORED_UPLOAD_BYTES = 512 * 1024 * 1024;
+/** The most previews one user may leave staged (not committed or discarded) at once. */
+export const MAX_STAGED_IMPORTS = 25;
+/** An upload left PENDING without a batch for this long did not finish staging and is listed for deletion. */
+export const UNFINISHED_UPLOAD_MINUTES = 15;

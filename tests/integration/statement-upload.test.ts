@@ -14,7 +14,8 @@ import { readStatementSummary, type StatementSummary } from "@/lib/import/statem
 import { previewStatementUpload, replayStoredUpload, type StatementUpload } from "@/lib/import/statements";
 import { inflateUpload } from "@/lib/import/upload";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
-import { commitImportBatch, createImportPreview, discardStagedImportBatch, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { commitImportBatch, createImportPreview, deleteUnimportedUpload, discardStagedImportBatch, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { loadImportsPageData } from "@/lib/import/imports-page";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeBrokerSnapshots, storeStatementEvidence } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
@@ -637,6 +638,65 @@ describe("a preview promises exactly what its commit does (review 2, finding 4)"
     expect(committedCounts(committed)).toEqual(previewCounts(preview));
     expect(committed.rows.map((r) => r.disposition)).toEqual(preview.rows.map((r) => r.disposition));
   });
+});
+
+describe("every upload can be removed, and storage is bounded (review 2, finding 8)", () => {
+  const account = { mode: "new" as const, institutionSlug: "manual", name: "Bounded", currency: "GBP" };
+  const deposit = (n: number) => `Date,Action,Amount,Currency\n2025-01-${String((n % 28) + 1).padStart(2, "0")},Deposit,${n + 1},GBP\n`;
+
+  it("refuses to roll back a preview that was never committed; it stays staged and can be discarded", async () => {
+    const preview = await upload(deposit(1), "staged.csv", { account });
+    await expect(rollbackImportBatch(prisma, vault, preview.id)).rejects.toMatchObject({ status: 409 });
+    expect((await getImportBatch(prisma, vault, preview.id))?.status).toBe(ImportBatchStatus.STAGED);
+    await expect(discardStagedImportBatch(prisma, vault, preview.id)).resolves.toMatchObject({ rawPayloadDeleted: true });
+  });
+
+  it("lists every staged preview whatever its age, and every upload no import uses, each removable", async () => {
+    for (let i = 0; i < 22; i += 1) await upload(deposit(i), `staged-${i}.csv`, { account });
+    // An upload whose staging never finished (PENDING, old), and one still being staged (PENDING, new).
+    const unfinished = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "generic-csv", sourceRef: "unfinished.csv", content: "Date,Action,Amount\n" });
+    await prisma.rawPayload.update({ where: { id: unfinished.id }, data: { createdAt: new Date(Date.now() - 60 * 60_000) } });
+    const fresh = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "generic-csv", sourceRef: "fresh.csv", content: "Date,Action,Amount\n" });
+
+    const data = await loadImportsPageData(prisma, vault);
+    expect(data.recent).toHaveLength(20);
+    expect(data.staged).toHaveLength(22);
+    expect(data.unimported.map((u) => u.sourceRef).sort()).toEqual(["unfinished.csv"]);
+    expect(data.storage).toMatchObject({ staged: 22, maxStaged: 25 });
+
+    // The oldest staged preview, beyond the twenty most recent, is discarded like any other.
+    const oldest = data.staged.at(-1)!;
+    expect(data.recent.some((batch) => batch.id === oldest.id)).toBe(false);
+    await expect(discardStagedImportBatch(prisma, vault, oldest.id)).resolves.toMatchObject({ status: "DISCARDED" });
+
+    await expect(deleteUnimportedUpload(prisma, vault, unfinished.id)).resolves.toEqual({ id: unfinished.id, status: "DELETED" });
+    await expect(deleteUnimportedUpload(prisma, vault, fresh.id)).rejects.toMatchObject({ status: 409 });
+    await expect(deleteUnimportedUpload(prisma, vault, data.staged[0].rawPayloadId)).rejects.toMatchObject({ status: 409 });
+    const otherUser = await freshUser();
+    await expect(deleteUnimportedUpload(prisma, otherUser, fresh.id)).rejects.toMatchObject({ status: 404 });
+  }, 60_000);
+
+  it("lists and deletes a file that failed to parse", async () => {
+    await expect(upload("Statement,Header,Field Name,Field Value\nStatement,Data,Title,Activity Statement\n", "failed.csv")).rejects.toMatchObject({ status: 400 });
+    const [failed] = (await loadImportsPageData(prisma, vault)).unimported;
+    expect(failed).toMatchObject({ sourceRef: "failed.csv", replayStatus: ReplayStatus.FAILED });
+    expect(failed.errorMessage).toBeTruthy();
+    await deleteUnimportedUpload(prisma, vault, failed.id);
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(0);
+  });
+
+  it("refuses an upload beyond the staged-preview cap or the stored-bytes cap, saying what to delete, and stores nothing", async () => {
+    for (let i = 0; i < 25; i += 1) await upload(deposit(i), `cap-${i}.csv`, { account });
+    const payloads = await prisma.rawPayload.count({ where: { userId: vault.userId } });
+    await expect(upload(deposit(30), "one-too-many.csv", { account })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("Commit or discard some of them") });
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(payloads);
+
+    vault = await freshUser();
+    const big = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "generic-csv", content: "x" });
+    await prisma.rawPayload.update({ where: { id: big.id }, data: { sizeBytes: 512 * 1024 * 1024 } });
+    await expect(upload(deposit(1), "full.csv", { account })).rejects.toMatchObject({ status: 413, message: expect.stringContaining("Delete uploads that were not imported") });
+    expect(await prisma.rawPayload.count({ where: { userId: vault.userId } })).toBe(1);
+  }, 60_000);
 });
 
 describe("discarding a staged upload (WP9)", () => {

@@ -39,6 +39,7 @@
  *
  * All values are synthetic.
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -687,7 +688,17 @@ async function run() {
   // upload confirms it), then the account operations that change keys or sessions.
   expect((await route("api/imports/[id]/rollback/route.ts", "POST", { params: { id: batchId } })).status).toBe(200);
   outcomes["statement rollback while confirmed"] = (await route("api/imports/[id]/rollback/route.ts", "POST", { params: { id: statementBatchId } })).status;
+  // An upload no import uses (the file that failed to parse after storing) is deleted; one an
+  // import uses is refused, and an unknown id is not found (review 2, finding 8).
+  const failedUpload = await db.rawPayload.findFirstOrThrow({ where: { user: { email: EMAIL }, replayStatus: "FAILED" }, select: { id: true } });
+  outcomes["delete unimported upload"] = (await route("api/uploads/[id]/delete/route.ts", "POST", { params: { id: failedUpload.id } })).status;
+  const usedUpload = await db.importBatch.findUniqueOrThrow({ where: { id: batchId }, select: { rawPayloadId: true } });
+  outcomes["delete imported upload"] = (await route("api/uploads/[id]/delete/route.ts", "POST", { params: { id: usedUpload.rawPayloadId } })).status;
+  outcomes["delete unknown upload"] = (await route("api/uploads/[id]/delete/route.ts", "POST", { params: { id: randomUUID() } })).status;
   expect(outcomes).toMatchObject({
+    "delete unimported upload": 200,
+    "delete imported upload": 409,
+    "delete unknown upload": 404,
     "statement again": 200,
     "malformed upload (not compressed)": 415,
     "malformed upload (no format)": 400,

@@ -37,7 +37,7 @@ import {
   type StatementSummary
 } from "@/lib/import/statement-summary";
 import { isTimeZone } from "@/lib/import/ibkr-statement";
-import { assertLineLimit, MAX_STATEMENT_ROWS, UploadError } from "@/lib/import/upload";
+import { assertLineLimit, MAX_STAGED_IMPORTS, MAX_STATEMENT_ROWS, MAX_STORED_UPLOAD_BYTES, UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeDedupKey } from "@/lib/ledger/dedup";
 import { createImportPreview, economicDifferences } from "@/lib/ledger/ingestion";
@@ -46,9 +46,9 @@ import { classifyStagedEvidence } from "@/lib/ledger/statement-evidence";
 import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey, getAccount, getAccounts, listAccounts } from "@/lib/vault/repos/accounts";
-import { listImportBatches, type VaultImportBatchWithRows } from "@/lib/vault/repos/import-batches";
+import { countStagedImportBatches, listImportBatches, type VaultImportBatchWithRows } from "@/lib/vault/repos/import-batches";
 import type { JsonValue } from "@/lib/vault/repos/json";
-import { createRawPayload, failRawPayload, findRawPayloadsByContent, type VaultRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
+import { createRawPayload, failRawPayload, findRawPayloadsByContent, storedRawPayloadBytes, type VaultRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { accountsHoldingIdentities, getTransaction } from "@/lib/vault/repos/transactions";
 import { newRowId } from "@/lib/vault/rows";
 
@@ -147,6 +147,28 @@ async function refuseEarlierIdentityRules(prisma: PrismaClient, vault: VaultCont
         .map((batch) => batch.filename ?? "unnamed file")
         .join(", ")}). Roll ${earlier.length === 1 ? "it" : "them"} back on the Imports page and import ${earlier.length === 1 ? "that file" : "those files"} again first, so no row is counted twice.`,
       409
+    );
+  }
+}
+
+/**
+ * Refuses an upload that would take the user over their storage caps (review 2, finding 8): the
+ * bytes of every stored upload, and the number of previews left staged. Checked before the file
+ * is stored; the refusal says what can be deleted to make room.
+ */
+async function refuseOverStorageCaps(prisma: PrismaClient, vault: VaultContext, content: string) {
+  if ((await countStagedImportBatches(prisma, vault)) >= MAX_STAGED_IMPORTS) {
+    throw bad(
+      `You have ${MAX_STAGED_IMPORTS} previews that were never committed. Commit or discard some of them on the Imports page (under "Previews not committed"), then upload again.`,
+      409
+    );
+  }
+  const stored = await storedRawPayloadBytes(prisma, vault);
+  if (stored + Buffer.byteLength(content, "utf8") > MAX_STORED_UPLOAD_BYTES) {
+    const mib = (bytes: number) => Math.ceil(bytes / (1024 * 1024));
+    throw bad(
+      `Your stored uploads come to ${mib(stored)} MB of the ${mib(MAX_STORED_UPLOAD_BYTES)} MB each account may keep. Delete uploads that were not imported and discard previews you will not commit (both on the Imports page), then upload again.`,
+      413
     );
   }
 }
@@ -264,6 +286,8 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
     ...(timeZone ? { timeZone } : {})
   };
   if (chosen) await refuseEarlierIdentityRules(prisma, vault, format, chosen);
+
+  await refuseOverStorageCaps(prisma, vault, upload.content);
 
   // Parsed in memory first (a format is pure), so a file over the row limit is refused before
   // anything is stored (review 2, finding 1). The raw payload is still stored before any

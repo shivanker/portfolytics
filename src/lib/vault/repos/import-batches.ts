@@ -220,10 +220,15 @@ export async function getImportBatchWithRows(db: Db, vault: VaultContext, id: st
   return row ? { ...decodeBatch(vault, row), rows: row.rows.map((r) => decodeRow(vault, r)) } : null;
 }
 
-/** The user's batches without their rows, newest first (creation time, then id) unless `oldestFirst`. */
-export async function listImportBatches(db: Db, vault: VaultContext, options: { take?: number; oldestFirst?: boolean } = {}): Promise<VaultImportBatch[]> {
+/** The user's batches without their rows, newest first (creation time, then id) unless `oldestFirst`; only those of `status` when given. */
+export async function listImportBatches(db: Db, vault: VaultContext, options: { take?: number; oldestFirst?: boolean; status?: ImportBatchStatus } = {}): Promise<VaultImportBatch[]> {
   const direction = options.oldestFirst ? "asc" : "desc";
-  const rows = await db.importBatch.findMany({ where: { userId: vault.userId }, select: BATCH_SELECT, orderBy: [{ createdAt: direction }, { id: direction }], take: options.take });
+  const rows = await db.importBatch.findMany({
+    where: { userId: vault.userId, ...(options.status ? { status: options.status } : {}) },
+    select: BATCH_SELECT,
+    orderBy: [{ createdAt: direction }, { id: direction }],
+    take: options.take
+  });
   return rows.map((row) => decodeBatch(vault, row));
 }
 
@@ -337,4 +342,9 @@ export async function countConfirmingDuplicates(db: Db, vault: VaultContext, tra
       importBatch: { id: { not: exceptBatchId }, userId: vault.userId, status: ImportBatchStatus.COMMITTED }
     }
   });
+}
+
+/** How many of the user's imports are staged (previewed and not yet committed or discarded). */
+export async function countStagedImportBatches(db: Db, vault: VaultContext): Promise<number> {
+  return db.importBatch.count({ where: { userId: vault.userId, status: ImportBatchStatus.STAGED } });
 }

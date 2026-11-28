@@ -6,8 +6,25 @@ import { useRouter } from "next/navigation";
 /**
  * Discards one staged import (a preview never committed): its preview, rows, and uploaded file
  * are deleted; the ledger is unchanged. Asks first. Committed imports are rolled back instead.
+ * With `path`, deletes an upload that was never imported (`POST /api/uploads/[id]/delete`).
  */
-export function DiscardImportButton({ batchId, fetchImpl = fetch }: { batchId: string; fetchImpl?: typeof fetch }) {
+export function DiscardImportButton({
+  batchId,
+  fetchImpl = fetch,
+  path = `/api/imports/${encodeURIComponent(batchId)}/discard`,
+  question = "Delete this preview and its uploaded file? The ledger is not changed.",
+  failure = "The preview could not be discarded.",
+  action = "Discard"
+}: {
+  batchId: string;
+  fetchImpl?: typeof fetch;
+  /** The route that deletes it (an upload that was never imported uses its own). */
+  path?: string;
+  question?: string;
+  failure?: string;
+  /** The button's word. */
+  action?: string;
+}) {
   const router = useRouter();
   const [state, setState] = useState<"idle" | "confirm" | "working">("idle");
   const [error, setError] = useState<string | null>(null);
@@ -17,7 +34,7 @@ export function DiscardImportButton({ batchId, fetchImpl = fetch }: { batchId: s
     setError(null);
     let response: Response;
     try {
-      response = await fetchImpl(`/api/imports/${encodeURIComponent(batchId)}/discard`, { method: "POST" });
+      response = await fetchImpl(path, { method: "POST" });
     } catch {
       setError("Could not reach the server. Try again.");
       setState("idle");
@@ -25,7 +42,7 @@ export function DiscardImportButton({ batchId, fetchImpl = fetch }: { batchId: s
     }
     if (!response.ok) {
       const body = (await response.json().catch(() => ({}))) as { error?: string };
-      setError(body.error ?? "The preview could not be discarded.");
+      setError(body.error ?? failure);
       setState("idle");
       return;
     }
@@ -36,9 +53,9 @@ export function DiscardImportButton({ batchId, fetchImpl = fetch }: { batchId: s
   if (state === "confirm") {
     return (
       <span className="flex flex-wrap items-center gap-2">
-        <span className="text-xs">Delete this preview and its uploaded file? The ledger is not changed.</span>
+        <span className="text-xs">{question}</span>
         <button className="focus-ring rounded bg-berry px-2 py-1 text-xs font-medium text-white" onClick={discard} type="button">
-          Discard
+          {action}
         </button>
         <button className="focus-ring rounded border border-line px-2 py-1 text-xs" onClick={() => setState("idle")} type="button">
           Keep
@@ -49,7 +66,7 @@ export function DiscardImportButton({ batchId, fetchImpl = fetch }: { batchId: s
   return (
     <span>
       <button className="focus-ring rounded border border-line px-2 py-1 text-xs disabled:opacity-60" disabled={state === "working"} onClick={() => setState("confirm")} type="button">
-        {state === "working" ? "Discarding..." : "Discard"}
+        {state === "working" ? "Working..." : action}
       </button>
       {error ? <span className="block text-xs text-red-700" role="alert">{error}</span> : null}
     </span>

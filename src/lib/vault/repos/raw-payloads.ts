@@ -192,3 +192,30 @@ export async function listRawPayloadIds(db: Db, vault: VaultContext): Promise<st
   const rows = await db.rawPayload.findMany({ where: { userId: vault.userId }, select: { id: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
   return rows.map((row) => row.id);
 }
+
+/**
+ * The user's uploads that no import, transaction, or evidence uses (review 2, finding 8): files
+ * that failed to parse (FAILED), and files whose staging never finished (PENDING with no batch,
+ * older than `pendingBefore`, so a preview still being staged is not listed). Newest first,
+ * without content. These are what the Imports page offers to delete.
+ */
+export async function listUnimportedRawPayloads(db: Db, vault: VaultContext, pendingBefore: Date): Promise<VaultRawPayload[]> {
+  const rows = await db.rawPayload.findMany({
+    where: {
+      userId: vault.userId,
+      importBatch: { is: null },
+      transactions: { none: {} },
+      brokerSnapshotSets: { none: {} },
+      OR: [{ replayStatus: ReplayStatus.FAILED }, { replayStatus: ReplayStatus.PENDING, createdAt: { lt: pendingBefore } }]
+    },
+    select: SELECT,
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }]
+  });
+  return rows.map((row) => decode(vault, row));
+}
+
+/** The bytes of every upload the user has stored (plaintext sizes, so nothing is decrypted). */
+export async function storedRawPayloadBytes(db: Db, vault: VaultContext): Promise<number> {
+  const total = await db.rawPayload.aggregate({ where: { userId: vault.userId }, _sum: { sizeBytes: true } });
+  return total._sum.sizeBytes ?? 0;
+}

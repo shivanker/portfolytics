@@ -9,7 +9,7 @@ import { institutionName, institutionNames } from "@/lib/ledger/institutions";
 import { prisma } from "@/lib/prisma";
 import { requirePageSession } from "@/lib/security/auth";
 import { listAccounts } from "@/lib/vault/repos/accounts";
-import { listImportBatches } from "@/lib/vault/repos/import-batches";
+import { loadImportsPageData } from "@/lib/import/imports-page";
 import { formatDate } from "@/lib/ui/format";
 
 /** Private: rendered per request, never cached (docs/PRIVACY_MODEL.md "Rules for code" 2). */
@@ -24,8 +24,8 @@ const STATUS_LABEL: Record<ImportBatchStatus, string> = {
 
 export default async function ImportsPage() {
   const { user, vault } = await requirePageSession();
-  const [batches, accounts, catalogue] = await Promise.all([
-    listImportBatches(prisma, vault, { take: 20 }),
+  const [{ recent: batches, staged, unimported, storage }, accounts, catalogue] = await Promise.all([
+    loadImportsPageData(prisma, vault),
     listAccounts(prisma, vault),
     prisma.institution.findMany({ orderBy: { name: "asc" }, select: { slug: true, name: true } })
   ]);
@@ -56,9 +56,61 @@ export default async function ImportsPage() {
         <div className="mt-6">
           <ImportForm accounts={accountOptions} institutions={catalogue} baseCurrency={user.baseCurrency} />
         </div>
+        {staged.length ? (
+          <section className="mt-8 rounded-lg border border-line bg-panel" aria-labelledby="staged-imports">
+            <div className="border-b border-line px-5 py-4">
+              <h2 className="text-lg font-semibold" id="staged-imports">
+                Previews not committed
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Every preview you have not committed, however old. Discarding one deletes it and its uploaded file; the ledger is not changed. ({storage.staged} of
+                at most {storage.maxStaged}.)
+              </p>
+            </div>
+            <ul className="divide-y divide-line text-sm">
+              {staged.map((batch) => (
+                <li className="flex flex-wrap items-center gap-4 px-5 py-3" key={batch.id}>
+                  <span>{formatDate(batch.createdAt)}</span>
+                  <span className="flex-1">{batch.filename ?? "-"}</span>
+                  <span className="tabular-nums">{batch.insertedCount} new</span>
+                  <DiscardImportButton batchId={batch.id} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+        {unimported.length ? (
+          <section className="mt-8 rounded-lg border border-line bg-panel" aria-labelledby="unimported-uploads">
+            <div className="border-b border-line px-5 py-4">
+              <h2 className="text-lg font-semibold" id="unimported-uploads">
+                Uploads that were not imported
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">Files that could not be read, or whose preview never finished. Nothing in your ledger uses them; delete them when you no longer need them.</p>
+            </div>
+            <ul className="divide-y divide-line text-sm">
+              {unimported.map((upload) => (
+                <li className="flex flex-wrap items-center gap-4 px-5 py-3" key={upload.id}>
+                  <span>{formatDate(upload.createdAt)}</span>
+                  <span>{upload.sourceRef ?? "-"}</span>
+                  <span className="flex-1 text-slate-600">{upload.replayStatus === "FAILED" ? (upload.errorMessage ?? "Could not be read.") : "The preview did not finish."}</span>
+                  <DiscardImportButton
+                    batchId={upload.id}
+                    path={`/api/uploads/${encodeURIComponent(upload.id)}/delete`}
+                    question="Delete this uploaded file? The ledger is not changed."
+                    failure="The upload could not be deleted."
+                    action="Delete"
+                  />
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
         <section className="mt-8 rounded-lg border border-line bg-panel">
           <div className="border-b border-line px-5 py-4">
             <h2 className="text-lg font-semibold">Recent imports</h2>
+            <p className="mt-1 text-sm text-slate-600">
+              Stored uploads: {Math.ceil(storage.usedBytes / (1024 * 1024))} MB of {Math.round(storage.maxBytes / (1024 * 1024))} MB.
+            </p>
           </div>
           <div className="overflow-x-auto">
             <table className="min-w-full text-left text-sm">
