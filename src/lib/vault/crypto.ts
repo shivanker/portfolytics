@@ -48,9 +48,15 @@
  *   recovery key:             salt = per-user recovery salt, "portfolytics/v1/recovery-key"
  *   sealed-box key:           salt = ephemeral public key || recipient public key,
  *                             "portfolytics/v1/sealed-box-key"
+ *   session-cookie key:       ikm = UTF-8 AUTH_SECRET, salt empty,
+ *                             "portfolytics/v1/server-secret/session-cookie"
+ *   known-device cookie key:  ikm = UTF-8 AUTH_SECRET, salt empty,
+ *                             "portfolytics/v1/server-secret/known-device-cookie"
  *
  *   The data key is 32 uniformly random bytes, so HKDF needs no salt for it (RFC 5869
- *   section 3.1).
+ *   section 3.1). The server-secret keys encrypt cookies only (`src/lib/security/`); no
+ *   stored data depends on them, so rotating AUTH_SECRET signs everyone out and loses
+ *   nothing.
  *
  * Password keys: scrypt(NFC-normalised UTF-8 password, salt, 64 bytes). Bytes 0..31 are the
  * auth verifier, of which only SHA-256 is ever exposed or stored; bytes 32..63 are the
@@ -163,6 +169,8 @@ export type IndexKey = Key<"IndexKey">;
 export type PrivateKeyWrappingKey = Key<"PrivateKeyWrappingKey">;
 /** Raw 32-byte X25519 private key. */
 export type UserPrivateKey = Key<"UserPrivateKey">;
+/** A key derived from a server secret (AUTH_SECRET) for one cookie purpose. */
+export type ServerSecretKey = Key<"ServerSecretKey">;
 
 const KEY_BYTES = 32;
 const SALT_BYTES = 16;
@@ -539,6 +547,39 @@ export function deriveVaultKeys(dataKey: DataKey): VaultKeys {
     indexKey: brand<"IndexKey">(hkdf32(ikm, empty, "portfolytics/v1/blind-index-key")),
     privateKeyWrappingKey: brand<"PrivateKeyWrappingKey">(hkdf32(ikm, empty, "portfolytics/v1/private-key-wrapping-key"))
   };
+}
+
+// ---------------------------------------------------------------------------------------
+// Server-secret keys and secret comparison
+// ---------------------------------------------------------------------------------------
+
+/** What a key derived from AUTH_SECRET is for. Each purpose has its own HKDF label. */
+export type ServerSecretPurpose = "session-cookie" | "known-device-cookie";
+
+const SERVER_SECRET_PURPOSES: ReadonlySet<string> = new Set<ServerSecretPurpose>(["session-cookie", "known-device-cookie"]);
+const SERVER_SECRET_MIN_CHARS = 32;
+
+/**
+ * HKDF-SHA256 of a server secret (AUTH_SECRET, at least 32 characters) into a 32-byte key
+ * for one purpose, such as the session cookie's JWE key. These keys protect cookies in
+ * transit and at rest in the browser; they never wrap stored data.
+ */
+export function serverSecretKey(secret: string, purpose: ServerSecretPurpose): ServerSecretKey {
+  if (typeof secret !== "string" || secret.length < SERVER_SECRET_MIN_CHARS) fail("INVALID_KEY");
+  if (!SERVER_SECRET_PURPOSES.has(purpose)) fail("INVALID_INPUT");
+  return brand<"ServerSecretKey">(hkdf32(Buffer.from(secret, "utf8"), Buffer.alloc(0), `portfolytics/v1/server-secret/${purpose}`));
+}
+
+/**
+ * Compares two secrets (such as an invite code typed by a visitor and the configured one)
+ * without leaking their content or length through timing: both are hashed with SHA-256
+ * first, and the digests are compared in constant time.
+ */
+export function secretsEqual(a: string, b: string): boolean {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const left = createHash("sha256").update(a, "utf8").digest();
+  const right = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(left, right);
 }
 
 // ---------------------------------------------------------------------------------------
