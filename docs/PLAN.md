@@ -69,8 +69,9 @@ an unlocked script, never by an operator alone.
 | WP5 | Encrypted schema, vault repositories, guardrail tests | done |
 | WP6 | Statement formats and upload flow | done |
 | WP7 | Vercel and Neon deployment | configuration ready (7a); deployment waits for the owner |
-| WP8 | Security review | first review done; second pass next |
+| WP8 | Security review | two passes done; reports in `docs/reviews/` |
 | WP9 | Fixes from the security review | done |
+| WP10 | Fixes from the second review pass | not started |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -944,6 +945,36 @@ load 1.9 to 1.8: 351, 435, 402, 240, 342).
 What WP9 did not change: rotating the data key at recovery (the privacy model says what that
 leaves open), detection of deleted or restored rows, and integrity of shared reference data and
 preferences. Existing sessions end when WP9 is deployed (the cookie format changed).
+
+## WP10: fixes from the second review pass
+
+The second pass is `docs/reviews/2026-11-28-security-review-2.md`. It found all thirteen
+earlier findings closed and nothing that lets anyone read another user's sealed data, and it
+added eleven findings. Two of them are correctness faults in the new statement formats that
+put a wrong figure in a ledger with no self-check to notice; those come first. Finding numbers
+are the second report's.
+
+| # | Ruling |
+|---|---|
+| 4 | Fix first. Rows without a file id are numbered among rows that share exactly the facts the import identity hashes (the day, not the instant), so two equal movements on one day are occurrences 1 and 2. The preview classifies collisions within a file exactly as the commit will, and a test asserts, for every fixture, that the commit's counts equal the preview's when nothing else changed. |
+| 5 | Fix with 4. A cell whose sign contradicts the direction its action implies holds the row out with that reason; nothing is flipped. Interest in the generic format keeps its own sign. |
+| 10 | Fix all of it, because each item can put a wrong figure in a ledger silently. A file with any slash date that is impossible day-first is refused as ambiguous. The Interactive Brokers time zone is an explicit option shown in the preview, not a silent assumption. A row whose cell count differs from the header's is held out. The amount's currency is never guessed from the price's: use the account's, or hold the row out when they differ. `GBp` means pence. Two columns matching one field refuse the file instead of falling back. A quantity or price with more than twelve places holds its row out instead of rounding. |
+| 1 | Fix. Count line breaks in the inflated text before storing or parsing and refuse above ten times the row limit; give the CSV parser a record limit as a second defence; refuse on the row limit before the raw payload is stored where it can be known. |
+| 2 | Fix. A strong identifier the catalogue does not know creates a new instrument even when its bare symbol matches another row; the symbol alias stays with the row that has it. A contradiction remains only for a broker's own instrument id naming a different strong identifier. A test imports one ticker with two identifiers as two users. |
+| 3 | Fix. Formats validate at their boundary and hold out otherwise: a symbol of ticker shape, an ISIN of twelve characters with a valid check digit, a name of bounded length. `description` is not a name. A catalogue row prefers the identifier provider's name when one exists. Nothing that fails validation is sent to a provider or stored in a shared table. |
+| Earlier 4, remaining gap | Fix. For an instrument with a strong identifier, the shared listing comes from the identifier provider's answer alone; a symbol from a file is a candidate only when no identifier candidate exists, and no user's prices can make an identifier candidate lose to a file's symbol. A user with no priced trade in an instrument whose link someone else resolved is still valued from it, with an information-level issue saying the price was not checked against their own trades. Trading 212 rows keep the quoted price with its own currency (a price currency on the canonical row and in the sealed payload), and price anchors and the cross-check use it, so foreign shares in a sterling account can be checked. No existing expected figure changes. |
+| 6 | Fix. A session row is created in a transaction that locks the user row and refuses when the epoch is not the one in the cookie; a request refused for a stale epoch deletes its row. A test overlaps a sign-in with each ending. |
+| 7 | Fix. Search text lives in component state and session storage, never in a URL. |
+| 8 | Fix. The Imports page lists failed and unbatched uploads with a delete; discard takes a staged batch of any age; rollback refuses a batch that was never committed; a per-user cap on stored upload bytes and on staged batches. |
+| 9 | Fix. One derivation in flight per user in the trusted lane, with its own short waiting list; at most twenty live session rows per user, oldest deleted first. The platform rate limits stay the real control. |
+| 11 | Fix all four: production refuses to start with the default `APP_URL` (done in WP7a; confirm); `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, and `Permissions-Policy` headers; the unused server-action body limit removed (done in WP7a; confirm); the four import routes log `safeError` with the user id for a 5xx outcome. |
+
+`docs/PRIVACY_MODEL.md` gets the second report's eight corrections, each adjusted to what this
+package fixes. The provider's history retention (a deleted session row lives on in
+point-in-time restore until it expires) goes on WP7's checklist.
+
+The rules of every package apply: no existing expected figure changes, and every fix arrives
+with the test that would have caught the finding.
 
 ## Open questions for the owner
 
