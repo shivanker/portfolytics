@@ -1,5 +1,5 @@
 /**
- * Market-data jobs as plain functions (no queue). They replace the predecessor's BullMQ
+ * Market-data jobs as plain functions (no queue). They replace the predecessor's background
  * worker: the cron route (`GET /api/cron/market-data`) runs `runScheduledMarketData`, an import
  * commit runs `backfillNewInstruments` in-request, and `scripts/market-data.ts` calls the
  * refresh directly.

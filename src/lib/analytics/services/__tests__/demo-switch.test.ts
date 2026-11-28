@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/env", () => ({ env: { ANALYTICS_DEMO_DATA: true, REDIS_URL: "redis://localhost:6379" } }));
+vi.mock("@/lib/env", () => ({ env: { ANALYTICS_DEMO_DATA: true } }));
 vi.mock("@/lib/prisma", () => ({ prisma: new Proxy({}, { get: () => { throw new Error("demo mode must not touch the database"); } }) }));
 
 import * as demo from "@/lib/analytics/fixtures/demo";
