@@ -20,10 +20,12 @@ import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { VaultCryptoError } from "@/lib/vault/crypto";
 import { getAccount, getAccounts, listAccounts, ACCOUNT_PAYLOAD } from "@/lib/vault/repos/accounts";
+import { getSnapshotSet, listSnapshotSets, SNAPSHOT_SET_PAYLOAD } from "@/lib/vault/repos/broker-evidence";
 import { getImportBatchWithRows, listImportBatches } from "@/lib/vault/repos/import-batches";
 import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, listLedger, TRANSACTION_PAYLOAD } from "@/lib/vault/repos/transactions";
 import { openColumn, VaultIntegrityError } from "@/lib/vault/rows";
+import { seedSnapshotSet } from "./helpers/evidence-seed";
 import { seedAccount } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 
@@ -211,5 +213,54 @@ describe("a tampered plaintext column is detected through its authenticated copy
     const batch = await importFor(alice, "alice-isa");
     await prisma.importRow.update({ where: { id: batch.rows[0].id }, data: { disposition: "INVALID" } });
     await expectIntegrity(getImportBatchWithRows(prisma, alice.vault, batch.id), "disposition");
+  });
+});
+
+describe("broker evidence", () => {
+  async function evidenceFor(user: User, key: string) {
+    const account = await seedAccount(prisma, user.vault, { institutionSlug: "integrity-broker", name: `Evidence ${key}`, durableKey: `integrity-broker:${key}` });
+    const instrument = await prisma.instrument.create({ data: { name: "Integrity Holdings plc", isin: "XS0INTEGRITY1", currency: "GBP" } });
+    const asOf = new Date("2024-02-01T12:00:00.000Z");
+    const first = await seedSnapshotSet(prisma, user.vault, { accountId: account.id, asOf, positionsComplete: true, cashComplete: true, positions: [{ instrumentId: instrument.id, quantity: "10", marketValue: "950", currency: "GBP" }], cashBalances: [{ currency: "GBP", balance: "12.5" }] });
+    const second = await seedSnapshotSet(prisma, user.vault, { accountId: account.id, asOf: new Date("2024-02-02T12:00:00.000Z"), positionsComplete: false, cashComplete: true, cashBalances: [] });
+    return { account, first, second };
+  }
+
+  it("another user can neither list nor open a snapshot set", async () => {
+    const { first } = await evidenceFor(alice, "alice-evidence");
+    expect(await getSnapshotSet(prisma, bob.vault, first.id)).toBeNull();
+    expect(await listSnapshotSets(prisma, bob.vault)).toEqual([]);
+    const stored = await prisma.brokerSnapshotSet.findUniqueOrThrow({ where: { id: first.id }, select: { payload: true } });
+    expect(openColumn(alice.vault, SNAPSHOT_SET_PAYLOAD, { table: "BrokerSnapshotSet", column: "payload", rowId: first.id }, stored.payload).positions).toHaveLength(1);
+    expect(() => openColumn(bob.vault, SNAPSHOT_SET_PAYLOAD, { table: "BrokerSnapshotSet", column: "payload", rowId: first.id }, stored.payload)).toThrow(VaultCryptoError);
+  });
+
+  it("a payload moved to another set fails to open", async () => {
+    const { first, second } = await evidenceFor(alice, "alice-evidence");
+    const stored = await prisma.brokerSnapshotSet.findUniqueOrThrow({ where: { id: first.id }, select: { payload: true } });
+    await prisma.brokerSnapshotSet.update({ where: { id: second.id }, data: { payload: stored.payload } });
+    await expectCrypto(getSnapshotSet(prisma, alice.vault, second.id));
+    await expectCrypto(listSnapshotSets(prisma, alice.vault));
+  });
+
+  it("a changed as-of time, completeness flag, source, or account is detected", async () => {
+    const { first, second } = await evidenceFor(alice, "alice-evidence");
+    const other = await seedAccount(prisma, alice.vault, { institutionSlug: "integrity-broker", name: "Other", durableKey: "integrity-broker:other" });
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["asOf", { asOf: new Date("2024-03-01T12:00:00.000Z") }],
+      ["positionsComplete", { positionsComplete: false }],
+      ["cashComplete", { cashComplete: false }],
+      ["source", { source: "CSV" }],
+      ["accountId", { accountId: other.id }]
+    ];
+    for (const [field, data] of cases) {
+      const before = await prisma.brokerSnapshotSet.findUniqueOrThrow({ where: { id: first.id } });
+      await prisma.brokerSnapshotSet.update({ where: { id: first.id }, data });
+      await expectIntegrity(getSnapshotSet(prisma, alice.vault, first.id), field);
+      await expectIntegrity(listSnapshotSets(prisma, alice.vault), field);
+      await prisma.brokerSnapshotSet.update({ where: { id: first.id }, data: { asOf: before.asOf, positionsComplete: before.positionsComplete, cashComplete: before.cashComplete, source: before.source, accountId: before.accountId } });
+    }
+    // An explicit empty report stays distinct from a missing domain.
+    expect(await getSnapshotSet(prisma, alice.vault, second.id)).toMatchObject({ positionsComplete: false, cashComplete: true, positions: [], cashBalances: [] });
   });
 });

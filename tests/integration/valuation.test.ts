@@ -4,6 +4,7 @@ import type { LocalDate } from "@/lib/analytics/types";
 import { toDbDate } from "@/lib/analytics/dates";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { checkClosingAgainstLedger, checkDailyIdentity } from "@/lib/valuation/checks";
 import { computeValuation } from "@/lib/valuation/engine";
@@ -177,6 +178,37 @@ async function storedRows(userId: string, buildId: string | undefined) {
 }
 
 describe.sequential("valuation against Postgres", () => {
+  it("prices an unpriced holding from sealed broker evidence (market value over quantity, on the report's day)", async () => {
+    const user = await createUser("evidence-price@example.com");
+    const account = await createT212Account(user.vault);
+    const fund = await createInstrument("FUNDX", "GBP");
+    await linkInstrument(fund.id, null, "NO_MARKET_DATA");
+    const base = { vault: user.vault, accountId: account.id };
+    await addTransaction({ ...base, type: "DEPOSIT", date: "2024-01-02", amount: "1000" });
+    await addTransaction({ ...base, instrumentId: fund.id, type: "BUY", date: "2024-01-02", quantity: "10", price: "50", amount: "-500" });
+    const raw = await storeRawPayload({ prisma, vault: user.vault, kind: RawPayloadKind.MANUAL_JSON, provider: "manual", content: "{}" });
+    await storeBrokerSnapshots({
+      prisma,
+      vault: user.vault,
+      rawPayloadId: raw.id,
+      provider: "manual",
+      source: TransactionSource.MANUAL,
+      accountId: account.id,
+      asOf: new Date("2024-01-08T12:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: fund.id, quantity: "10", marketValue: "712.5", currency: "GBP" }],
+      cashBalances: []
+    });
+
+    const result = await rebuildValuation(prisma, user.vault, { now: NOW });
+    const rows = (await storedRows(user.id, result.runId))!;
+    const day = rows.positions.find((row) => row.date === "2024-01-08")!;
+    expect(day.priceSource).toBe("BROKER_SNAPSHOT");
+    expect(day.price?.toString()).toBe("71.25");
+    expect(day.value.toString()).toBe("712.5");
+  });
+
   it("builds the golden portfolio through rebuildValuation and stores the unit expectations", async () => {
     const { user, xyz } = await seedGolden();
     const result = await rebuildValuation(prisma, user.vault, { now: NOW });

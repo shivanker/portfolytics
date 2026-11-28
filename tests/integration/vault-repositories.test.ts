@@ -15,6 +15,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { getAccount, upsertImportedAccount } from "@/lib/vault/repos/accounts";
 import { createImportBatch, getImportBatchWithRows, updateImportRow, type NewImportRow } from "@/lib/vault/repos/import-batches";
 import type { JsonValue } from "@/lib/vault/repos/json";
+import { getSnapshotSet, insertSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
@@ -228,6 +229,39 @@ describe("import batches and rows round-trip exactly", () => {
     expect(read.rows.map(({ rowNumber, disposition, canonical, errors, dedupKey, transactionId }) => ({ rowNumber, disposition, canonical, errors, dedupKey, transactionId }))).toEqual(rows);
     await updateImportRow(prisma, vault, read.rows[0], { disposition: ImportRowDisposition.CONFLICT, dedupKey: "e:changed", transactionId: null, errors: ["amount"] });
     expect((await getImportBatchWithRows(prisma, vault, created.id))!.rows[0]).toMatchObject({ disposition: "CONFLICT", dedupKey: "e:changed", errors: ["amount"], canonical: rows[0].canonical });
+  });
+});
+
+describe("broker snapshot sets round-trip exactly", () => {
+  it.each([21, 22])("random positions and cash balances, both domains' completeness, explicit empties (seed %i)", async (seed) => {
+    const r = rng(seed);
+    const instruments = await Promise.all([0, 1, 2].map((i) => prisma.instrument.create({ data: { name: `Evidence round trip ${seed}-${i}`, currency: "GBP" } })));
+    for (let i = 0; i < 15; i += 1) {
+      const positionsComplete = r() < 0.7;
+      const cashComplete = !positionsComplete || r() < 0.5;
+      const positions = positionsComplete
+        ? Array.from({ length: int(r, 4) }, (_, k) => ({
+            instrumentId: instruments[k % instruments.length].id,
+            quantity: exactDecimal(r),
+            marketValue: nullable(r, () => exactDecimal(r)),
+            currency: nullable(r, () => pick(r, ["GBP", "USD", "GBX"]))
+          }))
+        : [];
+      const cashBalances = cashComplete ? Array.from({ length: int(r, 3) }, () => ({ currency: pick(r, ["GBP", "USD", "EUR"]), balance: exactDecimal(r) })) : [];
+      const input = { accountId, rawPayloadId: null, source: pick(r, [TransactionSource.CSV, TransactionSource.MANUAL]), asOf: instant(r), positionsComplete, cashComplete, positions, cashBalances };
+      const created = await insertSnapshotSet(prisma, vault, input);
+      const read = (await getSnapshotSet(prisma, vault, created.id))!;
+      expect(read).toEqual(created);
+      expect(read).toMatchObject({ accountId, rawPayloadId: null, source: input.source, positionsComplete, cashComplete });
+      expect(read.asOf.getTime()).toBe(input.asOf.getTime());
+      expect(read.positions.map((p) => [p.instrumentId, p.currency])).toEqual(positions.map((p) => [p.instrumentId, p.currency]));
+      for (const [k, position] of read.positions.entries()) {
+        sameDecimal(position.quantity, positions[k].quantity);
+        sameDecimal(position.marketValue, positions[k].marketValue);
+      }
+      expect(read.cashBalances.map((c) => c.currency)).toEqual(cashBalances.map((c) => c.currency));
+      for (const [k, cash] of read.cashBalances.entries()) sameDecimal(cash.balance, cashBalances[k].balance);
+    }
   });
 });
 
