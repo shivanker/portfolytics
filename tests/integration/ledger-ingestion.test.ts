@@ -208,6 +208,18 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(await needs()).toEqual([["GBP", "2022-01-01"], ["USD", "2022-01-01"]]);
   });
 
+  it("stores day-granular creation dates on shared catalogue rows", async () => {
+    const user = await createUser("catalogue-dates@example.com");
+    await commitImportBatch(prisma, user.id, (await stageImport({ userId: user.id })).id);
+    const instrument = await prisma.instrument.findFirstOrThrow({ where: { symbol: "VWRP" }, include: { aliases: true } });
+    const midnight = (date: Date) => date.getUTCHours() === 0 && date.getUTCMinutes() === 0 && date.getUTCSeconds() === 0 && date.getUTCMilliseconds() === 0;
+    expect(midnight(instrument.createdAt)).toBe(true);
+    expect(instrument.aliases.length).toBeGreaterThan(0);
+    expect(instrument.aliases.every((alias) => midnight(alias.createdAt))).toBe(true);
+    const link = await prisma.instrumentMarketLink.create({ data: { instrumentId: instrument.id, status: "UNRESOLVED", candidates: [], checkedAt: new Date() } });
+    expect(midnight(link.createdAt)).toBe(true);
+  });
+
   it("keeps an account's type when a later import does not carry one", async () => {
     const user = await createUser("account-type@example.com");
     const first = await stageImport({ userId: user.id });

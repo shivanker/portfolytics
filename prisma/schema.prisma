@@ -144,7 +144,9 @@ model Instrument {
   exchange                String?
   currency                String?
   assetType               String?
-  createdAt               DateTime                       @default(now())
+  /// Day-granular, as on every catalogue row: a shared row's creation time could be matched
+  /// with one user's import (docs/PRIVACY_MODEL.md "Known residual leaks").
+  createdAt               DateTime                       @default(dbgenerated("CURRENT_DATE")) @db.Date
   updatedAt               DateTime                       @updatedAt
   aliases                 InstrumentAlias[]
   transactions            Transaction[]
@@ -164,7 +166,8 @@ model InstrumentAlias {
   source       String
   aliasType    String
   aliasValue   String
-  createdAt    DateTime   @default(now())
+  /// Day-granular (see Instrument.createdAt).
+  createdAt    DateTime   @default(dbgenerated("CURRENT_DATE")) @db.Date
   instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
 
   @@unique([source, aliasType, aliasValue])
@@ -473,7 +476,8 @@ model InstrumentMarketLink {
   /// How far back prices are needed: 1 January of the earliest trade year any user imported.
   /// Lowered by import commits and resolution; the refresh plans from it (never raised).
   neededFrom     DateTime?        @db.Date
-  createdAt      DateTime         @default(now())
+  /// Day-granular (see Instrument.createdAt).
+  createdAt      DateTime         @default(dbgenerated("CURRENT_DATE")) @db.Date
   updatedAt      DateTime         @updatedAt
   instrument     Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
   marketSymbol   MarketSymbol?    @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
