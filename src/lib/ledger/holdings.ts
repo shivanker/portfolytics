@@ -77,7 +77,7 @@ export function computeLedgerHoldings(transactions: LedgerTransactionInput[]) {
 }
 
 /**
- * The user's whole ledger as stepper inputs, in ledger order (trade date, creation time, id),
+ * The user's whole ledger as stepper inputs, in ledger order (trade date, then id),
  * with account and instrument names joined from the user's accounts and the shared catalogue.
  */
 export async function loadLedgerInputs(prisma: PrismaClient, vault: VaultContext): Promise<{ transactions: LoadedTransaction[]; inputs: LedgerTransactionInput[]; catalogue: Map<string, CatalogueInstrument> }> {

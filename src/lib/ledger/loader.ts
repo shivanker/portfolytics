@@ -68,8 +68,9 @@ export async function loadAccounts(db: Db, vault: VaultContext): Promise<LoadedA
 }
 
 /**
- * The user's whole ledger in stepper order: trade date, then creation time, then id (rows
- * created by one statement share a creation time; ids are generated in insertion order).
+ * The user's whole ledger in stepper order: trade date, then id (ids are generated in insertion
+ * order, so rows that share a trade instant keep the order they were made in; the plaintext
+ * creation time is not used, so a database writer cannot reorder them by swapping it).
  * Decrypted through the transaction repository, which checks every row's authenticated copies.
  */
 export async function loadTransactions(db: Db, vault: VaultContext): Promise<LoadedTransaction[]> {

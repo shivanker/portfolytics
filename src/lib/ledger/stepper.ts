@@ -89,7 +89,7 @@ export function positionKey(accountId: string, instrumentId: string | null): Pos
  *
  * `amount` is the net cash movement (fees and taxes are inside it), and each cash leg is
  * counted in the currency the broker settled it in; see `settledCash()`. Feed transactions
- * ordered by trade date, then creation time.
+ * ordered by trade date, then id (insertion order).
  */
 export class LedgerStepper {
   private readonly positionStates = new Map<PositionKey, PositionState>();

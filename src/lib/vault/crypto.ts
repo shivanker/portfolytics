@@ -838,6 +838,11 @@ export interface UserKeyPair {
   readonly privateKey: UserPrivateKey;
 }
 
+/** The raw X25519 public key of a raw private key (for checking a stored public key). */
+export function publicKeyOf(privateKey: UserPrivateKey): Buffer {
+  return rawPublicKey(createPublicKey(privateKeyObject(requireKey(privateKey, X25519_KEY_BYTES))));
+}
+
 /** A fresh X25519 key pair, made at sign-up. */
 export function generateUserKeyPair(): UserKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");

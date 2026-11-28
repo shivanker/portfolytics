@@ -309,8 +309,12 @@ export async function findByImportIdentities(db: Db, vault: VaultContext, accoun
 }
 
 /**
- * The user's whole ledger in ledger order: trade date, then creation time, then id. One raw
- * query (noticeably faster than `findMany` for a whole ledger); same columns, same values.
+ * The user's whole ledger in ledger order: trade date, then id. One raw query (noticeably faster
+ * than `findMany` for a whole ledger); same columns, same values. Rows that share a trade instant
+ * keep the order they were made in, because row ids are monotonic by creation (`newRowId`), and
+ * the id is bound to the row's ciphertext by the additional authenticated data. The plaintext
+ * `createdAt`, which a database writer could swap between two rows, plays no part (review
+ * finding 10).
  */
 export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTransaction[]> {
   const rows = await db.$queryRaw<StoredTransaction[]>(Prisma.sql`
@@ -318,14 +322,14 @@ export async function listLedger(db: Db, vault: VaultContext): Promise<VaultTran
       "importIdentity", "instrumentIndex", payload, "createdAt", "updatedAt"
     FROM "Transaction"
     WHERE "userId" = ${vault.userId}
-    ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
+    ORDER BY "tradeDate" ASC, id ASC`);
   const instrumentIndexes: IndexMemo = new Map();
   return rows.map((row) => decode(vault, row, instrumentIndexes));
 }
 
 /**
  * The newest of the user's transactions, optionally in one account and one instrument (the
- * instrument through its blind index): trade date, creation time, then id, all descending.
+ * instrument through its blind index): trade date, then id, both descending.
  */
 export async function listNewestTransactions(
   db: Db,
@@ -341,7 +345,7 @@ export async function listNewestTransactions(
       ...(index ? { instrumentIndex: index } : {})
     },
     select: SELECT,
-    orderBy: [{ tradeDate: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+    orderBy: [{ tradeDate: "desc" }, { id: "desc" }],
     take: options.take
   });
   return rows.map((row) => decode(vault, row));

@@ -397,6 +397,32 @@ describe("sessions", () => {
   });
 });
 
+describe("the stored public key (review finding 10)", () => {
+  it("sign-in and recovery refuse a public key the user's private key does not give", async () => {
+    const { user, recoveryCode } = await signUpUser("bertha");
+    const { user: other } = await signUpUser("cecil");
+    expect((await login("bertha", PASSWORD)).status).toBe(200);
+    // A database writer substitutes another key, which would read anything later sealed to it.
+    await prisma.user.update({ where: { id: user.id }, data: { publicKey: other.publicKey } });
+    const lines: string[] = [];
+    const restore = setLogSink((line) => lines.push(line));
+    try {
+      const refused = await login("bertha", PASSWORD);
+      expect(refused.status).toBe(500);
+      expect(sessionOf(refused)).toBeUndefined();
+      const recovered = await recoverRoute(post("/api/auth/recover", { email: email("bertha"), recoveryCode, newPassword: NEW_PASSWORD }));
+      expect(recovered.status).toBe(500);
+      expect(sessionOf(recovered)).toBeUndefined();
+    } finally {
+      restore();
+    }
+    expect(lines.map((line) => JSON.parse(line) as { error?: { class: string } }).filter((r) => r.error?.class === "PublicKeyMismatchError")).toHaveLength(2);
+    // The recovery code was not rotated by the refused attempt.
+    await prisma.user.update({ where: { id: user.id }, data: { publicKey: user.publicKey } });
+    expect((await recoverRoute(post("/api/auth/recover", { email: email("bertha"), recoveryCode, newPassword: NEW_PASSWORD }))).status).toBe(200);
+  });
+});
+
 describe("password change", () => {
   it("re-wraps the same data key, ends other sessions, and keeps the recovery code", async () => {
     const { user, recoveryCode } = await signUpUser("mallory");

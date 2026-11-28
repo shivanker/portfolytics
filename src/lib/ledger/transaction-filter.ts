@@ -139,7 +139,7 @@ export type TransactionsView = {
 /**
  * Everything the Transactions page shows, scoped to the signed-in user. The database pages and
  * filters on plaintext metadata and the instrument blind index (newest first: trade date,
- * creation time, id); only the rows listed are decrypted.
+ * id); only the rows listed are decrypted.
  */
 export async function loadTransactionsView(
   prisma: PrismaClient,

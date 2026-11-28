@@ -584,8 +584,8 @@ model ValuationSnapshot {
   engineVersion  Int?
   /// The inputs fingerprint as a keyed hash (blind index), so it is not a stable digest.
   inputsHash     String?
-  /// Sealed: base currency, time zone, first day, valuation date, latest close used, and a
-  /// copy of the engine version.
+  /// Sealed: base currency, time zone, first day, valuation date, latest close used, and
+  /// copies of the engine version and the keyed inputs fingerprint.
   meta           Bytes?
   buildStartedAt DateTime?
   builtAt        DateTime?

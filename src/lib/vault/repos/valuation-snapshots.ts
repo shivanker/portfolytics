@@ -53,10 +53,17 @@ export type SnapshotState = {
   lastFailedAt: Date | null;
 };
 
-/** The sealed `meta` column: what the build was computed for, and over which dates. */
+/**
+ * The sealed `meta` column: what the build was computed for, and over which dates, with
+ * authenticated copies of the engine version and the keyed inputs fingerprint (review finding
+ * 10: restoring an older build's sealed columns under the current plaintext fingerprint would
+ * otherwise show old figures as current). A build stored before the copy existed has none and
+ * reads as stale, so it is rebuilt, never shown as current.
+ */
 const snapshotMetaPayload = z
   .object({
     engineVersion: z.number().int(),
+    inputsHash: z.string().optional(),
     baseCurrency: z.string(),
     timeZone: z.string(),
     fromDate: z.date().nullable(),
@@ -92,12 +99,16 @@ type MetaRow = Prisma.ValuationSnapshotGetPayload<{ select: typeof META_SELECT }
 function metaOf(vault: VaultContext, row: MetaRow): SnapshotMeta | null {
   if (!row.buildId || !row.builtAt || !row.meta || row.inputsHash === null || row.engineVersion === null) return null;
   const meta = openColumn(vault, SNAPSHOT_META_PAYLOAD, column(row.buildId, "meta"), row.meta);
-  checkCopies("ValuationSnapshot", row.buildId, { engineVersion: [row.engineVersion, meta.engineVersion] });
+  checkCopies("ValuationSnapshot", row.buildId, {
+    engineVersion: [row.engineVersion, meta.engineVersion],
+    ...(meta.inputsHash === undefined ? {} : { inputsHash: [row.inputsHash, meta.inputsHash] })
+  });
   return {
     id: row.buildId,
     userId: row.userId,
     engineVersion: row.engineVersion,
-    inputsHash: row.inputsHash,
+    // No authenticated copy (a build from before it existed): never current.
+    inputsHash: meta.inputsHash === undefined ? "" : row.inputsHash,
     baseCurrency: meta.baseCurrency,
     timeZone: meta.timeZone,
     fromDate: meta.fromDate ? fromDbDate(meta.fromDate) : null,
@@ -166,6 +177,7 @@ export type SnapshotWrite = {
 export async function storeBuild(db: Db, vault: VaultContext, write: SnapshotWrite): Promise<boolean> {
   const meta: SnapshotMetaPayload = {
     engineVersion: write.engineVersion,
+    inputsHash: write.inputsHash,
     baseCurrency: write.baseCurrency,
     timeZone: write.timeZone,
     fromDate: write.fromDate,

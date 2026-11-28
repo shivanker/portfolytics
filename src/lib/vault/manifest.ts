@@ -258,7 +258,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       buildId: metadata("build id: the run id routes report, and the binding of every sealed column of the build"),
       engineVersion: metadata("engine version: a build from another engine version is not current"),
       inputsHash: index("valuation-fingerprint of the inputs' SHA-256: tells a current build from a stale one"),
-      meta: sealedColumn("baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "engineVersion (authenticated copy)"),
+      meta: sealedColumn("baseCurrency", "timeZone", "fromDate", "toDate", "latestPriceDate", "engineVersion, inputsHash (authenticated copies)"),
       buildStartedAt: metadata("timestamp: when the stored build started"),
       builtAt: metadata("timestamp: when the stored build finished"),
       durationMs: metadata("duration"),

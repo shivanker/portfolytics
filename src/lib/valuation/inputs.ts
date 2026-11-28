@@ -50,7 +50,7 @@ export type ValuationInputs = {
   baseCurrency: string;
   timeZone: string;
   valuationDate: LocalDate;
-  /** Ordered by trade date, then creation time, as `getLedgerHoldings()` orders them. */
+  /** Ordered by trade date, then id (insertion order), as `getLedgerHoldings()` orders them. */
   transactions: ValuationTransaction[];
   accounts: Map<string, ValuationAccount>;
   instruments: Map<string, ValuationInstrument>;

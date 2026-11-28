@@ -23,6 +23,7 @@ import {
   kdfParamsBelowDefaults,
   parseKdfParams,
   parseRecoveryCode,
+  publicKeyOf,
   recoveryKey,
   unwrapKey,
   wrapKey,
@@ -84,6 +85,10 @@ export interface StoredRecoveryKeys {
 export interface StoredKeyCheck {
   id: string;
   wrappedPrivateKey: Uint8Array;
+}
+
+export interface StoredPublicKeyCheck extends StoredKeyCheck {
+  publicKey: Uint8Array;
 }
 
 /** Prisma 6 `Bytes` columns are `Uint8Array<ArrayBuffer>`; copy so no shared buffer leaks in. */
@@ -224,6 +229,29 @@ const DUMMY_WRAPPED = Buffer.concat([Buffer.from([0x02]), Buffer.alloc(60)]);
 export function unlockUnknownAccountRecovery(code: string): null {
   unlockWithRecoveryCode({ id: "unknown", recoverySalt: DUMMY_RECOVERY_SALT, recoveryWrappedDataKey: DUMMY_WRAPPED }, code);
   return null;
+}
+
+/**
+ * Whether the stored public key is the one the user's own private key gives (review finding 10:
+ * a database writer who swapped the public key would read anything later sealed to it). Checked
+ * at sign-in and recovery, where the data key has just been proved; false also when the private
+ * key does not unwrap.
+ */
+export function publicKeyMatches(user: StoredPublicKeyCheck, dataKey: DataKey): boolean {
+  const keys = deriveVaultKeys(dataKey);
+  let privateKey;
+  try {
+    privateKey = unwrapKey(keys.privateKeyWrappingKey, user.wrappedPrivateKey, { purpose: "user-private-key", userId: user.id });
+  } catch (error) {
+    if (error instanceof VaultCryptoError) return false;
+    throw error;
+  }
+  try {
+    const derived = publicKeyOf(privateKey);
+    return derived.byteLength === user.publicKey.byteLength && derived.equals(Buffer.from(user.publicKey));
+  } finally {
+    privateKey.fill(0);
+  }
 }
 
 /**

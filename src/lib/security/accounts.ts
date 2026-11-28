@@ -13,6 +13,7 @@ import {
   createAccountKeys,
   newPasswordProblem,
   passwordColumns,
+  publicKeyMatches,
   recoveryColumns,
   unlockUnknownAccount,
   unlockUnknownAccountRecovery,
@@ -35,6 +36,18 @@ export class DamagedKeysError extends Error {
   constructor() {
     super("Stored keys for this account are inconsistent");
     this.name = "DamagedKeysError";
+  }
+}
+
+/**
+ * Thrown at sign-in or recovery when the stored public key is not the one the user's private key
+ * gives: the row was changed outside the application. Sign-in is refused (fail closed) rather
+ * than letting anything be sealed to a substituted key later.
+ */
+export class PublicKeyMismatchError extends DamagedKeysError {
+  constructor() {
+    super();
+    this.name = "PublicKeyMismatchError";
   }
 }
 
@@ -159,6 +172,7 @@ export async function signIn(
     const unlocked = await unlockWithPassword(user, input.password);
     if (!unlocked.ok) return { kind: "invalid", userId: user.id };
     if (!verifyDataKey(user, unlocked.dataKey)) throw new DamagedKeysError();
+    if (!publicKeyMatches(user, unlocked.dataKey)) throw new PublicKeyMismatchError();
 
     await clearSignInFailures(db, user.id, lane);
     let rewrapped = false;
@@ -297,6 +311,7 @@ export async function recoverAccount(db: Db, input: { email: string; recoveryCod
   const dataKey = unlockWithRecoveryCode(user, input.recoveryCode);
   if (!dataKey) return { kind: "invalid", userId: user.id };
   if (!verifyDataKey(user, dataKey)) throw new DamagedKeysError();
+  if (!publicKeyMatches(user, dataKey)) throw new PublicKeyMismatchError();
 
   // Holding the code is proof enough for the reserved scrypt slot.
   const password = await gated("trusted", () => passwordColumns(user.id, input.newPassword, dataKey));

@@ -190,6 +190,30 @@ describe("a tampered plaintext column is detected through its authenticated copy
     await expectIntegrity(getTransaction(prisma, alice.vault, id), "source");
   });
 
+  // Review finding 10: rows of one statement often share a trade instant, and `createdAt` is
+  // plaintext with no authenticated copy. Ledger order is trade date, then id (bound to the row's
+  // ciphertext), so swapping creation times cannot put a sale before the purchase it followed.
+  it("swapping two same-instant rows' creation times does not reorder the ledger", async () => {
+    const sameInstant = [
+      "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
+      "Deposit,2024-01-01T09:00:00Z,,,,,,GBP,1000,GBP,ord-0",
+      "Market buy,2024-01-02T10:00:00Z,XS0INTEGRITY1,INTG,Integrity Holdings plc,10,90,GBP,900,GBP,ord-1",
+      "Market sell,2024-01-02T10:00:00Z,XS0INTEGRITY1,INTG,Integrity Holdings plc,10,95,GBP,950,GBP,ord-2"
+    ].join("\n");
+    const raw = await storeRawPayload({ prisma, vault: alice.vault, kind: RawPayloadKind.CSV_TEXT, provider: "integrity-broker", sourceRef: "order.csv", content: sameInstant });
+    const parsed = parseTransactionsCsv(sameInstant, { institutionSlug: "integrity-broker", accountName: "Integrity order", accountType: AccountType.ISA, accountCurrency: "GBP", durableAccountKey: "alice-order" });
+    const preview = await createImportPreview({ prisma, vault: alice.vault, filename: "order.csv", rawPayloadId: raw.id, provider: "integrity-broker", source: TransactionSource.CSV, transactions: parsed });
+    await commitImportBatch(prisma, alice.vault, preview.id);
+    const before = (await listLedger(prisma, alice.vault)).map((tx) => tx.type);
+    expect(before).toEqual(["DEPOSIT", "BUY", "SELL"]);
+    const buy = await prisma.transaction.findFirstOrThrow({ where: { userId: alice.id, type: "BUY" } });
+    const sell = await prisma.transaction.findFirstOrThrow({ where: { userId: alice.id, type: "SELL" } });
+    await prisma.transaction.update({ where: { id: buy.id }, data: { createdAt: new Date(sell.createdAt.getTime() + 60_000) } });
+    await prisma.transaction.update({ where: { id: sell.id }, data: { createdAt: new Date(buy.createdAt.getTime() - 60_000) } });
+    expect((await listLedger(prisma, alice.vault)).map((tx) => tx.type)).toEqual(before);
+    expect((await loadTransactions(prisma, alice.vault)).map((tx) => tx.type)).toEqual(before);
+  });
+
   it("a transaction's blind indexes", async () => {
     await importFor(alice, "alice-isa");
     const [deposit, buy] = await prisma.transaction.findMany({ where: { userId: alice.id }, select: { id: true, instrumentIndex: true, importIdentity: true }, orderBy: { tradeDate: "asc" } });
@@ -369,6 +393,23 @@ describe("valuation snapshots", () => {
     const bobRow = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: bob.id } });
     await prisma.valuationSnapshot.update({ where: { userId: alice.id }, data: { buildId: bobRow.buildId, meta: bobRow.meta, summary: bobRow.summary, accountDays: bobRow.accountDays, positionDays: bobRow.positionDays } });
     await expectCrypto(readSnapshotState(prisma, alice.vault));
+  });
+
+  // Review finding 10: an older build's sealed columns restored under the current plaintext
+  // fingerprint would show old figures with no stale marker.
+  it("an older build restored under the current fingerprint is detected through the sealed copy", async () => {
+    await built(alice, "alice-isa");
+    const older = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: alice.id } });
+    await seedAccount(prisma, alice.vault, { institutionSlug: "integrity-broker", name: "Alice GIA", durableKey: "integrity-broker:alice-gia" });
+    const result = await rebuildValuation(prisma, alice.vault, { now: new Date("2024-01-10T12:00:00.000Z") });
+    expect(result.status).toBe("BUILT");
+    const current = await prisma.valuationSnapshot.findUniqueOrThrow({ where: { userId: alice.id } });
+    expect(current.inputsHash).not.toBe(older.inputsHash);
+    await prisma.valuationSnapshot.update({
+      where: { userId: alice.id },
+      data: { buildId: older.buildId, meta: older.meta, summary: older.summary, accountDays: older.accountDays, positionDays: older.positionDays, builtAt: older.builtAt }
+    });
+    await expect(readSnapshotState(prisma, alice.vault)).rejects.toMatchObject({ field: "inputsHash" });
   });
 
   it("a changed engine version is detected through the sealed copy", async () => {
