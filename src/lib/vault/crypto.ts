@@ -91,6 +91,7 @@ import {
   createHmac,
   createPrivateKey,
   createPublicKey,
+  createSecretKey,
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
@@ -233,7 +234,7 @@ const FORMAT_WRAPPED_KEY = 0x02;
 const FORMAT_SEALED_BOX = 0x03;
 const FLAG_COMPRESSED = 0x80;
 
-function gcmEncrypt(key: Buffer, associatedData: Buffer, plaintext: Buffer): { nonce: Buffer; body: Buffer } {
+function gcmEncrypt(key: Buffer | KeyObject, associatedData: Buffer, plaintext: Buffer): { nonce: Buffer; body: Buffer } {
   const nonce = randomBytes(NONCE_BYTES);
   const cipher = createCipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG_BYTES });
   cipher.setAAD(associatedData);
@@ -242,7 +243,7 @@ function gcmEncrypt(key: Buffer, associatedData: Buffer, plaintext: Buffer): { n
 }
 
 /** `body` is ciphertext || tag. Any failure (wrong key, AAD, tampering) is DECRYPT_FAILED. */
-function gcmDecrypt(key: Buffer, associatedData: Buffer, nonce: Buffer, body: Buffer): Buffer {
+function gcmDecrypt(key: Buffer | KeyObject, associatedData: Buffer, nonce: Buffer, body: Buffer): Buffer {
   if (body.byteLength < TAG_BYTES) fail("MALFORMED_ENVELOPE");
   const ciphertext = body.subarray(0, body.byteLength - TAG_BYTES);
   const tag = body.subarray(body.byteLength - TAG_BYTES);
@@ -583,6 +584,63 @@ export function secretsEqual(a: string, b: string): boolean {
 }
 
 // ---------------------------------------------------------------------------------------
+// Prepared keys
+// ---------------------------------------------------------------------------------------
+
+type PreparableKind = "PayloadKey" | "IndexKey";
+
+/**
+ * A payload or index key imported once into a Node `KeyObject`. `seal`, `open`, and
+ * `blindIndex` accept it in place of the key's bytes and produce exactly the same output; it
+ * only spares re-importing the key on every call (about five times faster per operation when
+ * a request decrypts thousands of rows). Opaque like the other keys: the `KeyObject` lives in
+ * a private field, serialises as a placeholder, and is checked for its kind on use.
+ *
+ * Hold one only as long as the keys it came from (the vault context does); never in module
+ * state.
+ */
+export class PreparedKey<Kind extends PreparableKind> {
+  readonly #object: KeyObject;
+  readonly #kind: Kind;
+
+  private constructor(kind: Kind, object: KeyObject) {
+    this.#kind = kind;
+    this.#object = object;
+    Object.freeze(this);
+  }
+
+  /** @internal Used by `preparePayloadKey` and `prepareIndexKey` only. */
+  static create<K extends PreparableKind>(kind: K, bytes: Buffer): PreparedKey<K> {
+    return new PreparedKey(kind, createSecretKey(bytes));
+  }
+
+  /** @internal */
+  static objectOf(key: unknown, kind: PreparableKind): KeyObject {
+    if (!(key instanceof PreparedKey) || key.#kind !== kind) fail("INVALID_KEY");
+    return key.#object;
+  }
+
+  toJSON(): string {
+    return "[PreparedKey]";
+  }
+}
+
+export type PreparedPayloadKey = PreparedKey<"PayloadKey">;
+export type PreparedIndexKey = PreparedKey<"IndexKey">;
+
+export function preparePayloadKey(key: PayloadKey): PreparedPayloadKey {
+  return PreparedKey.create("PayloadKey", requireKey(key));
+}
+
+export function prepareIndexKey(key: IndexKey): PreparedIndexKey {
+  return PreparedKey.create("IndexKey", requireKey(key));
+}
+
+function keyMaterial(key: unknown, kind: PreparableKind): Buffer | KeyObject {
+  return key instanceof PreparedKey ? PreparedKey.objectOf(key, kind) : requireKey(key);
+}
+
+// ---------------------------------------------------------------------------------------
 // Payloads: seal / open
 // ---------------------------------------------------------------------------------------
 
@@ -652,8 +710,8 @@ export const DEFAULT_MAX_INFLATED_BYTES = 64 * 1024 * 1024;
  * Encrypts a payload with AES-256-GCM under a fresh random nonce, bound to `aad`.
  * Output: header || nonce || ciphertext || tag. The same input encrypts differently each time.
  */
-export function seal(payloadKey: PayloadKey, plaintext: Uint8Array, aad: PayloadAad, options: SealOptions = {}): Buffer {
-  const key = requireKey(payloadKey);
+export function seal(payloadKey: PayloadKey | PreparedPayloadKey, plaintext: Uint8Array, aad: PayloadAad, options: SealOptions = {}): Buffer {
+  const key = keyMaterial(payloadKey, "PayloadKey");
   const data = requireBytes(plaintext);
   const context = PayloadAad.bytesOf(aad);
   const compress = options.compress === true;
@@ -668,8 +726,8 @@ export function seal(payloadKey: PayloadKey, plaintext: Uint8Array, aad: Payload
  * inflates it if it was compressed. Throws DECRYPT_FAILED on any mismatch or tampering and
  * INFLATE_LIMIT_EXCEEDED if it would inflate beyond `maxInflatedBytes`.
  */
-export function open(payloadKey: PayloadKey, sealed: Uint8Array, aad: PayloadAad, options: OpenOptions = {}): Buffer {
-  const key = requireKey(payloadKey);
+export function open(payloadKey: PayloadKey | PreparedPayloadKey, sealed: Uint8Array, aad: PayloadAad, options: OpenOptions = {}): Buffer {
+  const key = keyMaterial(payloadKey, "PayloadKey");
   const envelope = requireBytes(sealed);
   const context = PayloadAad.bytesOf(aad);
   const maxInflatedBytes = options.maxInflatedBytes ?? DEFAULT_MAX_INFLATED_BYTES;
@@ -709,8 +767,8 @@ const BLIND_INDEX_BYTES = 16;
  * Stable for one user and domain; unrelated across users and domains. The value is used
  * exactly as given: canonicalise it before calling.
  */
-export function blindIndex(indexKey: IndexKey, domain: BlindIndexDomain, value: string | Uint8Array): string {
-  const key = requireKey(indexKey);
+export function blindIndex(indexKey: IndexKey | PreparedIndexKey, domain: BlindIndexDomain, value: string | Uint8Array): string {
+  const key = keyMaterial(indexKey, "IndexKey");
   if (!BLIND_INDEX_DOMAINS.has(domain)) fail("INVALID_INPUT");
   let message: Buffer;
   if (typeof value === "string") message = encodeFields(["portfolytics/blind-index/v1", domain, "s", value]);

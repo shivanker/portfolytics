@@ -19,7 +19,7 @@ import { blindIndex } from "@/lib/vault/crypto";
 import type { VaultContext } from "@/lib/vault/context";
 
 export function instrumentIndex(vault: VaultContext, instrumentId: string): string {
-  return blindIndex(vault.keys.indexKey, "instrument", instrumentId);
+  return blindIndex(vault.preparedKeys.indexKey, "instrument", instrumentId);
 }
 
 export function instrumentIndexOrNull(vault: VaultContext, instrumentId: string | null | undefined): string | null {
@@ -27,13 +27,13 @@ export function instrumentIndexOrNull(vault: VaultContext, instrumentId: string 
 }
 
 export function importIdentityIndex(vault: VaultContext, dedupKey: string): string {
-  return blindIndex(vault.keys.indexKey, "import-identity", dedupKey);
+  return blindIndex(vault.preparedKeys.indexKey, "import-identity", dedupKey);
 }
 
 export function accountIdentityIndex(vault: VaultContext, ledgerAccountKey: string): string {
-  return blindIndex(vault.keys.indexKey, "account-identity", ledgerAccountKey);
+  return blindIndex(vault.preparedKeys.indexKey, "account-identity", ledgerAccountKey);
 }
 
 export function contentIdentityIndex(vault: VaultContext, sha256Hex: string): string {
-  return blindIndex(vault.keys.indexKey, "content-identity", sha256Hex);
+  return blindIndex(vault.preparedKeys.indexKey, "content-identity", sha256Hex);
 }

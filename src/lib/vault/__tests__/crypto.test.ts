@@ -31,7 +31,9 @@ import {
   type PasswordWrappingKey,
   type PayloadBinding,
   type UserPrivateKey,
-  type VaultCryptoErrorCode
+  type VaultCryptoErrorCode,
+  prepareIndexKey,
+  preparePayloadKey
 } from "@/lib/vault/crypto";
 
 // All keys and values here are synthetic test constants.
@@ -687,5 +689,33 @@ describe("errors never carry input bytes", () => {
       expect(error.cause).toBeUndefined();
       expect(error.name).toBe("VaultCryptoError");
     }
+  });
+});
+
+describe("prepared keys", () => {
+  const keys = deriveVaultKeys(generateDataKey());
+  const payloadKey = preparePayloadKey(keys.payloadKey);
+  const indexKey = prepareIndexKey(keys.indexKey);
+  const aad = payloadAad({ table: "Transaction", column: "payload", rowId: "row-1", userId: "user-1" });
+
+  it("give exactly the output of the raw keys", () => {
+    for (const value of ["", "inst-1", "e:0123456789abcdef", "ünïcödé"]) {
+      expect(blindIndex(indexKey, "import-identity", value)).toBe(blindIndex(keys.indexKey, "import-identity", value));
+    }
+    const plaintext = Buffer.from("synthetic payload");
+    expect(open(keys.payloadKey, seal(payloadKey, plaintext, aad), aad).equals(plaintext)).toBe(true);
+    expect(open(payloadKey, seal(keys.payloadKey, plaintext, aad, { compress: true }), aad).equals(plaintext)).toBe(true);
+  });
+
+  it("are refused where the other kind of key belongs, and fail under another binding", () => {
+    expect(() => seal(indexKey as never, Buffer.from("x"), aad)).toThrowError(expect.objectContaining({ code: "INVALID_KEY" }));
+    expect(() => blindIndex(payloadKey as never, "instrument", "x")).toThrowError(expect.objectContaining({ code: "INVALID_KEY" }));
+    const other = payloadAad({ table: "Transaction", column: "payload", rowId: "row-2", userId: "user-1" });
+    expect(() => open(payloadKey, seal(payloadKey, Buffer.from("x"), aad), other)).toThrowError(expect.objectContaining({ code: "DECRYPT_FAILED" }));
+  });
+
+  it("never serialise their key", () => {
+    expect(JSON.stringify({ payloadKey, indexKey })).toBe('{"payloadKey":"[PreparedKey]","indexKey":"[PreparedKey]"}');
+    expect(Object.keys(payloadKey)).toEqual([]);
   });
 });

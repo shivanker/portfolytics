@@ -85,13 +85,13 @@ export function storedBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 /** Encodes `value` with its codec and seals it to one column of one row of this user. */
 export function sealColumn<T>(vault: VaultContext, codec: PayloadCodec<T>, binding: ColumnBinding, value: T, options?: SealOptions): Uint8Array<ArrayBuffer> {
   const aad = payloadAad({ table: binding.table, column: binding.column, rowId: binding.rowId, userId: vault.userId });
-  return storedBytes(seal(vault.keys.payloadKey, codec.encode(value), aad, options));
+  return storedBytes(seal(vault.preparedKeys.payloadKey, codec.encode(value), aad, options));
 }
 
 /** Opens one column of one row of this user and decodes it. A wrong key, row, column, or user fails. */
 export function openColumn<T>(vault: VaultContext, codec: PayloadCodec<T>, binding: ColumnBinding, sealed: Uint8Array): T {
   const aad = payloadAad({ table: binding.table, column: binding.column, rowId: binding.rowId, userId: vault.userId });
-  return codec.decode(open(vault.keys.payloadKey, sealed, aad));
+  return codec.decode(open(vault.preparedKeys.payloadKey, sealed, aad));
 }
 
 // ---------------------------------------------------------------------------------------

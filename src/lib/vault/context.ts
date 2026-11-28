@@ -15,7 +15,7 @@
  */
 import { inspect } from "node:util";
 import type { PrismaClient, UserRole } from "@prisma/client";
-import type { VaultKeys } from "@/lib/vault/crypto";
+import { prepareIndexKey, preparePayloadKey, type PreparedIndexKey, type PreparedPayloadKey, type VaultKeys } from "@/lib/vault/crypto";
 
 export interface VaultContextInit {
   readonly userId: string;
@@ -30,18 +30,29 @@ export class VaultContext {
   /** True while this user's time-boxed debug window is open; `log.debug` reads it. */
   readonly debug: boolean;
   readonly #keys: VaultKeys;
+  readonly #prepared: { readonly payloadKey: PreparedPayloadKey; readonly indexKey: PreparedIndexKey };
 
   constructor(init: VaultContextInit) {
     this.userId = init.userId;
     this.role = init.role;
     this.debug = init.debug;
     this.#keys = Object.freeze({ ...init.keys });
+    this.#prepared = Object.freeze({ payloadKey: preparePayloadKey(this.#keys.payloadKey), indexKey: prepareIndexKey(this.#keys.indexKey) });
     Object.freeze(this);
   }
 
   /** The payload key, index key, and private-key wrapping key, derived from the data key. */
   get keys(): VaultKeys {
     return this.#keys;
+  }
+
+  /**
+   * The payload and index keys imported once for this request or script run (see
+   * `PreparedKey`): the vault repositories seal, open, and index with these. Same output as
+   * the raw keys, faster per row.
+   */
+  get preparedKeys(): { readonly payloadKey: PreparedPayloadKey; readonly indexKey: PreparedIndexKey } {
+    return this.#prepared;
   }
 
   toJSON(): { userId: string; role: UserRole; debug: boolean } {
