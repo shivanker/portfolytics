@@ -1,26 +1,40 @@
 /**
- * The at-rest canary guardrail (docs/PRIVACY_MODEL.md "Guardrail tests"). A file full of
- * unique canary values goes through the real import path (raw payload, preview, commit,
- * valuation rebuild); then every column of every table is dumped as text, bytea as hex, and
- * searched.
+ * The at-rest canary guardrail (docs/PRIVACY_MODEL.md "Guardrail tests"). Files and documents
+ * full of unique canary values go through the real paths (raw payload, preview, commit,
+ * manual broker evidence, a reconciliation run, a classification override, analytics
+ * settings, a valuation rebuild); then every column of every table is dumped as text, bytea as
+ * hex, and searched. Nothing is excluded.
  *
- * - No private canary (amounts, quantities, prices, fees, the account's name and durable key,
- *   external ids, descriptions, the file name, CSV metadata) appears in any table, in plain
- *   text or as hex bytes. The models WP5b still has to encrypt (`notYetEncryptedModels()`)
- *   are left out of that assertion and listed, so the gap stays visible.
+ * - No private canary appears in any table, in plain text or as hex bytes: the uploaded file's
+ *   amounts, quantities, prices, fees, account name and durable key, external ids,
+ *   descriptions, file name, and CSV metadata; the broker evidence's quantities, market values,
+ *   and cash balances; the reconciliation results' deltas; the classification override's
+ *   fields; and the valuation figures. Each derived canary is first found by decrypting through
+ *   its repository (a positive control showing it exists), then searched for in the dump.
  * - Instrument canaries (name, ticker, ISIN, and the catalogue id) and the institution slug
- *   appear only in the shared catalogue tables (`sharedModels()`; the slug is also an alias
- *   source there), and are found there (a positive control showing the dump can see a value).
+ *   appear only in the shared catalogue tables (`sharedModels()`), and are found there (a
+ *   positive control showing the dump can see a value). The valuation issues name the
+ *   instrument, so this also covers issue text.
+ * - Every private table holds rows, so none is checked vacuously.
  *
  * All values are synthetic.
  */
 import { AccountType, PrismaClient, RawPayloadKind, TransactionSource } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { updateAnalyticsSettings } from "@/lib/analytics/services/mutations";
 import { parseTransactionsCsv } from "@/lib/import/csv";
 import { commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { ingestManualSnapshot } from "@/lib/ledger/manual-snapshots";
+import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
-import { notYetEncryptedModels, sharedModels } from "@/lib/vault/manifest";
+import { decodeAllRows } from "@/lib/valuation/snapshot";
+import { readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
+import type { VaultContext } from "@/lib/vault/context";
+import { sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
+import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
+import { listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
+import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -41,11 +55,18 @@ const PRIVATE = {
   price: "86420.97531",
   total: "1173593871.0987",
   fee: "7.654321",
-  deposit: "2468135797.53"
+  deposit: "2468135797.53",
+  // Broker evidence (the manual document) and the classification override.
+  brokerQuantity: "24680.135791357",
+  brokerMarketValue: "1357924680.1234",
+  brokerCash: "97531.864208642",
+  overrideSector: "canary-sector-7d21",
+  overrideRegion: "canary-region-3a90"
 };
 
 const INSTRUMENT = { name: "Canary Instrument Name 7f3a", ticker: "CNRYTKR", isin: "XS0CANARY001" };
 const INSTITUTION = "canary-broker-slug-4d2e";
+const EMAIL = "at-rest-canary@example.test";
 
 const CSV = [
   "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),Fee,ID,Note",
@@ -75,12 +96,19 @@ function tablesContaining(dump: Dump, value: string): string[] {
   return [...dump.entries()].filter(([, rows]) => rows.some((row) => row.includes(value) || row.toLowerCase().includes(hex))).map(([table]) => table);
 }
 
+/** Decimal text distinctive enough to search for (a short value such as "0" would match anything). */
+const distinctive = (value: string) => value.replace(/[^0-9]/g, "").length >= 9;
+
 let dump: Dump;
 let instrumentId: string;
+let vault: VaultContext;
+/** Canaries derived by the application (evidence, reconciliation, valuation), found by decrypting. */
+const derived: Record<string, string> = {};
+let issueText = "";
 
 beforeAll(async () => {
-  await prisma.user.deleteMany({ where: { email: "at-rest-canary@example.test" } });
-  const { user, vault } = await createVaultUser(prisma, { email: "at-rest-canary@example.test" });
+  await prisma.user.deleteMany({ where: { email: EMAIL } });
+  ({ vault } = await createVaultUser(prisma, { email: EMAIL }));
   const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: INSTITUTION, sourceRef: PRIVATE.filename, content: CSV, metadata: { filename: PRIVATE.filename, note: PRIVATE.note } });
   const transactions = parseTransactionsCsv(CSV, {
     institutionSlug: INSTITUTION,
@@ -92,50 +120,90 @@ beforeAll(async () => {
   const preview = await createImportPreview({ prisma, vault, filename: PRIVATE.filename, rawPayloadId: raw.id, provider: INSTITUTION, source: TransactionSource.CSV, transactions });
   const committed = await commitImportBatch(prisma, vault, preview.id);
   expect(committed.insertedCount).toBe(2);
-  expect((await rebuildAfterLedgerChange(prisma, vault, { backfill: false })).valuation.status).toBe("BUILT");
   instrumentId = (await prisma.instrument.findFirstOrThrow({ where: { isin: INSTRUMENT.isin } })).id;
-  void user;
+  const accountId = (await prisma.transaction.findFirstOrThrow({ where: { userId: vault.userId }, select: { accountId: true } })).accountId;
+
+  await ingestManualSnapshot({
+    prisma,
+    vault,
+    accountId,
+    content: JSON.stringify({
+      asOf: "2024-03-05T12:00:00.000Z",
+      positions: [{ instrumentId, quantity: PRIVATE.brokerQuantity, marketValue: PRIVATE.brokerMarketValue, currency: "GBP" }],
+      cashBalances: [{ currency: "GBP", balance: PRIVATE.brokerCash }]
+    })
+  });
+  await runReconciliation(prisma, vault);
+  await saveClassification(prisma, vault, instrumentId, { assetClass: null, vehicle: null, sector: PRIVATE.overrideSector, region: PRIVATE.overrideRegion, country: null });
+  await updateAnalyticsSettings(prisma, vault.userId, { timeZone: "Europe/London" });
+  expect((await rebuildAfterLedgerChange(prisma, vault, { backfill: false })).valuation.status).toBe("BUILT");
+
+  // Positive controls: each derived canary decrypts from its repository.
+  const [set] = await listSnapshotSets(prisma, vault);
+  expect(set.positions[0].quantity.toString()).toBe(PRIVATE.brokerQuantity);
+  expect(set.cashBalances[0].balance.toString()).toBe(PRIVATE.brokerCash);
+  const [run] = await listReconciliationRuns(prisma, vault);
+  const positionItem = run.items.find((item) => item.kind === "POSITION")!;
+  const cashItem = run.items.find((item) => item.kind === "CASH")!;
+  derived.reconciliationDeltaQuantity = positionItem.deltaQuantity!.toString();
+  derived.reconciliationLedgerCash = cashItem.ledgerAmount!.toString();
+  derived.reconciliationDeltaCash = cashItem.deltaAmount!.toString();
+  expect((await listClassifications(prisma, vault))[0]).toMatchObject({ sector: PRIVATE.overrideSector });
+  const { snapshot } = await readSnapshotState(prisma, vault);
+  const rows = decodeAllRows((await readSnapshotBlobs(prisma, vault, snapshot!.id))!);
+  const lastDay = rows.portfolioDays.at(-1)!;
+  const lastPosition = rows.positionDays.at(-1)!;
+  derived.valuationTotal = lastDay.totalValue.toFixed();
+  derived.valuationCash = lastDay.cashValue.toFixed();
+  derived.valuationCostBasis = lastPosition.costBasis.toFixed();
+  derived.valuationPositionValue = lastPosition.value.toFixed();
+  for (const [name, value] of Object.entries(derived)) expect(distinctive(value), `${name} = ${value}`).toBe(true);
+  issueText = JSON.stringify(rows.summary.issues);
+
   dump = await dumpEveryTable();
 }, 60_000);
 
 afterAll(async () => {
-  await prisma.user.deleteMany({ where: { email: "at-rest-canary@example.test" } });
+  await prisma.user.deleteMany({ where: { email: EMAIL } });
   await prisma.instrument.deleteMany({ where: { isin: INSTRUMENT.isin } });
   await prisma.institution.deleteMany({ where: { slug: INSTITUTION } });
   await prisma.$disconnect();
 });
 
 describe("at rest", () => {
-  it("dumps every table the schema has", () => {
-    for (const table of ["Account", "RawPayload", "ImportBatch", "ImportRow", "Transaction", "Instrument", "InstrumentAlias", "User"]) {
+  it("dumps every table, and every private table holds this user's rows", () => {
+    const privateTables = Object.entries(VAULT_MANIFEST).filter(([, entry]) => entry.kind === "private").map(([model]) => model);
+    expect(privateTables.length).toBeGreaterThanOrEqual(11);
+    for (const table of [...privateTables, "Instrument", "InstrumentAlias", "Institution"]) {
       expect(dump.get(table)?.length, table).toBeGreaterThan(0);
     }
   });
 
   it.each(Object.entries(PRIVATE))("no private canary (%s) appears in any table", (_field, value) => {
-    const pending = new Set(notYetEncryptedModels());
-    expect(tablesContaining(dump, value).filter((table) => !pending.has(table))).toEqual([]);
+    expect(tablesContaining(dump, value)).toEqual([]);
+  });
+
+  it("no derived canary (broker evidence, reconciliation results, valuation figures) appears in any table", () => {
+    for (const [name, value] of Object.entries(derived)) expect(tablesContaining(dump, value), name).toEqual([]);
   });
 
   it("instrument canaries appear only in the shared catalogue, and are found there", () => {
     const shared = new Set(sharedModels());
-    const pending = new Set(notYetEncryptedModels());
     for (const value of [INSTRUMENT.name, INSTRUMENT.ticker, INSTRUMENT.isin, instrumentId]) {
       const found = tablesContaining(dump, value);
       expect(found.length, value).toBeGreaterThan(0);
-      expect(found.filter((table) => !shared.has(table) && !pending.has(table)), value).toEqual([]);
+      expect(found.filter((table) => !shared.has(table)), value).toEqual([]);
     }
+  });
+
+  it("the valuation's issue text names the instrument and is not stored in plaintext", () => {
+    expect(issueText.includes(INSTRUMENT.name) || issueText.includes(INSTRUMENT.ticker)).toBe(true);
   });
 
   it("the institution slug appears only in the shared catalogue (the broker, and alias sources)", () => {
     const shared = new Set(sharedModels());
-    const pending = new Set(notYetEncryptedModels());
     const found = tablesContaining(dump, INSTITUTION);
     expect(found).toContain("Institution");
-    expect(found.filter((table) => !shared.has(table) && !pending.has(table))).toEqual([]);
-  });
-
-  it("names the tables still stored in plaintext, which WP5b converts", () => {
-    expect(notYetEncryptedModels()).toEqual([]);
+    expect(found.filter((table) => !shared.has(table))).toEqual([]);
   });
 });

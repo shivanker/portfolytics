@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { convertedPrivateModels, notYetEncryptedModels, sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
+import { convertedPrivateModels, sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
 
 type SchemaField = { name: string; type: string; optional: boolean; list: boolean };
 
@@ -66,7 +66,6 @@ describe("vault manifest", () => {
         const where = `${model}.${field}`;
         const column = columns.get(field)!;
         if (entry.kind === "shared") expect(classification.class, where).toBe("shared");
-        if (entry.kind === "notYetEncrypted") expect(classification.class, where).toBe("notYetEncrypted");
         if (entry.kind === "private") expect(["metadata", "index", "private"], where).toContain(classification.class);
         if (classification.class === "private") expect(column.type, where).toBe("Bytes");
         if (classification.class === "index") expect(column.type, where).toBe("String");
@@ -95,8 +94,20 @@ describe("vault manifest", () => {
     expect(listed).toEqual(convertedPrivateModels());
   });
 
-  it("documents the models still stored in plaintext (the gap WP5b closes)", () => {
-    expect(notYetEncryptedModels()).toEqual([]);
+  it("seals every private model that holds a user's rows; only the account row and its preferences have no sealed column", () => {
+    const privateModels = Object.entries(VAULT_MANIFEST).filter(([, entry]) => entry.kind === "private").map(([model]) => model).sort();
+    expect(privateModels.filter((model) => !convertedPrivateModels().includes(model))).toEqual(["User", "UserAnalyticsSettings"]);
+    expect(convertedPrivateModels()).toEqual([
+      "Account",
+      "BrokerSnapshotSet",
+      "ImportBatch",
+      "ImportRow",
+      "RawPayload",
+      "ReconciliationRun",
+      "Transaction",
+      "UserInstrumentClassification",
+      "ValuationSnapshot"
+    ]);
   });
 
   it("names the shared catalogue tables", () => {
