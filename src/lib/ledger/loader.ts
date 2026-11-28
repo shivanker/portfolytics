@@ -5,13 +5,13 @@
  * source, from plaintext Prisma rows to decrypted vault rows, so its callers never touch a
  * private table themselves.
  *
- * Every function takes the user's id and reads only that user's rows. Values are returned
- * exactly as Prisma returns them: money and quantities are `Prisma.Decimal` (decimal.js with
- * 20 significant digits), which the valuation engine has always computed with. Callers that
- * need the project's `Decimal` convert with `D(value.toString())`. WP5 must keep the
- * engine's inputs on the same arithmetic or a few figures can move in the 12th decimal place
- * (see docs/ARCHITECTURE.md "Ledger Loader").
+ * Every function takes the user's id and reads only that user's rows. Money and quantities
+ * come back as the project's `Decimal` (`src/lib/decimal.ts`, 40 significant digits), copied
+ * exactly from the stored value, so the valuation engine and the analytics compute with one
+ * arithmetic, the same one vault payloads decode to (see docs/ARCHITECTURE.md "Ledger
+ * Loader").
  */
+import { Decimal } from "@/lib/decimal";
 import { Prisma, type AccountType, type PrismaClient, type ReconciliationStatus, type TransactionSource, type TransactionType } from "@prisma/client";
 
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -35,12 +35,12 @@ export type LoadedTransaction = {
   tradeDate: Date;
   createdAt: Date;
   currency: string;
-  quantity: Prisma.Decimal | null;
-  price: Prisma.Decimal | null;
-  amount: Prisma.Decimal;
-  fees: Prisma.Decimal;
-  taxes: Prisma.Decimal;
-  fxRate: Prisma.Decimal | null;
+  quantity: Decimal | null;
+  price: Decimal | null;
+  amount: Decimal;
+  fees: Decimal;
+  taxes: Decimal;
+  fxRate: Decimal | null;
   externalId: string | null;
 };
 
@@ -67,20 +67,49 @@ export async function loadAccounts(db: Db, userId: string): Promise<LoadedAccoun
  */
 export async function loadTransactions(db: Db, userId: string): Promise<LoadedTransaction[]> {
   // One raw query: several times faster than findMany for a whole ledger. Prisma returns the
-  // same values either way (numeric as Prisma.Decimal, timestamps as Date).
-  return db.$queryRaw<LoadedTransaction[]>(Prisma.sql`
+  // same values either way (numeric as Prisma.Decimal, timestamps as Date); each Decimal is
+  // then copied, digit for digit, into the project's Decimal.
+  const rows = await db.$queryRaw<RawTransactionRow[]>(Prisma.sql`
     SELECT id, "accountId", "instrumentId", type::text AS type, source::text AS source, "tradeDate", "createdAt", currency,
       quantity, price, amount, fees, taxes, "fxRate", "externalId"
     FROM "Transaction"
     WHERE "userId" = ${userId}
     ORDER BY "tradeDate" ASC, "createdAt" ASC, id ASC`);
+  return rows.map((row) => ({
+    ...row,
+    quantity: exactOrNull(row.quantity),
+    price: exactOrNull(row.price),
+    amount: exact(row.amount),
+    fees: exact(row.fees),
+    taxes: exact(row.taxes),
+    fxRate: exactOrNull(row.fxRate)
+  }));
+}
+
+type PrismaDecimalFields = "quantity" | "price" | "amount" | "fees" | "taxes" | "fxRate";
+type RawTransactionRow = Omit<LoadedTransaction, PrismaDecimalFields> & {
+  quantity: Prisma.Decimal | null;
+  price: Prisma.Decimal | null;
+  amount: Prisma.Decimal;
+  fees: Prisma.Decimal;
+  taxes: Prisma.Decimal;
+  fxRate: Prisma.Decimal | null;
+};
+
+/** An exact copy of a stored numeric in the project's Decimal (the constructor never rounds). */
+function exact(value: Prisma.Decimal): Decimal {
+  return new Decimal(value.toString());
+}
+
+function exactOrNull(value: Prisma.Decimal | null): Decimal | null {
+  return value === null ? null : exact(value);
 }
 
 /** Broker positions that carry a market value: the valuation's price-only evidence. */
 export type LoadedPositionEvidence = {
   instrumentId: string;
-  quantity: Prisma.Decimal;
-  marketValue: Prisma.Decimal;
+  quantity: Decimal;
+  marketValue: Decimal;
   currency: string | null;
   asOf: Date;
 };
@@ -90,7 +119,7 @@ export async function loadPositionEvidence(db: Db, userId: string): Promise<Load
     where: { marketValue: { not: null }, snapshotSet: { userId } },
     select: { instrumentId: true, quantity: true, marketValue: true, currency: true, snapshotSet: { select: { asOf: true } } }
   });
-  return rows.map((row) => ({ instrumentId: row.instrumentId, quantity: row.quantity, marketValue: row.marketValue as Prisma.Decimal, currency: row.currency, asOf: row.snapshotSet.asOf }));
+  return rows.map((row) => ({ instrumentId: row.instrumentId, quantity: exact(row.quantity), marketValue: exact(row.marketValue as Prisma.Decimal), currency: row.currency, asOf: row.snapshotSet.asOf }));
 }
 
 /** Per account, the as-of time of its newest complete broker evidence (positions or cash). */
