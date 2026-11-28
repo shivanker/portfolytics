@@ -12,10 +12,11 @@ import { computeDedupKey } from "@/lib/ledger/dedup";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
-import { claimRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
+import { claimRawPayload, deleteRawPayloadIfUnreferenced, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
 import {
   countConfirmingDuplicates,
   createImportBatch,
+  deleteStagedImportBatch,
   getImportBatch,
   getImportBatchWithRows,
   markImportCommitted,
@@ -641,5 +642,28 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
     const rolledBack = await getImportBatch(tx, vault, importBatchId);
     if (!rolledBack) throw new Error("A rolled-back batch could not be read back");
     return rolledBack;
+  });
+}
+
+/**
+ * Discards one of the user's staged imports (a preview that was never committed): its rows, the
+ * batch (with the statement summary and staged evidence it holds), and its raw payload when
+ * nothing else references it. Nothing in the ledger changes, so there is nothing to rebuild.
+ * A committed or rolled-back batch is refused with 409: a committed import is removed by rolling
+ * it back. Nothing expires on its own; only its user discards a preview.
+ */
+export async function discardStagedImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string): Promise<{ id: string; status: "DISCARDED"; rawPayloadDeleted: boolean }> {
+  return withSerializableRetry(prisma, async (tx) => {
+    const batch = await getImportBatch(tx, vault, importBatchId);
+    if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
+    if (batch.status !== ImportBatchStatus.STAGED) {
+      const reason = batch.status === ImportBatchStatus.COMMITTED ? "A committed import is removed by rolling it back." : "Only a staged import can be discarded.";
+      throw Object.assign(new Error(reason), { status: 409 });
+    }
+    if (!(await deleteStagedImportBatch(tx, vault, importBatchId))) {
+      throw Object.assign(new Error("Only a staged import can be discarded."), { status: 409 });
+    }
+    const rawPayloadDeleted = await deleteRawPayloadIfUnreferenced(tx, vault, batch.rawPayloadId);
+    return { id: importBatchId, status: "DISCARDED" as const, rawPayloadDeleted };
   });
 }

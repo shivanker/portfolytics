@@ -14,7 +14,7 @@ import { readStatementSummary, type StatementSummary } from "@/lib/import/statem
 import { previewStatementUpload, replayStoredUpload, type StatementUpload } from "@/lib/import/statements";
 import { inflateUpload } from "@/lib/import/upload";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
-import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { commitImportBatch, createImportPreview, discardStagedImportBatch, rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { storeBrokerSnapshots, storeStatementEvidence } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
@@ -480,4 +480,42 @@ describe("the commit at scale", () => {
     expect((await commitImportBatch(prisma, vault, again.id)).duplicateCount).toBe(2600);
     expect(await countTransactions(prisma, vault)).toBe(2600);
   }, 60_000);
+});
+
+describe("discarding a staged upload (WP9)", () => {
+  it("deletes the batch, its rows, its staged evidence, and the uploaded file, and nothing else", async () => {
+    const kept = await upload(T212, "kept.csv", { account: { mode: "new", name: "My ISA", currency: "GBP", accountType: "ISA" } });
+    await commitImportBatch(prisma, vault, kept.id);
+    const before = await countTransactions(prisma, vault);
+    const staged = await upload(Q1, "staged.csv", { accountType: "GIA" });
+    const batch = (await getImportBatch(prisma, vault, staged.id))!;
+    expect(batch.status).toBe(ImportBatchStatus.STAGED);
+    expect(await prisma.importRow.count({ where: { importBatchId: staged.id } })).toBeGreaterThan(0);
+
+    const result = await discardStagedImportBatch(prisma, vault, staged.id);
+    expect(result).toEqual({ id: staged.id, status: "DISCARDED", rawPayloadDeleted: true });
+    expect(await getImportBatch(prisma, vault, staged.id)).toBeNull();
+    expect(await prisma.importRow.count({ where: { importBatchId: staged.id } })).toBe(0);
+    expect(await getRawPayloadWithContent(prisma, vault, batch.rawPayloadId)).toBeNull();
+    // The committed import and the ledger are untouched; the discarded batch cannot be committed.
+    expect((await getImportBatch(prisma, vault, kept.id))!.status).toBe(ImportBatchStatus.COMMITTED);
+    expect(await countTransactions(prisma, vault)).toBe(before);
+    await expect(commitImportBatch(prisma, vault, staged.id)).rejects.toMatchObject({ status: 404 });
+    // The same file can be uploaded again afterwards.
+    expect((await upload(Q1, "staged-again.csv", { accountType: "GIA" })).counts.new).toBeGreaterThan(0);
+  });
+
+  it("refuses a committed or rolled-back batch (rollback is the operation for those) and another user's", async () => {
+    const committed = await upload(T212, "committed.csv", { account: { mode: "new", name: "My ISA", currency: "GBP", accountType: "ISA" } });
+    await commitImportBatch(prisma, vault, committed.id);
+    await expect(discardStagedImportBatch(prisma, vault, committed.id)).rejects.toMatchObject({ status: 409, message: "A committed import is removed by rolling it back." });
+    await rollbackImportBatch(prisma, vault, committed.id);
+    await expect(discardStagedImportBatch(prisma, vault, committed.id)).rejects.toMatchObject({ status: 409 });
+    expect(await getImportBatch(prisma, vault, committed.id)).not.toBeNull();
+
+    const staged = await upload(Q1, "mine.csv", { accountType: "GIA" });
+    const stranger = await freshUser();
+    await expect(discardStagedImportBatch(prisma, stranger, staged.id)).rejects.toMatchObject({ status: 404 });
+    expect((await getImportBatch(prisma, vault, staged.id))!.status).toBe(ImportBatchStatus.STAGED);
+  });
 });

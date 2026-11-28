@@ -304,6 +304,20 @@ export async function markImportRolledBack(db: Db, vault: VaultContext, id: stri
 }
 
 /**
+ * Deletes one of the user's staged batches and its rows (a preview that was never committed).
+ * Returns whether it was deleted: false when the batch is not the user's or is no longer staged
+ * (a committed batch is removed by rolling it back). The batch's raw payload is left to
+ * `deleteRawPayloadIfUnreferenced`.
+ */
+export async function deleteStagedImportBatch(db: Prisma.TransactionClient, vault: VaultContext, id: string): Promise<boolean> {
+  const staged = await db.importBatch.findFirst({ where: { id, userId: vault.userId, status: ImportBatchStatus.STAGED }, select: { id: true } });
+  if (!staged) return false;
+  await db.importRow.deleteMany({ where: { importBatchId: id } });
+  const deleted = await db.importBatch.deleteMany({ where: { id, userId: vault.userId, status: ImportBatchStatus.STAGED, transactions: { none: {} } } });
+  return deleted.count === 1;
+}
+
+/**
  * How many rows of the user's other committed batches confirm one of these transactions as a
  * duplicate (metadata only). A rollback is refused while any do.
  */

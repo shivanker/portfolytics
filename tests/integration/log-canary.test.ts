@@ -554,6 +554,11 @@ async function run() {
   const again = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT, `${CANARY.filename}.again.csv`) });
   expect(again.status).toBe(200);
   outcomes["statement again"] = (await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: String((await json(again)).id) }, json: { acceptSelfCheckFailure: true } })).status;
+  // A staged upload discarded (its file goes with it), and a committed one refused.
+  const toDiscard = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT, `${CANARY.filename}.discard.csv`) });
+  expect(toDiscard.status).toBe(200);
+  expect((await route("api/imports/[id]/discard/route.ts", "POST", { params: { id: String((await json(toDiscard)).id) } })).status).toBe(200);
+  expect((await route("api/imports/[id]/discard/route.ts", "POST", { params: { id: batchId } })).status).toBe(409);
   expect((await route("api/reconciliation/route.ts", "POST")).status).toBe(200);
   expect((await route("api/reconciliation/route.ts", "GET")).status).toBe(200);
   expect((await route("api/transactions/route.ts", "GET")).status).toBe(200);

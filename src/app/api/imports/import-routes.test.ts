@@ -6,18 +6,20 @@ const mocks = vi.hoisted(() => ({
   commitImportBatch: vi.fn(),
   rollbackImportBatch: vi.fn(),
   rebuildAfterLedgerChange: vi.fn(),
-  previewStatementUpload: vi.fn()
+  previewStatementUpload: vi.fn(),
+  discardStagedImportBatch: vi.fn()
 }));
 
 vi.mock("@/lib/security/auth", () => ({ requireApiVault: mocks.requireApiVault }));
 vi.mock("@/lib/prisma", () => ({ prisma: { marker: "prisma" } }));
-vi.mock("@/lib/ledger/ingestion", () => ({ commitImportBatch: mocks.commitImportBatch, rollbackImportBatch: mocks.rollbackImportBatch }));
+vi.mock("@/lib/ledger/ingestion", () => ({ commitImportBatch: mocks.commitImportBatch, rollbackImportBatch: mocks.rollbackImportBatch, discardStagedImportBatch: mocks.discardStagedImportBatch }));
 vi.mock("@/lib/valuation/jobs", () => ({ rebuildAfterLedgerChange: mocks.rebuildAfterLedgerChange }));
 vi.mock("@/lib/import/statements", () => ({ previewStatementUpload: mocks.previewStatementUpload }));
 
 import { POST as commit } from "@/app/api/imports/[id]/commit/route";
 import { POST as rollback } from "@/app/api/imports/[id]/rollback/route";
 import { POST as preview } from "@/app/api/imports/preview/route";
+import { POST as discard } from "@/app/api/imports/[id]/discard/route";
 import { MAX_UPLOAD_BODY_BYTES } from "@/lib/import/limits";
 
 const params = { params: Promise.resolve({ id: "batch-1" }) };
@@ -119,5 +121,31 @@ describe("POST /api/imports/preview size limit", () => {
     mocks.requireApiVault.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
     expect((await preview(upload("x"))).status).toBe(401);
     expect(mocks.previewStatementUpload).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/imports/[id]/discard", () => {
+  it("discards the session user's staged batch and rebuilds nothing", async () => {
+    mocks.discardStagedImportBatch.mockResolvedValue({ id: "batch-1", status: "DISCARDED", rawPayloadDeleted: true });
+    const response = await discard(request(), params);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(mocks.discardStagedImportBatch).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, "batch-1");
+    expect(mocks.rebuildAfterLedgerChange).not.toHaveBeenCalled();
+  });
+
+  it("passes the 409 for a committed batch and the 404 for another user's", async () => {
+    mocks.discardStagedImportBatch.mockRejectedValueOnce(Object.assign(new Error("A committed import is removed by rolling it back."), { status: 409 }));
+    const refused = await discard(request(), params);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: "A committed import is removed by rolling it back." });
+    mocks.discardStagedImportBatch.mockRejectedValueOnce(Object.assign(new Error("Import batch not found"), { status: 404 }));
+    expect((await discard(request(), params)).status).toBe(404);
+  });
+
+  it("answers 401 without a session and touches nothing", async () => {
+    mocks.requireApiVault.mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
+    expect((await discard(request(), params)).status).toBe(401);
+    expect(mocks.discardStagedImportBatch).not.toHaveBeenCalled();
   });
 });

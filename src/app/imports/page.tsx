@@ -2,6 +2,7 @@ import { ImportBatchStatus } from "@prisma/client";
 import { BrokerGuides } from "@/components/BrokerGuides";
 import { ImportForm } from "@/components/ImportForm";
 import { Nav } from "@/components/Nav";
+import { DiscardImportButton } from "@/components/DiscardImportButton";
 import { RollbackImportButton } from "@/components/RollbackImportButton";
 import { compareNames } from "@/lib/ledger/accounts";
 import { institutionName, institutionNames } from "@/lib/ledger/institutions";
@@ -83,7 +84,13 @@ export default async function ImportsPage() {
                     <td className="px-5 py-3 tabular-nums">{batch.duplicateCount}</td>
                     <td className="px-5 py-3 tabular-nums">{batch.conflictCount}</td>
                     <td className="px-5 py-3 tabular-nums">{batch.heldOutCount}</td>
-                    <td className="px-5 py-3">{batch.status === ImportBatchStatus.COMMITTED ? <RollbackImportButton batchId={batch.id} /> : null}</td>
+                    <td className="px-5 py-3">
+                      {batch.status === ImportBatchStatus.COMMITTED ? (
+                        <RollbackImportButton batchId={batch.id} />
+                      ) : batch.status === ImportBatchStatus.STAGED ? (
+                        <DiscardImportButton batchId={batch.id} />
+                      ) : null}
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -144,6 +144,18 @@ export async function getRawPayloadForClaim(db: Db, vault: VaultContext, id: str
 }
 
 /** PENDING to PARSED, atomically; false when another request already processed it. */
+/**
+ * Deletes one of the user's raw payloads when nothing references it any more: no import batch,
+ * no transaction, no broker evidence (checked in the same statement). Returns whether it was
+ * deleted. Used when a staged upload is discarded.
+ */
+export async function deleteRawPayloadIfUnreferenced(db: Db, vault: VaultContext, id: string): Promise<boolean> {
+  const deleted = await db.rawPayload.deleteMany({
+    where: { id, userId: vault.userId, importBatch: { is: null }, transactions: { none: {} }, brokerSnapshotSets: { none: {} } }
+  });
+  return deleted.count === 1;
+}
+
 export async function claimRawPayload(db: Db, vault: VaultContext, id: string): Promise<boolean> {
   const claim = await db.rawPayload.updateMany({
     where: { id, userId: vault.userId, replayStatus: ReplayStatus.PENDING },
