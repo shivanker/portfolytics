@@ -96,6 +96,18 @@ export type ParsedStatement = {
   /** The file's opening position per account (non-zero cash or quantities), when it states one. */
   opening: Array<{ accountKey: string; hasCash: boolean; hasPositions: boolean }>;
   /**
+   * For a format whose files state their opening balances in full: per account, the opening cash
+   * in every currency the file names and every non-zero opening position (an instrument whose
+   * text cannot be read is left out, and `positionsComplete` is then false). The upload compares
+   * it with the ending evidence of the account's previous statement.
+   */
+  openingBalances?: Array<{
+    accountKey: string;
+    cash: Array<{ currency: string; balance: string }>;
+    positions: Array<{ label: string; instrument: InstrumentIdentity; quantity: string }>;
+    positionsComplete: boolean;
+  }>;
+  /**
    * The self-check over a set of this file's rows (the file's own totals against those rows), or
    * null when the file states no totals. The upload runs it on the rows it will stage, after any
    * hold-out, so it never reports a check the staged rows would not pass.

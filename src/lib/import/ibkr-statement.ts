@@ -127,6 +127,11 @@ export type IbkrStatementResult = {
   openPositions: { rows: IbkrOpenPosition[]; complete: boolean; note?: string };
   /** Ending cash per currency from the Cash Report, or null when it has none. */
   endingCash: Array<{ currency: string; balance: Decimal }> | null;
+  /**
+   * The positions the statement opens with (non-zero prior quantities), each with its instrument
+   * as the rows name it, or null when that instrument's text cannot be read.
+   */
+  openingPositions: Array<{ symbol: string; key: string; quantity: Decimal; instrument: InstrumentIdentity | null }>;
   /** End of the statement period, in the statement's zone: the as-of time of its ending positions and cash. */
   asOf: Date;
   /** The self-check over the given rows (any subset of `transactions`). */
@@ -1089,6 +1094,17 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   } else if (!sections.has("Open Positions")) {
     openNote = "The statement has no Open Positions section, so it states no positions to store as evidence.";
   }
+  const openingPositions = full.positions
+    .filter((line) => !line.prior.isZero())
+    .map((line) => {
+      let instrument: InstrumentIdentity | null = null;
+      try {
+        instrument = identity(line.key);
+      } catch (error) {
+        if (!(error instanceof RowError)) throw error;
+      }
+      return { symbol: line.symbol, key: line.key, quantity: line.prior, instrument };
+    });
   const endingCash = report.size
     ? [...report.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([currency, lines]) => ({ currency, balance: lines.get("Ending Cash") ?? ZERO }))
     : null;
@@ -1107,6 +1123,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     periodTotals,
     openPositions: { rows: openRows, complete: openComplete, ...(openNote ? { note: openNote } : {}) },
     endingCash,
+    openingPositions,
     asOf: zonedInstant(statement.to, "23:59:59", timeZone),
     check
   };

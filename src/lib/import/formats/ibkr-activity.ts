@@ -128,6 +128,14 @@ export const ibkrActivityStatement: StatementFormat = {
           hasPositions: result.positions.some((line) => !line.prior.isZero())
         }
       ],
+      openingBalances: [
+        {
+          accountKey,
+          cash: result.cash.map((line) => ({ currency: line.currency, balance: decimalString(line.starting) })),
+          positions: result.openingPositions.flatMap((line) => (line.instrument ? [{ label: line.symbol, instrument: line.instrument, quantity: decimalString(line.quantity) }] : [])),
+          positionsComplete: result.openingPositions.every((line) => line.instrument !== null)
+        }
+      ],
       check
     };
   }

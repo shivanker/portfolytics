@@ -36,7 +36,7 @@ import {
   type StagedEvidence,
   type StatementSummary
 } from "@/lib/import/statement-summary";
-import { isTimeZone } from "@/lib/import/ibkr-statement";
+import { isTimeZone, nextDay } from "@/lib/import/ibkr-statement";
 import { assertLineLimit, MAX_STAGED_IMPORTS, MAX_STATEMENT_ROWS, MAX_STORED_UPLOAD_BYTES, UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeDedupKey } from "@/lib/ledger/dedup";
@@ -188,6 +188,57 @@ export function parseWithOptions(format: StatementFormat, content: string, optio
 
 function overlaps(a: { from: string; to: string }, b: { from: string; to: string }): boolean {
   return a.from <= b.to && b.from <= a.to;
+}
+
+/** The keys two statements may both name one instrument by: its aliases (a broker's own id first), its ISIN, its listing. */
+function instrumentKeys(instrument: unknown): string[] {
+  if (!instrument || typeof instrument !== "object") return [];
+  const value = instrument as { aliases?: unknown; isin?: unknown; symbol?: unknown; exchange?: unknown };
+  const keys: string[] = [];
+  if (Array.isArray(value.aliases)) {
+    for (const alias of value.aliases) {
+      const { source, aliasType, aliasValue } = (alias ?? {}) as { source?: unknown; aliasType?: unknown; aliasValue?: unknown };
+      if (typeof source === "string" && typeof aliasType === "string" && typeof aliasValue === "string") keys.push(`alias\u0000${source}\u0000${aliasType}\u0000${aliasValue}`);
+    }
+  }
+  if (typeof value.isin === "string" && value.isin) keys.push(`isin\u0000${value.isin.toUpperCase()}`);
+  if (!keys.length && typeof value.symbol === "string" && value.symbol) keys.push(`symbol\u0000${value.symbol}\u0000${typeof value.exchange === "string" ? value.exchange : ""}`);
+  return keys;
+}
+
+/**
+ * How a statement's opening differs from the ending evidence of the account's previous statement
+ * (cash per currency, and positions when both are complete), one phrase per difference.
+ */
+function openingDifferences(previous: StagedEvidence | undefined, opening: NonNullable<ParsedStatement["openingBalances"]>[number]): string[] {
+  if (!previous) return [];
+  const differences: string[] = [];
+  if (previous.cash) {
+    const ended = new Map(previous.cash.map((line) => [line.currency, D(line.balance)]));
+    const opens = new Map(opening.cash.map((line) => [line.currency, D(line.balance)]));
+    for (const currency of [...new Set([...ended.keys(), ...opens.keys()])].sort()) {
+      const end = ended.get(currency) ?? D(0);
+      const start = opens.get(currency) ?? D(0);
+      if (!end.minus(start).abs().lt("0.000001")) differences.push(`${currency} cash ended at ${end.toFixed()} and opens at ${start.toFixed()}`);
+    }
+  }
+  if (previous.positions && opening.positionsComplete) {
+    const unmatched = previous.positions.map((position) => ({ keys: new Set(instrumentKeys(position.instrument)), quantity: D(position.quantity), label: positionLabel(position.instrument) }));
+    for (const position of opening.positions) {
+      const keys = instrumentKeys(position.instrument);
+      const index = unmatched.findIndex((entry) => keys.some((key) => entry.keys.has(key)));
+      const end = index === -1 ? D(0) : unmatched[index].quantity;
+      if (index !== -1) unmatched.splice(index, 1);
+      if (!end.eq(D(position.quantity))) differences.push(`${position.label} ended at ${end.toFixed()} and opens at ${D(position.quantity).toFixed()}`);
+    }
+    for (const entry of unmatched) if (!entry.quantity.isZero()) differences.push(`${entry.label} ended at ${entry.quantity.toFixed()} and opens at 0`);
+  }
+  return differences;
+}
+
+function positionLabel(instrument: unknown): string {
+  const value = (instrument ?? {}) as { symbol?: unknown; name?: unknown; isin?: unknown };
+  return [value.symbol, value.name, value.isin].find((text): text is string => typeof text === "string" && text.length > 0) ?? "a position";
 }
 
 function figureJson(check: SelfCheck): NonNullable<StatementSummary["selfCheck"]> {
@@ -387,6 +438,35 @@ async function stageParsed(
       warnings.push(
         `This statement's times are read in ${zone}, but earlier statements of this account were read in ${[...others].sort().join(", ")}. A trade read in two zones can fall on different days and show as a conflict; use the zone the account's statements are written in.`
       );
+    }
+  }
+
+  // The account's previous statement must end where this one opens: no days between, and its
+  // ending cash and positions (the evidence its summary holds) are this statement's opening.
+  if (parsed.period && parsed.openingBalances?.length) {
+    const period = parsed.period;
+    const committed = (await listImportBatches(prisma, vault))
+      .filter((batch) => batch.status === ImportBatchStatus.COMMITTED)
+      .map((batch) => readStatementSummary(batch.statement))
+      .filter((summary): summary is StatementSummary => summary !== null && summary.format === format.id && summary.period !== null && summary.period.to < period.from);
+    for (const opening of parsed.openingBalances) {
+      const previous = committed
+        .filter((summary) => summary.accounts.some((account) => account.accountKey === opening.accountKey))
+        .sort((a, b) => (a.period!.to < b.period!.to ? 1 : a.period!.to > b.period!.to ? -1 : 0))[0];
+      if (!previous?.period) continue;
+      const name = parsed.accounts.find((account) => ledgerAccountKey(account) === opening.accountKey)?.name ?? "this account";
+      if (nextDay(previous.period.to) !== period.from) {
+        warnings.push(
+          `The previous statement of "${name}" ends on ${previous.period.to}, but this one starts on ${period.from}, so rows from the days between are missing. Each statement should start the day after the last one ends.`
+        );
+        continue;
+      }
+      const differences = openingDifferences(previous.evidence.find((ev) => ev.accountKey === opening.accountKey), opening);
+      if (differences.length) {
+        warnings.push(
+          `This statement does not open where the previous statement of "${name}" (${previous.period.from} to ${previous.period.to}) ended: ${differences.join("; ")}. Check that both files belong to this account and that nothing between them is missing.`
+        );
+      }
     }
   }
 
