@@ -7,6 +7,7 @@ import {
 } from "@prisma/client";
 import { z } from "zod";
 import { zIsoDateTime } from "@/lib/zod-compat";
+import { isFigi, isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
@@ -17,6 +18,20 @@ import { instrumentsWithTransactions } from "@/lib/vault/repos/transactions";
 
 export const MAX_MANUAL_SNAPSHOT_BYTES = 1_000_000;
 export const MAX_MANUAL_SNAPSHOT_FUTURE_MS = 5 * 60 * 1_000;
+/** The longest note kept with the document or a position (stored only in the sealed raw payload). */
+export const MAX_MANUAL_SNAPSHOT_NOTE = 2_000;
+
+/**
+ * How a position names its instrument: the catalogue id (the app's form), or the ISIN, FIGI,
+ * or symbol (a file the user writes, scripts/record-broker-snapshot.ts). Exactly one is given.
+ */
+export type SnapshotInstrumentRef = { kind: "instrumentId" | "isin" | "figi" | "symbol"; value: string };
+
+function instrumentRefs(position: { instrumentId?: string; isin?: string; figi?: string; symbol?: string }): SnapshotInstrumentRef[] {
+  return (["instrumentId", "isin", "figi", "symbol"] as const).flatMap((kind) =>
+    position[kind] === undefined ? [] : [{ kind, value: position[kind] as string }],
+  );
+}
 
 function exactDecimal(label: string) {
   return z
@@ -54,17 +69,37 @@ const manualSnapshotSchema = z
   .object({
     asOf: zIsoDateTime({ offset: true })
       .transform((value) => new Date(value)),
+    note: z.string().max(MAX_MANUAL_SNAPSHOT_NOTE).optional(),
     positions: z
       .array(
         z
           .object({
-            instrumentId: z.string().trim().min(1).max(191),
+            instrumentId: z.string().trim().min(1).max(191).optional(),
+            isin: z
+              .string()
+              .refine(isIsin, { message: "ISIN must be 12 characters ending in a check digit that agrees" })
+              .optional(),
+            figi: z
+              .string()
+              .refine(isFigi, { message: "FIGI must be twelve upper-case letters and digits" })
+              .optional(),
+            symbol: z
+              .string()
+              .refine(isTickerSymbol, { message: "Symbol must be a ticker" })
+              .optional(),
             quantity: exactDecimal("Position quantity"),
             marketValue: exactDecimal("Position market value").nullable().optional(),
             currency: currency.nullable().optional(),
+            note: z.string().max(MAX_MANUAL_SNAPSHOT_NOTE).optional(),
           })
           .strict()
           .superRefine((position, context) => {
+            if (instrumentRefs(position).length !== 1) {
+              context.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "Name each position by exactly one of instrumentId, isin, figi, or symbol",
+              });
+            }
             if (position.marketValue !== undefined && position.marketValue !== null) {
               if (!position.currency) {
                 context.addIssue({
@@ -99,16 +134,19 @@ const manualSnapshotSchema = z
       });
     }
 
-    const instrumentIds = new Set<string>();
+    const instrumentKeys = new Set<string>();
     for (const [index, position] of (snapshot.positions ?? []).entries()) {
-      if (instrumentIds.has(position.instrumentId)) {
+      const [ref] = instrumentRefs(position);
+      if (!ref) continue;
+      const key = `${ref.kind}:${ref.value}`;
+      if (instrumentKeys.has(key)) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ["positions", index, "instrumentId"],
+          path: ["positions", index, ref.kind],
           message: "Each instrument can appear only once",
         });
       }
-      instrumentIds.add(position.instrumentId);
+      instrumentKeys.add(key);
     }
 
     const currencies = new Set<string>();
@@ -126,6 +164,93 @@ const manualSnapshotSchema = z
 
 function statusError(message: string, status: number) {
   return Object.assign(new Error(message), { status });
+}
+
+/**
+ * Reads a manual snapshot document: the JSON the form posts or a file the user writes. Pure;
+ * throws an error with `status` 400 naming the first problem. Positions keep how they name
+ * their instrument (`ref`); `resolveSnapshotInstruments` finds the catalogue ids.
+ */
+export function parseManualSnapshot(content: string, now = new Date()) {
+  const document = parseDocument(content);
+  if (document.asOf.getTime() > now.getTime() + MAX_MANUAL_SNAPSHOT_FUTURE_MS) {
+    throw statusError(
+      "Snapshot date cannot be more than five minutes in the future",
+      400,
+    );
+  }
+  return {
+    asOf: document.asOf,
+    note: document.note,
+    positions: document.positions?.map((position) => ({
+      ref: instrumentRefs(position)[0],
+      quantity: position.quantity,
+      marketValue: position.marketValue,
+      currency: position.currency,
+      note: position.note,
+    })),
+    cashBalances: document.cashBalances,
+  };
+}
+
+export type ManualSnapshotDocument = ReturnType<typeof parseManualSnapshot>;
+
+export type ResolvedSnapshotInstrument =
+  | { ok: true; instrumentId: string }
+  | { ok: false; reason: "not found" | "ambiguous" };
+
+/**
+ * The catalogue instrument each reference names, among the instruments the user can see: in
+ * the catalogue, and in one of the user's transactions (found through the instrument blind
+ * index) or broker positions. An instrument the user has neither traded nor evidenced is not
+ * found; a symbol (or ISIN) that names more than one of the user's instruments is ambiguous.
+ */
+export async function resolveSnapshotInstruments(
+  prisma: PrismaClient,
+  vault: VaultContext,
+  refs: SnapshotInstrumentRef[],
+): Promise<ResolvedSnapshotInstrument[]> {
+  const byKind = (kind: SnapshotInstrumentRef["kind"]) => [
+    ...new Set(refs.filter((ref) => ref.kind === kind).map((ref) => ref.value)),
+  ];
+  const [isins, figis, symbols] = [byKind("isin"), byKind("figi"), byKind("symbol")];
+  const named =
+    isins.length || figis.length || symbols.length
+      ? await prisma.instrument.findMany({
+          where: {
+            OR: [
+              ...(isins.length ? [{ isin: { in: isins } }] : []),
+              ...(figis.length ? [{ figi: { in: figis } }] : []),
+              ...(symbols.length ? [{ symbol: { in: symbols } }] : []),
+            ],
+          },
+          select: { id: true, isin: true, figi: true, symbol: true },
+        })
+      : [];
+  const candidates = (ref: SnapshotInstrumentRef): string[] => {
+    const kind = ref.kind;
+    if (kind === "instrumentId") return [ref.value];
+    return named.filter((instrument) => instrument[kind] === ref.value).map((instrument) => instrument.id);
+  };
+
+  const ids = [...new Set(refs.flatMap(candidates))];
+  const visible = new Set<string>();
+  if (ids.length) {
+    const [traded, evidenced] = await Promise.all([
+      instrumentsWithTransactions(prisma, vault, ids),
+      evidenceInstrumentIds(prisma, vault, ids),
+    ]);
+    const catalogued = await prisma.instrument.findMany({
+      where: { id: { in: ids.filter((id) => traded.has(id) || evidenced.has(id)) } },
+      select: { id: true },
+    });
+    for (const instrument of catalogued) visible.add(instrument.id);
+  }
+  return refs.map((ref) => {
+    const found = candidates(ref).filter((id) => visible.has(id));
+    if (found.length === 1) return { ok: true, instrumentId: found[0] };
+    return { ok: false, reason: found.length ? "ambiguous" : "not found" };
+  });
 }
 
 function parseDocument(content: string) {
@@ -181,31 +306,28 @@ export async function ingestManualSnapshot(params: {
   });
 
   try {
-    const document = parseDocument(content);
-    if (document.asOf.getTime() > Date.now() + MAX_MANUAL_SNAPSHOT_FUTURE_MS) {
-      throw statusError(
-        "Snapshot date cannot be more than five minutes in the future",
-        400,
-      );
+    const document = parseManualSnapshot(content);
+    const positions = document.positions ?? [];
+    const resolved = await resolveSnapshotInstruments(
+      prisma,
+      vault,
+      positions.map((position) => position.ref),
+    );
+    if (resolved.some((result) => !result.ok && result.reason === "not found")) {
+      throw statusError("Instrument not found", 404);
     }
-    const instrumentIds = [
-      ...new Set((document.positions ?? []).map((position) => position.instrumentId)),
-    ];
-    if (instrumentIds.length) {
-      // Visible: in the catalogue, and in one of the user's transactions (found through the
-      // instrument blind index) or broker positions.
-      const [traded, evidenced] = await Promise.all([
-        instrumentsWithTransactions(prisma, vault, instrumentIds),
-        evidenceInstrumentIds(prisma, vault, instrumentIds),
-      ]);
-      const visibleInstrumentCount = await prisma.instrument.count({
-        where: {
-          id: { in: instrumentIds.filter((id) => traded.has(id) || evidenced.has(id)) },
-        },
-      });
-      if (visibleInstrumentCount !== instrumentIds.length) {
-        throw statusError("Instrument not found", 404);
+    const instrumentIds = new Set<string>();
+    for (const [index, result] of resolved.entries()) {
+      if (!result.ok) {
+        throw statusError(
+          `positions.${index}: names more than one of your instruments; name it by its ISIN, FIGI, or instrument id`,
+          400,
+        );
       }
+      if (instrumentIds.has(result.instrumentId)) {
+        throw statusError(`positions.${index}: Each instrument can appear only once`, 400);
+      }
+      instrumentIds.add(result.instrumentId);
     }
 
     const stored = await storeBrokerSnapshots({
@@ -218,8 +340,8 @@ export async function ingestManualSnapshot(params: {
       asOf: document.asOf,
       positionsComplete: document.positions !== undefined,
       cashComplete: document.cashBalances !== undefined,
-      positions: (document.positions ?? []).map((position) => ({
-        instrumentId: position.instrumentId,
+      positions: positions.map((position, index) => ({
+        instrumentId: (resolved[index] as { instrumentId: string }).instrumentId,
         quantity: position.quantity,
         marketValue: position.marketValue,
         currency: position.currency,
