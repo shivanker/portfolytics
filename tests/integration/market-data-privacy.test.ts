@@ -221,6 +221,8 @@ describe("the price provider's ISIN search", () => {
     expect(sent[0].init?.method).toBe("GET");
     expect(sent[0].init?.body).toBeUndefined();
     expect(sent[0].init?.headers).toEqual({ "User-Agent": "synthetic-agent/1.0", Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" });
+    expect(sent[0].init?.redirect).toBe("manual");
+    expect(Object.keys(sent[0].init ?? {}).sort()).toEqual(["headers", "method", "redirect", "signal"]);
 
     // The stored audit row: the ISIN in its key and URL, the provider's symbols in its report.
     const rows = await prisma.marketDataFetch.findMany({ where: { requestKey: { startsWith: "search " } } });

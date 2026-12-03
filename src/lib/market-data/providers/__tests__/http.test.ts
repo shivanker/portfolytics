@@ -78,6 +78,32 @@ describe("httpExchange", () => {
     expect(raw).toMatchObject({ status: 404, attempts: 1 });
   });
 
+  it("stops reading a body past its byte limit and does not retry it", async () => {
+    const clock = virtualClock();
+    const client = { limiter: new RateLimiter(0, clock), policy: DEFAULT_HTTP_POLICY, clock };
+    const long = fakeFetch([{ status: 200, body: "x".repeat(5_000) }]);
+    const raw = await httpExchange({ ...client, fetchImpl: long.impl }, "https://x.test/", {}, { maxBodyBytes: 1_024 });
+    expect(raw).toMatchObject({ status: 200, body: null, bodyTooLarge: true, attempts: 1 });
+    expect(long.calls).toHaveLength(1);
+    // Exactly at the limit (in bytes, not characters: "é" is two) is read whole.
+    const exact = fakeFetch([{ status: 200, body: "é".repeat(512) }]);
+    const read = await httpExchange({ ...client, fetchImpl: exact.impl }, "https://x.test/", {}, { maxBodyBytes: 1_024 });
+    expect(read.body).toBe("é".repeat(512));
+    expect(read.bodyTooLarge).toBeUndefined();
+    // A declared length past the limit is refused before reading.
+    const declared = (async () => new Response("small", { status: 200, headers: { "content-length": "999999" } })) as unknown as typeof fetch;
+    expect(await httpExchange({ ...client, fetchImpl: declared }, "https://x.test/", {}, { maxBodyBytes: 1_024 })).toMatchObject({ body: null, bodyTooLarge: true });
+  });
+
+  it("passes the redirect mode through and returns a 3xx as is, without following or retrying it", async () => {
+    const clock = virtualClock();
+    const fetch = fakeFetch([{ status: 302, body: "" }]);
+    const raw = await httpExchange({ fetchImpl: fetch.impl, limiter: new RateLimiter(0, clock), policy: DEFAULT_HTTP_POLICY, clock }, "https://x.test/", { redirect: "manual" });
+    expect(raw).toMatchObject({ status: 302, attempts: 1 });
+    expect(fetch.calls).toHaveLength(1);
+    expect(fetch.calls[0].init?.redirect).toBe("manual");
+  });
+
   it("times out a hung request and reports a network error", async () => {
     const hung = ((_input: RequestInfo | URL, init?: RequestInit) =>
       new Promise<Response>((_, reject) => {

@@ -90,12 +90,55 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+/** Per-request limits beyond the policy. */
+export type ExchangeLimits = {
+  /**
+   * The most response-body bytes read (after content decoding). A longer body is not read to
+   * its end: the exchange comes back with `body: null` and `bodyTooLarge: true`, and is not
+   * retried.
+   */
+  maxBodyBytes?: number;
+};
+
+/** Reads a response body, stopping once it passes `maxBytes`. */
+async function readBody(response: Response, maxBytes: number | undefined): Promise<{ body: string | null; tooLarge: boolean }> {
+  if (maxBytes === undefined) return { body: await response.text(), tooLarge: false };
+  const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return { body: null, tooLarge: true };
+  }
+  if (!response.body) return { body: "", tooLarge: false };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return { body: null, tooLarge: true };
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { body: new TextDecoder().decode(bytes), tooLarge: false };
+}
+
 /**
  * Performs one logical request under the policy and returns the final exchange. A 429 that
  * outlasts the back-off, or a transport error or 5xx that outlasts the retries, is returned
  * as is; callers map it to their result type. Never throws for HTTP or transport failures.
+ * `init.redirect` is passed through: with "manual" a redirect comes back as its own 3xx
+ * exchange (never retried), and nothing is requested from the location it names.
  */
-export async function httpExchange(client: HttpClient, url: string, init: RequestInit = {}): Promise<RawExchange> {
+export async function httpExchange(client: HttpClient, url: string, init: RequestInit = {}, limits: ExchangeLimits = {}): Promise<RawExchange> {
   const clock = client.clock ?? realClock;
   const random = client.random ?? Math.random;
   const { policy } = client;
@@ -110,8 +153,8 @@ export async function httpExchange(client: HttpClient, url: string, init: Reques
       const started = clock.now();
       try {
         const response = await client.fetchImpl(url, { ...init, signal: AbortSignal.timeout(policy.timeoutMs) });
-        const body = await response.text();
-        return { url, status: response.status, body, startedAt, durationMs: clock.now() - started, attempts };
+        const { body, tooLarge } = await readBody(response, limits.maxBodyBytes);
+        return { url, status: response.status, body, startedAt, durationMs: clock.now() - started, attempts, ...(tooLarge ? { bodyTooLarge: true as const } : {}) };
       } catch (error) {
         return {
           url,

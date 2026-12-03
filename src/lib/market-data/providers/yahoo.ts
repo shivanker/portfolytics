@@ -5,7 +5,14 @@
  *
  * `searchIsin` asks Yahoo's search for the listings it files under an ISIN (an unlisted fund's
  * only route to a price). That request carries the ISIN, fixed flags, and the same headers;
- * nothing that is not a well-formed ISIN is sent.
+ * nothing that is not a well-formed ISIN is sent. It follows no redirect (a 3xx is a failed
+ * search), reads at most `SEARCH_MAX_BODY_BYTES` of the answer, and considers only its first
+ * `SEARCH_QUOTES_COUNT` entries.
+ *
+ * Every string either answer gives that can be stored (shared tables are plaintext) is checked
+ * for its shape first: a search symbol must be a ticker and its quote type one of a fixed set;
+ * a chart's symbol, currency, exchange code, and instrument type are dropped when they are not
+ * of their shape.
  */
 import { parse as parseLossless } from "lossless-json";
 import { addDays, isLocalDate, toDbDate, toLocalDate } from "@/lib/analytics/dates";
@@ -82,6 +89,18 @@ function validTimeZone(zone: string | null): string | null {
   }
 }
 
+/** A currency code as a chart reports it ("USD", "GBp"). */
+const CURRENCY_SHAPE = /^[A-Za-z]{3}$/;
+/** A chart's exchange code ("NMS", "LSE", "PAR"). */
+const EXCHANGE_NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9 .-]{0,31}$/;
+/** A chart's instrument type ("EQUITY", "ETF", "MUTUALFUND"). */
+const INSTRUMENT_TYPE_SHAPE = /^[A-Z][A-Z_]{0,31}$/;
+
+/** The value when it has the shape, else null: provider text that is stored must look like what it claims to be. */
+function shaped(value: string | null, shape: RegExp): string | null {
+  return value !== null && shape.test(value) ? value : null;
+}
+
 /** Yahoo's closes are float32 values printed as float64; 7 significant digits recover the quote. */
 export const FLOAT32_SIGNIFICANT_DIGITS = 7;
 
@@ -130,10 +149,10 @@ export function parseYahooChart(
   const regularSessionEnd = endText === null ? null : new Date(Number(endText) * 1_000);
 
   const parsedMeta: DailyBarsMeta = {
-    currencyRaw: asString(meta.currency),
-    exchangeName: asString(meta.exchangeName),
+    currencyRaw: shaped(asString(meta.currency), CURRENCY_SHAPE),
+    exchangeName: shaped(asString(meta.exchangeName), EXCHANGE_NAME_SHAPE),
     exchangeTimezone: validTimeZone(reportedZone),
-    instrumentType: asString(meta.instrumentType),
+    instrumentType: shaped(asString(meta.instrumentType), INSTRUMENT_TYPE_SHAPE),
     firstTradeDate: unixToLocalDate(asNumberText(meta.firstTradeDate), timeZone),
     regularSessionEnd
   };
@@ -234,9 +253,10 @@ export function parseYahooChart(
   splits.sort((a, b) => a.exDate.localeCompare(b.exDate));
 
   const bars = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const reportedSymbol = asString(meta.symbol)?.trim();
   return {
     kind: "ok",
-    symbol: asString(meta.symbol) ?? requestedSymbol,
+    symbol: reportedSymbol && isTickerSymbol(reportedSymbol) ? reportedSymbol : requestedSymbol,
     meta: parsedMeta,
     bars,
     splits,
@@ -256,13 +276,19 @@ export function yahooChartUrl(baseUrl: string, symbol: string, range: { from: Lo
 /** Quote types whose listings carry daily prices; everything else in a search answer is dropped. */
 const SEARCHABLE_QUOTE_TYPES = new Set(["MUTUALFUND", "ETF", "EQUITY"]);
 
+/** How many quotes the search asks for, and how many entries of its answer are considered. */
+export const SEARCH_QUOTES_COUNT = 6;
+/** The most of a search answer read: six quotes and no news are a few kilobytes. */
+export const SEARCH_MAX_BODY_BYTES = 256 * 1024;
+
 export function yahooSearchUrl(baseUrl: string, isin: string): string {
-  return `${baseUrl.replace(/\/+$/, "")}/v1/finance/search?q=${encodeURIComponent(isin)}&quotesCount=6&newsCount=0`;
+  return `${baseUrl.replace(/\/+$/, "")}/v1/finance/search?q=${encodeURIComponent(isin)}&quotesCount=${SEARCH_QUOTES_COUNT}&newsCount=0`;
 }
 
 /**
- * The symbols in a Yahoo search answer that can carry daily prices, in Yahoo's order, once each.
- * A symbol not of a ticker's shape is dropped. Null when the body is not a search answer.
+ * The symbols in a Yahoo search answer that can carry daily prices, in Yahoo's order, once each,
+ * from its first `SEARCH_QUOTES_COUNT` entries. A symbol not of a ticker's shape is dropped.
+ * Null when the body is not a search answer.
  */
 export function parseYahooSearch(body: string): IsinMatch[] | null {
   let parsed: Json | null;
@@ -273,12 +299,14 @@ export function parseYahooSearch(body: string): IsinMatch[] | null {
   }
   if (!parsed || !Array.isArray(parsed.quotes)) return null;
   const matches: IsinMatch[] = [];
-  for (const entry of parsed.quotes) {
+  const seen = new Set<string>();
+  for (const entry of parsed.quotes.slice(0, SEARCH_QUOTES_COUNT)) {
     const quote = asObject(entry);
     const symbol = asString(quote?.symbol)?.trim();
     const quoteType = asString(quote?.quoteType);
-    if (!symbol || !isTickerSymbol(symbol) || !quoteType || !SEARCHABLE_QUOTE_TYPES.has(quoteType)) continue;
-    if (!matches.some((match) => match.symbol === symbol)) matches.push({ symbol, fund: quoteType === "MUTUALFUND" });
+    if (!symbol || !isTickerSymbol(symbol) || !quoteType || !SEARCHABLE_QUOTE_TYPES.has(quoteType) || seen.has(symbol)) continue;
+    seen.add(symbol);
+    matches.push({ symbol, fund: quoteType === "MUTUALFUND" });
   }
   return matches;
 }
@@ -295,12 +323,19 @@ export function createYahooProvider(options: YahooProviderOptions): DailyPricePr
       const raw = await httpExchange(
         { fetchImpl: options.fetchImpl, limiter: options.limiter, policy, clock: options.clock },
         yahooSearchUrl(options.baseUrl, text),
-        { method: "GET", headers: { "User-Agent": options.userAgent, Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" } }
+        // A redirect is not followed: the answer comes from the configured host or not at all.
+        { method: "GET", redirect: "manual", headers: { "User-Agent": options.userAgent, Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" } },
+        { maxBodyBytes: SEARCH_MAX_BODY_BYTES }
       );
       if (raw.status === null) {
         return { kind: "error", retryable: true, rateLimited: false, message: `Network error: ${raw.networkError ?? "unknown"}`, raw };
       }
       if (raw.status === 429) return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429 Too Many Requests", raw };
+      // An opaque redirect (status 0) is how a runtime that hides the location reports one.
+      if (raw.status === 0 || (raw.status >= 300 && raw.status < 400)) {
+        return { kind: "error", retryable: false, rateLimited: false, message: `Redirect refused (HTTP ${raw.status})`, raw };
+      }
+      if (raw.bodyTooLarge) return { kind: "error", retryable: false, rateLimited: false, message: `Search answer exceeds ${SEARCH_MAX_BODY_BYTES} bytes`, raw };
       if (raw.status < 200 || raw.status >= 300) {
         return { kind: "error", retryable: raw.status >= 500, rateLimited: false, message: `HTTP ${raw.status}`, raw };
       }

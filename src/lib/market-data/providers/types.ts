@@ -16,6 +16,8 @@ export type RawExchange = {
   attempts?: number;
   /** Transport failure (timeout, DNS, reset) when `status` is null. */
   networkError?: string;
+  /** The body passed the request's byte limit and was not read (`body` is null). */
+  bodyTooLarge?: true;
 };
 
 export type DailyBarsMeta = {

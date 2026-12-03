@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
-import { createYahooProvider, parseYahooSearch, yahooChartUrl } from "@/lib/market-data/providers/yahoo";
-import { fakeFetch, fixture, virtualClock } from "../../__tests__/fixture-helpers";
+import { createYahooProvider, parseYahooChart, parseYahooSearch, SEARCH_MAX_BODY_BYTES, yahooChartUrl } from "@/lib/market-data/providers/yahoo";
+import { fakeFetch, fixture, rawExchange, virtualClock } from "../../__tests__/fixture-helpers";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const NO_WAIT: HttpPolicy = { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 };
@@ -203,6 +203,54 @@ describe("Yahoo chart adapter", () => {
     expect(parseYahooSearch('{"quotes": []}')).toEqual([]);
     expect(parseYahooSearch('{"news": []}')).toBeNull();
     expect(parseYahooSearch("<html>")).toBeNull();
+  });
+
+  // What leaves the host: the ISIN and fixed flags in the URL, three fixed headers, no body, no
+  // cookie or credential, and an instruction not to follow a redirect.
+  it("pins the search request: URL, method, headers, redirect mode, and nothing else", async () => {
+    const { yahoo, calls } = provider([{ status: 200, body: '{"quotes": []}' }]);
+    await yahoo.searchIsin!("LU9999000011");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://query1.finance.yahoo.com/v1/finance/search?q=LU9999000011&quotesCount=6&newsCount=0");
+    const { signal, ...init } = calls[0].init ?? {};
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(init).toEqual({
+      method: "GET",
+      redirect: "manual",
+      headers: { "User-Agent": UA, Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" }
+    });
+  });
+
+  it("refuses a redirected search answer, and one larger than its byte limit", async () => {
+    const { yahoo, calls } = provider([
+      { status: 302, body: "" },
+      { status: 200, body: JSON.stringify({ quotes: [{ symbol: "0P0000ZZZ1", quoteType: "MUTUALFUND" }], padding: "x".repeat(SEARCH_MAX_BODY_BYTES) }) }
+    ]);
+    expect(await yahoo.searchIsin!("LU9999000011")).toMatchObject({ kind: "error", retryable: false, rateLimited: false, message: "Redirect refused (HTTP 302)" });
+    expect(await yahoo.searchIsin!("LU9999000011")).toMatchObject({ kind: "error", retryable: false, message: `Search answer exceeds ${SEARCH_MAX_BODY_BYTES} bytes`, raw: { body: null, bodyTooLarge: true } });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("considers only the first six entries of a search answer", async () => {
+    const quotes = Array.from({ length: 40 }, (_, index) => ({ symbol: `SYN${String.fromCharCode(65 + (index % 26))}${index}`, quoteType: "EQUITY" }));
+    const matches = parseYahooSearch(JSON.stringify({ quotes }));
+    expect(matches?.map((match) => match.symbol)).toEqual(quotes.slice(0, 6).map((quote) => quote.symbol));
+    // Unusable entries count towards the six.
+    const mixed = [{ symbol: "SYNF=F", quoteType: "FUTURE" }, ...quotes];
+    expect(parseYahooSearch(JSON.stringify({ quotes: mixed }))).toHaveLength(5);
+  });
+
+  it("drops chart metadata that is not of its shape before anything can store it", () => {
+    const body = JSON.parse(fixture("yahoo/NVDA-2024-06.json"));
+    const meta = body.chart.result[0].meta;
+    meta.symbol = "Synthetic account note 12345678";
+    meta.currency = "US Dollars";
+    meta.exchangeName = "An exchange name that is far longer than any exchange code";
+    meta.instrumentType = "Equity; see note";
+    const result = parseYahooChart(JSON.stringify(body), "NVDA", { from: "2024-05-31", to: "2024-06-14" }, new Date("2026-11-21T12:00:00Z"), rawExchange(null));
+    expect(result).toMatchObject({ kind: "ok", symbol: "NVDA", meta: { currencyRaw: null, exchangeName: null, instrumentType: null } });
+    const plain = parseYahooChart(fixture("yahoo/NVDA-2024-06.json"), "NVDA", { from: "2024-05-31", to: "2024-06-14" }, new Date("2026-11-21T12:00:00Z"), rawExchange(null));
+    expect(plain).toMatchObject({ kind: "ok", symbol: "NVDA", meta: { currencyRaw: "USD", instrumentType: "EQUITY" } });
   });
 
   it("sends nothing that is not a well-formed ISIN, check digit included", async () => {
