@@ -82,14 +82,15 @@ an unlocked script, never by an operator alone.
 | WP11 | Dependency upgrade: no production advisory left | done |
 | WP12 | Time-weighted return timing; a fund's price listing by ISIN | done |
 | WP13 | Interactive Brokers statements: every kind of row | done |
-| WP14 | Transfers between own accounts, suggested and approved in the app | in progress |
+| WP14 | Transfers between own accounts, suggested and approved in the app | done |
 | WP15 | Charles Schwab importer | done |
 | WP16 | Hargreaves Lansdown importer; broker positions and cash from a file | done |
 | WP17 | Aviva pension statements importer | done |
 | WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | in progress |
 | WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | in progress |
-| WP20 | Security review of WP12 to WP18, and fixes | queued |
-| WP21 | Publication: contributing guide, security contact, continuous integration | queued |
+| WP20 | Security review of WP12 to WP18, and fixes | in progress |
+| WP21 | Publication: contributing guide, security contact, continuous integration | in progress |
+| WP22 | One security, one instrument across brokers | in progress |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1224,3 +1225,27 @@ go in a profile the account holder writes once and keeps outside the repository.
   `scripts/import-corrections.ts --new-instruments` lets a correction add an instrument the
   catalogue lacks when the row names it by ISIN or FIGI (shares that arrived by an in-kind
   transfer and were never traded in a statement).
+
+## WP14: transfers between the user's own accounts (done 2026-12-03)
+
+Money moved from one of a user's accounts to another is a withdrawal in the first and a deposit
+in the second. Each is right for its own account; with both in view it is neither money in nor
+money out. The app now suggests such pairs and the user approves them
+(`docs/ARCHITECTURE.md` "Transfers Between The User's Own Accounts").
+
+- **Detection** runs in the valuation build and on the Reconciliation page: a withdrawal and a
+  deposit of the same amount and currency, in different accounts, at most four days apart.
+  Every candidate is listed; each row has one preferred pair. The Overview and the answer to an
+  import commit say how many pairs wait for review.
+- **Decisions** (link, or "not a transfer") are a sealed model with per-user blind indexes, so
+  one row can be an end of only one link. A decision names rows by account and `dedupKey`, so
+  it survives a rollback and re-import. A link that no longer holds is ignored with a reason.
+- **Analytics** take a linked pair out of deposits and withdrawals only when both accounts are
+  in scope. Money in transit stays in value; a difference between the two legs in the base
+  currency counts as an FX effect. The page says how much moved between the accounts in view.
+- `scripts/transfer-links.ts` does the same from the host.
+- Limits: a dismissal cannot be undone in the app (the pair can still be linked from the
+  script); per-account rows do not show money in transit; the "to review" count is of
+  preferred pairs, not of every candidate.
+- Tests: 34 unit tests and a ten-case Postgres suite through real imports, plus transfer cases
+  in the vault guardrails, the export, and the log canary.

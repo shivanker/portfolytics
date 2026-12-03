@@ -80,6 +80,12 @@ Ledger:
   treat it as evidence.
 - Stored market closes are un-adjusted (the price that traded). Do not store or mix in
   split-adjusted prices.
+- A transfer link is the user's own record, not a cache. It names its two rows by account and
+  `dedupKey`, never by row id, so it survives a rebuild, a rollback, and a re-import. It never
+  changes a ledger row, and it is ignored, with a reason the user can read, while its rows are
+  not a withdrawal and a deposit of the same amount and currency in different accounts.
+  Analytics leave a linked pair out of money in and out only when both of its accounts are in
+  scope; either account alone keeps its row.
 - Avoid adding Python unless a specific future connector or analytics job clearly needs it.
 
 Privacy (details and rationale in `docs/PRIVACY_MODEL.md`):
@@ -251,6 +257,20 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`scripts/record-broker-snapshot.ts`). Manual evidence names a position by exactly one of
   `instrumentId`, `isin`, `figi`, or `symbol`, resolved only among instruments the user has
   traded or evidenced.
+- `src/lib/ledger/transfer-links.ts`: transfers between the user's own accounts. Suggestions
+  pair a withdrawal and a deposit of the same amount and currency in different accounts up to
+  four days apart (`suggestTransferPairs`); `transferPairProblem` checks a pair when it is
+  recorded and again at every valuation build; `recordTransferDecisions` records approvals,
+  dismissals, and unlinks in one transaction. `transfer-section.ts` builds the Reconciliation
+  page's section. Decisions are the sealed `TransferDecision` model
+  (`src/lib/vault/repos/transfer-decisions.ts`): a row can be an end of only one link, enforced
+  by per-user blind indexes. `POST /api/transfers` records decisions and rebuilds the
+  valuation; `src/components/TransferReview.tsx` is the review UI and
+  `analytics/shared/TransferNotice.tsx` the "to review" notice;
+  `scripts/transfer-links.ts` does the same from the host (`list`, `suggest`, `link`,
+  `unlink`, `dismiss`; a check unless `--commit`). `applyOwnTransfers` in
+  `src/lib/analytics/services/load.ts` is the one place a linked pair comes off money in and
+  out.
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
   cross-check (`cross-check.ts`, also run per user by the valuation), un-adjustment, storage,
   refresh, FX, and pruning. Resolution tries candidates in the order of `candidateSymbols` in
