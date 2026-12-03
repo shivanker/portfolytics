@@ -10,6 +10,7 @@ import {
   yahooSymbolForFigiListing
 } from "@/lib/market-data/exchanges";
 import { nearlyAgree } from "@/lib/market-data/cross-check";
+import { withCanonicalIdentifiers } from "@/lib/market-data/facts";
 import { createEcbLookup } from "@/lib/market-data/fx";
 import { parseOpenFigiMapping } from "@/lib/market-data/providers/openfigi";
 import type { DailyBarsResult, FigiListing } from "@/lib/market-data/providers/types";
@@ -323,6 +324,17 @@ describe("choosing among candidates", () => {
       const classB = ownListingTest({ symbol: written, exchange: "NYSE" })!;
       expect([classB("QRS-B"), classB("QRS"), classB("QRS-A"), classB("QRS-B.L")], written).toEqual([true, false, false, false]);
     }
+    // A ledger ticker written with its venue's suffix names that listing, not a class.
+    const suffixed = ownListingTest({ symbol: "XYZ.L", exchange: null })!;
+    expect([suffixed("XYZ.L"), suffixed("XYZ"), suffixed("XYZ.MI"), suffixed("XYZ-L")]).toEqual([true, false, false, false]);
+    expect(ownListingTest({ symbol: "XYZ.L", exchange: "LSEETF" })!("XYZ.L")).toBe(true);
+    expect(ownListingTest({ symbol: "XYZ.SE", exchange: null })!("XYZ.SW")).toBe(true);
+    // On another venue the suffix reads as a class, as before.
+    const classL = ownListingTest({ symbol: "XYZ.L", exchange: "NYSE" })!;
+    expect([classL("XYZ-L"), classL("XYZ.L"), classL("XYZ")]).toEqual([true, false, false]);
+    // A trailing dot is not part of the ticker.
+    const dotted = ownListingTest({ symbol: "RR.", exchange: "XLON" })!;
+    expect([dotted("RR.L"), dotted("RR"), dotted("RR-.L")]).toEqual([true, false, false]);
     // Interactive Brokers' listing-exchange codes map to the venue's suffix.
     expect(["LSEETF", "IBIS2", "AEB", "SBF", "BVME.ETF", "ARCA"].map((code) => yahooSuffixForExchange(code))).toEqual([".L", ".DE", ".AS", ".PA", ".MI", ""]);
 
@@ -493,5 +505,30 @@ describe("trade-price cross-check", () => {
   it("skips anchors whose FX is missing", () => {
     const check = crossCheckTrades({ trades: [trade("2024-03-01", "50")], closes: [{ date: "2024-03-01", close: D("40") }], quoteCurrency: "GBP", timeZone: "Europe/London", fx: null });
     expect(check).toMatchObject({ anchors: 0, skipped: { noClose: 0, noFx: 1 } });
+  });
+});
+
+describe("market identifiers from the catalogue's canonical aliases", () => {
+  // Synthetic identifiers whose check digits agree.
+  const ISIN = "US0000WPRT01";
+  const OTHER_ISIN = "US0000WPXA04";
+  const alias = (aliasType: string, aliasValue: string, instrumentId = "i1") => ({ instrumentId, aliasType, aliasValue });
+
+  it("takes an ISIN learned after the instrument was created, so resolution searches by it", () => {
+    const bare = instrument({ symbol: "WPRT", exchange: "NYSE" });
+    expect(figiJobFor(bare)).toBeNull();
+    const learned = withCanonicalIdentifiers(bare, [alias("isin", ISIN), alias("isin", "US0000WPCH02", "i2")]);
+    expect(learned).toMatchObject({ isin: ISIN, figi: null });
+    expect(figiJobFor(learned)).toEqual({ idType: "ID_ISIN", idValue: ISIN });
+    expect(isinSearchFor(learned)).toBe(ISIN);
+    expect(withCanonicalIdentifiers(bare, [alias("figi", "BBG000WPXC05")]).figi).toBe("BBG000WPXC05");
+  });
+
+  it("keeps the column over a disagreeing alias, and takes nothing from aliases that disagree or are not of their shape", () => {
+    expect(withCanonicalIdentifiers(instrument({ isin: ISIN }), [alias("isin", OTHER_ISIN)]).isin).toBe(ISIN);
+    expect(withCanonicalIdentifiers(instrument({}), [alias("isin", ISIN), alias("isin", OTHER_ISIN)]).isin).toBeNull();
+    expect(withCanonicalIdentifiers(instrument({}), [alias("isin", "US0000WPRT02")]).isin).toBeNull();
+    const unchanged = instrument({ isin: ISIN });
+    expect(withCanonicalIdentifiers(unchanged, [alias("isin", ISIN)])).toBe(unchanged);
   });
 });

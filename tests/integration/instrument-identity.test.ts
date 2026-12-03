@@ -385,6 +385,40 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     ).resolves.toMatchObject({ status: "RESOLVED", instrumentId: first });
   });
 
+  it("refuses an ISIN that names one instrument with a broker's ticker that another holds, and keeps two brokers' tickers for one share", async () => {
+    // Trading 212 already names two shares by its own tickers: WPXA for one, WPOT for the other.
+    await importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-xa"));
+    await importT212(t212(RT.isin, "WPOT", "WP22 Other Corp", "wp22-ot"));
+    const [xa] = await instrumentsWithIsin(XA.isin);
+    const [other] = await instrumentsWithIsin(RT.isin);
+    expect(xa.id).not.toBe(other.id);
+
+    // A row naming the first by its ISIN under the broker's ticker for the second: the broker says it is another security.
+    const identity: InstrumentIdentity = { symbol: "WPOT", isin: XA.isin, aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "WPOT" }] };
+    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toEqual({ status: "CONTRADICTORY", fields: ["symbol"] });
+    await expect(prisma.$transaction((tx) => resolveInstrument(tx, identity))).rejects.toMatchObject({ status: 409 });
+    expect(await aliasesOf(other.id)).toContain("trading212/symbol/WPOT");
+    expect(await aliasesOf(xa.id)).not.toContain("canonical/symbol/WPOT");
+
+    // A bare ticker another instrument holds is still no conflict: it is only left unattached.
+    await expect(findInstrumentByIdentity(prisma, { symbol: "WPOT", isin: XA.isin })).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [] });
+    // Another catalogue broker's own ticker for the same share resolves to it and is attached.
+    await expect(
+      findInstrumentByIdentity(prisma, { symbol: "WPXA", isin: XA.isin, aliases: [{ source: "schwab", aliasType: "symbol", aliasValue: "WPXA" }] })
+    ).resolves.toMatchObject({ status: "RESOLVED", instrumentId: xa.id });
+  });
+
+  it("looks up, attaches, and stores the text its check passed, not the text as given", async () => {
+    const created = await prisma.$transaction((tx) =>
+      resolveInstrument(tx, { symbol: "  WPNF ", name: "WP22 Padded Corp\n", isin: ` ${XA.isin.toLowerCase()} `, exchange: "NYSE", currency: "USD" })
+    );
+    expect(created).toMatchObject({ symbol: "WPNF", name: "WP22 Padded Corp", isin: XA.isin });
+    expect(await aliasesOf(created!.id)).toEqual([`canonical/isin/${XA.isin}`, "canonical/symbol/WPNF:NYSE"]);
+    // The same share written without the padding is the same instrument, and so is the padded text again.
+    await expect(findInstrumentByIdentity(prisma, { symbol: "WPNF", exchange: "NYSE" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: created!.id });
+    await expect(findInstrumentByIdentity(prisma, { symbol: " WPNF", exchange: "NYSE" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: created!.id });
+  });
+
   it("refuses to create an instrument it could never find again (review finding 3)", async () => {
     const before = await prisma.instrument.count();
     for (const identity of [

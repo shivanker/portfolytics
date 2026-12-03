@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   aliasProblem,
   checkInstrumentIdentity,
+  normalizeInstrumentIdentity,
   checkInstrumentText,
   isAssetType,
   isContractId,
@@ -125,8 +126,9 @@ describe("the catalogue's write boundary (WP22, review finding 4)", () => {
         { source: "my-broker", aliasType: "anything", aliasValue: "free text" }
       ]
     };
-    expect(checkInstrumentIdentity(good)).toEqual({ ok: true });
-    expect(checkInstrumentIdentity({ symbol: "ABC", exchange: "" })).toEqual({ ok: true });
+    // What passed is returned in the form the catalogue stores: identifiers upper-cased.
+    expect(checkInstrumentIdentity(good)).toEqual({ ok: true, identity: { ...good, isin: "US00000ABC09", figi: "BBG000TST004" } });
+    expect(checkInstrumentIdentity({ symbol: "ABC", exchange: "" })).toEqual({ ok: true, identity: { symbol: "ABC", exchange: "" } });
     const reason = (change: Record<string, unknown>) => {
       const checked = checkInstrumentIdentity({ ...good, ...change });
       return checked.ok ? null : checked.reason;
@@ -141,6 +143,17 @@ describe("the catalogue's write boundary (WP22, review finding 4)", () => {
     expect(reason({ name: "x".repeat(121) })).toContain("longer than 120 characters");
     expect(reason({ aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "not digits" }] })).toContain("not of its shape");
     expect(reason({ aliases: [{ source: "trading212", aliasType: "isin", aliasValue: "US00000ABC09" }] })).toContain("is not a kind of alias");
+  });
+
+  it("returns the text it checked, never the text as given", () => {
+    // A symbol and name with surrounding white space, a line break ending the name: the checked
+    // identity, the one the catalogue looks up and stores, is the trimmed text.
+    const checked = checkInstrumentIdentity({ symbol: "  ABC  ", name: "ABC Corp\n", isin: " us00000abc09 ", cusip: "", exchange: "NYSE" });
+    expect(checked).toEqual({ ok: true, identity: { symbol: "ABC", name: "ABC Corp", isin: "US00000ABC09", exchange: "NYSE" } });
+    expect(normalizeInstrumentIdentity({ symbol: " ", name: "\t" })).toEqual({});
+    // A control character inside the name is still refused.
+    const refused = checkInstrumentIdentity({ symbol: "ABC", name: "ABC\nCorp" });
+    expect(refused.ok).toBe(false);
   });
 });
 
