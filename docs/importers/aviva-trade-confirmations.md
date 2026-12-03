@@ -189,11 +189,11 @@ would differ and the batches to roll back first.
 ## What is matched, and how
 
 Each trade is looked for among the `BUY` and `SELL` rows the plan's account already holds, from any
-source (the yearly statements, a Snowball export, the other kind of Aviva evidence), except rows
-this loader wrote from the same kind of evidence.
+source: the yearly statements, a Snowball export, and rows this loader wrote earlier from either
+kind of Aviva evidence.
 
-- **By order reference first.** A row this loader wrote from the other kind of evidence records
-  its order. It answers only for that order, and only when it agrees exactly: the same fund, side,
+- **By order reference first.** A row this loader wrote, from a confirmation or a history, records
+  its order in its identity. It answers only for that order, and only when it agrees exactly: the same fund, side,
   units, and value, and a date within five days. An order whose row disagrees is a problem, not a
   new trade. A trade with another order number but the economics of such a row (by the test
   below, within five days) is a problem too (a lookalike): it may be the same trade under a
@@ -214,9 +214,10 @@ this loader wrote from the same kind of evidence.
 
 A trade with no row is new.
 
-Rows this loader wrote earlier from the same kind of evidence are left out of that search on
-purpose: a re-run finds them by their import identity instead, counts them as loaded by an earlier
-run, and writes nothing.
+A re-run therefore finds the trades it loaded before by their order, counts them as loaded by an
+earlier run, and writes nothing, after checking that their stored legs are the legs the profile
+writes now (above). The same order arriving with another side, units, or value is refused, not
+loaded as a second trade.
 
 ## What is checked
 
