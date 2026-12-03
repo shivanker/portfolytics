@@ -294,10 +294,24 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
     record. Named switches write no cash rows, other sales up to `chargeSalesUpTo` are charges
     (a `FEE`), and a larger sale outside a switch stops the import.
 - `src/lib/ledger/broker-snapshot-file.ts`: a broker's positions and cash from a JSON file,
-  checked offline, set beside the ledger's, and recorded through `ingestManualSnapshot`
-  (`scripts/record-broker-snapshot.ts`). Manual evidence names a position by exactly one of
-  `instrumentId`, `isin`, `figi`, or `symbol`, resolved only among instruments the user has
-  traded or evidenced.
+  checked offline, set beside the ledger's holdings as of the file's `asOf`, and recorded
+  through `ingestManualSnapshot` (`scripts/record-broker-snapshot.ts`). Manual evidence names a
+  position by exactly one of `instrumentId`, `isin`, `figi`, or `symbol` (canonical aliases
+  included), resolved only among instruments the user has traded or evidenced. A currency must
+  be an upper-case ISO code (pence are given as pounds).
+- `src/lib/import/loader-commit.ts`: how the command-line loaders and corrections commit
+  (`planLoaderBatches`, `stageAndCommit`). Every file is staged, then all commit in one
+  transaction after the loader's check runs again inside it. "Nothing new" means every row is
+  an exact duplicate. On a refusal nothing is written and the staged batches are discarded
+  (`LoaderCommitRefused`). `commitImportBatch` in `ingestion.ts` takes `expect` (`ALL_NEW` or
+  `NEW_OR_DUPLICATE`): a row that classifies otherwise at commit throws `CommitRefused` and
+  writes nothing; `commitImportBatches` commits several staged batches in one transaction with
+  `before` and `after` checks.
+- `src/lib/import/statement-cli.ts`: the logic of `scripts/import-statement.ts`
+  (`importStatementFiles`). Files commit one at a time under `NEW_OR_DUPLICATE`; it exits
+  non-zero on a check that could not commit, and withholds figures without `--show-figures`.
+  `tests/integration/helpers/race.ts` (`racingClient`) changes the ledger just before the next
+  serializable transaction, for commit-time race tests.
 - `src/lib/ledger/transfer-links.ts`: transfers between the user's own accounts. Suggestions
   pair a withdrawal and a deposit of the same amount and currency in different accounts up to
   four days apart (`suggestTransferPairs`); `transferPairProblem` checks a pair when it is
