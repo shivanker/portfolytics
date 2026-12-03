@@ -354,7 +354,7 @@ export function avivaNoteTransactions(
   trades: Array<AvivaNoteTrade & { isin: string }>,
   options: { account: CanonicalAccount; funds: Record<string, AvivaNoteFundHint>; internalCash?: InternalCashOptions }
 ): CanonicalTransaction[] {
-  const internalCash = createInternalCash(options.internalCash);
+  const internalCash = createInternalCash(options.internalCash, { currency: "GBP" });
   const ordered = [...trades].sort((a, b) => a.executedOn.localeCompare(b.executedOn) || a.orderReference.localeCompare(b.orderReference));
   const emittedOnDate = new Map<string, number>();
   const transactions: CanonicalTransaction[] = [];
@@ -403,7 +403,7 @@ export function avivaNoteTransactions(
       });
     };
     const trading = { quantity: trade.units.toFixed(), price: trade.price.toFixed(), instrument };
-    const leg = internalCash.legFor({ date: trade.executedOn, fund: trade.isin, side: trade.side, value: trade.value });
+    const leg = internalCash.legFor({ date: trade.executedOn, fund: trade.isin, side: trade.side, value: trade.value, currency: "GBP" });
     if (trade.side === "BUY") {
       if (leg.kind === "EXTERNAL") {
         emit(
@@ -488,7 +488,7 @@ function checkProfile(profile: AvivaContractNoteProfile): { account: CanonicalAc
     if (fund.figi !== undefined && !isFigi(fund.figi)) problems.push(`the profile's FIGI for fund ${isin} is not twelve upper-case letters and digits`);
   }
   try {
-    createInternalCash(profile.internalCash);
+    if (profile.internalCash) createInternalCash(profile.internalCash, { currency: "GBP" });
   } catch (error) {
     problems.push(`the profile's internalCash: ${error instanceof Error ? error.message : "unreadable"}`);
   }

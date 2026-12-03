@@ -250,7 +250,7 @@ describe("avivaNoteTransactions", () => {
       }
     ];
     // The named purchase must match a trade's value to the penny; here none does, so it is a contribution.
-    const rows = avivaNoteTransactions(trades, { account, funds, internalCash: { switches } });
+    const rows = avivaNoteTransactions(trades, { account, funds, internalCash: { switches, chargeSalesUpTo: "50.00" } });
     expect(rows.map((tx) => tx.type).slice(0, 2)).toEqual([TransactionType.SELL, TransactionType.DEPOSIT]);
     expect(rows[0].metadata).toMatchObject({ avivaNote: { rule: expect.stringContaining("Out of the global fund") } });
   });
@@ -387,7 +387,7 @@ describe("the offline checks", () => {
     const misfit = checkAvivaContractNotes([], profile({
       account: { ...profile().account, institutionSlug: "pension" },
       funds: { GB00BBBBBBB3: { name: "Bad check digit" }, [LISTED]: { name: "x".repeat(121) } },
-      internalCash: { switches: [{ note: "Unbalanced", trades: [{ date: "2025-01-02", fund: LISTED, side: "SELL", value: "1.00" }, { date: "2025-01-02", fund: OWN, side: "BUY", value: "2.00" }] }] }
+      internalCash: { switches: [{ note: "Unbalanced", trades: [{ date: "2025-01-02", fund: LISTED, side: "SELL", value: "1.00" }, { date: "2025-01-02", fund: OWN, side: "BUY", value: "2.00" }] }], chargeSalesUpTo: "1.00" }
     }));
     expect(misfit.problems).toEqual([
       'the profile\'s institutionSlug is "pension"; an Aviva workplace pension belongs to the catalogue institution "aviva_mymoney"',

@@ -43,11 +43,11 @@ describe("Snowball exports for accounts without a cash record", () => {
     );
 
     expect(summary(result).slice(2)).toEqual([
-      [TransactionType.SELL, "3355.92", "2022-09-08T12:00:00.000Z"],
-      [TransactionType.WITHDRAWAL, "-3355.92", "2022-09-08T12:00:01.000Z"]
+      [TransactionType.SELL, "3355.92", "2022-09-08T12:00:01.000Z"],
+      [TransactionType.WITHDRAWAL, "-3355.92", "2022-09-08T12:00:02.000Z"]
     ]);
     expect(result.transactions[2].fees).toBe("0.08");
-    expect(result.positions).toEqual([{ symbol: "TWTR", quantity: expect.anything() }]);
+    expect(result.positions).toEqual([{ symbol: "TWTR", instrument: expect.objectContaining({ symbol: "TWTR", exchange: "NYSE" }), quantity: expect.anything() }]);
     expect(result.positions[0].quantity.isZero()).toBe(true);
   });
 
@@ -94,15 +94,17 @@ describe("Snowball exports for accounts without a cash record", () => {
     expect(held.heldOut.map((row) => row.symbol)).toEqual(["SYNA", "SYNB"]);
     expect(kept.heldOut).toEqual([]);
     expect(kept.transactions.map((tx) => [tx.type, tx.amount, tx.tradeDate.toISOString()])).toEqual([
-      [TransactionType.DIVIDEND, "41.2", "2021-03-30T12:00:00.000Z"],
-      [TransactionType.WITHDRAWAL, "-41.2", "2021-03-30T12:00:01.000Z"],
-      [TransactionType.DEPOSIT, "1010", "2023-04-12T12:00:00.000Z"],
-      [TransactionType.BUY, "-1010", "2023-04-12T12:00:01.000Z"],
+      // Each row owns three seconds of its day (the leg before the trade, the trade, the leg
+      // after it); a kept dividend takes a slot after every row of its day.
+      [TransactionType.DIVIDEND, "41.2", "2021-03-30T12:00:04.000Z"],
+      [TransactionType.WITHDRAWAL, "-41.2", "2021-03-30T12:00:05.000Z"],
+      [TransactionType.DEPOSIT, "1010", "2023-04-12T12:00:03.000Z"],
+      [TransactionType.BUY, "-1010", "2023-04-12T12:00:04.000Z"],
       // Kept dividends come after the day's other rows, though the file lists this one first.
-      [TransactionType.DIVIDEND, "12.34", "2023-04-12T12:00:02.000Z"],
-      [TransactionType.WITHDRAWAL, "-12.34", "2023-04-12T12:00:03.000Z"],
-      [TransactionType.DIVIDEND, "3.3", "2025-10-20T12:00:00.000Z"],
-      [TransactionType.WITHDRAWAL, "-3.3", "2025-10-20T12:00:01.000Z"]
+      [TransactionType.DIVIDEND, "12.34", "2023-04-12T12:00:07.000Z"],
+      [TransactionType.WITHDRAWAL, "-12.34", "2023-04-12T12:00:08.000Z"],
+      [TransactionType.DIVIDEND, "3.3", "2025-10-20T12:00:01.000Z"],
+      [TransactionType.WITHDRAWAL, "-3.3", "2025-10-20T12:00:02.000Z"]
     ]);
     expect(kept.transactions[0].metadata).toMatchObject({ snowball: { rule: expect.stringContaining("no purchase of the shares that paid it") } });
     // The rows the file could already support keep their ids and times.
@@ -183,8 +185,8 @@ describe("Snowball exports for accounts without a cash record", () => {
       .transactions.map((tx) => tx.externalId);
 
     expect(new Set(first).size).toBe(4);
-    expect(first[0]).toBe("snowball:schwab:brokerage:2024-08-14:MSFT:BUY:400:1:0:1:deposit");
-    expect(first[3]).toBe("snowball:schwab:brokerage:2024-08-14:MSFT:BUY:400:1:0:2:buy");
+    expect(first[0]).toBe("snowball:schwab:brokerage:2024-08-14:MSFT:NASDAQ:USD:BUY:400:1:0:1:deposit");
+    expect(first[3]).toBe("snowball:schwab:brokerage:2024-08-14:MSFT:NASDAQ:USD:BUY:400:1:0:2:buy");
     expect(later.slice(2)).toEqual(first);
   });
 
@@ -266,7 +268,8 @@ describe("Snowball exports for accounts without a cash record", () => {
       [5, "DIVIDEND", "SUPERSEDED"]
     ]);
     expect(cut.positions.map((position) => [position.symbol, position.quantity.toFixed()])).toEqual([["SYNA", "0"]]);
-    expect(() => parseSnowballExport(csv(...rows), { account, supersededFrom: "03/10/2022" })).toThrow(/not a YYYY-MM-DD date/);
+    expect(() => parseSnowballExport(csv(...rows), { account, supersededFrom: "03/10/2022" })).toThrow(/not a real YYYY-MM-DD date/);
+    expect(() => parseSnowballExport(csv(...rows), { account, supersededFrom: "2022-02-30" })).toThrow(/not a real YYYY-MM-DD date/);
   });
 
   it("holds out rows up to the day the broker's own statements end, leaving later rows unchanged", () => {
@@ -288,7 +291,10 @@ describe("Snowball exports for accounts without a cash record", () => {
     // The rows held out still count towards what the file holds, so the sale is not oversold.
     expect(cut.oversold).toEqual([]);
     expect(cut.positions.map((position) => [position.symbol, position.quantity.toFixed()])).toEqual([["MSFT", "5"]]);
-    expect(() => parseSnowballExport(csv(...rows), { account, supersededThrough: "2 May 2022" })).toThrow(/not a YYYY-MM-DD date/);
+    expect(() => parseSnowballExport(csv(...rows), { account, supersededThrough: "2 May 2022" })).toThrow(/not a real YYYY-MM-DD date/);
+    // What the file holds when the statements hand over, for the loader to compare with the ledger.
+    expect(cut.handoff?.through).toBe("2022-05-02");
+    expect(cut.handoff?.positions.map((position) => [position.symbol, position.quantity.toFixed()])).toEqual([["MSFT", "20"]]);
   });
 
   describe("an account that pays nothing out", () => {
@@ -345,15 +351,24 @@ describe("Snowball exports for accounts without a cash record", () => {
       expect(result.transactions.some((tx) => tx.type === TransactionType.FEE)).toBe(false);
     });
 
+    it("gives every trade the same time whichever cash rule applies to it", () => {
+      const tradeTimes = (result: ReturnType<typeof run>) =>
+        result.transactions
+          .filter((tx) => tx.type === TransactionType.BUY || tx.type === TransactionType.SELL)
+          .map((tx) => [tx.externalId, tx.tradeDate.toISOString()]);
+      // A changed cash rule changes only the cash legs, so a re-run finds the trades as they were.
+      expect(tradeTimes(run({ switches, chargeSalesUpTo: "25.00" }))).toEqual(tradeTimes(run(undefined)));
+    });
+
     it("stops at a sale too large to be a charge that no switch names", () => {
       expect(() => run({ chargeSalesUpTo: "25.00" })).toThrow(/2025-02-18.*2200\.00.*above the largest charge sale/);
     });
 
     it("stops when a named switch trade is not in the file, or a switch does not balance", () => {
       const moved = [{ ...switches[0], trades: [{ ...switches[0].trades[0], date: "2025-02-17" }, ...switches[0].trades.slice(1)] }];
-      expect(() => run({ switches: moved })).toThrow(/names 1 switch trade\(s\) the file does not import.*2025-02-17 SELL/);
+      expect(() => run({ switches: moved, chargeSalesUpTo: "9999.00" })).toThrow(/names 1 switch trade\(s\) the file does not import.*2025-02-17 SELL/);
       const short = [{ ...switches[0], trades: switches[0].trades.slice(0, 2) }];
-      expect(() => run({ switches: short })).toThrow(/sales \(2200\.00\) and purchases \(1200\.00\) must be equal/);
+      expect(() => run({ switches: short, chargeSalesUpTo: "25.00" })).toThrow(/sales \(2200\.00\) and purchases \(1200\.00\) must be equal/);
     });
   });
 
@@ -371,7 +386,7 @@ describe("Snowball exports for accounts without a cash record", () => {
       expect(checked.accountKey).toBe("schwab:brokerage");
       expect(checked.account).toEqual({ institutionSlug: "schwab", durableKey: "brokerage", name: "Schwab", accountType: "GIA", currency: "USD" });
       expect(checked.parsed?.transactions.map((tx) => tx.type)).toEqual([TransactionType.DEPOSIT, TransactionType.BUY]);
-      expect(checked.cashLeft.toFixed()).toBe("0");
+      expect(checked.cashLeft.map((cash) => [cash.currency, cash.amount.toFixed()])).toEqual([["USD", "0"]]);
     });
 
     it("refuses an institution outside the catalogue and reports a file it cannot read", () => {
@@ -385,6 +400,133 @@ describe("Snowball exports for accounts without a cash record", () => {
     it("accepts the predecessor's profile keys and refuses unknown ones", () => {
       expect(() => profile({ supersededThrough: "2024-01-01", keepDividendsWithoutHolding: true, internalCash: { chargeSalesUpTo: "10.00" } })).not.toThrow();
       expect(() => profile({ cutoff: "2024-01-01" })).toThrow();
+    });
+  });
+
+  describe("reading values, dates, and identities strictly", () => {
+    const row = (event: string, date: string, symbol: string, price: string, quantity: string, currency = "USD", fee = "0", exchange = "NASDAQ", note = "") =>
+      `"${event}","${date} 00:00:00","${symbol}","${price}","${quantity}","${currency}","${fee}","${exchange}","","False","${note}"`;
+
+    it("reads GBp as pence and refuses it rather than taking pence for pounds", () => {
+      expect(() => parse(row("BUY", "2024-01-02", "SYNL", "250", "1", "GBp", "0", "LSE"))).toThrow(/Line 2: BUY is priced in pence \(GBp\)/);
+      expect(() => parse(row("BUY", "2024-01-02", "SYNL", "250", "1", "GBX", "0", "LSE"))).toThrow(/priced in pence/);
+    });
+
+    it("takes a blank FeeCurrency as the trade's currency, as Snowball's format defines it, and refuses another", () => {
+      const result = parse(row("BUY", "2024-01-02", "MSFT", "10", "1", "USD", "0.5"));
+      expect(result.transactions[1]).toMatchObject({ currency: "USD", fees: "0.5", amount: "-10.5" });
+      expect(() => parse(`"BUY","2024-01-02 00:00:00","MSFT","10","1","USD","0.5","NASDAQ","EUR","False",""`)).toThrow(/fee currency EUR differs from USD/);
+    });
+
+    it("refuses an exchange cell that is not an exchange code, and passes on a profile name exactly as checked", () => {
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "1", "1", "USD", "0", "bought in the app"))).toThrow(/Line 2: Exchange "bought in the app" is not an exchange code/);
+      const named = parseSnowballExport(csv(row("BUY", "2024-01-02", "MSFT", "1", "1")), { account, instruments: { MSFT: { name: " Synthetic Software Corp \t" } } });
+      expect(named.transactions[1].instrument).toMatchObject({ symbol: "MSFT", name: "Synthetic Software Corp", exchange: "NASDAQ" });
+    });
+
+    it("refuses impossible dates and times", () => {
+      expect(() => parse(row("BUY", "2024-02-30", "MSFT", "1", "1"))).toThrow(/Line 2: Date "2024-02-30 00:00:00" is not a real date and time/);
+      expect(() => parse(`"BUY","2024-01-02 25:00:00","MSFT","1","1","USD","0","NASDAQ","","False",""`)).toThrow(/not a real date and time/);
+      expect(() => snowballProfileSchema.parse({ account: { institutionSlug: "schwab", institutionName: "x", durableKey: "k", name: "n", accountType: "GIA", currency: "USD" }, supersededFrom: "2024-02-30" })).toThrow();
+    });
+
+    it("refuses a sale whose fee takes all its proceeds", () => {
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "10", "1"), row("SELL", "2024-01-03", "MSFT", "10", "1", "USD", "12"))).toThrow(
+        /Line 3: SELL leaves no positive proceeds after its fee \(-2\)/
+      );
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "10", "1"), row("SELL", "2024-01-03", "MSFT", "0.001", "1", "USD", "0"))).toThrow(/no positive proceeds/);
+    });
+
+    it("refuses a figure, or a split's shares, that the ledger cannot store exactly", () => {
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "1", "1000000000000000000000000"))).toThrow(/Line 2: Quantity "1000000000000000000000000" has more than 24 integer digits/);
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "1", "0.123456789011"), `"SPLIT","2024-03-01 03:00:00","MSFT","1.5","0","USD","0","NASDAQ","","",""`)).toThrow(
+        /Line 3: the split of MSFT adds 0\.0617283945055 shares, which has more than 12 decimal places/
+      );
+    });
+
+    it("counts physical lines, past blank lines and notes that span lines", () => {
+      const content = [HEADER, row("BUY", "2024-01-02", "MSFT", "1", "1", "USD", "0", "NASDAQ", "first line\nsecond line"), "", row("DIVIDEND", "2024-01-05", "SYNV", "0", "3")].join("\n");
+      const result = parseSnowballExport(content, { account });
+      expect(result.heldOut).toEqual([expect.objectContaining({ line: 5, symbol: "SYNV", reason: "DIVIDEND_WITHOUT_HOLDING" })]);
+      expect(result.transactions[0].metadata).toMatchObject({ snowball: { line: 2 } });
+      expect(parseSnowballExport(content.replace(/\n/g, "\r\n"), { account }).heldOut[0].line).toBe(5);
+    });
+
+    it("gives a day's rows the same ids and times whatever order the file lists them in", () => {
+      const a = row("BUY", "2024-05-01", "SYNA", "10", "2");
+      const b = row("BUY", "2024-05-01", "SYNB", "20", "1");
+      const key = (result: ReturnType<typeof parse>) => result.transactions.map((tx) => [tx.externalId, tx.tradeDate.toISOString(), tx.amount]).sort();
+      expect(key(parse(a, b))).toEqual(key(parse(b, a)));
+      // Rows that differ only in exchange are not copies of each other: each is the first of its kind.
+      const nyse = row("BUY", "2024-05-02", "SYNC", "5", "1", "USD", "0", "NYSE");
+      const nasdaq = row("BUY", "2024-05-02", "SYNC", "5", "1", "USD", "0", "NASDAQ");
+      const ids = (result: ReturnType<typeof parse>) => result.transactions.map((tx) => tx.externalId as string).filter((id) => id.includes(":NYSE:")).sort();
+      expect(ids(parse(nyse, nasdaq))).toEqual(ids(parse(nasdaq, nyse)));
+      expect(ids(parse(nyse, nasdaq))[0]).toBe("snowball:schwab:brokerage:2024-05-02:SYNC:NYSE:USD:BUY:5:1:0:1:buy");
+    });
+
+    it("holds out a dividend paid on the day of the first purchase, whichever comes first in the file", () => {
+      const buy = row("BUY", "2024-06-03", "SYND", "10", "5");
+      const dividend = row("DIVIDEND", "2024-06-03", "SYND", "0", "1.5");
+      for (const rows of [[buy, dividend], [dividend, buy]]) {
+        expect(parse(...rows).heldOut.map((held) => held.reason)).toEqual(["DIVIDEND_WITHOUT_HOLDING"]);
+      }
+    });
+
+    it("keeps holdings per instrument, so a split on one listing ignores another with the same ticker", () => {
+      const result = parse(
+        row("BUY", "2024-01-02", "SYNE", "10", "10", "USD", "0", "NYSE"),
+        row("BUY", "2024-01-03", "SYNE", "8", "5", "GBP", "0", "LSE"),
+        `"SPLIT","2024-02-01 03:00:00","SYNE","2","0","USD","0","NYSE","","",""`
+      );
+      const split = result.transactions.find((tx) => tx.type === TransactionType.SPLIT);
+      expect(split).toMatchObject({ quantity: "10", instrument: expect.objectContaining({ exchange: "NYSE" }) });
+      expect(result.positions.map((position) => [position.instrument.exchange, position.quantity.toFixed()])).toEqual([
+        ["NYSE", "20"],
+        ["LSE", "5"]
+      ]);
+    });
+
+    it("reads the rows that carry holdings across supersededThrough as strictly as rows it imports", () => {
+      const later = row("SELL", "2023-02-01", "MSFT", "20", "5");
+      expect(() => parseSnowballExport(csv(`"TRANSFER_IN","2022-03-01 00:00:00","MSFT","0","10","USD","0","NASDAQ","","False",""`, later), { account, supersededThrough: "2022-12-31" })).toThrow(
+        /Line 2: unsupported Snowball event "TRANSFER_IN" in the period supersededThrough covers/
+      );
+      expect(() => parseSnowballExport(csv(row("BUY", "2022-03-01", "MSFT", "-5", "10"), later), { account, supersededThrough: "2022-12-31" })).toThrow(/Line 2: BUY needs a positive price and quantity/);
+      expect(() => parseSnowballExport(csv(row("BUY", "2022-03-01", "MSFT", "5", "10", "USD", "0", "a note"), later), { account, supersededThrough: "2022-12-31" })).toThrow(/not an exchange code/);
+    });
+
+    it("refuses a switch whose legs are in different currencies, and internal cash on an account that is not a pension", () => {
+      const pensionProfile = (accountType: string) =>
+        snowballProfileSchema.parse({
+          account: { institutionSlug: "aviva_mymoney", institutionName: "Aviva", durableKey: "plan", name: "Pension test", accountType, currency: "GBP" },
+          internalCash: {
+            switches: [
+              {
+                note: "Across currencies",
+                trades: [
+                  { date: "2025-02-18", fund: "GB00B0000018", side: "SELL", value: "100.00" },
+                  { date: "2025-02-18", fund: "GB00B0000026", side: "BUY", value: "100.00" }
+                ]
+              }
+            ],
+            chargeSalesUpTo: "10.00"
+          }
+        });
+      const file = {
+        filename: "pension.csv",
+        content: csv(
+          row("BUY", "2025-01-02", "GB00B0000018", "100", "1", "USD", "0", "EUFUND"),
+          row("SELL", "2025-02-18", "GB00B0000018", "100", "1", "USD", "0", "EUFUND"),
+          row("BUY", "2025-02-18", "GB00B0000026", "100", "1", "GBP", "0", "EUFUND")
+        )
+      };
+      const checked = checkSnowballExport(file, pensionProfile("PENSION"));
+      expect(checked.parsed).toBeNull();
+      expect(checked.problems).toEqual([expect.stringMatching(/the sale of GB00B0000018 is in USD.*account's GBP/)]);
+      expect(checkSnowballExport({ filename: "x.csv", content: csv(row("BUY", "2025-01-02", "MSFT", "1", "1")) }, { ...pensionProfile("GIA"), internalCash: { chargeSalesUpTo: "10.00" } }).problems).toContain(
+        "the profile has internalCash, which says the account pays nothing out, but its accountType is GIA, not PENSION"
+      );
     });
   });
 });

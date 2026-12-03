@@ -12,7 +12,7 @@
  *     "supersededFrom"?: "YYYY-MM-DD", "supersededThrough"?: "YYYY-MM-DD",
  *     "keepDividendsWithoutHolding"?: true,
  *     "internalCash"?: { "switches"?: [ { "note", "trades": [ { "date", "fund", "side", "value" } ] } ],
- *                        "chargeSalesUpTo"?: "50.00" } }
+ *                        "chargeSalesUpTo": "50.00" } }
  *
  * `institutionSlug` must be one of the institution catalogue's (src/lib/ledger/institutions.ts);
  * `institutionName` is accepted and not used. `supersededFrom` holds out every row dated on or
@@ -20,16 +20,21 @@
  * `supersededThrough` holds out every row dated on or before that day, for an account whose own
  * statements are loaded up to then. `keepDividendsWithoutHolding` imports dividends on shares the
  * file never recorded buying, which are otherwise held out. `internalCash` is for an account that
- * pays nothing out (a pension): the trades of each named switch get no deposit or withdrawal, and
- * every other sale pays a charge and gets a fee; a sale above `chargeSalesUpTo` stops the import.
+ * pays nothing out (`accountType` PENSION): the trades of each named switch get no deposit or
+ * withdrawal, and every other sale pays a charge and gets a fee; `chargeSalesUpTo` is required,
+ * and a sale above it stops the import.
  * docs/importers/snowball.md explains each.
  *
  * Without --user this is the offline check: it reads the file under the profile and prints
  * counts, touching no database. With --user it also checks the rows against that user's ledger
- * (read-only) and prints what would be imported, what is held out and why, and the positions the
- * file ends with. With --commit it stores the exact file as a raw occurrence, stages a batch, and
- * commits it. Re-running the same or a newer export imports only rows the ledger does not have.
- * Undo with scripts/rollback-import-batch.ts.
+ * (read-only): the file's holdings at `supersededThrough` against the ledger's, no row of another
+ * source in the file's period, and no Snowball row of an earlier run that this run would not
+ * write. It prints what would be imported, what is held out and why, and the positions the file
+ * ends with. With --commit it stores the exact file as a raw occurrence, stages a batch, and
+ * commits it. Re-running the same export, or a newer one that only adds rows, imports only rows
+ * the ledger does not have; a re-run that would write any row differently (another cutoff, a
+ * corrected export, a changed cash rule) is refused until the earlier batch is rolled back with
+ * scripts/rollback-import-batch.ts.
  *
  * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
  * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
@@ -95,7 +100,7 @@ async function main() {
 
     console.log(`Ledger:      account ${check.account}; classified ${Object.entries(check.dispositions).map(([key, count]) => `${key}=${count}`).join(" ") || "none"}`);
     console.log(`Deposits ${sum("DEPOSIT").toFixed(2)}  withdrawals ${sum("WITHDRAWAL").toFixed(2)}  fees ${sum("FEE").toFixed(2)}  ` +
-      `dividends ${sum("DIVIDEND").toFixed(2)}  cash left ${checked.cashLeft.toFixed(2)}`);
+      `dividends ${sum("DIVIDEND").toFixed(2)}  cash left ${checked.cashLeft.map((cash) => `${cash.amount.toFixed(2)} ${cash.currency}`).join(", ") || "none"}`);
     console.log(`Instruments (${check.instruments.length}):`);
     for (const instrument of check.instruments) {
       const extra = instrument.status === "existing" ? (instrument.adds.length ? `  (adds ${instrument.adds.join(", ")})` : "") : instrument.figi ? `  figi=${instrument.figi}` : "";
@@ -107,7 +112,8 @@ async function main() {
     }
     console.log("Positions the file ends with:");
     for (const position of checked.parsed?.positions ?? []) {
-      if (!position.quantity.isZero()) console.log(`  ${position.symbol.padEnd(14)} ${position.quantity.toFixed()}`);
+      const where = position.instrument.exchange ? `:${position.instrument.exchange}` : "";
+      if (!position.quantity.isZero()) console.log(`  ${`${position.symbol}${where}`.padEnd(20)} ${position.quantity.toFixed()}`);
     }
     if (checked.parsed?.oversold.length) {
       console.log(`Rows that leave a negative quantity (${checked.parsed.oversold.length}):`);
