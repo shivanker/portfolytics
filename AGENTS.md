@@ -120,9 +120,28 @@ day's market price, and say which was used in the row's evidence.
   cost.
 - Sales mirror it: in an account whose source has no cash position, record the `SELL`
   followed immediately by a `WITHDRAWAL` of the proceeds on the same date.
-- Dividends in such an account are currently withdrawn as they are paid, so the account never
-  holds cash. This is a provisional extension of the sale rule; reinvested dividends are not
-  modelled yet.
+- It also covers what an account already held when its record begins: one `DEPOSIT` of the
+  holdings' value and a `BUY` of each at that day's price, on the first day of the record
+  (the Hargreaves Lansdown importer's opening).
+- A pension pays nothing out, so neither half applies to money that never left it. A fund
+  switch gets no `DEPOSIT` and no `WITHDRAWAL`: the sale's proceeds stay in the account as cash
+  and pay for the purchases. A sale of units to pay the provider's charge is the `SELL`
+  followed by a `FEE` for its proceeds. The source does not say which sale is which, so the
+  account's profile does (`internalCash`, `src/lib/import/internal-cash.ts`): it names each
+  switch trade by trade and gives the largest sale that can be a charge, and a larger sale that
+  is not in a named switch stops the import.
+- An account loaded from a source with a cash record carries real cash, and the rule then
+  covers only the shares that arrive with no cash paid (a share-award vest in the Schwab
+  importer: a deposit plus purchase on the vest date at the vest's stated fair market value).
+- Tax taken from the account in cash on a vest comes off that vest's `DEPOSIT`: the money was
+  never the account holder's. The `BUY` stays at the vest's whole value and the tax writes no
+  row of its own: not a `WITHDRAWAL`, which would count the tax as money in and out, and not a
+  `TAX` row, which would count it as a cost of investing. The account's cash is then short by
+  the tax until the shares are sold; that is expected. A vest that arrives already net of
+  shares withheld for tax needs nothing.
+- Dividends in an account loaded from a source without a cash record are currently withdrawn
+  as they are paid, so the account never holds cash. This is a provisional extension of the
+  sale rule; reinvested dividends are not modelled there.
 
 ## Version Control Discipline
 
@@ -252,6 +271,17 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
     its own summary and all of them as a chain from the plan's opening
     (`scripts/import-aviva-statements.ts`). `pdf-text.ts` (`readStatementText`) runs the host's
     `pdftotext`, for command-line loaders only; the app never does.
+  - `src/lib/import/snowball.ts` and `snowball-load.ts`: Snowball Analytics exports for an
+    account without a cash record, with per-profile cutoffs (`supersededFrom`,
+    `supersededThrough`), kept dividends without a holding, and a pension's internal cash
+    (`scripts/import-snowball.ts`; offline without `--user`).
+  - `src/lib/import/aviva-contract-note.ts` and `aviva-contract-note-load.ts`: Aviva trade
+    confirmations (`pdftotext` text) or a transcribed transaction history, for months no yearly
+    statement covers; each trade is matched against the plan's ledger rows through the vault
+    and only the rest are loaded (`scripts/import-aviva-contract-notes.ts`).
+  - `src/lib/import/internal-cash.ts`: a pension's cash legs for a source without a cash
+    record. Named switches write no cash rows, other sales up to `chargeSalesUpTo` are charges
+    (a `FEE`), and a larger sale outside a switch stops the import.
 - `src/lib/ledger/broker-snapshot-file.ts`: a broker's positions and cash from a JSON file,
   checked offline, set beside the ledger's, and recorded through `ingestManualSnapshot`
   (`scripts/record-broker-snapshot.ts`). Manual evidence names a position by exactly one of
@@ -362,7 +392,7 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   the first user and prints the recovery code once; `check-ibkr-statement.ts` checks
   Interactive Brokers statements offline through the registry, each against itself and several
   as a chain; `import-statement.ts` runs files of a registry format through the same preview,
-  self-check, and commit as an upload in the app; `import-snowball.ts`, `import-schwab.ts`,
+  self-check, and commit as an upload in the app; `import-snowball.ts`, `import-aviva-contract-notes.ts`, `import-schwab.ts`,
   `import-hargreaves.ts`, `import-aviva-statements.ts`, and `import-corrections.ts`
   (`--new-instruments` to add one named by ISIN or FIGI) are the script-only importers;
   `record-broker-snapshot.ts` records a broker's positions and cash from a file; `test-integration.sh` is behind

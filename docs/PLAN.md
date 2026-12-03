@@ -86,7 +86,7 @@ an unlocked script, never by an operator alone.
 | WP15 | Charles Schwab importer | done |
 | WP16 | Hargreaves Lansdown importer; broker positions and cash from a file | done |
 | WP17 | Aviva pension statements importer | done |
-| WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | in progress |
+| WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | done |
 | WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | in progress |
 | WP20 | Security review of WP12 to WP18, and fixes | in progress |
 | WP21 | Publication: contributing guide, security contact, continuous integration | in progress |
@@ -1249,3 +1249,22 @@ money out. The app now suggests such pairs and the user approves them
   preferred pairs, not of every candidate.
 - Tests: 34 unit tests and a ten-case Postgres suite through real imports, plus transfer cases
   in the vault guardrails, the export, and the log canary.
+
+## WP18: internal cash, Snowball rules, and Aviva trade confirmations (done 2026-12-03)
+
+- **Internal cash** (`src/lib/import/internal-cash.ts`): in a pension loaded from a source
+  without a cash record, a fund switch named in the profile writes no deposit or withdrawal,
+  and a sale up to the profile's limit is a charge (a `SELL` then a `FEE`). A larger sale that
+  is not in a named switch stops the import.
+- **Snowball** (`docs/importers/snowball.md`): per-profile cutoffs, so rows a better source
+  now covers are held out; kept dividends without a holding; a pension's internal cash; an
+  offline check; and a loader through the vault that stores the raw file first.
+- **Aviva trade confirmations** (`docs/importers/aviva-trade-confirmations.md`): reads the
+  confirmations, or a transcribed transaction history, for months no yearly statement covers,
+  matches each trade against the plan's ledger rows, and loads only the rest.
+- Both loaders refuse a profile whose institution is not in the catalogue, and both are
+  stricter than what they were ported from about decimal places and identifiers.
+- Limits: any sale up to the charge limit that is not in a named switch is taken as a charge;
+  a switch whose legs come from two sources is not balanced across them; a history trade in a
+  fund whose profile entry gives no settlement lag is refused.
+- Tests: 40 new unit tests and two Postgres suites (nine cases) with a vault user.

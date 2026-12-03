@@ -136,8 +136,8 @@ and a yearly statement's text is far below both.
 
 A yearly statement arrives once a year. In between, the trades come from Aviva's trade
 confirmations ("Contract note" or "Deal confirmation notice" PDFs), loaded by a separate
-importer that reads the same profile and the same `pdftotext` text (not yet in this repository;
-it is ported in WP18). A confirmation has no cash record, so that importer records its trades
+importer that reads the same profile and the same `pdftotext` text
+(`aviva-trade-confirmations.md`). A confirmation has no cash record, so that importer records its trades
 under the rule for acquisitions without one, with ids of its own. When the next yearly statement
 arrives, roll the confirmation batches for its year back with `scripts/rollback-import-batch.ts`,
 then load the statement, so the year rests on the statement's complete record: this loader
