@@ -30,7 +30,7 @@ import { detectFormats, getFormat, StatementFormatError, type ParsedStatement, t
 import type { SelfCheck } from "@/lib/import/formats/types";
 import {
   readStatementSummary,
-  ROW_IDENTITY_FORMATS,
+  ROW_IDENTITY_SINCE,
   STATEMENT_SUMMARY_VERSION,
   type CanonicalAccountJson,
   type StagedEvidence,
@@ -128,22 +128,23 @@ async function accountForChoice(prisma: PrismaClient, vault: VaultContext, forma
 }
 
 /**
- * Refuses a file of a format whose row identities changed in WP10 for an account that holds a
- * committed import of such a format staged under the earlier rules: some of the file's rows would
- * get identities the ledger's copies do not have, and be added twice. Rolling those imports back
- * and importing their files again puts the whole account under one set of rules.
+ * Refuses a file of a format whose row identities changed (`ROW_IDENTITY_SINCE`) for an account
+ * that holds a committed import of such a format staged under the earlier rules: some of the
+ * file's rows would get identities the ledger's copies do not have, and be added twice. Rolling
+ * those imports back and importing their files again puts the whole account under one set of rules.
  */
 async function refuseEarlierIdentityRules(prisma: PrismaClient, vault: VaultContext, format: StatementFormat, account: CanonicalAccount) {
-  if (!ROW_IDENTITY_FORMATS.has(format.id)) return;
+  if (!ROW_IDENTITY_SINCE.has(format.id)) return;
   const key = ledgerAccountKey(account);
   const earlier = (await listImportBatches(prisma, vault)).filter((batch) => {
     if (batch.status !== ImportBatchStatus.COMMITTED) return false;
     const summary = readStatementSummary(batch.statement);
-    return summary?.version === 1 && ROW_IDENTITY_FORMATS.has(summary.format) && summary.accounts.some((a) => a.accountKey === key);
+    const since = summary ? ROW_IDENTITY_SINCE.get(summary.format) : undefined;
+    return summary !== null && since !== undefined && summary.version < since && summary.accounts.some((a) => a.accountKey === key);
   });
   if (earlier.length) {
     throw bad(
-      `This account has ${earlier.length === 1 ? "an import" : `${earlier.length} imports`} made before the importer changed how it identifies rows without an id (${earlier
+      `This account has ${earlier.length === 1 ? "an import" : `${earlier.length} imports`} made before the importer changed how it identifies rows (${earlier
         .map((batch) => batch.filename ?? "unnamed file")
         .join(", ")}). Roll ${earlier.length === 1 ? "it" : "them"} back on the Imports page and import ${earlier.length === 1 ? "that file" : "those files"} again first, so no row is counted twice.`,
       409
@@ -208,12 +209,12 @@ function instrumentKeys(instrument: unknown): string[] {
 
 /**
  * How a statement's opening differs from the ending evidence of the account's previous statement
- * (cash per currency, and positions when both are complete), one phrase per difference.
+ * (cash and positions, each when both sides state it in full), one phrase per difference.
  */
 function openingDifferences(previous: StagedEvidence | undefined, opening: NonNullable<ParsedStatement["openingBalances"]>[number]): string[] {
   if (!previous) return [];
   const differences: string[] = [];
-  if (previous.cash) {
+  if (previous.cash && opening.cashComplete) {
     const ended = new Map(previous.cash.map((line) => [line.currency, D(line.balance)]));
     const opens = new Map(opening.cash.map((line) => [line.currency, D(line.balance)]));
     for (const currency of [...new Set([...ended.keys(), ...opens.keys()])].sort()) {
@@ -234,6 +235,15 @@ function openingDifferences(previous: StagedEvidence | undefined, opening: NonNu
     for (const entry of unmatched) if (!entry.quantity.isZero()) differences.push(`${entry.label} ended at ${entry.quantity.toFixed()} and opens at 0`);
   }
   return differences;
+}
+
+/**
+ * A committed statement's ending evidence for an account, when the ledger accepted it (stored, or
+ * equal to a set already stored). Evidence that conflicted with a stored set was never stored, so
+ * an opening is not compared with it.
+ */
+function acceptedEvidence(summary: StatementSummary, accountKey: string): StagedEvidence | undefined {
+  return summary.evidence.find((ev) => ev.accountKey === accountKey && (ev.result?.disposition === "STORED" || ev.result?.disposition === "DUPLICATE"));
 }
 
 function positionLabel(instrument: unknown): string {
@@ -353,6 +363,8 @@ export async function previewStatementUpload(prisma: PrismaClient, vault: VaultC
   if (parsed && parsed.transactions.length + parsed.heldOut.length > MAX_STATEMENT_ROWS) {
     throw bad(`The file has more than ${MAX_STATEMENT_ROWS.toLocaleString("en-GB")} rows. Export a shorter period and upload each file separately.`, 413);
   }
+  // A file that names its own account is known only once read; still refused before it is stored.
+  if (parsed && format.identifiesAccount) for (const account of parsed.accounts) await refuseEarlierIdentityRules(prisma, vault, format, account);
 
   const raw = await createRawPayload(prisma, vault, {
     kind: RawPayloadKind.CSV_TEXT,
@@ -450,9 +462,11 @@ async function stageParsed(
       .map((batch) => readStatementSummary(batch.statement))
       .filter((summary): summary is StatementSummary => summary !== null && summary.format === format.id && summary.period !== null && summary.period.to < period.from);
     for (const opening of parsed.openingBalances) {
-      const previous = committed
-        .filter((summary) => summary.accounts.some((account) => account.accountKey === opening.accountKey))
-        .sort((a, b) => (a.period!.to < b.period!.to ? 1 : a.period!.to > b.period!.to ? -1 : 0))[0];
+      const candidates = committed.filter((summary) => summary.accounts.some((account) => account.accountKey === opening.accountKey));
+      const lastEnd = candidates.reduce<string | null>((latest, summary) => (latest === null || summary.period!.to > latest ? summary.period!.to : latest), null);
+      // Of the statements ending on that day, the one whose ending evidence the ledger accepted.
+      const ending = candidates.filter((summary) => summary.period!.to === lastEnd);
+      const previous = ending.find((summary) => acceptedEvidence(summary, opening.accountKey)) ?? ending[0];
       if (!previous?.period) continue;
       const name = parsed.accounts.find((account) => ledgerAccountKey(account) === opening.accountKey)?.name ?? "this account";
       if (nextDay(previous.period.to) !== period.from) {
@@ -461,7 +475,7 @@ async function stageParsed(
         );
         continue;
       }
-      const differences = openingDifferences(previous.evidence.find((ev) => ev.accountKey === opening.accountKey), opening);
+      const differences = openingDifferences(acceptedEvidence(previous, opening.accountKey), opening);
       if (differences.length) {
         warnings.push(
           `This statement does not open where the previous statement of "${name}" (${previous.period.from} to ${previous.period.to}) ended: ${differences.join("; ")}. Check that both files belong to this account and that nothing between them is missing.`

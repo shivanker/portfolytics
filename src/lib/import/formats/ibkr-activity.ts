@@ -80,7 +80,7 @@ export const ibkrActivityStatement: StatementFormat = {
           opening: line.starting,
           computed: line.computed,
           reported: line.reported,
-          ok: line.computed.minus(line.reported).abs().lt("0.000001")
+          ok: line.stated && line.computed.minus(line.reported).abs().lt("0.000001")
         })),
         ...outcome.positions.map((line) => ({
           kind: "position" as const,
@@ -110,7 +110,7 @@ export const ibkrActivityStatement: StatementFormat = {
       ...Object.entries(result.ignored).map(([reason, count]) => `${count} ${reason} are not separate ledger rows.`),
       ...result.unknownColumns.map((column) => `Column not read: ${column}.`)
     ];
-    const missing = [result.openPositions.note, cash ? undefined : "The statement has no Cash Report, so it states no cash to store as evidence."].filter(Boolean);
+    const missing = [result.openPositions.note, cash ? undefined : result.endingCashNote].filter(Boolean);
 
     return {
       format: "ibkr-activity-statement",
@@ -131,9 +131,11 @@ export const ibkrActivityStatement: StatementFormat = {
       openingBalances: [
         {
           accountKey,
-          cash: result.cash.map((line) => ({ currency: line.currency, balance: decimalString(line.starting) })),
+          cash: result.openingCash.lines.map((line) => ({ currency: line.currency, balance: decimalString(line.balance) })),
+          cashComplete: result.openingCash.complete,
           positions: result.openingPositions.flatMap((line) => (line.instrument ? [{ label: line.symbol, instrument: line.instrument, quantity: decimalString(line.quantity) }] : [])),
-          positionsComplete: result.openingPositions.every((line) => line.instrument !== null)
+          // Complete only when the statement states its whole opening and every instrument in it can be named.
+          positionsComplete: result.openingComplete && result.openingPositions.every((line) => line.instrument !== null)
         }
       ],
       check

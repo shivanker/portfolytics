@@ -76,7 +76,8 @@ export type IbkrStatementInstrument = {
 
 export type IbkrHeldOutRow = { section: string; row: number; reason: string; text: string };
 
-export type IbkrCashLine = { currency: string; starting: Decimal; computed: Decimal; reported: Decimal };
+/** One currency's cash; `stated` is false when the Cash Report does not state its Starting Cash or Ending Cash (both then read as zero and the self-check fails). */
+export type IbkrCashLine = { currency: string; starting: Decimal; computed: Decimal; reported: Decimal; stated: boolean };
 /**
  * One instrument's position: `key` is the newest conid of the instrument (or `?` and the
  * statement's name for an instrument Financial Instrument Information does not describe), and
@@ -125,13 +126,22 @@ export type IbkrStatementResult = {
   periodTotals: CanonicalTransaction[];
   /** Ending positions (Open Positions summary rows of securities), and whether that list is the complete record. */
   openPositions: { rows: IbkrOpenPosition[]; complete: boolean; note?: string };
-  /** Ending cash per currency from the Cash Report, or null when it has none. */
+  /** Ending cash per currency from the Cash Report, or null unless it states every currency's ending cash in rows that were read. */
   endingCash: Array<{ currency: string; balance: Decimal }> | null;
+  /** Why `endingCash` is null. */
+  endingCashNote?: string;
+  /** The cash the statement opens with: the currencies whose Starting Cash it states, and whether that is every currency (a Cash Report read whole). */
+  openingCash: { lines: Array<{ currency: string; balance: Decimal }>; complete: boolean };
   /**
    * The positions the statement opens with (non-zero prior quantities), each with its instrument
    * as the rows name it, or null when that instrument's text cannot be read.
    */
   openingPositions: Array<{ symbol: string; key: string; quantity: Decimal; instrument: InstrumentIdentity | null }>;
+  /**
+   * Whether `openingPositions` is the statement's whole opening: the Mark-to-Market section is
+   * there, every row of it was read, and it opens with no holding of a kind this parser does not read.
+   */
+  openingComplete: boolean;
   /** End of the statement period, in the statement's zone: the as-of time of its ending positions and cash. */
   asOf: Date;
   /** The self-check over the given rows (any subset of `transactions`). */
@@ -276,20 +286,56 @@ function readSections(content: string): Map<string, Section> {
   return sections;
 }
 
-function decimal(value: string | undefined, what: string): Decimal {
-  const text = (value ?? "").replaceAll(",", "").trim();
-  if (text === "" || text === "--") return ZERO;
-  if (!/^-?\d+(\.\d+)?$/.test(text)) throw new RowError(`${what}: "${value}" is not a number`);
-  const decimal = new Decimal(text);
+/** A number as the statement prints it: digits, an optional fraction, and commas only between groups of three. */
+const PLAIN_NUMBER = /^-?\d+(\.\d+)?$/;
+const GROUPED_NUMBER = /^-?\d{1,3}(,\d{3})+(\.\d+)?$/;
+
+/** A cell's number, or null when the cell is empty or "--" (the statement's blank). */
+function optionalDecimal(value: string | undefined, what: string): Decimal | null {
+  const text = (value ?? "").trim();
+  if (text === "" || text === "--") return null;
+  if (!PLAIN_NUMBER.test(text) && !GROUPED_NUMBER.test(text)) throw new RowError(`${what}: "${value}" is not a number`);
+  const decimal = new Decimal(text.replaceAll(",", ""));
   // More places than the ledger stores would be rounded silently (review 2, finding 10).
   if (decimal.decimalPlaces() > 12) throw new RowError(`${what}: "${value}" has more than 12 decimal places, which the ledger cannot store exactly`);
   return decimal;
 }
 
+/** A cell's number; an empty cell holds the row out, because a figure the statement does not give is never taken as zero. */
+function decimal(value: string | undefined, what: string, column: string): Decimal {
+  const number = optionalDecimal(value, what);
+  if (number === null) throw new RowError(`${what}: the ${column} cell is empty`);
+  return number;
+}
+
+/** The number of decimal places a cell prints (0 for "100", 7 for "107.3170732"). */
+function printedPlaces(value: string | undefined): number {
+  const fraction = /\.(\d+)$/.exec((value ?? "").trim());
+  return fraction ? fraction[1].length : 0;
+}
+
+/** Whether YYYY-MM-DD names a day of the calendar (not 2024-02-30). */
+function isCalendarDate(text: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 function isoDate(value: string | undefined, what: string): string {
   const text = (value ?? "").trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new RowError(`${what}: "${value}" is not a YYYY-MM-DD date`);
+  if (!isCalendarDate(text)) throw new RowError(`${what}: "${value}" is not a YYYY-MM-DD date`);
   return text;
+}
+
+/** "YYYY-MM-DD, HH:MM:SS": a calendar day and a time of day on a 24-hour clock. */
+function dateAndTime(value: string | undefined, what: string): { date: string; time: string } {
+  const match = /^(\d{4}-\d{2}-\d{2}), (\d{2}):(\d{2}):(\d{2})$/.exec(value ?? "");
+  if (!match || !isCalendarDate(match[1]) || Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59) {
+    throw new RowError(`${what}: "${value}" is not a date and time`);
+  }
+  return { date: match[1], time: `${match[2]}:${match[3]}:${match[4]}` };
 }
 
 function currencyCode(value: string | undefined, what: string): string {
@@ -301,8 +347,9 @@ function currencyCode(value: string | undefined, what: string): string {
 function longDate(value: string): string {
   const match = /^([A-Za-z]+) (\d{1,2}), (\d{4})$/.exec(value.trim());
   const month = match ? MONTHS.indexOf(match[1].toLowerCase()) : -1;
-  if (!match || month < 0) throw new Error(`Statement period: "${value}" is not a date`);
-  return `${match[3]}-${String(month + 1).padStart(2, "0")}-${match[2].padStart(2, "0")}`;
+  const date = match && month >= 0 ? `${match[3]}-${String(month + 1).padStart(2, "0")}-${match[2].padStart(2, "0")}` : "";
+  if (!isCalendarDate(date)) throw new Error(`Statement period: "${value}" is not a date`);
+  return date;
 }
 
 function zoneOffsetMs(instant: number, timeZone: string): number {
@@ -327,6 +374,26 @@ export function zonedInstant(date: string, time: string, timeZone: string): Date
   const wall = Date.UTC(year, month - 1, day, hour, minute, second);
   const first = wall - zoneOffsetMs(wall, timeZone);
   return new Date(wall - zoneOffsetMs(first, timeZone));
+}
+
+/**
+ * The one instant a wall clock in `timeZone` shows `date` and `time`, or null when there is not
+ * exactly one: the clocks skipped that time (it never happened) or showed it twice (it cannot be
+ * told which).
+ */
+export function exactZonedInstant(date: string, time: string, timeZone: string): Date | null {
+  const [year, month, day] = date.split("-").map(Number);
+  const [hour, minute, second] = time.split(":").map(Number);
+  const wall = Date.UTC(year, month - 1, day, hour, minute, second);
+  const instant = zonedInstant(date, time, timeZone).getTime();
+  if (instant + zoneOffsetMs(instant, timeZone) !== wall) return null;
+  const HOURS_3 = 3 * 60 * 60 * 1000;
+  for (const nearby of [instant - HOURS_3, instant + HOURS_3]) {
+    const offset = zoneOffsetMs(nearby, timeZone);
+    const other = wall - offset;
+    if (other !== instant && zoneOffsetMs(other, timeZone) === offset) return null;
+  }
+  return new Date(instant);
 }
 
 function shortHash(text: string): string {
@@ -360,6 +427,39 @@ function corporateActionTail(description: string): { head: string; symbol: strin
   const parts = match[2].split(", ");
   if (parts.length < 2) return null;
   return { head: match[1], symbol: parts[0].trim(), isin: parts[parts.length - 1].trim() };
+}
+
+/** The longest contract id accepted; Interactive Brokers' contract ids are decimal numbers of up to ten digits. */
+export const MAX_CONTRACT_ID_DIGITS = 12;
+
+/** Whether `value` is an Interactive Brokers contract id: decimal digits only, at most `MAX_CONTRACT_ID_DIGITS`. */
+export function isContractId(value: string): boolean {
+  return new RegExp(`^[0-9]{1,${MAX_CONTRACT_ID_DIGITS}}$`).test(value);
+}
+
+/** Whether `value` is an exchange code as the statement writes one: capital letters and digits, in parts joined by "." or "-" ("NASDAQ", "LSEETF", "BVME.ETF"). */
+export function isExchangeCode(value: string): boolean {
+  return value.length <= 16 && /^[A-Z0-9]+(?:[.-][A-Z0-9]+)*$/.test(value);
+}
+
+const MONTH_CODES = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+
+/**
+ * An option's name built from its parsed parts in Financial Instrument Information: underlying
+ * ticker, expiry, strike, and right, as Interactive Brokers writes it ("ABC 16FEB24 100 P").
+ * Null when a part is missing or not of its shape.
+ */
+function optionNameOf(row: Row): string | null {
+  const underlying = (row.Underlying ?? "").trim();
+  const expiry = (row.Expiry ?? "").trim();
+  const strikeText = (row.Strike ?? "").trim();
+  const right = ({ C: "C", P: "P", CALL: "C", PUT: "P" } as Record<string, string>)[(row.Type ?? "").trim().toUpperCase()];
+  if (!isTickerSymbol(underlying) || !isCalendarDate(expiry) || !right || !PLAIN_NUMBER.test(strikeText)) return null;
+  const strike = new Decimal(strikeText);
+  if (!strike.gt(0) || strike.decimalPlaces() > 6) return null;
+  const [year, month, day] = expiry.split("-");
+  const name = `${underlying} ${day}${MONTH_CODES[Number(month) - 1]}${year.slice(2)} ${strike.toFixed()} ${right}`;
+  return isInstrumentName(name) ? name : null;
 }
 
 export function parseIbkrStatement(content: string, options: IbkrStatementOptions): IbkrStatementResult {
@@ -425,6 +525,12 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       }
     });
   }
+  /** Runs `read` and returns how many rows of `section` it held out because they could not be read. */
+  function unreadableRows(section: string, read: () => void): number {
+    const before = heldOut.filter((row) => row.section === section).length;
+    read();
+    return heldOut.filter((row) => row.section === section).length - before;
+  }
   const holdOut = (section: string, index: number, reason: string) =>
     heldOut.push({ section, row: index + 1, reason, text: sections.get(section)!.rows[index].cells.join(", ") });
 
@@ -435,30 +541,42 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     heldOut.push({ section: "Financial Instrument Information", row: index + 1, reason: widthReason(entry), text: entry.cells.join(", ") });
     return false;
   });
-  type Info = IbkrStatementInstrument & { id: string; contractSize: Decimal | null };
+  type Info = IbkrStatementInstrument & { id: string; contractSize: Decimal | null; optionName: string | null; problem: string | null };
   const infos: Info[] = instrumentRows.map(({ row }) => {
     const symbols = (row.Symbol ?? "").split(",").map((symbol) => symbol.trim()).filter(Boolean);
     let contractSize: Decimal | null = null;
     try {
-      const size = row.Multiplier ? decimal(row.Multiplier, "Multiplier") : null;
+      const size = optionalDecimal(row.Multiplier, "Multiplier");
       contractSize = size && size.gt(0) ? size : null;
     } catch (error) {
       if (!(error instanceof RowError)) throw error;
     }
     const symbol = symbols[symbols.length - 1] ?? "";
+    const category = row["Asset Category"] ?? "";
     const conid = (row.Conid ?? "").trim();
+    const exchange = (row["Listing Exch"] ?? "").trim();
+    const optionName = category === OPTIONS ? optionNameOf(row) : null;
+    // These cells reach the shared instrument catalogue, so text of any other shape never does:
+    // every row naming such an instrument is held out with the problem.
+    let problem: string | null = null;
+    if (conid && !isContractId(conid)) problem = `The contract id of an instrument in Financial Instrument Information is not a number of at most ${MAX_CONTRACT_ID_DIGITS} digits`;
+    else if (!conid && category === OPTIONS) problem = "An option in Financial Instrument Information has no contract id, so nothing would identify it to a later statement";
+    else if (exchange && !isExchangeCode(exchange)) problem = "The listing exchange of an instrument in Financial Instrument Information is not an exchange code (capital letters and digits)";
+    else if (category === OPTIONS && !optionName) problem = "An option in Financial Instrument Information does not state its underlying ticker, expiry date, strike, and right (P or C) in a form that can be read, so it has no name to record";
     return {
-      id: conid || `?${symbol}`,
+      id: isContractId(conid) ? conid : `?${symbol}`,
       symbol,
       symbols,
-      category: row["Asset Category"] ?? "",
+      category,
       description: row.Description,
       conid: row.Conid,
       isin: row["Security ID"],
       listingExchange: row["Listing Exch"],
       type: row.Type,
       multiplier: contractSize ? contractSize.toFixed() : null,
-      contractSize
+      contractSize,
+      optionName,
+      problem
     };
   });
   const byId = new Map<string, Info>();
@@ -487,6 +605,19 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     const ids = [newest(id)];
     while (predecessor.has(ids[0]) && !ids.includes(predecessor.get(ids[0])!)) ids.unshift(predecessor.get(ids[0])!);
     return ids;
+  }
+  /** When each replaced conid was replaced (the identifier change's instant, in ms). */
+  const changedAt = new Map<string, number>();
+  /**
+   * The conid an instrument had at `at`: the one a statement covering only that time lists. A
+   * row's import identity uses it, so a statement that also covers a later identifier change
+   * gives the row the same identity as one that does not.
+   */
+  function contractAt(id: string, at: number): string {
+    const ids = lineage(id);
+    let index = 0;
+    while (index + 1 < ids.length && (changedAt.get(ids[index]) ?? Infinity) <= at) index += 1;
+    return ids[index];
   }
 
   /**
@@ -550,13 +681,13 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       ...conids.map((conid) => ({ source: "ibkr", aliasType: "conid", aliasValue: conid })),
       ...(hint.aliases ?? [])
     ];
+    if (info?.problem) throw new RowError(info.problem);
+    const exchange = info?.listingExchange?.trim() || undefined;
     if (info?.category === OPTIONS) {
       // An option's statement symbol ("ABC   250620C00200000") is not a ticker and must not
-      // reach a price provider: it is known by its conid, named as the statement names it.
-      if (!info.description || !isInstrumentName(info.description)) {
-        throw new RowError(`The description of an option in Financial Instrument Information is empty, longer than ${MAX_INSTRUMENT_NAME_LENGTH} characters, or contains control characters`);
-      }
-      return { name: info.description, exchange: info.listingExchange || undefined, currency, assetType: "option", aliases: aliasesOf({}) };
+      // reach a price provider, and its description is the statement's free text: it is known
+      // by its conid and named from its parsed parts ("ABC 20JUN25 200 C").
+      return { name: info.optionName!, exchange, currency, assetType: "option", aliases: aliasesOf({}) };
     }
     const symbol = info?.symbol ?? current.slice(1);
     if (!isTickerSymbol(symbol)) throw new RowError(`The symbol "${symbol.slice(0, 40)}" is not a ticker`);
@@ -578,7 +709,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
         symbol,
         isin: checked.isin,
         name: checked.name,
-        exchange: info.listingExchange || undefined,
+        exchange,
         currency,
         assetType: "fund",
         ...hint,
@@ -595,7 +726,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       symbol,
       ...(securityId && isIsin(securityId) ? { isin: securityId } : {}),
       name: info?.description,
-      exchange: info?.listingExchange,
+      exchange,
       currency,
       ...hint,
       aliases: aliasesOf(hint)
@@ -619,16 +750,21 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
 
   const transactions: CanonicalTransaction[] = [];
   const periodTotals: CanonicalTransaction[] = [];
-  const seenKeys = new Map<string, number>();
+  /** Each row's identity before numbering, and what orders rows that share one. */
+  const identities = new Map<CanonicalTransaction, { key: string; rank: string; order: number }>();
 
+  /**
+   * Adds a row with the identity `key`. Rows sharing a key are numbered (`#2`, `#3`) in the order
+   * of `rank`, their other figures, and only then of the file, so a statement listing them in
+   * another order gives each the same id. The id is set by `numberIdentities` once every row is in.
+   */
   function emit(
     key: string,
     tx: Pick<CanonicalTransaction, "type" | "tradeDate" | "currency" | "amount"> & Partial<CanonicalTransaction>,
     section: string,
-    extra: Record<string, unknown> = {}
+    extra: Record<string, unknown> = {},
+    rank = ""
   ): CanonicalTransaction {
-    const occurrence = (seenKeys.get(key) ?? 0) + 1;
-    seenKeys.set(key, occurrence);
     const amount = new Decimal(tx.amount as Decimal.Value);
     const row: CanonicalTransaction = {
       source: TransactionSource.CSV,
@@ -637,14 +773,31 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       taxes: "0",
       ...tx,
       amount: amount.toFixed(),
-      externalId: `ibkr:${accountId}:${key}${occurrence > 1 ? `#${occurrence}` : ""}`,
+      externalId: `ibkr:${accountId}:${key}`,
       metadata: { ibkrStatement: { section, period: `${statement.from}_${statement.to}`, ...extra } }
     };
+    identities.set(row, { key, rank, order: identities.size });
     transactions.push(row);
     return row;
   }
+  function numberIdentities() {
+    const byKey = new Map<string, CanonicalTransaction[]>();
+    for (const [row, { key }] of identities) byKey.set(key, [...(byKey.get(key) ?? []), row]);
+    for (const [key, rows] of byKey) {
+      const ordered = rows
+        .map((row) => ({ row, ...identities.get(row)! }))
+        .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : a.order - b.order));
+      ordered.forEach(({ row }, index) => (row.externalId = `ibkr:${accountId}:${key}${index > 0 ? `#${index + 1}` : ""}`));
+    }
+  }
 
   const midnight = (date: string) => zonedInstant(date, "00:00:00", timeZone);
+  /** The instant a row's wall-clock time names; a time the zone skipped or showed twice holds the row out. */
+  function instant(date: string, time: string, what: string): Date {
+    const exact = exactZonedInstant(date, time, timeZone);
+    if (!exact) throw new RowError(`${what}: ${date} ${time} is not one moment in ${timeZone} (the clocks skipped it or showed it twice)`);
+    return exact;
+  }
   const isTotal = (value: string | undefined) => (value ?? "").startsWith("Total");
   /** A section's data rows with an index, after the width check; rows of other widths are held out. */
   const readable = (section: string) =>
@@ -660,9 +813,9 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
 
   // ---- Corporate actions: identifier changes first, so every row names the instrument by its newest conid ----
 
-  type Split = { index: number; row: Row; key: string; name: string; from: Decimal; to: Decimal; quantity: Decimal; when: Date; whenText: string };
+  type Split = { index: number; row: Row; key: string; name: string; from: Decimal; to: Decimal; quantity: Decimal; when: Date; wall: string };
   const splits: Split[] = [];
-  const changes = new Map<string, Array<{ index: number; id: string; quantity: Decimal }>>();
+  const changes = new Map<string, Array<{ index: number; id: string; quantity: Decimal; at: number }>>();
   for (const { row, index } of readable("Corporate Actions")) {
     if (isTotal(row["Asset Category"])) continue;
     try {
@@ -675,17 +828,17 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
         continue;
       }
       const what = `Corporate Actions ${row["Report Date"] ?? ""}`.trim();
-      const quantity = decimal(row.Quantity, what);
-      if (!decimal(row.Proceeds, what).isZero() || quantity.isZero()) {
+      const quantity = decimal(row.Quantity, what, "Quantity");
+      if (!decimal(row.Proceeds, what, "Proceeds").isZero() || quantity.isZero()) {
         holdOut("Corporate Actions", index, `${CORPORATE_ACTION_REASON} (This one moves cash or no shares.)`);
         continue;
       }
-      const stamp = /^(\d{4}-\d{2}-\d{2}), (\d{2}:\d{2}:\d{2})$/.exec(row["Date/Time"] ?? "");
-      if (!stamp) throw new RowError(`${what}: "${row["Date/Time"]}" is not a date and time`);
+      const stamp = dateAndTime(row["Date/Time"], what);
+      const when = instant(stamp.date, stamp.time, what);
       const id = resolveName(tail.symbol, tail.isin);
       if (change) {
         const group = `${row["Date/Time"]}|${tail.head}`;
-        changes.set(group, [...(changes.get(group) ?? []), { index, id, quantity }]);
+        changes.set(group, [...(changes.get(group) ?? []), { index, id, quantity, at: when.getTime() }]);
         continue;
       }
       const [, to, from] = split!;
@@ -693,7 +846,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
         holdOut("Corporate Actions", index, CORPORATE_ACTION_REASON);
         continue;
       }
-      splits.push({ index, row, key: id, name: tail.symbol, from: new Decimal(from), to: new Decimal(to), quantity, when: zonedInstant(stamp[1], stamp[2], timeZone), whenText: row["Date/Time"] });
+      splits.push({ index, row, key: id, name: tail.symbol, from: new Decimal(from), to: new Decimal(to), quantity, when, wall: `${stamp.date}T${stamp.time}` });
     } catch (error) {
       rowError("Corporate Actions", index, error);
     }
@@ -710,7 +863,10 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       for (const entry of entries) holdOut("Corporate Actions", entry.index, `${reason} ${CORPORATE_ACTION_REASON}`);
       continue;
     }
-    if (pair.from.id !== pair.to.id && newest(pair.to.id) !== pair.from.id) successor.set(pair.from.id, pair.to.id);
+    if (pair.from.id !== pair.to.id && newest(pair.to.id) !== pair.from.id) {
+      successor.set(pair.from.id, pair.to.id);
+      changedAt.set(pair.from.id, pair.to.at);
+    }
     ignore("Corporate Actions identifier-change rows (the same holding under a new identifier)", 2);
   }
   const identifierChanges = [...successor].map(([from, to]) => ({ from, to }));
@@ -724,17 +880,19 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
 
   // ---- Transaction fees: stamp tax and similar, already inside a trade's Comm/Fee ----
 
-  type FeeGroup = { indexes: number[]; tax: Decimal; total: Decimal; currencies: Set<string>; used: boolean };
+  type FeeGroup = { indexes: number[]; tax: Decimal; total: Decimal; currencies: Set<string>; refund: boolean; used: boolean };
   const transactionFees = new Map<string, FeeGroup>();
   for (const { row, index } of readable("Transaction Fees")) {
     if (isTotal(row["Asset Category"])) continue;
     try {
       const key = `${row.Symbol}|${row["Date/Time"]}`;
-      const amount = decimal(row.Amount, `Transaction Fees ${row["Date/Time"]}`);
-      const currency = currencyCode(row.Currency, `Transaction Fees ${row["Date/Time"]}`);
-      const group = transactionFees.get(key) ?? { indexes: [], tax: ZERO, total: ZERO, currencies: new Set<string>(), used: false };
+      const what = `Transaction Fees ${row["Date/Time"]}`;
+      const amount = decimal(row.Amount, what, "Amount");
+      const currency = currencyCode(row.Currency, what);
+      const group = transactionFees.get(key) ?? { indexes: [], tax: ZERO, total: ZERO, currencies: new Set<string>(), refund: false, used: false };
       group.indexes.push(index);
       group.total = group.total.plus(amount);
+      if (amount.gt(0)) group.refund = true;
       if (/tax/i.test(row.Description ?? "")) group.tax = group.tax.plus(amount);
       group.currencies.add(currency);
       transactionFees.set(key, group);
@@ -756,13 +914,32 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     let reason: string | null = null;
     if ((ordersAt.get(`${symbol}|${stamp}`) ?? 0) > 1) reason = "More than one order has this symbol and time, so which order's commission holds this fee cannot be told.";
     else if (group.currencies.size !== 1 || !group.currencies.has(currency)) reason = "The fee is in another currency than its trade, so it cannot be inside the trade's commission.";
-    else if (group.total.gt(0) || group.total.abs().gt(commission.abs())) reason = "The fees exceed the trade's commission (or are refunds), so they cannot be inside it.";
+    // Every part must be a charge: a refund among them could make the tax larger than the fees it sits in.
+    else if (group.refund || group.total.abs().gt(commission.abs())) reason = "The fees exceed the trade's commission (or are refunds), so they cannot be inside it.";
     if (reason) {
       for (const index of group.indexes) holdOut("Transaction Fees", index, `${reason} The trade's commission is imported as a whole.`);
       return ZERO;
     }
     ignore("Transaction Fees rows (already inside a trade's commission)", group.indexes.length);
     return group.tax.abs();
+  }
+
+  /**
+   * Holds a trade out unless its proceeds are what its quantity and price say: money paid for a
+   * purchase and received for a sale, equal to quantity times price (in the ledger's units) to
+   * within the rounding of the printed price and a cent.
+   */
+  function checkProceeds(units: Decimal, price: Decimal, priceText: string | undefined, proceeds: Decimal, what: string) {
+    if (units.isZero()) throw new RowError(`${what}: the quantity is zero`);
+    if (!price.gt(0)) throw new RowError(`${what}: the price is not above zero, so the trade's value is not stated`);
+    if (units.gt(0) ? !proceeds.lt(0) : !proceeds.gt(0)) {
+      throw new RowError(`${what}: the proceeds ${proceeds.toFixed()} ${units.gt(0) ? "do not pay for a purchase" : "are not received for a sale"}`);
+    }
+    const tolerance = units.abs().times(new Decimal(10).pow(-printedPlaces(priceText)).div(2)).plus("0.01");
+    const gross = units.times(price);
+    if (proceeds.plus(gross).abs().gt(tolerance)) {
+      throw new RowError(`${what}: the proceeds ${proceeds.toFixed()} are not the quantity times the price (${gross.neg().toFixed()})`);
+    }
   }
 
   // ---- Trades ----
@@ -782,27 +959,6 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       holdOut("Trades", index, `Trades in "${category}" are not imported yet (only stocks, ETFs, mutual funds, options, and currency conversions are).`);
       return;
     }
-    // Fund orders carry a "Trade Date" with no time; they are dated at midnight in the statement's zone.
-    let date: string;
-    let time: string | undefined;
-    if (row["Date/Time"] !== undefined && row["Date/Time"] !== "") {
-      const match = /^(\d{4}-\d{2}-\d{2}), (\d{2}:\d{2}:\d{2})$/.exec(row["Date/Time"]);
-      if (!match) throw new RowError(`Trades: "${row["Date/Time"]}" is not a date and time`);
-      [, date, time] = match;
-    } else if (row["Trade Date"] !== undefined && category !== "Forex") {
-      date = isoDate(row["Trade Date"], "Trades");
-    } else {
-      throw new RowError(`Trades: "${row["Date/Time"] ?? ""}" is not a date and time`);
-    }
-    const tradeDate = time ? zonedInstant(date, time, timeZone) : midnight(date);
-    const stampText = row["Date/Time"] || row["Trade Date"];
-    const what = `Trades ${row.Symbol} ${stampText}`;
-    const quantity = decimal(row.Quantity, what);
-    const price = decimal(row["T. Price"], what);
-    const proceeds = decimal(row.Proceeds, what);
-    const currency = currencyCode(row.Currency, what);
-    const key = `${row.Symbol}:${date}${time ? `T${time}` : ""}:${quantity.toFixed()}:${price.toFixed()}`;
-
     if (category !== "Forex") {
       const codes = (row.Code ?? "").split(";").map((code) => code.trim());
       const lifecycle = codes.find((code) => LIFECYCLE_CODES[code]);
@@ -814,17 +970,46 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
         );
         return;
       }
+    }
+    // Fund orders carry a "Trade Date" with no time; they are dated at midnight in the statement's zone.
+    let date: string;
+    let time: string | undefined;
+    if (row["Date/Time"] !== undefined && row["Date/Time"] !== "") {
+      ({ date, time } = dateAndTime(row["Date/Time"], "Trades"));
+    } else if (row["Trade Date"] !== undefined && category !== "Forex") {
+      date = isoDate(row["Trade Date"], "Trades");
+    } else {
+      throw new RowError(`Trades: "${row["Date/Time"] ?? ""}" is not a date and time`);
+    }
+    const stampText = row["Date/Time"] || row["Trade Date"];
+    const what = `Trades ${row.Symbol} ${stampText}`;
+    const tradeDate = time ? instant(date, time, what) : midnight(date);
+    const quantity = decimal(row.Quantity, what, "Quantity");
+    const price = decimal(row["T. Price"], what, "T. Price");
+    const proceeds = decimal(row.Proceeds, what, "Proceeds");
+    const currency = currencyCode(row.Currency, what);
+    // The wall-clock time as written (a date-only order at midnight), whatever the zone chosen.
+    const wall = `${date}T${time ?? "00:00:00"}`;
+
+    if (category !== "Forex") {
       const id = resolveName(row.Symbol ?? "");
       const position = newest(id);
       const option = category === OPTIONS;
       const size = option ? contractSize(id, row.Symbol ?? "") : ONE;
       const shares = units(quantity, size, what);
-      const commission = decimal(row["Comm/Fee"], what);
+      checkProceeds(shares, price, row["T. Price"], proceeds, what);
+      const commission = decimal(row["Comm/Fee"], what, "Comm/Fee");
+      if (commission.gt(0)) throw new RowError(`${what}: the commission ${commission.toFixed()} pays the account, so it cannot be recorded as a fee`);
       const instrument = identity(id);
       const tax = taxInside(row.Symbol ?? "", stampText, currency, commission);
       const buy = quantity.gt(0);
+      // Identified by the contract the trade was in, its wall-clock time, quantity, and price,
+      // never by how the statement prints its ticker; executions alike in all of those are
+      // numbered by their proceeds and commission, not by their place in the file. A changed
+      // commission or proceeds keeps the identity, so it shows as a conflict, never a second row.
+      const facts = [contractAt(id, tradeDate.getTime()), wall, quantity.toFixed(), price.toFixed()];
       emit(
-        `trade:${key}`,
+        `trade:${facts.join(":")}`,
         {
           type: buy ? TransactionType.BUY : TransactionType.SELL,
           tradeDate,
@@ -846,23 +1031,29 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
           codes: row.Code || undefined,
           ...(category === "Stocks" ? {} : { category }),
           ...(option ? { contracts: quantity.toFixed(), multiplier: size.toFixed() } : {})
-        }
+        },
+        `${proceeds.toFixed()}|${commission.toFixed()}`
       );
       return;
     }
     // "EUR.GBP": Quantity is the first currency, Proceeds the second, both signed.
-    const [base, quote] = (row.Symbol ?? "").split(".");
-    if (!base || !quote || quote !== currency) throw new RowError(`${what}: unexpected currency pair`);
+    const pair = /^([A-Z]{3})\.([A-Z]{3})$/.exec(row.Symbol ?? "");
+    if (!pair || pair[2] !== currency || pair[1] === pair[2]) throw new RowError(`${what}: unexpected currency pair`);
+    const [, base, quote] = pair;
+    checkProceeds(quantity, price, row["T. Price"], proceeds, what);
     const commissionColumn = Object.keys(row).find((column) => column.startsWith("Comm in "));
-    const commission = commissionColumn ? decimal(row[commissionColumn], what) : ZERO;
+    const commission = commissionColumn ? decimal(row[commissionColumn], what, commissionColumn) : ZERO;
+    if (commission.gt(0)) throw new RowError(`${what}: the commission ${commission.toFixed()} pays the account, so it cannot be recorded as a fee`);
+    const key = [`${base}.${quote}`, wall, quantity.toFixed(), price.toFixed()].join(":");
+    const rank = `${proceeds.toFixed()}|${commission.toFixed()}`;
     const description =
       `Currency conversion ${row.Symbol} at ${price.toFixed()}: ` +
       (quantity.gt(0)
         ? `bought ${quantity.toFixed()} ${base} for ${proceeds.abs().toFixed()} ${quote}`
         : `sold ${quantity.abs().toFixed()} ${base} for ${proceeds.abs().toFixed()} ${quote}`);
     const leg = { type: TransactionType.FX, tradeDate, price: price.toFixed(), description };
-    emit(`fx:${key}:${base}`, { ...leg, currency: base, amount: quantity }, "Trades", { pair: row.Symbol });
-    emit(`fx:${key}:${quote}`, { ...leg, currency: quote, amount: proceeds }, "Trades", { pair: row.Symbol });
+    emit(`fx:${key}:${base}`, { ...leg, currency: base, amount: quantity }, "Trades", { pair: row.Symbol }, rank);
+    emit(`fx:${key}:${quote}`, { ...leg, currency: quote, amount: proceeds }, "Trades", { pair: row.Symbol }, rank);
     if (!commission.isZero() && commissionColumn) {
       emit(
         `fx:${key}:commission`,
@@ -874,7 +1065,8 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
           description: `Commission on currency conversion ${row.Symbol}`
         },
         "Trades",
-        { pair: row.Symbol }
+        { pair: row.Symbol },
+        rank
       );
     }
   });
@@ -890,7 +1082,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     if (isTotal(row.Currency)) return;
     const what = `Deposits & Withdrawals ${row["Settle Date"]}`;
     const date = isoDate(row["Settle Date"], what);
-    const amount = decimal(row.Amount, what);
+    const amount = decimal(row.Amount, what, "Amount");
     const currency = currencyCode(row.Currency, what);
     emit(
       `cash:${currency}:${date}:${amount.toFixed()}:${shortHash(row.Description ?? "")}`,
@@ -916,7 +1108,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       if (total(row)) return;
       const what = `${section} ${row.Date}`;
       const date = isoDate(row.Date, what);
-      const amount = decimal(row.Amount, what);
+      const amount = decimal(row.Amount, what, "Amount");
       const currency = currencyCode(row.Currency, what);
       const id = instrument ? payer(row.Description ?? "", what) : undefined;
       const identified = id ? identity(id) : undefined;
@@ -938,13 +1130,24 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
 
   // Cash Report: one block of lines per currency, plus a base-currency summary that is ignored.
   const report = new Map<string, Map<string, Decimal>>();
-  eachRow("Cash Report", (row) => {
-    const currency = row.Currency;
-    if (!/^[A-Z]{3}$/.test(currency ?? "")) return;
-    const lines = report.get(currency) ?? new Map<string, Decimal>();
-    report.set(currency, lines);
-    lines.set(row["Currency Summary"], decimal(row.Total, `Cash Report ${currency} ${row["Currency Summary"]}`));
-  });
+  /** The lines the ledger depends on: each must state its figure. */
+  const cashLinesRead = new Set(["Starting Cash", "Ending Cash", ...Object.keys(SUMMARY_ONLY_LINES)]);
+  const cashUnreadable = unreadableRows("Cash Report", () =>
+    eachRow("Cash Report", (row) => {
+      const currency = row.Currency;
+      if (!/^[A-Z]{3}$/.test(currency ?? "")) return;
+      const lines = report.get(currency) ?? new Map<string, Decimal>();
+      report.set(currency, lines);
+      const line = row["Currency Summary"];
+      const what = `Cash Report ${currency} ${line}`;
+      const amount = cashLinesRead.has(line) ? decimal(row.Total, what, "Total") : optionalDecimal(row.Total, what);
+      if (amount === null) return;
+      if (lines.has(line) && !lines.get(line)!.eq(amount)) throw new RowError(`${what}: the Cash Report states this line twice with different figures`);
+      lines.set(line, amount);
+    })
+  );
+  /** Whether a currency's block states both its starting and its ending cash. */
+  const cashStated = (lines: Map<string, Decimal> | undefined) => Boolean(lines?.has("Starting Cash") && lines.has("Ending Cash"));
   for (const [currency, lines] of report) {
     for (const [line, type] of Object.entries(SUMMARY_ONLY_LINES)) {
       const amount = lines.get(line) ?? ZERO;
@@ -966,16 +1169,26 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     }
   }
 
+  // The quantities the statement opens with. The list is the statement's whole opening only when
+  // the section is there and every row of it was read, holdings of kinds not read included.
   const prior = new Map<string, Decimal>();
-  eachRow("Mark-to-Market Performance Summary", (row) => {
-    if (!SECURITY_CATEGORIES.has(row["Asset Category"]) || !row.Symbol) return;
-    const what = `Mark-to-Market ${row.Symbol}`;
-    const id = resolveName(row.Symbol);
-    const size = row["Asset Category"] === OPTIONS ? contractSize(id, row.Symbol) : ONE;
-    const quantity = units(decimal(row["Prior Quantity"], what), size, what);
-    const key = newest(id);
-    prior.set(key, (prior.get(key) ?? ZERO).plus(quantity));
-  });
+  let unreadOpeningHolding = false;
+  const priorUnreadable = unreadableRows("Mark-to-Market Performance Summary", () =>
+    eachRow("Mark-to-Market Performance Summary", (row) => {
+      const category = row["Asset Category"];
+      const what = `Mark-to-Market ${row.Symbol}`;
+      if (!SECURITY_CATEGORIES.has(category) || !row.Symbol) {
+        if (row.Symbol && category !== "Forex" && !isTotal(category) && !(optionalDecimal(row["Prior Quantity"], what)?.isZero() ?? true)) unreadOpeningHolding = true;
+        return;
+      }
+      const id = resolveName(row.Symbol);
+      const size = category === OPTIONS ? contractSize(id, row.Symbol) : ONE;
+      const quantity = units(decimal(row["Prior Quantity"], what, "Prior Quantity"), size, what);
+      const key = newest(id);
+      prior.set(key, (prior.get(key) ?? ZERO).plus(quantity));
+    })
+  );
+  const openingComplete = sections.has("Mark-to-Market Performance Summary") && priorUnreadable === 0 && !unreadOpeningHolding;
 
   // Splits, now that the holding before each one is known: the statement's quantity must be
   // exactly what the stated ratio does to the shares held at the time.
@@ -998,7 +1211,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       const instrument = identity(split.key);
       const currency = currencyCode(split.row.Currency, "Corporate Actions");
       emit(
-        `split:${split.name}:${split.whenText.replace(", ", "T")}:${split.quantity.toFixed()}`,
+        `split:${contractAt(split.key, split.when.getTime())}:${split.wall}:${split.quantity.toFixed()}`,
         {
           type: TransactionType.SPLIT,
           tradeDate: split.when,
@@ -1016,41 +1229,46 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     }
   }
 
+  // Ending positions: a complete record only when the section is there and every row of it was read.
   const openRows: IbkrOpenPosition[] = [];
-  let openComplete = sections.has("Open Positions");
-  let openNote: string | undefined;
+  let openNote: string | undefined = sections.has("Open Positions") ? undefined : "The statement has no Open Positions section, so it states no positions to store as evidence.";
+  let unreadCategory = 0;
   const open = new Map<string, Decimal>();
-  eachRow("Open Positions", (row, index) => {
-    if (row.DataDiscriminator !== "Summary") return;
-    const category = row["Asset Category"];
-    if (!SECURITY_CATEGORIES.has(category)) {
-      openComplete = false;
-      openNote = "The statement holds positions this importer does not read, so its position list is not stored as complete evidence.";
-      holdOut("Open Positions", index, `Positions in "${category}" are not imported yet (only stocks, ETFs, mutual funds, and options are).`);
-      return;
-    }
-    const what = `Open Positions ${row.Symbol}`;
-    try {
+  const openHeldOut = unreadableRows("Open Positions", () =>
+    eachRow("Open Positions", (row, index) => {
+      if (row.DataDiscriminator !== "Summary") return;
+      const category = row["Asset Category"];
+      if (!SECURITY_CATEGORIES.has(category)) {
+        unreadCategory += 1;
+        openNote = "The statement holds positions this importer does not read, so its position list is not stored as complete evidence.";
+        holdOut("Open Positions", index, `Positions in "${category}" are not imported yet (only stocks, ETFs, mutual funds, and options are).`);
+        return;
+      }
+      const what = `Open Positions ${row.Symbol}`;
       const option = category === OPTIONS;
       if (!option && !isTickerSymbol(row.Symbol ?? "")) throw new RowError(`${what}: the symbol is not a ticker`);
       const id = resolveName(row.Symbol ?? "");
       const size = option ? contractSize(id, row.Symbol ?? "") : ONE;
-      if (option && row.Mult !== undefined && row.Mult !== "" && !decimal(row.Mult, what).eq(size)) {
+      const mult = optionalDecimal(row.Mult, what);
+      if (option && mult !== null && !mult.eq(size)) {
         throw new RowError(`${what}: the multiplier ${row.Mult} differs from the ${size.toFixed()} Financial Instrument Information states`);
       }
-      const quantity = units(decimal(row.Quantity, what), size, what);
+      const quantity = units(decimal(row.Quantity, what, "Quantity"), size, what);
       const currency = currencyCode(row.Currency, what);
-      const value = row.Value === undefined || row.Value === "" ? null : decimal(row.Value, what);
+      const value = optionalDecimal(row.Value, what);
       const instrument = identity(id);
       const key = newest(id);
       open.set(key, (open.get(key) ?? ZERO).plus(quantity));
       openRows.push({ symbol: labelOf(key), key, currency, quantity, value, instrument });
-    } catch (error) {
-      openComplete = false;
-      openNote = "A position row could not be read, so the position list is not stored as complete evidence.";
-      throw error;
-    }
-  });
+    })
+  );
+  const openUnreadable = openHeldOut - unreadCategory;
+  if (openUnreadable) openNote = "A position row could not be read, so the position list is not stored as complete evidence.";
+  const openComplete = sections.has("Open Positions") && openHeldOut === 0;
+  // A row the self-check depends on that could not be read means the check cannot vouch for the statement.
+  for (const [section, count] of [["Cash Report", cashUnreadable], ["Mark-to-Market Performance Summary", priorUnreadable], ["Open Positions", openUnreadable]] as const) {
+    if (count) problems.push(`${count} ${count === 1 ? "row" : "rows"} of ${section} could not be read, so the figures it states are not complete`);
+  }
 
   /** The self-check over a set of this statement's rows. */
   function check(subset: CanonicalTransaction[]): IbkrSelfCheck {
@@ -1068,17 +1286,21 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     }
     const cash = [...new Set([...report.keys(), ...cashMoved.keys()])].sort().map((currency) => {
       const lines = report.get(currency);
+      const stated = cashStated(lines);
       const starting = lines?.get("Starting Cash") ?? ZERO;
       const reported = lines?.get("Ending Cash") ?? ZERO;
       const computed = starting.plus(cashMoved.get(currency) ?? ZERO);
       if (!lines) found.push(`${currency}: the rows move cash but the Cash Report has no ${currency} block`);
-      else if (!computed.minus(reported).abs().lt(CASH_TOLERANCE)) {
+      else if (!stated) {
+        const missing = ["Starting Cash", "Ending Cash"].filter((line) => !lines.has(line)).join(" and ");
+        found.push(`${currency}: the Cash Report does not state its ${missing}, so the cash cannot be checked`);
+      } else if (!computed.minus(reported).abs().lt(CASH_TOLERANCE)) {
         found.push(
           `${currency} cash: rows give ${computed.toFixed()}, the Cash Report ends with ${reported.toFixed()} ` +
             `(difference ${computed.minus(reported).toFixed()})`
         );
       }
-      return { currency, starting, computed, reported };
+      return { currency, starting, computed, reported, stated };
     });
     const positions = [...new Set([...prior.keys(), ...quantityMoved.keys(), ...open.keys()])]
       .map((key) => ({ key, symbol: labelOf(key) }))
@@ -1093,14 +1315,9 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     return { cash, positions, problems: [...found, ...problems], otherProblems: [...problems] };
   }
 
+  numberIdentities();
   transactions.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
   const full = check(transactions);
-  if (!sections.has("Open Positions") && full.positions.every((line) => line.computed.isZero() && line.reported.isZero())) {
-    openComplete = true;
-    openNote = undefined;
-  } else if (!sections.has("Open Positions")) {
-    openNote = "The statement has no Open Positions section, so it states no positions to store as evidence.";
-  }
   const openingPositions = full.positions
     .filter((line) => !line.prior.isZero())
     .map((line) => {
@@ -1112,9 +1329,19 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       }
       return { symbol: line.symbol, key: line.key, quantity: line.prior, instrument };
     });
-  const endingCash = report.size
-    ? [...report.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([currency, lines]) => ({ currency, balance: lines.get("Ending Cash") ?? ZERO }))
-    : null;
+  // Cash is evidence only when the Cash Report was read whole and states every currency's ending cash.
+  const blocks = [...report.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const endingCashComplete = blocks.length > 0 && cashUnreadable === 0 && blocks.every(([, lines]) => lines.has("Ending Cash"));
+  const endingCash = endingCashComplete ? blocks.map(([currency, lines]) => ({ currency, balance: lines.get("Ending Cash")! })) : null;
+  const endingCashNote = endingCashComplete
+    ? undefined
+    : blocks.length
+      ? "The Cash Report does not state every currency's ending cash in a row that could be read, so no cash is stored as evidence."
+      : "The statement has no Cash Report, so it states no cash to store as evidence.";
+  const openingCash = {
+    lines: blocks.flatMap(([currency, lines]) => (lines.has("Starting Cash") ? [{ currency, balance: lines.get("Starting Cash")! }] : [])),
+    complete: blocks.length > 0 && cashUnreadable === 0 && blocks.every(([, lines]) => lines.has("Starting Cash"))
+  };
 
   return {
     statement,
@@ -1130,7 +1357,10 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     periodTotals,
     openPositions: { rows: openRows, complete: openComplete, ...(openNote ? { note: openNote } : {}) },
     endingCash,
+    ...(endingCashNote ? { endingCashNote } : {}),
+    openingCash,
     openingPositions,
+    openingComplete,
     asOf: zonedInstant(statement.to, "23:59:59", timeZone),
     check
   };
@@ -1176,12 +1406,18 @@ export function checkIbkrStatementChain(statements: IbkrStatementResult[]): stri
       continue;
     }
     if (after.statement.from !== nextDay(previous.statement.to)) problems.push(`${label}: there is a gap between the periods`);
-    const ending = new Map(previous.cash.map((line) => [line.currency, line.reported]));
-    const opening = new Map(after.cash.map((line) => [line.currency, line.starting]));
+    const ending = new Map(previous.cash.map((line) => [line.currency, line]));
+    const opening = new Map(after.cash.map((line) => [line.currency, line]));
     for (const currency of [...new Set([...ending.keys(), ...opening.keys()])].sort()) {
-      const end = ending.get(currency) ?? ZERO;
-      const start = opening.get(currency) ?? ZERO;
-      if (!end.minus(start).abs().lt(CASH_TOLERANCE)) problems.push(`${label}: ${currency} cash ends at ${end.toFixed()} and reopens at ${start.toFixed()}`);
+      const end = ending.get(currency);
+      const start = opening.get(currency);
+      // A figure a statement does not state is never compared as zero.
+      if ((end && !end.stated) || (start && !start.stated)) {
+        problems.push(`${label}: ${currency} cash cannot be compared, because a Cash Report does not state it`);
+        continue;
+      }
+      const [ended, reopened] = [end?.reported ?? ZERO, start?.starting ?? ZERO];
+      if (!ended.minus(reopened).abs().lt(CASH_TOLERANCE)) problems.push(`${label}: ${currency} cash ends at ${ended.toFixed()} and reopens at ${reopened.toFixed()}`);
     }
     // A holding that changes conid during the later period is listed there under the new one.
     const renamed = new Map(after.identifierChanges.map((change) => [change.from, change.to]));
@@ -1194,6 +1430,10 @@ export function checkIbkrStatementChain(statements: IbkrStatementResult[]): stri
       }
       return current;
     };
+    if (!previous.openPositions.complete || !after.openingComplete) {
+      problems.push(`${label}: positions cannot be compared, because ${!previous.openPositions.complete ? "the earlier statement's Open Positions" : "the later statement's opening quantities"} are not complete`);
+      continue;
+    }
     const held = new Map<string, { symbol: string; quantity: Decimal }>();
     for (const position of previous.positions) {
       const key = newest(position.key);

@@ -104,6 +104,8 @@ export type ParsedStatement = {
   openingBalances?: Array<{
     accountKey: string;
     cash: Array<{ currency: string; balance: string }>;
+    /** Whether `cash` is every currency's opening balance (false when the file does not state one of them). */
+    cashComplete: boolean;
     positions: Array<{ label: string; instrument: InstrumentIdentity; quantity: string }>;
     positionsComplete: boolean;
   }>;

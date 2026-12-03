@@ -4,10 +4,14 @@
  * catalogue instrument by its contract id, and a statement that does not open where the
  * account's previous statement ended is warned about. Every statement is synthetic.
  */
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, RawPayloadKind, TransactionSource } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { readStatementSummary } from "@/lib/import/statement-summary";
 import { previewStatementUpload } from "@/lib/import/statements";
-import { commitImportBatch } from "@/lib/ledger/ingestion";
+import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { storeRawPayload } from "@/lib/raw-payloads";
+import type { JsonValue } from "@/lib/vault/repos/json";
+import { getImportBatch } from "@/lib/vault/repos/import-batches";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -175,5 +179,53 @@ describe("Interactive Brokers options, funds, and renamed tickers", () => {
     expect(gap.warnings).toEqual([
       'The previous statement of "Interactive Brokers U9100001" ends on 2025-03-31, but this one starts on 2025-04-07, so rows from the days between are missing. Each statement should start the day after the last one ends.'
     ]);
+  });
+
+  it("compares the opening with the previous statement's evidence the ledger accepted, not evidence that conflicted with it", async () => {
+    await commitImportBatch(prisma, vault, (await upload(FIRST, "first.csv")).id);
+    // A narrower statement of March ending on the same day with other cash: its evidence
+    // conflicts with the stored set, so it is never stored.
+    const march = statement("March 1, 2025 - March 31, 2025", [
+      "Cash Report,Header,Currency Summary,Currency,Total,Securities,Futures",
+      "Cash Report,Data,Starting Cash,USD,9000,9000,0",
+      "Cash Report,Data,Ending Cash,USD,9100,9100,0",
+      "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
+      "Deposits & Withdrawals,Data,USD,2025-03-14,Electronic Fund Transfer,100",
+      "Mark-to-Market Performance Summary,Header,Asset Category,Symbol,Prior Quantity,Current Quantity,Prior Price",
+      "Mark-to-Market Performance Summary,Data,Stocks,OLDT,10,10,100",
+      "Mark-to-Market Performance Summary,Data,Equity and Index Options,XYZ 20JUN25 50 C,1,1,3",
+      "Mark-to-Market Performance Summary,Data,Mutual Funds,FNDX,5,5,21",
+      "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Value",
+      "Open Positions,Data,Summary,Stocks,USD,OLDT,10,1,1050",
+      "Open Positions,Data,Summary,Equity and Index Options,USD,XYZ 20JUN25 50 C,1,100,300",
+      "Open Positions,Data,Summary,Mutual Funds,USD,FNDX,5,1,105",
+      ...stockInfo("OLDT"),
+      ...OPTION_INFO,
+      ...FUND_INFO
+    ]);
+    const overlapping = await upload(march, "march.csv");
+    await commitImportBatch(prisma, vault, overlapping.id);
+    const stored = readStatementSummary((await getImportBatch(prisma, vault, overlapping.id))!.statement)!;
+    expect(stored.evidence.map((ev) => ev.result?.disposition)).toEqual(["CONFLICT"]);
+
+    // The next statement opens where the accepted evidence ended: nothing to warn about.
+    expect((await upload(second(), "second.csv")).warnings).toEqual([]);
+    expect((await upload(second({ openingCash: "9100" }), "second-again.csv")).warnings).toEqual([
+      'This statement does not open where the previous statement of "Interactive Brokers U9100001" (2025-01-01 to 2025-03-31) ended: USD cash ended at 8648 and opens at 9100. Check that both files belong to this account and that nothing between them is missing.'
+    ]);
+  });
+
+  it("refuses a statement for an account holding one imported under the earlier trade identities, until it is rolled back", async () => {
+    const first = await upload(FIRST, "first.csv");
+    await commitImportBatch(prisma, vault, first.id);
+    // A batch committed under summary version 2, as an import made before trades were identified by contract id would be.
+    const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "ibkr-statement", content: "an older statement" });
+    const summary = { ...readStatementSummary((await getImportBatch(prisma, vault, first.id))!.statement)!, version: 2 as const, evidence: [] };
+    const old = await createImportPreview({ prisma, vault, filename: "old.csv", rawPayloadId: raw.id, provider: "ibkr-statement", source: TransactionSource.CSV, transactions: [], statement: summary as unknown as JsonValue });
+    await commitImportBatch(prisma, vault, old.id);
+
+    await expect(upload(second(), "second.csv")).rejects.toMatchObject({ status: 409, message: expect.stringContaining("made before the importer changed how it identifies rows (old.csv)") });
+    await rollbackImportBatch(prisma, vault, old.id);
+    await expect(upload(second(), "second.csv")).resolves.toMatchObject({ warnings: [] });
   });
 });

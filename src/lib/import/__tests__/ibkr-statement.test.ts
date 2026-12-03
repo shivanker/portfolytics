@@ -109,7 +109,8 @@ describe("Interactive Brokers activity statements", () => {
       currency: "USD",
       aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "111" }]
     });
-    expect(buy.externalId).toBe("ibkr:U0000001:trade:ABC:2024-01-04T10:05:00:5:100");
+    // The contract id, the wall-clock time, the quantity, and the price.
+    expect(buy.externalId).toBe("ibkr:U0000001:trade:111:2024-01-04T10:05:00:5:100");
   });
 
   it("attaches dividends and withholding tax to the instrument that paid them", () => {
@@ -371,8 +372,9 @@ describe("Interactive Brokers instruments across renames and corporate actions",
     expect(renamed.positions.map((p) => [p.key, p.symbol, p.prior.toFixed(), p.computed.toFixed()])).toEqual([["111", "ABC", "10", "12"]]);
     const buy = renamed.transactions.find((tx) => tx.type === TransactionType.BUY)!;
     expect(buy.instrument).toEqual(parse().transactions.find((tx) => tx.type === TransactionType.BUY)!.instrument);
-    // The row's id is built from the row's own text, so the same statement always gives the same id.
-    expect(buy.externalId).toBe("ibkr:U0000001:trade:OLD:2024-01-04T10:05:00:5:100");
+    // The row's id names the contract, not the ticker the row prints, so a rename changes nothing.
+    expect(buy.externalId).toBe("ibkr:U0000001:trade:111:2024-01-04T10:05:00:5:100");
+    expect(buy.externalId).toBe(parse().transactions.find((tx) => tx.type === TransactionType.BUY)!.externalId);
   });
 
   it("treats an ISIN change as one instrument and writes no row for it", () => {
@@ -446,7 +448,7 @@ describe("Interactive Brokers instruments across renames and corporate actions",
     expect(result.problems).toEqual([]);
     expect(result.heldOut).toEqual([]);
     const row = result.transactions.find((tx) => tx.type === TransactionType.SPLIT)!;
-    expect(row).toMatchObject({ amount: "0", quantity: "12", currency: "USD", externalId: "ibkr:U0000001:split:ABC:2024-03-12T20:25:00:12" });
+    expect(row).toMatchObject({ amount: "0", quantity: "12", currency: "USD", externalId: "ibkr:U0000001:split:111:2024-03-12T20:25:00:12" });
     expect(row.tradeDate.toISOString()).toBe("2024-03-13T00:25:00.000Z");
     expect(row.description).toBe("ABC split 2 for 1: 12 shares added to 12");
     expect(row.instrument).toEqual(result.transactions.find((tx) => tx.type === TransactionType.BUY)!.instrument);
@@ -552,6 +554,14 @@ describe("a chain of Interactive Brokers statements", () => {
     expect(checkIbkrStatementChain([parse(), other])).toEqual(["2024-03-28 -> 2024-03-29: statements of different accounts (U0000001, U0000002)"]);
   });
 
+  it("never compares cash or positions a statement does not state as zero", () => {
+    const noStart = next((line) => (line === "Cash Report,Data,Starting Cash,USD,1083.875,1083.875,0" ? "" : line));
+    const noPrior = parse(NEXT.filter((line) => !line.startsWith("Mark-to-Market")));
+
+    expect(checkIbkrStatementChain([parse(), noStart])).toEqual(["2024-03-28 -> 2024-03-29: USD cash cannot be compared, because a Cash Report does not state it"]);
+    expect(checkIbkrStatementChain([parse(), noPrior])).toEqual(["2024-03-28 -> 2024-03-29: positions cannot be compared, because the later statement's opening quantities are not complete"]);
+  });
+
   it("carries a holding across a ticker rename between statements and an identifier change in the later one", () => {
     const renamed = next((line) => line.replace("Stocks,ABC,ABC CORP,111", "Stocks,ABCD,ABC CORP,111").replace(/Stocks,(USD,)?ABC,/, "Stocks,$1ABCD,"));
     expect(renamed.problems).toEqual([]);
@@ -637,5 +647,299 @@ describe("Interactive Brokers stocks and ETFs carry their ISIN (WP22)", () => {
         ]
       });
     }
+  });
+});
+
+describe("Interactive Brokers text that reaches the shared catalogue", () => {
+  const ABC_INFO = "Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111,US0000000001,,NASDAQ,1,COMMON,";
+  const instrumentText = (result: ReturnType<typeof parse>) => JSON.stringify(result.transactions.map((tx) => tx.instrument ?? null).concat(result.openPositions.rows.map((row) => row.instrument)));
+
+  it("holds out every row of an instrument whose contract id is not a bounded decimal number, and never writes the text", () => {
+    for (const conid of ["U0000001 note", "12-34", "1234567890123"]) {
+      const result = parse(replace(ABC_INFO, ABC_INFO.replace(",111,", `,${conid},`)));
+      const abcRows = result.heldOut.filter((row) => row.reason.startsWith("The contract id of an instrument in Financial Instrument Information is not a number of at most 12 digits"));
+      // Both trades, the dividend, the withholding tax, and the open position.
+      expect(abcRows.map((row) => `${row.section} ${row.row}`)).toEqual(["Trades 1", "Trades 3", "Dividends 1", "Withholding Tax 1", "Open Positions 1"]);
+      expect(instrumentText(result)).not.toContain(conid);
+      expect(result.heldOut.every((row) => !row.reason.includes(conid))).toBe(true);
+      expect(result.openPositions.complete).toBe(false);
+    }
+  });
+
+  it("holds out an instrument whose listing exchange is not an exchange code, and accepts the codes the statement uses", () => {
+    const free = parse(replace(ABC_INFO, ABC_INFO.replace(",NASDAQ,", ",Account U0000001 call back,")));
+    expect(free.heldOut.map((row) => row.reason)).toContain(
+      "The listing exchange of an instrument in Financial Instrument Information is not an exchange code (capital letters and digits); the row is not imported."
+    );
+    expect(free.transactions.some((tx) => tx.type === TransactionType.BUY)).toBe(false);
+    expect(instrumentText(free)).not.toContain("call back");
+
+    for (const code of ["LSEETF", "BVME.ETF", "IBIS2"]) {
+      const ok = parse(replace(ABC_INFO, ABC_INFO.replace(",NASDAQ,", `,${code},`)));
+      expect(ok.heldOut).toEqual([]);
+      expect(ok.transactions.find((tx) => tx.type === TransactionType.BUY)?.instrument?.exchange).toBe(code);
+    }
+    // No exchange at all is no exchange, not an empty one.
+    expect(parse(replace(ABC_INFO, ABC_INFO.replace(",NASDAQ,", ",,"))).transactions.find((tx) => tx.type === TransactionType.BUY)?.instrument?.exchange).toBeUndefined();
+  });
+
+  const OPTION_HEADER = "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Underlying,Listing Exch,Multiplier,Expiry,Delivery Month,Type,Strike,Code";
+  const optionInfo = (description: string, conid = "222", parts = "ABC,CBOE,100,2024-02-16,2024-02,P,100") =>
+    `Financial Instrument Information,Data,Equity and Index Options,ABC   240216P00100000,${description},${conid},${parts},`;
+  const optionBuy = [
+    ...withUsdEnding("883.875"),
+    "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code",
+    'Trades,Data,Order,Equity and Index Options,USD,MY NOTE ACCT U0000001,"2024-01-26, 12:00:00",1,2,2,-200,0,200,O',
+    "Mark-to-Market Performance Summary,Data,Equity and Index Options,MY NOTE ACCT U0000001,0,1,0",
+    "Open Positions,Data,Summary,Equity and Index Options,USD,MY NOTE ACCT U0000001,1,100",
+    OPTION_HEADER
+  ];
+
+  it("names an option from its underlying, expiry, strike, and right, never from the statement's description", () => {
+    const result = parse([...optionBuy, optionInfo("MY NOTE ACCT U0000001")]);
+
+    expect(result.heldOut).toEqual([]);
+    expect(result.problems).toEqual([]);
+    const buy = result.transactions.find((tx) => tx.instrument?.assetType === "option")!;
+    expect(buy.instrument).toEqual({
+      name: "ABC 16FEB24 100 P",
+      exchange: "CBOE",
+      currency: "USD",
+      assetType: "option",
+      aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "222" }]
+    });
+    expect(instrumentText(result)).not.toContain("MY NOTE");
+  });
+
+  it("holds out an option whose parts cannot be read, or that has no contract id", () => {
+    const noStrike = parse([...optionBuy, optionInfo("MY NOTE ACCT U0000001", "222", "ABC,CBOE,100,2024-02-16,2024-02,P,")]);
+    const badExpiry = parse([...optionBuy, optionInfo("MY NOTE ACCT U0000001", "222", "ABC,CBOE,100,2024-02-30,2024-02,P,100")]);
+    const noConid = parse([...optionBuy, optionInfo("MY NOTE ACCT U0000001", "")]);
+
+    for (const result of [noStrike, badExpiry]) {
+      expect(result.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Trades 5", "Open Positions 2"]);
+      expect(result.heldOut[0].reason).toMatch(/^An option in Financial Instrument Information does not state its underlying ticker, expiry date, strike, and right/);
+    }
+    expect(noConid.heldOut.map((row) => [`${row.section} ${row.row}`, row.reason])).toEqual([
+      ["Trades 5", "An option in Financial Instrument Information has no contract id, so nothing would identify it to a later statement; the row is not imported."],
+      ["Open Positions 2", "An option in Financial Instrument Information has no contract id, so nothing would identify it to a later statement; the row is not imported."]
+    ]);
+    for (const result of [noStrike, badExpiry, noConid]) {
+      expect(result.transactions.some((tx) => tx.instrument?.assetType === "option")).toBe(false);
+      expect(result.openPositions.complete).toBe(false);
+      // The option's prior quantity is known, but it cannot be named: the opening is not complete for the warning.
+    }
+  });
+});
+
+describe("Interactive Brokers trades whose figures do not agree", () => {
+  const TRADE_HEADER = "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code";
+  const optionTrade = (cells: string) => [
+    ...withUsdEnding("1283.875"),
+    TRADE_HEADER,
+    `Trades,Data,Order,Equity and Index Options,USD,ABC 16FEB24 100 P,"2024-01-26, 12:00:00",${cells},O`,
+    "Open Positions,Data,Summary,Equity and Index Options,USD,ABC 16FEB24 100 P,1,100",
+    ...OPTION_INFO
+  ];
+
+  it("holds out a purchase whose proceeds put cash into the account, so the self-check fails instead of passing", () => {
+    // One contract of 100 at 2 with proceeds of +200: a purchase cannot be paid to the account.
+    const result = parse(optionTrade("1,2,2,200,0,-200"));
+
+    expect(result.heldOut.map((row) => row.reason)).toEqual([
+      "Trades ABC 16FEB24 100 P 2024-01-26, 12:00:00: the proceeds 200 do not pay for a purchase; the row is not imported."
+    ]);
+    expect(result.transactions.some((tx) => tx.type === TransactionType.BUY && tx.instrument?.assetType === "option")).toBe(false);
+    expect(result.problems).toContain("USD cash: rows give 1083.875, the Cash Report ends with 1283.875 (difference -200)");
+    expect(result.problems).toContain("ABC 16FEB24 100 P: trades give 0, Open Positions has 100");
+  });
+
+  it("holds out a sale that pays out, proceeds that are not quantity times price, and a commission that pays the account", () => {
+    const reasons = (cells: string) => parse(optionTrade(cells)).heldOut.map((row) => row.reason.replace(/^Trades ABC 16FEB24 100 P 2024-01-26, 12:00:00: /, ""));
+
+    expect(reasons("-1,2,2,-200,0,200")).toEqual(["the proceeds -200 are not received for a sale; the row is not imported."]);
+    expect(reasons("1,2,2,-20,0,20")).toEqual(["the proceeds -20 are not the quantity times the price (-200); the row is not imported."]);
+    expect(reasons("1,2,2,-200,1,199")).toEqual(["the commission 1 pays the account, so it cannot be recorded as a fee; the row is not imported."]);
+    // Within the rounding of the printed price (half of 0.001 on 100 shares) and a cent: 0.06 either way of 200.1.
+    expect(reasons("1,2.001,2,-200.1,0,200")).toEqual([]);
+    expect(reasons("1,2.001,2,-200.16,0,200")).toEqual([]);
+    expect(reasons("1,2.001,2,-200.17,0,200")).toEqual(["the proceeds -200.17 are not the quantity times the price (-200.1); the row is not imported."]);
+  });
+
+  it("holds out a trade with a missing quantity, price, proceeds, or commission instead of reading it as zero", () => {
+    const reasons = (cells: string) => parse(optionTrade(cells)).heldOut.map((row) => row.reason.replace(/^Trades ABC 16FEB24 100 P 2024-01-26, 12:00:00: /, ""));
+
+    expect(reasons(",2,2,-200,0,200")).toEqual(["the Quantity cell is empty; the row is not imported."]);
+    expect(reasons("1,,2,-200,0,200")).toEqual(["the T. Price cell is empty; the row is not imported."]);
+    expect(reasons("1,2,2,--,0,200")).toEqual(["the Proceeds cell is empty; the row is not imported."]);
+    expect(reasons("1,2,2,-200,,200")).toEqual(["the Comm/Fee cell is empty; the row is not imported."]);
+    expect(reasons("0,2,2,0,0,0")).toEqual(["the quantity is zero; the row is not imported."]);
+  });
+
+  it("holds out a currency conversion whose proceeds have the quantity's sign", () => {
+    const result = parse(replace('Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-04, 10:00:00","-1,000",1.25,,1250,-2,,', 'Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-04, 10:00:00","-1,000",1.25,,-1250,-2,,'));
+
+    expect(result.heldOut.map((row) => row.reason)).toEqual(["Trades GBP.USD 2024-01-04, 10:00:00: the proceeds -1250 are not received for a sale; the row is not imported."]);
+    expect(result.transactions.some((tx) => tx.type === TransactionType.FX)).toBe(false);
+  });
+
+  it("holds out transaction fees with a refund among them, so a trade's fee is never negative", () => {
+    // A -5 tax and a +4 refund net to -1, inside a -2 commission: the tax alone exceeds the fee.
+    const result = parse([
+      ...LINES,
+      "Transaction Fees,Header,Asset Category,Currency,Date/Time,Symbol,Description,Quantity,Trade Price,Amount,Code",
+      'Transaction Fees,Data,Stocks,USD,"2024-03-11, 09:30:00",ABC,Stamp Tax,-3,110,-5,',
+      'Transaction Fees,Data,Stocks,USD,"2024-03-11, 09:30:00",ABC,Exchange Fee Rebate,-3,110,4,'
+    ]);
+
+    const sell = result.transactions.find((tx) => tx.type === TransactionType.SELL)!;
+    expect(sell).toMatchObject({ amount: "328.5", fees: "1.5", taxes: "0" });
+    expect(result.heldOut.map((row) => row.reason)).toEqual([
+      "The fees exceed the trade's commission (or are refunds), so they cannot be inside it. The trade's commission is imported as a whole.",
+      "The fees exceed the trade's commission (or are refunds), so they cannot be inside it. The trade's commission is imported as a whole."
+    ]);
+  });
+});
+
+describe("Interactive Brokers numbers and dates", () => {
+  const DEPOSIT = "Deposits & Withdrawals,Data,GBP,2024-01-03,Electronic Fund Transfer,5000";
+  const reasons = (lines: string[]) => parse(lines).heldOut.map((row) => row.reason);
+
+  it("reads thousands separators only between groups of three digits", () => {
+    expect(reasons(replace(DEPOSIT, 'Deposits & Withdrawals,Data,GBP,2024-01-03,Electronic Fund Transfer,"5,000"'))).toEqual([]);
+    expect(reasons(replace(DEPOSIT, 'Deposits & Withdrawals,Data,GBP,2024-01-03,Electronic Fund Transfer,"5,000.25"')).length).toBe(0);
+    for (const text of ["5,0", "50,00", "5,,000", ",5000", "5000,"]) {
+      expect(reasons(replace(DEPOSIT, `Deposits & Withdrawals,Data,GBP,2024-01-03,Electronic Fund Transfer,"${text}"`))).toEqual([
+        `Deposits & Withdrawals 2024-01-03: "${text}" is not a number; the row is not imported.`
+      ]);
+    }
+  });
+
+  it("refuses a date the calendar does not have, and a time the clock does not show", () => {
+    expect(reasons(replace(DEPOSIT, "Deposits & Withdrawals,Data,GBP,2024-02-30,Electronic Fund Transfer,5000"))).toEqual([
+      'Deposits & Withdrawals 2024-02-30: "2024-02-30" is not a YYYY-MM-DD date; the row is not imported.'
+    ]);
+    const trade = 'Trades,Data,Order,Stocks,USD,ABC,"2024-01-04, 10:05:00",5,100,101,-500,-1,501,O';
+    for (const stamp of ["2024-02-30, 10:05:00", "2024-01-04, 24:00:00", "2024-01-04, 10:60:00"]) {
+      expect(reasons(replace(trade, trade.replace("2024-01-04, 10:05:00", stamp)))).toEqual([`Trades: "${stamp}" is not a date and time; the row is not imported.`]);
+    }
+    // 02:30 did not happen in New York on 2024-03-10, and 01:30 happened twice on 2024-11-03.
+    expect(reasons(replace(trade, trade.replace("2024-01-04, 10:05:00", "2024-03-10, 02:30:00")))).toEqual([
+      "Trades ABC 2024-03-10, 02:30:00: 2024-03-10 02:30:00 is not one moment in America/New_York (the clocks skipped it or showed it twice); the row is not imported."
+    ]);
+    expect(reasons(replace(trade, trade.replace("2024-01-04, 10:05:00", "2024-11-03, 01:30:00")))).toEqual([
+      "Trades ABC 2024-11-03, 01:30:00: 2024-11-03 01:30:00 is not one moment in America/New_York (the clocks skipped it or showed it twice); the row is not imported."
+    ]);
+    expect(() => parse(replace('Statement,Data,Period,"January 2, 2024 - March 28, 2024"', 'Statement,Data,Period,"January 2, 2024 - February 30, 2024"'))).toThrow(
+      'Statement period: "February 30, 2024" is not a date'
+    );
+  });
+});
+
+describe("Interactive Brokers evidence is complete only when the statement states it", () => {
+  it("does not store positions as complete when a position row has the wrong number of cells", () => {
+    const result = parse(replace("Open Positions,Data,Summary,Stocks,USD,ABC,12,1", "Open Positions,Data,Summary,Stocks,USD,ABC,12,1,extra"));
+
+    expect(result.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Open Positions 1"]);
+    expect(result.openPositions).toMatchObject({ complete: false, note: "A position row could not be read, so the position list is not stored as complete evidence." });
+    expect(result.problems).toContain("1 row of Open Positions could not be read, so the figures it states are not complete");
+  });
+
+  it("does not store positions as complete when the statement has no Open Positions section", () => {
+    const result = parse(LINES.filter((line) => !line.startsWith("Open Positions")).map((line) => line.replace("Stocks,ABC,10,12,--", "Stocks,ABC,0,0,--")).filter((line) => !line.startsWith("Trades,Data,Order,Stocks") && !line.startsWith("Trades,Data,Trade,")));
+
+    expect(result.openPositions).toMatchObject({ complete: false, note: "The statement has no Open Positions section, so it states no positions to store as evidence." });
+  });
+
+  it("never reads absent starting or ending cash as zero", () => {
+    const noEnding = parse(LINES.filter((line) => line !== "Cash Report,Data,Ending Cash,USD,1083.875,1083.875,0"));
+    expect(noEnding.problems).toContain("USD: the Cash Report does not state its Ending Cash, so the cash cannot be checked");
+    expect(noEnding.endingCash).toBeNull();
+    expect(noEnding.endingCashNote).toBe("The Cash Report does not state every currency's ending cash in a row that could be read, so no cash is stored as evidence.");
+    expect(noEnding.cash.find((line) => line.currency === "USD")).toMatchObject({ stated: false });
+
+    const noStarting = parse(LINES.filter((line) => line !== "Cash Report,Data,Starting Cash,USD,0,0,0"));
+    expect(noStarting.problems).toContain("USD: the Cash Report does not state its Starting Cash, so the cash cannot be checked");
+    expect(noStarting.openingCash).toEqual({ lines: [{ currency: "GBP", balance: expect.anything() }], complete: false });
+
+    const blank = parse(replace("Cash Report,Data,Ending Cash,GBP,4895.63,4895.63,0", "Cash Report,Data,Ending Cash,GBP,--,--,0"));
+    expect(blank.heldOut.map((row) => row.reason)).toEqual(["Cash Report GBP Ending Cash: the Total cell is empty; the row is not imported."]);
+    expect(blank.problems).toContain("1 row of Cash Report could not be read, so the figures it states are not complete");
+    expect(blank.endingCash).toBeNull();
+
+    const wide = parse(replace("Cash Report,Data,Ending Cash,GBP,4895.63,4895.63,0", "Cash Report,Data,Ending Cash,GBP,4895.63,4895.63,0,1"));
+    expect(wide.endingCash).toBeNull();
+    expect(wide.problems).toContain("GBP: the Cash Report does not state its Ending Cash, so the cash cannot be checked");
+  });
+
+  it("states the opening positions as complete only when the Mark-to-Market section is there and read whole", () => {
+    expect(parse().openingComplete).toBe(true);
+    expect(parse(LINES.filter((line) => !line.startsWith("Mark-to-Market"))).openingComplete).toBe(false);
+    expect(parse(replace("Mark-to-Market Performance Summary,Data,Stocks,ABC,10,12,--", "Mark-to-Market Performance Summary,Data,Stocks,ABC,,12,--")).openingComplete).toBe(false);
+    expect(parse(replace("Mark-to-Market Performance Summary,Data,Stocks,ABC,10,12,--", "Mark-to-Market Performance Summary,Data,Stocks,ABC,10,12,--,x")).openingComplete).toBe(false);
+    // A bond the statement opens with is part of the opening this parser does not read.
+    expect(parse([...LINES, "Mark-to-Market Performance Summary,Data,Bonds,XS0000000009,5,5,100"]).openingComplete).toBe(false);
+  });
+});
+
+describe("Interactive Brokers trade identities", () => {
+  it("are the same whatever order the statement lists two same-time executions in", () => {
+    const first = 'Trades,Data,Order,Stocks,USD,ABC,"2024-01-04, 10:05:00",5,100,101,-500,-1,501,O';
+    const second = 'Trades,Data,Order,Stocks,USD,ABC,"2024-01-04, 10:05:00",5,100,101,-500,-2,502,O';
+    const withSecond = (order: string[]) => {
+      const lines = LINES.filter((line) => line !== first && !line.startsWith("Trades,Data,Trade,"))
+        .map((line) => line.replace("Ending Cash,USD,1083.875,1083.875", "Ending Cash,USD,581.875,581.875").replace("Summary,Stocks,USD,ABC,12,1", "Summary,Stocks,USD,ABC,17,1"));
+      lines.splice(lines.indexOf('Trades,Data,Order,Stocks,USD,ABC,"2024-03-11, 09:30:00",-3,110,109,330,-1.5,-300.6,C'), 0, ...order);
+      return parse(lines);
+    };
+    const byFees = (result: ReturnType<typeof parse>) => new Map(result.transactions.filter((tx) => tx.type === TransactionType.BUY).map((tx) => [tx.fees, tx.externalId]));
+    const forward = withSecond([first, second]);
+    const reversed = withSecond([second, first]);
+
+    expect(forward.problems).toEqual([]);
+    expect(byFees(forward)).toEqual(byFees(reversed));
+    // Numbered by proceeds and commission: -500|-1 before -500|-2.
+    expect(byFees(forward).get("1")).toBe("ibkr:U0000001:trade:111:2024-01-04T10:05:00:5:100");
+    expect(byFees(forward).get("2")).toBe("ibkr:U0000001:trade:111:2024-01-04T10:05:00:5:100#2");
+  });
+
+  it("are the same for a fund order dated only by its day and one at midnight, and whatever the zone", () => {
+    const FUND = [
+      ...withUsdEnding("-1116.125"),
+      "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Trade Date,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code",
+      "Trades,Data,Order,Mutual Funds,USD,FUNDX,2024-02-06,20.5,107.3170732,107.32,-2200,0,2200,O",
+      "Open Positions,Data,Summary,Mutual Funds,USD,FUNDX,20.5,1",
+      ...FUND_INFO
+    ];
+    const timed = FUND.map((line) =>
+      line
+        .replace("Symbol,Trade Date,Quantity", "Symbol,Date/Time,Quantity")
+        .replace("FUNDX,2024-02-06,20.5", 'FUNDX,"2024-02-06, 00:00:00",20.5')
+    );
+    const idOf = (result: ReturnType<typeof parse>) => result.transactions.find((tx) => tx.instrument?.assetType === "fund")?.externalId;
+
+    expect(idOf(parse(FUND))).toBe("ibkr:U0000001:trade:333:2024-02-06T00:00:00:20.5:107.3170732");
+    expect(idOf(parse(timed))).toBe(idOf(parse(FUND)));
+    expect(idOf(parse(FUND, { timeZone: "Europe/London" }))).toBe(idOf(parse(FUND)));
+  });
+
+  it("name the contract a trade was in, even when the statement also covers a later identifier change", () => {
+    const before = parse();
+    const changed = parse([
+      ...replace(
+        "Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111,US0000000001,,NASDAQ,1,COMMON,",
+        "Financial Instrument Information,Data,Stocks,20240312ABC,ABC CORP,111,US0000000001,,NASDAQ,1,COMMON,"
+      ),
+      "Financial Instrument Information,Data,Stocks,ABC,ABC CORP LTD,999,BM0000000009,,NASDAQ,1,COMMON,",
+      "Corporate Actions,Header,Asset Category,Currency,Report Date,Date/Time,Description,Quantity,Proceeds,Value,Realized P/L,Code",
+      'Corporate Actions,Data,Stocks,USD,2024-03-13,"2024-03-12, 20:25:00","ABC(US0000000001) CUSIP/ISIN Change to (BM0000000009) (20240312ABC, ABC CORP, US0000000001)",-12,0,0,0,',
+      'Corporate Actions,Data,Stocks,USD,2024-03-13,"2024-03-12, 20:25:00","ABC(US0000000001) CUSIP/ISIN Change to (BM0000000009) (ABC, ABC CORP LTD, BM0000000009)",12,0,0,0,'
+    ]);
+    const ids = (result: ReturnType<typeof parse>) => result.transactions.filter((tx) => tx.quantity).map((tx) => tx.externalId);
+
+    expect(changed.heldOut).toEqual([]);
+    expect(changed.identifierChanges).toEqual([{ from: "111", to: "999" }]);
+    // Both trades happened before the change, under contract 111, as the earlier statement says.
+    expect(ids(changed)).toEqual(ids(before));
   });
 });

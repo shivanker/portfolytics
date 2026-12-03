@@ -565,6 +565,29 @@ describe("Interactive Brokers activity statements through the registry", () => {
     );
   });
 
+  it("states its opening balances as complete only when the statement states them", () => {
+    const opening = (content: string) => format.parse(content, {}).openingBalances![0];
+    expect(opening(IBKR_Q1)).toMatchObject({ cashComplete: true, positionsComplete: true });
+
+    // No Starting Cash for USD: the USD opening is left out and the cash is not complete.
+    const noUsdStart = opening(IBKR_Q1.replace("Cash Report,Data,Starting Cash,USD,0,0,0\n", ""));
+    expect(noUsdStart).toMatchObject({ cash: [{ currency: "GBP", balance: "0" }], cashComplete: false });
+
+    // No Mark-to-Market section, or one with an unreadable row: the opening positions are unknown, not none.
+    const noPrior = IBKR_Q1.split("\n").filter((line) => !line.startsWith("Mark-to-Market")).join("\n");
+    expect(opening(noPrior)).toMatchObject({ positions: [], positionsComplete: false });
+    expect(opening(IBKR_Q1.replace("Mark-to-Market Performance Summary,Data,Stocks,SMPL,0,100,", "Mark-to-Market Performance Summary,Data,Stocks,SMPL,,100,"))).toMatchObject({ positionsComplete: false });
+  });
+
+  it("stores no cash evidence when a currency's ending cash is not stated", () => {
+    const parsed = format.parse(IBKR_Q1.replace("Cash Report,Data,Ending Cash,USD,2056.5,2056.5,0\n", ""), {});
+    expect(parsed.evidence[0].cash).toBeNull();
+    expect(parsed.evidence[0].note).toBe("The Cash Report does not state every currency's ending cash in a row that could be read, so no cash is stored as evidence.");
+    const check = parsed.check!(parsed.transactions);
+    expect(check.passed).toBe(false);
+    expect(check.figures.find((f) => f.label === "USD")?.ok).toBe(false);
+  });
+
   it("refuses a statement that covers several accounts", () => {
     const content = IBKR_Q1.replace("Deposits & Withdrawals,Header,Currency,", "Deposits & Withdrawals,Header,Account,Currency,");
     expect(() => format.parse(content, {})).toThrow("This statement covers several accounts. Download one activity statement per account and upload each.");
