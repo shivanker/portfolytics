@@ -198,6 +198,15 @@ describe.sequential("Aviva pension statements loaded through the vault", () => {
     expect(await listImportBatches(prisma, vault)).toHaveLength(batches);
   });
 
+  it("re-runs a profile that names the plan with its suffix without taking its own rows for another source's", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-suffix@example.com" });
+    const suffixed = { ...profile, planNumber: "AB1234567-001" };
+    await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second], suffixed));
+    const again = await checkAvivaStatementsAgainstLedger(prisma, vault, checkAvivaStatements([first, second, third], suffixed));
+    expect(again.problems).toEqual([]);
+    expect(again.dispositions).toEqual({ DUPLICATE: 18, NEW: 4 });
+  });
+
   it("refuses an account that holds rows from another source in the statements' period", async () => {
     const { vault } = await createVaultUser(prisma, { email: "aviva-foreign@example.com" });
     const account = await seedAccount(prisma, vault, { institutionSlug: "aviva_mymoney", durableKey: ACCOUNT_KEY, name: "Pension test", accountType: "PENSION", currency: "GBP" });

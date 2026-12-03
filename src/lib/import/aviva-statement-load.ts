@@ -14,7 +14,7 @@
  */
 import { RawPayloadKind, TransactionSource, TransactionType, type PrismaClient } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
-import { AVIVA_STATEMENT_PROVIDER, endOfStatements, type CheckedAvivaStatements } from "@/lib/import/aviva-statement";
+import { AVIVA_STATEMENT_PROVIDER, avivaIdPrefix, endOfStatements, type CheckedAvivaStatements } from "@/lib/import/aviva-statement";
 import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
@@ -72,7 +72,7 @@ export async function checkAvivaStatementsAgainstLedger(prisma: Db, vault: Vault
 
   if (existing && checked.statements.length) {
     const end = endOfStatements(checked);
-    const ownPrefix = `aviva:${profile.planNumber}:`;
+    const ownPrefix = avivaIdPrefix(profile.planNumber);
     const foreign = (await loadTransactions(prisma, vault)).filter(
       (tx) => tx.accountId === existing.id && tx.tradeDate <= end && !tx.externalId?.startsWith(ownPrefix)
     ).length;

@@ -29,14 +29,23 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  * Trades carry the day they were priced; their cash is posted up to three days later, so the
  * ledger's cash can differ from Aviva's by an unsettled trade for a day or two.
  *
- * The statement then checks itself: the rows must add up to its summary (payments in,
- * charges, interest), the trades must equal their cash rows, and the holdings table must add
- * up to the closing value. A statement lists no opening holdings, so units and cash are
- * checked across statements by `checkAvivaStatementChain`. Anything this reader does not
- * recognise, and any identifier or figure the ledger's boundary rules would not accept (an ISIN
- * whose check digit disagrees, a name that is not a security name, more than twelve decimal
- * places, a date that is not a calendar date), is reported as a problem, never skipped or
- * repaired silently.
+ * The statement then checks itself: the rows as they will be written must add up to its
+ * summary (payments in, charges, interest); each trade must have its own cash row of the same
+ * side and amount (and units, where the row states them) posted within days of the day it was
+ * priced; the older layout's running balance must follow from each row; units times price must
+ * give the value within what the printed precision allows; and the holdings table must add up
+ * to the closing value. A statement lists no opening holdings, so units and cash are checked
+ * across statements by `checkAvivaStatementChain`. Anything this reader does not recognise (a
+ * line with figures inside a transaction table included), and any identifier or figure the
+ * ledger's boundary rules would not accept (an ISIN whose check digit disagrees, a name that is
+ * not a security name, more than twelve decimal places, a trade value in fractions of a penny,
+ * a figure whose thousands are not grouped in threes, a date that is not a calendar date), is
+ * reported as a problem, never skipped or repaired silently.
+ *
+ * A row's identity is the plan number (without the older layout's suffix, which the newer one
+ * does not print), the row's date, kind, fund, units, and value, and its place among identical
+ * rows; its time is noon on its date plus its kind's block of minutes plus that same place.
+ * Neither depends on the statement's other rows.
  *
  * Pure: no database, network, or logging. `src/lib/import/pdf-text.ts` makes the text, and
  * `src/lib/import/aviva-statement-load.ts` writes the rows through the vault.
@@ -64,7 +73,11 @@ export type AvivaStatementOptions = {
 };
 
 export type AvivaStatementResult = {
-  statement: { planNumber: string; from: string; to: string };
+  /**
+   * The plan number without its suffix, and the suffix where the statement prints one (the
+   * older layout's "AB1234567-001"; the newer layout prints none).
+   */
+  statement: { planNumber: string; planSuffix: string | null; from: string; to: string };
   opening: Decimal;
   closing: Decimal;
   transactions: CanonicalTransaction[];
@@ -82,18 +95,53 @@ export type AvivaStatementResult = {
 
 const ZERO = new Decimal(0);
 const PENNY = new Decimal("0.01");
+/** Each kind of row has its block of minutes after noon; a block holds this many identical rows. */
+const SLOT_MINUTES = 5;
+const SLOT_SECONDS = SLOT_MINUTES * 60;
 const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 
-const BALANCE_LINE = /(?:Total amount of money in your pension plan on|Value of your account at)\s+(\d{1,2} [A-Za-z]+ \d{4})\s+£(-?[\d,]+\.\d\d)/;
-const PLAN_NUMBER = /(?:Account number|plan number is)\W+([A-Z]{2}\d{6,})/;
-const TRADE_LINE =
-  /\b(buy|sell)\s+Best\s+(\d\d\/\d\d\/\d{4})\s+(.*?)\s*\b([A-Z]{2}[0-9A-Z]{9}\d)\s+(-?[\d,]+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s*$/i;
-const CASH_LINE = /^\s*(\d\d\/\d\d\/\d{4})\s+(.+?)\s+(-?£[\d,]+\.\d\d)\s*$/;
+/**
+ * Figures as the statement prints them. Thousands are grouped by commas in threes or not at
+ * all, and a figure ends where its digits end: "1,2.00" and the first digits of "£12.349" are
+ * not figures.
+ */
+const GROUPED = String.raw`(?:\d{1,3}(?:,\d{3})+|\d+)`;
+const END = String.raw`(?![\d.,])`;
+/** Money to the penny without a pound sign: "1,234.56", "-0.50". */
+const PENCE = String.raw`-?${GROUPED}\.\d\d${END}`;
+/** Money with its pound sign: "£1,234.56", "-£0.50". */
+const POUNDS = String.raw`-?£${GROUPED}\.\d\d${END}`;
+/** A quantity or a price, to any number of places: "100", "0.5", "1,000.0000". */
+const QUANTITY = String.raw`-?${GROUPED}(?:\.\d+)?${END}`;
+
+const BALANCE_LINE = new RegExp(String.raw`(?:Total amount of money in your pension plan on|Value of your account at)\s+(\d{1,2} [A-Za-z]+ \d{4})\s+£(${PENCE})`);
+/** The plan number and, in the older layout, its suffix ("AB1234567-001"). */
+const PLAN_NUMBER = /(?:Account number|plan number is)\W+([A-Z]{2}\d{6,})(?:-(\d{1,4}))?(?![\w-])/;
+const TRADE_LINE = new RegExp(
+  String.raw`\b(buy|sell)\s+Best\s+(\d\d\/\d\d\/\d{4})\s+(.*?)\s*\b([A-Z]{2}[0-9A-Z]{9}\d)\s+(${QUANTITY})\s+(${QUANTITY})\s+(${QUANTITY})\s+(${QUANTITY})\s*$`,
+  "i"
+);
+const CASH_LINE = new RegExp(String.raw`^\s*(\d\d\/\d\d\/\d{4})\s+(.+?)\s+(${POUNDS})\s*$`);
 /** The older layout: paid in or out, then the running balance, without pound signs. */
-const CASH_LINE_WITH_BALANCE = /^\s*(\d\d\/\d\d\/\d{4})\s+(.+?)\s+(-?[\d,]+\.\d\d)\s+(-?[\d,]+\.\d\d)\s*$/;
-const HOLDING_LINE = /^\s*(\S.*?)\s+(-?[\d,]+\.\d+)\s+([\d,]+\.\d+)p\s+(-?£[\d,]+\.\d\d)\s*$/;
-const CASH_HOLDING_WITHOUT_UNITS = /^\s*Cash\s+(-?£[\d,]+\.\d\d)\s*$/;
+const CASH_LINE_WITH_BALANCE = new RegExp(String.raw`^\s*(\d\d\/\d\d\/\d{4})\s+(.+?)\s+(${PENCE})\s+(${PENCE})\s*$`);
+const BALANCE_FORWARD = new RegExp(String.raw`^\s*(\d\d\/\d\d\/\d{4})\s+Balance (brought|carried) forward\s+(${PENCE})\s*$`);
+const HOLDING_LINE = new RegExp(String.raw`^\s*(\S.*?)\s+(${QUANTITY})\s+(${QUANTITY})p\s+(${POUNDS})\s*$`);
+const CASH_HOLDING_WITHOUT_UNITS = new RegExp(String.raw`^\s*Cash\s+(${POUNDS})\s*$`);
 const STARTS_WITH_DATE = /^\s*\d\d\/\d\d\/\d{4}\s/;
+/** The headings of the two transaction tables, in either layout. */
+const CASH_HEADING = /^\s*(?:Date of\s+Description\s+Paid In|Date\s+Type of contribution\s+Amount\s*$)/;
+const TRADE_HEADING = /^\s*Buy\s*\/\s*Sell\s+Order\b/i;
+const PAGE_FOOTER = /\bPage \d+ of \d+\s*$/;
+/**
+ * Something that could be part of a row: a date, a decimal figure, a sum in pounds, or a
+ * number with a thousands comma. Inside a transaction table, a line with one of these that is
+ * not a row the reader knows stops the read; a line without (a wrapped fund name, a heading's
+ * second line, a time) carries nothing the ledger could miss.
+ */
+const LOOKS_LIKE_DATA = /\d\d\/\d\d\/\d{4}|\d\.\d|£\s*-?\d|\d,\d{3}/;
+/** Days a trade's cash row may be posted after (or before) the day the trade was priced. */
+const SETTLEMENT_DAYS_AFTER = 7;
+const SETTLEMENT_DAYS_BEFORE = 3;
 
 type CashKind = "CONTRIBUTION" | "TRANSFER_IN" | "CHARGE" | "INTEREST" | "BUY_CASH" | "SELL_CASH";
 
@@ -107,18 +155,38 @@ function cashKind(description: string): CashKind | null {
   return null;
 }
 
-/**
- * Units times price against the stated value. It is a check that the columns were read
- * right, not an accounting check: Aviva rounds units to three or four places and prices to
- * a hundredth of a penny, which moves a large trade by a few pence. The value is what moved.
- */
-function priceGivesValue(units: Decimal, price: Decimal, value: Decimal): boolean {
-  const slack = Decimal.max("0.02", value.abs().mul("0.0001"));
-  return units.mul(price).minus(value).abs().lte(slack);
+/** The units a trade's cash row states ("Sell 0.5000 @ GBP2.00 ..."), when it states them. */
+function statedUnits(description: string): Decimal | null {
+  const match = new RegExp(String.raw`^(?:Buy|Sell) (${QUANTITY}) @ GBP`).exec(description);
+  return match ? decimal(match[1]) : null;
 }
 
+/** The decimal places a figure is printed with ("400.0000" has four). */
+function printedPlaces(text: string): number {
+  return text.split(".")[1]?.length ?? 0;
+}
+
+/**
+ * Units times price against the stated value. Aviva prints units and the price in pence to
+ * a few places and the value to the penny, so units times price can miss the value by at most
+ * one unit of the units' last printed place at that price, one unit of the price's last place
+ * on those units, and a penny. Anything further is a misread column or a wrong figure.
+ */
+function priceGivesValue(units: { value: Decimal; text: string }, pence: { value: Decimal; text: string }, value: Decimal): boolean {
+  const price = pence.value.div(100);
+  const slack = new Decimal(10)
+    .pow(-printedPlaces(units.text))
+    .mul(price)
+    .plus(new Decimal(10).pow(-printedPlaces(pence.text)).div(100).mul(units.value))
+    .plus(PENNY);
+  return units.value.mul(price).minus(value).abs().lte(slack);
+}
+
+/** A figure the statement prints, exactly; anything that is not one (a misgrouped "1,2.00") is refused. */
 function decimal(text: string): Decimal {
-  return new Decimal(text.replace(/[£,]/g, ""));
+  const match = /^(-?)£?(-?)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$/.exec(text.trim());
+  if (!match || (match[1] && match[2])) throw new Error(`"${text.slice(0, 40)}" is not a figure`);
+  return new Decimal(`${match[1] || match[2]}${match[3].replace(/,/g, "")}`);
 }
 
 /** A dd/mm/yyyy date as ISO, or null when it is not a calendar date. */
@@ -143,15 +211,20 @@ function nextDay(date: string): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 }
 
+function daysBetween(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
 /** Letters and digits only, so a name compares the same however the PDF spaced or hyphenated it. */
 function squash(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-/** The first figure after a label, e.g. "Charges this year  £12.34". */
-function summaryFigure(lines: string[], label: RegExp): Decimal | null {
+/** The figure after a label, e.g. "Charges this year  £12.34", to the penny and no further. */
+function summaryFigure(lines: string[], label: string, flags = ""): Decimal | null {
+  const pattern = new RegExp(String.raw`^\s*${label}(?: this year)?\s+£(${PENCE})`, flags);
   for (const line of lines) {
-    const match = label.exec(line);
+    const match = pattern.exec(line);
     if (match) return decimal(match[1]);
   }
   return null;
@@ -160,6 +233,16 @@ function summaryFigure(lines: string[], label: RegExp): Decimal | null {
 /** One statement line with its spacing collapsed, as problems and evidence quote it. */
 function compact(line: string): string {
   return line.trim().replace(/\s+/g, " ");
+}
+
+/** The plan number without its suffix, as the rows' identity carries it: "AB1234567-001" -> "AB1234567". */
+export function avivaPlanBase(planNumber: string): string {
+  return planNumber.replace(/-\d{1,4}$/, "");
+}
+
+/** The prefix of every external id this reader writes for a plan. */
+export function avivaIdPrefix(planNumber: string): string {
+  return `aviva:${avivaPlanBase(planNumber)}:`;
 }
 
 export function parseAvivaStatement(text: string, options: AvivaStatementOptions): AvivaStatementResult {
@@ -171,8 +254,10 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     ignored[reason] = (ignored[reason] ?? 0) + 1;
   };
 
-  const planNumber = PLAN_NUMBER.exec(text)?.[1];
-  if (!planNumber) throw new Error("No plan number found: this is not an Aviva pension statement");
+  const plan = PLAN_NUMBER.exec(text);
+  if (!plan) throw new Error("No plan number found: this is not an Aviva pension statement");
+  const planNumber = plan[1];
+  const planSuffix = plan[2] ?? null;
   if (account.currency && account.currency !== "GBP") problems.push(`the account is in ${account.currency}; the statement is in GBP`);
 
   const balances = lines.flatMap((line) => {
@@ -185,11 +270,11 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
   const [{ date: from, amount: opening }, { date: to, amount: closing }] = balances;
   if (from >= to) throw new Error(`The statement runs from ${from} to ${to}`);
 
-  const paidIn = summaryFigure(lines, /^\s*Payments in(?: this year)?\s+£(-?[\d,]+\.\d\d)/i);
-  const paidOut = summaryFigure(lines, /^\s*Payments out(?: this year)?\s+£(-?[\d,]+\.\d\d)/i);
-  const charges = summaryFigure(lines, /^\s*Charges(?: this year)?\s+£(-?[\d,]+\.\d\d)/);
-  const interest = summaryFigure(lines, /^\s*Interest(?: this year)?\s+£(-?[\d,]+\.\d\d)/);
-  const adjustments = summaryFigure(lines, /^\s*Adjustments(?: this year)?\s+£(-?[\d,]+\.\d\d)/);
+  const paidIn = summaryFigure(lines, "Payments in", "i");
+  const paidOut = summaryFigure(lines, "Payments out", "i");
+  const charges = summaryFigure(lines, "Charges");
+  const interest = summaryFigure(lines, "Interest");
+  const adjustments = summaryFigure(lines, "Adjustments");
   for (const [label, figure] of [["Payments in", paidIn], ["Payments out", paidOut], ["Charges", charges], ["Interest", interest], ["Adjustments", adjustments]] as const) {
     if (!figure) problems.push(`the summary has no "${label}" figure`);
   }
@@ -197,21 +282,34 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
   if (adjustments && !adjustments.isZero()) problems.push(`adjustments of ${adjustments.toFixed(2)} are not handled`);
 
   type Trade = { side: "BUY" | "SELL"; date: string; name: string; isin: string; units: Decimal; price: Decimal; value: Decimal; line: string };
-  type CashRow = { kind: CashKind; date: string; amount: Decimal; description: string; line: string };
+  type CashRow = { kind: CashKind; date: string; amount: Decimal; description: string; line: string; units: Decimal | null };
   const trades: Trade[] = [];
   const cashRows: CashRow[] = [];
   const holdingRows: Array<{ name: string; units: Decimal; price: Decimal; value: Decimal }> = [];
   let reportedCash: Decimal | null = null;
+  /** The older layout's running balance, in table order: brought forward, each row, carried forward. */
+  const running: Array<{ kind: "brought" | "row" | "carried"; amount: Decimal; balance: Decimal; line: string }> = [];
+  /** What each line was read as, to find lines inside a transaction table that were not. */
+  const readAs: Array<"cash" | "trade" | "cash heading" | "trade heading" | "problem" | null> = lines.map(() => null);
 
-  for (const raw of lines) {
+  lines.forEach((raw, index) => {
     const line = raw.trimEnd();
+    if (CASH_HEADING.test(line)) {
+      readAs[index] = "cash heading";
+      return;
+    }
+    if (TRADE_HEADING.test(line)) {
+      readAs[index] = "trade heading";
+      return;
+    }
     const trade = TRADE_LINE.exec(line);
     if (trade) {
+      readAs[index] = "trade";
       const [, side, dateText, name, isin, units, pence, charge, value] = trade;
       const date = slashDate(dateText);
       if (!date) {
         problems.push(`a trade's date "${dateText}" is not a calendar date: ${compact(line)}`);
-        continue;
+        return;
       }
       const row: Trade = {
         side: side.toUpperCase() as "BUY" | "SELL",
@@ -229,39 +327,52 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
           problems.push(`${row.date} ${row.side} ${isin}: the ${what} ${figure.toFixed()} has more than ${STORED_DECIMAL_PLACES} decimal places`);
         }
       }
+      // The value is the cash the trade moved: whole pennies, as every cash row is.
+      if (row.value.decimalPlaces() > 2) problems.push(`${row.date} ${row.side} ${isin}: the value ${value} is not a sum of pounds and pence`);
       if (!decimal(charge).isZero()) problems.push(`${row.date} ${row.side} ${isin}: a trade charge of ${charge} is not handled`);
       if (!row.units.gt(0) || !row.price.gt(0) || !row.value.gt(0)) problems.push(`${row.date} ${row.side} ${isin}: units, price, and value must be positive`);
-      if (!priceGivesValue(row.units, row.price, row.value)) {
+      if (!priceGivesValue({ value: row.units, text: units }, { value: decimal(pence), text: pence }, row.value)) {
         problems.push(`${row.date} ${row.side} ${isin}: ${row.units.toFixed()} units at ${row.price.toFixed()} is not ${row.value.toFixed(2)}`);
       }
       trades.push(row);
-      continue;
+      return;
     }
     if (/\bBest\b/.test(line) && /\b(buy|sell)\b/i.test(line)) {
+      readAs[index] = "problem";
       problems.push(`unreadable trade row: ${compact(line)}`);
-      continue;
+      return;
     }
 
-    const cash = CASH_LINE.exec(line) ?? CASH_LINE_WITH_BALANCE.exec(line);
+    const forward = BALANCE_FORWARD.exec(line);
+    if (forward) {
+      readAs[index] = "cash";
+      ignore("balance brought or carried forward");
+      running.push({ kind: forward[2] === "brought" ? "brought" : "carried", amount: ZERO, balance: decimal(forward[3]), line: compact(line) });
+      return;
+    }
+    const withBalance = CASH_LINE_WITH_BALANCE.exec(line);
+    const cash = CASH_LINE.exec(line) ?? withBalance;
     if (cash) {
+      readAs[index] = "cash";
       const [, dateText, description, amount] = cash;
+      if (withBalance) running.push({ kind: "row", amount: decimal(amount), balance: decimal(withBalance[4]), line: compact(line) });
       const kind = cashKind(description.trim());
       if (!kind) {
         problems.push(`unknown kind of row: ${compact(line)}`);
-        continue;
+        return;
       }
       const date = slashDate(dateText);
       if (!date) {
         problems.push(`a row's date "${dateText}" is not a calendar date: ${compact(line)}`);
-        continue;
+        return;
       }
-      cashRows.push({ kind, date, amount: decimal(amount), description: description.trim(), line: compact(line) });
-      continue;
+      cashRows.push({ kind, date, amount: decimal(amount), description: description.trim(), line: compact(line), units: statedUnits(description.trim()) });
+      return;
     }
     if (STARTS_WITH_DATE.test(line)) {
-      if (/Balance (brought|carried) forward/.test(line)) ignore("balance brought or carried forward");
-      else problems.push(`unreadable dated row: ${compact(line)}`);
-      continue;
+      readAs[index] = "problem";
+      problems.push(`unreadable dated row: ${compact(line)}`);
+      return;
     }
 
     const holding = HOLDING_LINE.exec(line);
@@ -270,11 +381,48 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
       // The older layout has a "fund range" column between the name and the units.
       const name = label.replace(/\s+(Select|Core) fund\b.*$/i, "").trim();
       if (/^cash$/i.test(name)) reportedCash = decimal(value);
-      else holdingRows.push({ name, units: decimal(units), price: decimal(pence).div(100), value: decimal(value) });
-      continue;
+      else {
+        const row = { name, units: decimal(units), price: decimal(pence).div(100), value: decimal(value) };
+        if (!priceGivesValue({ value: row.units, text: units }, { value: decimal(pence), text: pence }, row.value)) {
+          problems.push(`holding "${row.name}": ${row.units.toFixed()} units at ${row.price.toFixed()} is not ${row.value.toFixed(2)}`);
+        }
+        holdingRows.push(row);
+      }
+      return;
     }
     const cashHolding = CASH_HOLDING_WITHOUT_UNITS.exec(line);
     if (cashHolding) reportedCash = decimal(cashHolding[1]);
+  });
+
+  // A transaction table runs from its first heading to its last row. Inside it, a line that is
+  // not a row, a heading, a page footer, or text without figures could be a row misread, so it
+  // stops the read rather than vanishing.
+  for (const [table, row, heading] of [
+    ["contribution history", "cash", "cash heading"],
+    ["investment transaction history", "trade", "trade heading"]
+  ] as const) {
+    const start = readAs.indexOf(heading);
+    const end = readAs.lastIndexOf(row);
+    for (let index = start + 1; start !== -1 && index < end; index += 1) {
+      const line = lines[index];
+      if (readAs[index] !== null || !line.trim() || PAGE_FOOTER.test(line) || !LOOKS_LIKE_DATA.test(line)) continue;
+      problems.push(`a line inside the ${table} is not one this reader knows: ${compact(line)}`);
+    }
+  }
+
+  // The older layout's running balance must follow from each row.
+  if (running.length) {
+    let balance: Decimal | null = null;
+    for (const entry of running) {
+      if (entry.kind === "row" && balance !== null && !balance.plus(entry.amount).eq(entry.balance)) {
+        problems.push(`the running balance ${entry.balance.toFixed(2)} does not follow from ${balance.toFixed(2)} and the row: ${entry.line}`);
+      }
+      if (entry.kind === "carried" && balance !== null && !balance.eq(entry.balance)) {
+        problems.push(`the balance carried forward ${entry.balance.toFixed(2)} is not the last running balance ${balance.toFixed(2)}`);
+      }
+      balance = entry.balance;
+    }
+    if (running[0].kind !== "brought") problems.push("the running balance has no balance brought forward to start from");
   }
 
   // A statement repeats the last rows of the one before it; they belong to that one.
@@ -289,21 +437,36 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
   for (const trade of trades) {
     if (trade.date < from) problems.push(`a trade dated ${trade.date} is before the statement's start ${from}`);
   }
-
-  const total = (kind: CashKind) => periodRows.filter((row) => row.kind === kind).reduce((sum, row) => sum.plus(row.amount), ZERO);
-  const tradeTotal = (side: "BUY" | "SELL") => trades.filter((trade) => trade.side === side).reduce((sum, trade) => sum.plus(trade.value), ZERO);
-  const expect = (what: string, rows: Decimal, statement: Decimal | null) => {
-    if (statement && !rows.eq(statement)) problems.push(`${what}: the rows add up to ${rows.toFixed(2)}, the statement says ${statement.toFixed(2)}`);
-  };
-  expect("payments in", total("CONTRIBUTION").plus(total("TRANSFER_IN")), paidIn);
-  expect("charges", total("CHARGE").negated(), charges);
-  expect("interest", total("INTEREST"), interest);
-  expect("purchases against their cash rows", tradeTotal("BUY"), total("BUY_CASH").negated());
-  expect("sales against their cash rows", tradeTotal("SELL"), total("SELL_CASH"));
   for (const row of periodRows) {
     const positive = row.kind === "CONTRIBUTION" || row.kind === "TRANSFER_IN" || row.kind === "INTEREST" || row.kind === "SELL_CASH";
     if (positive ? !row.amount.gt(0) : !row.amount.lt(0)) problems.push(`${row.date} ${row.description}: ${row.amount.toFixed(2)} has the wrong sign`);
   }
+
+  // Each trade has its own cash row: the same side and amount (and units, where the row states
+  // them), posted within days of the day it was priced. Annual totals alone would let a trade
+  // move to another month while its cash stayed put.
+  const unmatched = new Set(periodRows.filter((row) => row.kind === "BUY_CASH" || row.kind === "SELL_CASH"));
+  for (const trade of [...trades].sort((a, b) => a.date.localeCompare(b.date))) {
+    const kind = trade.side === "BUY" ? "BUY_CASH" : "SELL_CASH";
+    const candidates = [...unmatched].filter((row) => {
+      const days = daysBetween(trade.date, row.date);
+      return (
+        row.kind === kind &&
+        row.amount.abs().eq(trade.value) &&
+        (row.units === null || row.units.eq(trade.units)) &&
+        days <= SETTLEMENT_DAYS_AFTER &&
+        days >= -SETTLEMENT_DAYS_BEFORE
+      );
+    });
+    candidates.sort((a, b) => Math.abs(daysBetween(trade.date, a.date)) - Math.abs(daysBetween(trade.date, b.date)) || a.date.localeCompare(b.date));
+    if (candidates.length) unmatched.delete(candidates[0]);
+    else {
+      problems.push(
+        `${trade.date} ${trade.side} ${trade.isin} ${trade.value.toFixed(2)}: no cash row of that amount within ${SETTLEMENT_DAYS_BEFORE} days before or ${SETTLEMENT_DAYS_AFTER} after`
+      );
+    }
+  }
+  for (const row of unmatched) problems.push(`${row.date} ${row.description} ${row.amount.toFixed(2)}: no trade of that amount within days of it`);
 
   // Holdings: the table names funds without an ISIN, so match each to a traded fund's name.
   const traded = new Map<string, string>();
@@ -320,9 +483,6 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     if (isins.length !== 1) {
       problems.push(`holding "${row.name}" ${isins.length ? "matches more than one fund" : "has no ISIN: add its statement name to the profile"}`);
       continue;
-    }
-    if (!priceGivesValue(row.units, row.price, row.value)) {
-      problems.push(`holding "${row.name}": ${row.units.toFixed()} units at ${row.price.toFixed()} is not ${row.value.toFixed(2)}`);
     }
     if (holdings.some((holding) => holding.isin === isins[0])) problems.push(`holding "${row.name}" is listed twice`);
     holdings.push({ isin: isins[0], ...row });
@@ -349,12 +509,14 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     assetType: "fund"
   });
 
-  // Ledger rows. Noon UTC is the same calendar day in every zone the ledger is read in; one
-  // second per row keeps money arriving before it is spent on the same day.
+  // Ledger rows. Noon UTC is the same calendar day in every zone the ledger is read in. Each
+  // kind has its block of minutes so money arrives before it is spent on the same day (a
+  // fund order carries only its day, so it follows that day's contribution), and a row's
+  // second is its place among identical rows: neither depends on the statement's other rows.
   type Pending = { date: string; order: number; facts: string; build: (tradeDate: Date, externalId: string) => CanonicalTransaction };
   const pending: Pending[] = [];
   const base = { source: TransactionSource.CSV, account, currency: "GBP", fees: "0", taxes: "0" } as const;
-  const meta = (line: string, rule: string) => ({ aviva: { planNumber, statementTo: to, line, rule } });
+  const meta = (line: string, rule: string) => ({ aviva: { planNumber: planSuffix ? `${planNumber}-${planSuffix}` : planNumber, statementTo: to, line, rule } });
 
   for (const row of periodRows) {
     if (row.kind === "BUY_CASH" || row.kind === "SELL_CASH") {
@@ -405,30 +567,42 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
 
   const order = new Map(pending.map((row, index) => [row, index]));
   pending.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order || (order.get(a) as number) - (order.get(b) as number)));
-  const emittedOnDate = new Map<string, number>();
   const occurrences = new Map<string, number>();
   const transactions = pending.map((row) => {
-    const index = emittedOnDate.get(row.date) ?? 0;
-    emittedOnDate.set(row.date, index + 1);
     // Identical rows happen (two equal sales on one day); a counter keeps them apart.
     const occurrence = (occurrences.get(row.facts) ?? 0) + 1;
     occurrences.set(row.facts, occurrence);
-    return row.build(new Date(Date.parse(`${row.date}T12:00:00Z`) + index * 1000), `aviva:${planNumber}:${row.facts}:${occurrence}`);
+    if (occurrence > SLOT_SECONDS) throw new Error(`More than ${SLOT_SECONDS} identical rows on ${row.date}`);
+    const time = Date.parse(`${row.date}T12:00:00Z`) + (row.order * SLOT_MINUTES * 60 + occurrence - 1) * 1000;
+    return row.build(new Date(time), `aviva:${planNumber}:${row.facts}:${occurrence}`);
   });
 
+  // The statement's summary, checked against the rows as they will be written.
+  const emitted = (type: TransactionType) => transactions.filter((tx) => tx.type === type).reduce((sum, tx) => sum.plus(String(tx.amount)), ZERO);
+  const expect = (what: string, rows: Decimal, statement: Decimal | null) => {
+    if (statement && !rows.eq(statement)) problems.push(`${what}: the rows add up to ${rows.toFixed(2)}, the statement says ${statement.toFixed(2)}`);
+  };
+  expect("payments in", emitted(TransactionType.DEPOSIT), paidIn);
+  expect("charges", emitted(TransactionType.FEE).negated(), charges);
+  expect("interest", emitted(TransactionType.INTEREST), interest);
+
   const movements = new Map<string, Decimal>();
-  for (const trade of trades) {
-    movements.set(trade.isin, (movements.get(trade.isin) ?? ZERO).plus(trade.side === "BUY" ? trade.units : trade.units.negated()));
+  for (const tx of transactions) {
+    if (tx.type !== TransactionType.BUY && tx.type !== TransactionType.SELL) continue;
+    const isin = tx.instrument?.isin as string;
+    const units = new Decimal(String(tx.quantity));
+    movements.set(isin, (movements.get(isin) ?? ZERO).plus(tx.type === TransactionType.BUY ? units : units.negated()));
   }
 
   return {
-    statement: { planNumber, from, to },
+    statement: { planNumber, planSuffix, from, to },
     opening,
     closing,
     transactions,
     unitMovements: [...movements.entries()].map(([isin, units]) => ({ isin, name: fundName(isin), units })),
     holdings,
-    cash: { movement: periodRows.reduce((sum, row) => sum.plus(row.amount), ZERO), reported: cashReported },
+    // The cash the written rows move, which the chain carries from statement to statement.
+    cash: { movement: transactions.reduce((sum, tx) => sum.plus(String(tx.amount)), ZERO), reported: cashReported },
     ignored,
     problems
   };
@@ -446,6 +620,11 @@ export function checkAvivaStatementChain(statements: AvivaStatementResult[]): st
     problems.push(
       `the first statement opens with ${ordered[0].opening.toFixed(2)} already in the plan, so its opening holdings are unknown; an earlier statement is needed`
     );
+  }
+  // The older layout prints a suffix after the plan number; two suffixes are two plans.
+  const suffixes = [...new Set(ordered.flatMap((statement) => (statement.statement.planSuffix ? [statement.statement.planSuffix] : [])))];
+  if (suffixes.length > 1) {
+    problems.push(`the statements are of ${suffixes.length} plans that differ only in their suffix (${suffixes.map((suffix) => `-${suffix}`).join(", ")})`);
   }
   const units = new Map<string, Decimal>();
   let cash = ZERO;
@@ -491,7 +670,7 @@ export function checkAvivaStatementChain(statements: AvivaStatementResult[]): st
  *
  *   { "account": { "institutionSlug", "institutionName", "durableKey", "name",
  *                  "accountType", "currency" },
- *     "planNumber": "AB1234567",
+ *     "planNumber": "AB1234567" (or with its suffix, "AB1234567-001"),
  *     "funds": { "<ISIN>": { "name", "figi"?, "statementNames"? } },
  *     "internalCash"?: ... }
  *
@@ -574,8 +753,12 @@ export function checkAvivaStatements(files: AvivaStatementFile[], profile: Aviva
       problems.push(`${file.filename}: ${error instanceof Error ? error.message : "unreadable"}`);
       continue;
     }
-    if (parsed.statement.planNumber !== profile.planNumber) {
-      problems.push(`${file.filename} is a statement of plan ${parsed.statement.planNumber}, not of ${profile.planNumber}`);
+    // The profile may name the plan with or without its suffix; a statement without one (the
+    // newer layout) cannot be told apart by it, and the chain's continuity checks it instead.
+    const [profileBase, profileSuffix] = [avivaPlanBase(profile.planNumber), /-(\d{1,4})$/.exec(profile.planNumber)?.[1] ?? null];
+    const { planNumber, planSuffix } = parsed.statement;
+    if (planNumber !== profileBase || (profileSuffix && planSuffix && planSuffix !== profileSuffix)) {
+      problems.push(`${file.filename} is a statement of plan ${planSuffix ? `${planNumber}-${planSuffix}` : planNumber}, not of ${profile.planNumber}`);
     }
     for (const problem of parsed.problems) problems.push(`${file.filename}: ${problem}`);
     statements.push({ ...file, parsed });

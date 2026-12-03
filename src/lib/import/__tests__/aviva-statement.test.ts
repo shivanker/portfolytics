@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { TransactionType } from "@prisma/client";
-import { avivaProfileSchema, checkAvivaStatementChain, checkAvivaStatements, endOfStatements, parseAvivaStatement } from "@/lib/import/aviva-statement";
+import {
+  avivaIdPrefix,
+  avivaProfileSchema,
+  checkAvivaStatementChain,
+  checkAvivaStatements,
+  endOfStatements,
+  parseAvivaStatement
+} from "@/lib/import/aviva-statement";
 import { account, FIRST, funds, ONE, SECOND, THIRD, THREE, TWO } from "../../../../tests/fixtures/aviva-statements";
 
 const first = () => parseAvivaStatement(FIRST.join("\n"), { account, funds });
@@ -12,7 +19,7 @@ describe("parseAvivaStatement", () => {
   it("reads the older layout and finds nothing wrong with it", () => {
     const parsed = first();
     expect(parsed.problems).toEqual([]);
-    expect(parsed.statement).toEqual({ planNumber: "AB1234567", from: "2011-02-08", to: "2012-01-31" });
+    expect(parsed.statement).toEqual({ planNumber: "AB1234567", planSuffix: "001", from: "2011-02-08", to: "2012-01-31" });
     expect(parsed.opening.toFixed(2)).toBe("0.00");
     expect(parsed.closing.toFixed(2)).toBe("1735.70");
     expect(parsed.ignored).toEqual({ "balance brought or carried forward": 2, "cash side of a trade": 6 });
@@ -40,12 +47,12 @@ describe("parseAvivaStatement", () => {
     expect(deposit).toMatchObject({ amount: "300.00", currency: "GBP", description: "Employer regular contribution" });
     expect(deposit.tradeDate.toISOString()).toBe("2011-03-01T12:00:00.000Z");
     // Money arrives before it is spent on the same day; the price is in pounds, not pence.
-    expect(buy.tradeDate.toISOString()).toBe("2011-03-01T12:00:01.000Z");
+    expect(buy.tradeDate.toISOString()).toBe("2011-03-01T12:15:00.000Z");
     expect(buy).toMatchObject({ amount: "-200.00", quantity: "100", price: "2", description: "Buy Fund One Managed" });
     expect(buy.instrument).toEqual({ isin: ONE, name: "Fund One Managed", figi: undefined, currency: "GBP", assetType: "fund" });
     expect(fee).toMatchObject({ amount: "-1.50", description: "Aviva annual management charge" });
     // A sale carries the day it was priced, not the day its cash was posted.
-    expect(sell.tradeDate.toISOString()).toBe("2011-03-07T12:00:00.000Z");
+    expect(sell.tradeDate.toISOString()).toBe("2011-03-07T12:10:00.000Z");
     expect(sell).toMatchObject({ amount: "1.00", quantity: "0.5", price: "2" });
     expect(transfer).toMatchObject({ type: TransactionType.DEPOSIT, amount: "1000.00", description: "Transfer in from another pension" });
     expect(transfer.externalId).toBe("aviva:AB1234567:2011-03-12:TRANSFER_IN:cash::1000.00:1");
@@ -54,20 +61,22 @@ describe("parseAvivaStatement", () => {
   it("reads the newer layout and leaves the previous statement's rows to that statement", () => {
     const parsed = second();
     expect(parsed.problems).toEqual([]);
-    expect(parsed.statement).toEqual({ planNumber: "AB1234567", from: "2012-02-01", to: "2013-01-31" });
+    expect(parsed.statement).toEqual({ planNumber: "AB1234567", planSuffix: null, from: "2012-02-01", to: "2013-01-31" });
     expect(parsed.ignored).toEqual({ "rows of the previous statement": 3, "cash side of a trade": 5 });
     expect(parsed.cash.movement.toFixed(2)).toBe("0.50");
     // No cash line in the holdings table means no cash.
     expect(parsed.cash.reported.toFixed(2)).toBe("0.00");
+    // The cash table lists the purchase of 10/02 before the contribution that paid for it; the
+    // contribution still comes first within the day.
     expect(brief(SECOND.join("\n"))).toEqual([
-      "2012-02-03T12:00:00.000Z INTEREST 0.10",
-      "2012-02-06T12:00:00.000Z SELL 2.40",
-      "2012-02-06T12:00:01.000Z FEE -2.00",
+      "2012-02-03T12:05:00.000Z INTEREST 0.10",
+      "2012-02-06T12:10:00.000Z SELL 2.40",
+      "2012-02-06T12:20:00.000Z FEE -2.00",
       "2012-02-10T12:00:00.000Z DEPOSIT 300.00",
-      "2012-02-10T12:00:01.000Z BUY -300.00",
-      "2012-08-18T12:00:00.000Z SELL 250.00",
-      "2012-08-18T12:00:01.000Z SELL 250.00",
-      "2012-08-20T12:00:00.000Z BUY -500.00"
+      "2012-02-10T12:15:00.000Z BUY -300.00",
+      "2012-08-18T12:10:00.000Z SELL 250.00",
+      "2012-08-18T12:10:01.000Z SELL 250.00",
+      "2012-08-20T12:15:00.000Z BUY -500.00"
     ]);
   });
 
@@ -110,12 +119,13 @@ describe("parseAvivaStatement", () => {
   it("reports a trade whose cash row is missing or whose price does not give its value", () => {
     const missing = SECOND.filter((line) => !line.startsWith("20/08/2012")).join("\n");
     expect(parseAvivaStatement(missing, { account, funds }).problems).toEqual([
-      "purchases against their cash rows: the rows add up to 800.00, the statement says 300.00"
+      `2012-08-20 BUY ${THREE} 500.00: no cash row of that amount within 3 days before or 7 after`
     ]);
     const mispriced = SECOND.join("\n").replace("100.0000   300.00    0.00    300.00", "100.0000   300.00    0.00    310.00");
     expect(parseAvivaStatement(mispriced, { account, funds }).problems).toEqual([
       `2012-02-10 BUY ${THREE}: 100 units at 3 is not 310.00`,
-      "purchases against their cash rows: the rows add up to 810.00, the statement says 800.00"
+      `2012-02-10 BUY ${THREE} 310.00: no cash row of that amount within 3 days before or 7 after`,
+      "2012-02-10 Buying GBP 300.00 Av MyM Fund Three World ex UK Index Tracker -300.00: no trade of that amount within days of it"
     ]);
   });
 
@@ -175,8 +185,11 @@ describe("the ledger's boundary rules", () => {
 
   it("reports a figure with more than twelve decimal places instead of rounding it", () => {
     const text = SECOND.join("\n").replace(`${ONE}     1.0000   240.00`, `${ONE}     1.0000000000001   240.00`);
+    // The cash row states one unit, so the trade's own cash row no longer agrees with it either.
     expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([
-      `2012-02-06 SELL ${ONE}: the units 1.0000000000001 has more than 12 decimal places`
+      `2012-02-06 SELL ${ONE}: the units 1.0000000000001 has more than 12 decimal places`,
+      `2012-02-06 SELL ${ONE} 2.40: no cash row of that amount within 3 days before or 7 after`,
+      "2012-02-07 Sell 1.0000 @ GBP2.40 Av MyM Fund One Managed 2.40: no trade of that amount within days of it"
     ]);
   });
 
@@ -199,10 +212,10 @@ describe("a third statement", () => {
     expect(third.problems).toEqual([]);
     expect(third.ignored).toEqual({ "rows of the previous statement": 1, "cash side of a trade": 2 });
     expect(third.transactions.map((tx) => `${tx.tradeDate.toISOString()} ${tx.type} ${tx.amount}`)).toEqual([
-      "2013-02-05T12:00:00.000Z SELL 1.00",
-      "2013-02-06T12:00:00.000Z FEE -1.00",
+      "2013-02-05T12:10:00.000Z SELL 1.00",
+      "2013-02-06T12:20:00.000Z FEE -1.00",
       "2013-02-28T12:00:00.000Z DEPOSIT 300.00",
-      "2013-02-28T12:00:01.000Z BUY -300.00"
+      "2013-02-28T12:15:00.000Z BUY -300.00"
     ]);
     expect(checkAvivaStatementChain([first(), second(), third])).toEqual([]);
   });
@@ -243,7 +256,7 @@ describe("checkAvivaStatements", () => {
   it("names the file a problem is in, and refuses a statement of another plan or one that is not a statement", () => {
     const problems = checkAvivaStatements([file("first.txt", FIRST), file("notes.txt", ["hello"])], { ...profile, planNumber: "ZZ7654321" }).problems;
     expect(problems).toEqual([
-      "first.txt is a statement of plan AB1234567, not of ZZ7654321",
+      "first.txt is a statement of plan AB1234567-001, not of ZZ7654321",
       "notes.txt: No plan number found: this is not an Aviva pension statement"
     ]);
   });
@@ -252,5 +265,145 @@ describe("checkAvivaStatements", () => {
     const reopened = THIRD.join("\n").replace("1 February 2013                 £2,185.95", "1 February 2013                 £2,190.00").split("\n");
     const problems = checkAvivaStatements([file("first.txt", FIRST), file("second.txt", SECOND), file("third.txt", reopened)], profile).problems;
     expect(problems).toEqual(["2013-01-31 -> 2013-02-01: the plan closes at 2185.95 and reopens at 2190.00"]);
+  });
+});
+
+describe("the amounts the ledger receives are the amounts checked", () => {
+  it("refuses a trade value in fractions of a penny instead of rounding it after the check", () => {
+    // 200.005 and 99.995 still add up to the 300 the cash rows took, but would be written as 200.01 and 100.00.
+    const text = FIRST.join("\n")
+      .replace(`${ONE}       100        200.00        0.00         200.00`, `${ONE}       100        200.00        0.00         200.005`)
+      .replace(`${TWO}        50        200.00        0.00         100.00`, `${TWO}        50        200.00        0.00         99.995`);
+    const parsed = parseAvivaStatement(text, { account, funds });
+    expect(parsed.problems).toEqual(
+      expect.arrayContaining([
+        `2011-03-01 BUY ${ONE}: the value 200.005 is not a sum of pounds and pence`,
+        `2011-03-01 BUY ${TWO}: the value 99.995 is not a sum of pounds and pence`
+      ])
+    );
+  });
+});
+
+describe("figures read exactly", () => {
+  it("refuses a figure whose thousands are not grouped in threes", () => {
+    const text = SECOND.join("\n").replace("Employer Regular contribution                        £300.00", "Employer Regular contribution                        £3,00.00");
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual(
+      expect.arrayContaining(["unreadable dated row: 31/01/2012 Employer Regular contribution £3,00.00"])
+    );
+  });
+
+  it("reads a summary figure whole, so a third decimal place is not cut off", () => {
+    const text = SECOND.join("\n").replace("Charges this year                                                  £2.00", "Charges this year                                                  £2.004");
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual(['the summary has no "Charges" figure']);
+  });
+
+  it("refuses an opening or closing value whose figure is misgrouped", () => {
+    const text = SECOND.join("\n").replace("£2,185.95", "£21,85.95");
+    expect(() => parseAvivaStatement(text, { account, funds })).toThrow("Expected the plan's opening and closing value, found 1 such lines");
+  });
+});
+
+describe("each trade against its own cash row and the running balance", () => {
+  it("refuses a trade moved to another month while its cash row stays put", () => {
+    const text = SECOND.join("\n").replace(`BUY        Best    10/02/2012    Av MyM Fund Three World`, `BUY        Best    10/12/2012    Av MyM Fund Three World`);
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([
+      `2012-12-10 BUY ${THREE} 300.00: no cash row of that amount within 3 days before or 7 after`,
+      "2012-02-10 Buying GBP 300.00 Av MyM Fund Three World ex UK Index Tracker -300.00: no trade of that amount within days of it"
+    ]);
+  });
+
+  it("refuses a sale whose cash row states other units", () => {
+    const text = SECOND.join("\n").replace("07/02/2012        Sell 1.0000 @ GBP2.40", "07/02/2012        Sell 2.0000 @ GBP1.20");
+    expect(parseAvivaStatement(text, { account, funds }).problems).toHaveLength(2);
+  });
+
+  it("refuses a running balance that does not follow from the rows in the older layout", () => {
+    const text = FIRST.join("\n").replace("-1.50       -1.50", "-1.50       -1.00");
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([
+      "the running balance -1.00 does not follow from 0.00 and the row: 06/03/2011 Aviva annual management charge -1.50 -1.00",
+      "the running balance -0.50 does not follow from -1.00 and the row: 08/03/2011 Sell 0.5000 @ GBP2.00 Av MyM Fund One 1.00 -0.50"
+    ]);
+    const carried = FIRST.join("\n").replace("Balance carried forward                                                         -0.50", "Balance carried forward                                                          0.50");
+    expect(parseAvivaStatement(carried, { account, funds }).problems).toEqual(["the balance carried forward 0.50 is not the last running balance -0.50"]);
+  });
+
+  it("allows only the slack the printed precision gives between units times price and value", () => {
+    // 100.0000 units at 300.0000p is 300.00 to within about a penny; 300.02 is not.
+    const text = SECOND.join("\n").replace(`${THREE}   100.0000   300.00    0.00    300.00`, `${THREE}   100.0000   300.0000    0.00    300.02`);
+    expect(parseAvivaStatement(text, { account, funds }).problems).toContain(`2012-02-10 BUY ${THREE}: 100 units at 3 is not 300.02`);
+    const holding = SECOND.join("\n").replace("Av MyM Fund Three World ex UK Index Tracker        300.0000      310.0000p      £930.00", "Av MyM Fund Three World ex UK Index Tracker        300.0000      310.0000p      £930.02");
+    expect(parseAvivaStatement(holding, { account, funds }).problems).toContain('holding "Av MyM Fund Three World ex UK Index Tracker": 300 units at 3.1 is not 930.02');
+  });
+});
+
+describe("lines inside a transaction table", () => {
+  it("stops at a line with figures it does not recognise inside either table", () => {
+    const trades = [...SECOND];
+    trades.splice(SECOND.findIndex((line) => line.startsWith("SELL       Best    18/08/2012")), 0, "                  Adjustment    12.34");
+    expect(parseAvivaStatement(trades.join("\n"), { account, funds }).problems).toEqual([
+      "a line inside the investment transaction history is not one this reader knows: Adjustment 12.34"
+    ]);
+    const cash = [...FIRST];
+    cash.splice(FIRST.findIndex((line) => line.startsWith("12/03/2011    Transfer In")), 0, "              Bonus 1,000.00");
+    expect(parseAvivaStatement(cash.join("\n"), { account, funds }).problems).toEqual([
+      "a line inside the contribution history is not one this reader knows: Bonus 1,000.00"
+    ]);
+  });
+
+  it("passes wrapped names, headings, and page footers", () => {
+    const paged = [...SECOND];
+    paged.splice(SECOND.findIndex((line) => line.startsWith("19/08/2012")), 0, "                                      Page 2 of 9", "\f   Date                          Type of contribution                          Amount");
+    expect(parseAvivaStatement(paged.join("\n"), { account, funds }).problems).toEqual([]);
+  });
+});
+
+describe("the plan number's suffix", () => {
+  const profile = avivaProfileSchema.parse({
+    account: { institutionSlug: "aviva_mymoney", institutionName: "Aviva", durableKey: "main", name: "Pension test", accountType: "PENSION", currency: "GBP" },
+    planNumber: "AB1234567-001",
+    funds
+  });
+  const file = (filename: string, lines: string[]) => ({ filename, text: lines.join("\n"), extraction: { tool: "none (text file)" } });
+  const otherSuffix = SECOND.map((line) => line.replace("Account number - AB1234567", "Account number - AB1234567-002"));
+
+  it("refuses statements of two plans that differ only in their suffix", () => {
+    expect(parseAvivaStatement(otherSuffix.join("\n"), { account, funds }).statement.planSuffix).toBe("002");
+    expect(checkAvivaStatementChain([first(), parseAvivaStatement(otherSuffix.join("\n"), { account, funds })])).toContain(
+      "the statements are of 2 plans that differ only in their suffix (-001, -002)"
+    );
+  });
+
+  it("accepts a profile that names the suffix, and refuses a statement printed with another", () => {
+    expect(checkAvivaStatements([file("first.txt", FIRST), file("second.txt", SECOND), file("third.txt", THIRD)], profile).problems).toEqual([]);
+    expect(checkAvivaStatements([file("first.txt", FIRST)], { ...profile, planNumber: "AB1234567-002" }).problems).toEqual([
+      "first.txt is a statement of plan AB1234567-001, not of AB1234567-002"
+    ]);
+    // The rows' identity carries the plan number without its suffix, which both layouts print.
+    expect(avivaIdPrefix("AB1234567-001")).toBe("aviva:AB1234567:");
+    expect(first().transactions[0].externalId?.startsWith(avivaIdPrefix(profile.planNumber))).toBe(true);
+  });
+});
+
+describe("a row's identity and time", () => {
+  const timed = (lines: string[]) =>
+    new Map(parseAvivaStatement(lines.join("\n"), { account, funds }).transactions.map((tx) => [tx.externalId, tx.tradeDate.toISOString()]));
+
+  it("is the same when the statement lists its rows in another order", () => {
+    // Two different purchases on 20/08/2012, listed one way and then the other.
+    const extra = `BUY        Best    20/08/2012    Av MyM Fund One Managed      ${ONE}    10.0000   250.00    0.00     25.00`;
+    const last = SECOND.findIndex((line) => line.startsWith("BUY        Best    20/08/2012"));
+    const after = [...SECOND, extra];
+    const before = [...SECOND.slice(0, last), extra, ...SECOND.slice(last)];
+    expect(timed(after).size).toBe(9);
+    expect(timed(before)).toEqual(timed(after));
+  });
+
+  it("is the same when a statement has another row on the day", () => {
+    const before = timed(SECOND);
+    const more = [...SECOND];
+    more.splice(SECOND.findIndex((line) => line.startsWith("19/08/2012")), 0, "18/08/2012                 Employer Regular contribution                        £300.00");
+    const after = timed(more);
+    for (const [id, when] of before) expect(after.get(id)).toBe(when);
+    expect(after.size).toBe(before.size + 1);
   });
 });
