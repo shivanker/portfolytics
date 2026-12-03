@@ -391,12 +391,16 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     const symbolAlias = (i: (typeof instruments)[number]) => i.aliases.some((a) => a.source === "canonical" && a.aliasType === "symbol" && a.aliasValue === "ZZPROBE");
     expect(instruments.map(symbolAlias)).toEqual([true, false]);
 
-    // A symbol-only file still resolves to one instrument: the one holding the symbol.
+    // A symbol-only file cannot say which of the two it means: its commit is refused, naming the
+    // ticker and asking for the ISIN, rather than given to the symbol's first holder (review finding 1).
     vault = await freshUser();
-    await commitImportBatch(prisma, vault, (await upload(generic(null), "c.csv", { account })).id);
+    const symbolOnly = await upload(generic(null), "c.csv", { account });
+    await expect(commitImportBatch(prisma, vault, symbolOnly.id)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/ticker ZZPROBE .*needs its ISIN/)
+    });
     expect(await prisma.instrument.count({ where: { symbol: "ZZPROBE" } })).toBe(2);
-    const [row] = await listLedger(prisma, vault);
-    expect(row.instrumentId).toBe(instruments[0].id);
+    expect(await listLedger(prisma, vault)).toEqual([]);
   });
 });
 
