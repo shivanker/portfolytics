@@ -173,6 +173,12 @@ refusal nothing is written, the staged batches and their stored inputs are disca
 the first two committed. All of a loader's files share the commit's 30-second transaction, which
 these files (hundreds to a few thousand rows) stay well inside.
 
+Each batch's stored input names its run (`LOADER_GROUP_KEY`), and only `commitImportBatches`
+given that run commits it. The single-batch commit (the Imports page's) also refuses a batch
+whose stored input has a command-line loader's provider (`LOADER_PROVIDERS` in `ingestion.ts`)
+but names no run: one staged before runs were recorded. Its message says to discard it and run
+the loader again. Uploads' providers are not in that list, so an upload commits as before.
+
 `scripts/import-statement.ts` (`importStatementFiles`, `src/lib/import/statement-cli.ts`)
 commits registry-format files one at a time with `NEW_OR_DUPLICATE`, because each file can be
 up to the 20,000-row cap and a new account's later files go into the account the first file's

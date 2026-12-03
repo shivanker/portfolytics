@@ -177,8 +177,9 @@ describe.sequential("Snowball exports loaded through the vault", () => {
     const row = checked.parsed!.transactions[2];
     const racing = racingClient(prisma);
     racing.beforeNextCommit(async () => {
-      const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "snowball", sourceRef: "other.csv", content: "synthetic", metadata: {} });
-      const batch = await createImportPreview({ prisma, vault, filename: "other.csv", rawPayloadId: raw.id, provider: "snowball", source: TransactionSource.CSV, transactions: [{ ...row, amount: "9.99" }] });
+      // Another writer's row of the same identity (a loader's own provider would commit only through its loader).
+      const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "synthetic-statement", sourceRef: "other.csv", content: "synthetic", metadata: {} });
+      const batch = await createImportPreview({ prisma, vault, filename: "other.csv", rawPayloadId: raw.id, provider: "synthetic-statement", source: TransactionSource.CSV, transactions: [{ ...row, amount: "9.99" }] });
       await commitImportBatch(prisma, vault, batch.id);
     });
 

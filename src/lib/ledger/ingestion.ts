@@ -587,24 +587,48 @@ export async function commitImportBatch(prisma: PrismaClient, vault: VaultContex
  */
 export const LOADER_GROUP_KEY = "loaderGroup";
 
-/** The loader run a batch was staged by, or null for an upload's or any other batch. */
-async function loaderGroupOf(tx: Prisma.TransactionClient, vault: VaultContext, importBatchId: string): Promise<string | null> {
+/**
+ * The raw payload providers only the command-line loaders write (Schwab, Hargreaves Lansdown,
+ * Aviva statements, confirmations and history, Snowball, manual corrections); no upload format
+ * uses them. A batch of one of these that names no run was staged before runs were recorded, and
+ * is refused at the single-batch commit like one that names a run. Each loader's provider
+ * constant is held to this list by a test (`loader-providers.test.ts`).
+ */
+export const LOADER_PROVIDERS: ReadonlySet<string> = new Set([
+  "schwab-export",
+  "hargreaves-history",
+  "aviva-statement",
+  "aviva-contract-note",
+  "aviva-transaction-history",
+  "snowball",
+  "manual-correction"
+]);
+
+/** The loader run a batch was staged by (null for none), and whether a command-line loader staged it. */
+async function loaderGroupOf(tx: Prisma.TransactionClient, vault: VaultContext, importBatchId: string): Promise<{ group: string | null; loader: boolean }> {
   const batch = await getImportBatch(tx, vault, importBatchId);
-  if (!batch) return null;
-  const metadata = (await getRawPayload(tx, vault, batch.rawPayloadId))?.metadata;
+  if (!batch) return { group: null, loader: false };
+  const raw = await getRawPayload(tx, vault, batch.rawPayloadId);
+  const metadata = raw?.metadata;
   const group = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata[LOADER_GROUP_KEY] : undefined;
-  return typeof group === "string" ? group : null;
+  return { group: typeof group === "string" ? group : null, loader: raw ? LOADER_PROVIDERS.has(raw.provider) : false };
 }
 
-/** Refuses (409) a batch that does not belong to `group` (undefined: to no loader run). */
+/**
+ * Refuses (409) a batch that does not belong to `group` (undefined: to no loader run). With no
+ * group, a command-line loader's batch that names no run (staged before runs were recorded) is
+ * refused too: the loader's own checks never ran on it inside a commit.
+ */
 async function requireLoaderGroup(tx: Prisma.TransactionClient, vault: VaultContext, importBatchId: string, group: string | undefined): Promise<void> {
   const owner = await loaderGroupOf(tx, vault, importBatchId);
-  if ((owner ?? undefined) === group) return;
+  if ((owner.group ?? undefined) === group && !(group === undefined && owner.loader)) return;
   throw Object.assign(
     new Error(
-      owner === null
-        ? "This import is not one of the batches this loader run staged."
-        : "This import was staged by a command-line loader run and commits only together with the rest of that run. Discard it, or run the loader again."
+      owner.group !== null
+        ? "This import was staged by a command-line loader run and commits only together with the rest of that run. Discard it, or run the loader again."
+        : owner.loader && group === undefined
+          ? "This import was staged by a command-line loader and commits only through that loader. Discard it, then run the loader again."
+          : "This import is not one of the batches this loader run staged."
     ),
     { status: 409, code: "LOADER_GROUP" }
   );

@@ -242,6 +242,21 @@ describe.sequential("the loaders' stageAndCommit", () => {
     expect(await listRawPayloadIds(prisma, vault)).toEqual([]);
   });
 
+  it("refuses on its own a command-line loader's batch staged before runs were recorded, which names no run", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-group-unmarked@example.com" });
+    // As a loader staged a batch before it named its run in the stored input's metadata.
+    const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "schwab-export", sourceRef: "old.csv", content: "synthetic old.csv", metadata: { filename: "old.csv" } });
+    const staged = await createImportPreview({ prisma, vault, filename: "old.csv", rawPayloadId: raw.id, provider: "schwab-export", source: TransactionSource.CSV, transactions: [deposit("a", "100")] });
+
+    const refusal = await commitImportBatch(prisma, vault, staged.id).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ status: 409, code: "LOADER_GROUP" });
+    expect((refusal as Error).message).toBe("This import was staged by a command-line loader and commits only through that loader. Discard it, then run the loader again.");
+    expect(await ledgerFigures(vault)).toEqual([]);
+    expect((await getImportBatch(prisma, vault, staged.id))?.status).toBe(ImportBatchStatus.STAGED);
+    // Discarding it still works.
+    expect(await discardStagedImportBatch(prisma, vault, staged.id)).toMatchObject({ status: "DISCARDED" });
+  });
+
   it("still commits an ordinary staged batch on its own", async () => {
     const { vault } = await createVaultUser(prisma, { email: "loader-group-ordinary@example.com" });
     const staged = await stage(vault, [deposit("a", "100")]);
