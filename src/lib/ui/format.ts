@@ -130,6 +130,17 @@ export function formatGbp(value: DecimalInput, options: MoneyOptions = {}): stri
   return options.approx ? `≈${body}` : body;
 }
 
+/**
+ * An amount exactly as recorded, in its currency: every decimal place of the text (at least
+ * two), never rounded, so two different amounts never look the same. For amounts the user is
+ * asked to approve.
+ */
+export function formatExactAmount(value: DecimalInput, currency: string): string {
+  const d = toDecimal(value);
+  if (!d) return DASH;
+  return formatGbp(d, { currency, decimals: Math.max(2, d.decimalPlaces()) });
+}
+
 /** Alias that reads better for non-GBP amounts. */
 export function formatAmount(value: DecimalInput, currency: string, options: Omit<MoneyOptions, "currency"> = {}): string {
   return formatGbp(value, { ...options, currency });

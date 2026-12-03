@@ -28,17 +28,18 @@ import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/d
 import { streamUserExport } from "@/lib/export/user-export";
 import { parseTransactionsCsv } from "@/lib/import/csv";
 import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
-import { recordTransferDecisions } from "@/lib/ledger/transfer-links";
-import { loadTransferSection } from "@/lib/ledger/transfer-section";
+import { cashRowsOf, linkPreferredTransfers, MAX_TRANSFER_DECISIONS_PER_REQUEST, recordTransferDecisions } from "@/lib/ledger/transfer-links";
+import { loadTransferSection, TRANSFER_SECTION_MAX_ROWS } from "@/lib/ledger/transfer-section";
+import { loadTransferDecisions } from "@/lib/ledger/loader";
 import { loadTransactions } from "@/lib/ledger/loader";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { computeValuationInputsHash } from "@/lib/valuation/fingerprint";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { decodeSummary } from "@/lib/valuation/snapshot";
-import { readSnapshotBlobs, readSnapshotState, readStoredTransferSummary } from "@/lib/valuation/snapshot-store";
+import { readSnapshotBlobs, readSnapshotState, readStoredTransferSummary, transfersToReviewAfter } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
 import { deleteAccountIfEmpty, listAccounts } from "@/lib/vault/repos/accounts";
-import { listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
+import { getTransferLink, listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 import { resetReferenceData } from "./helpers/reference-data";
 import { createVaultUser } from "./helpers/vault-user";
 
@@ -82,9 +83,9 @@ async function seed(email = "transfers-a@example.test", toCsv = TO_CSV): Promise
 
 const rebuild = (vault: VaultContext) => rebuildValuation(prisma, vault, { now: NOW });
 
-async function section(vault: VaultContext) {
+async function section(vault: VaultContext, opts: { limit?: number } = {}) {
   const accounts = await listAccounts(prisma, vault);
-  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), new Map(accounts.map((a) => [a.id, a.name])));
+  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), new Map(accounts.map((a) => [a.id, a.name])), opts);
 }
 
 /** Approves the section's preferred suggestions, as the page's "Approve selected" does. */
@@ -135,7 +136,7 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     const before = await storedTransfers(s.vault);
     expect(before.transfers).toEqual([]);
     const listed = await section(s.vault);
-    expect(listed.suggestions.map((x) => [x.out.account, x.out.date, x.in.account, x.in.date, x.amount, x.currency, x.daysApart])).toEqual([["From", "2024-01-03", "To", "2024-01-05", "400", "GBP", 2]]);
+    expect(listed.suggestions.map((x) => [x.out.account, x.out.date, x.in.account, x.in.date, x.amount, x.currency, x.daysApart])).toEqual([["From", "2024-01-03", "To", "2024-01-05", "400.00", "GBP", 2]]);
     expect((await getTrustSummary(s.vault)).transfers).toEqual({ toReview: 1, notApplied: 0 });
     const hashBefore = await computeValuationInputsHash(prisma, s.vault.userId, "2024-01-10");
     const daysBefore = (await readSnapshotBlobs(prisma, s.vault, first.runId!))!.accountDays;
@@ -305,7 +306,7 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     expect(gone.stats.transferLinks).toEqual({ recorded: 1, applied: 0 });
     expect(gone.transferSummary?.notApplied.map((n) => n.problem)).toEqual(["IN_ROW_MISSING"]);
     const listed = await section(s.vault);
-    expect(listed.links.map((l) => [l.in.account, l.in.date, l.amount, l.problem])).toEqual([["To", "2024-01-05", "400", expect.stringMatching(/no longer in the ledger/i)]]);
+    expect(listed.links.map((l) => [l.in.account, l.in.date, l.amount, l.problem])).toEqual([["To", "2024-01-05", "400.00", expect.stringMatching(/no longer in the ledger/i)]]);
     expect((await getTrustSummary(s.vault)).transfers).toEqual({ toReview: 0, notApplied: 1 });
 
     // The same row comes back in another file, with a new row id and the same dedupe key.
@@ -579,4 +580,65 @@ describe.sequential("transfer decisions under change and concurrency, against Po
     expect((await listAccounts(prisma, t.vault)).map((a) => a.id)).not.toContain(t.to);
     expect((await listTransferDecisions(prisma, t.vault)).filter((d) => d.in.accountId === t.to || d.out.accountId === t.to)).toEqual([]);
   });
+
+  it("a recorded link is applied only once a build includes it, and a count to review comes only from the build that followed the change", async () => {
+    const s = await seed();
+    // No build yet: the figures cannot say.
+    await approveSuggested(s.vault);
+    expect((await section(s.vault)).links.map((l) => l.status)).toEqual(["UNAVAILABLE"]);
+    const first = await rebuild(s.vault);
+    expect((await section(s.vault)).links.map((l) => [l.status, l.problem])).toEqual([["APPLIED", null]]);
+    expect(await transfersToReviewAfter(prisma, s.vault, first)).toEqual({ count: 0, runId: first.runId });
+
+    // Unlinked and built without it, then linked again: recorded, but not in the stored figures.
+    const [link] = await listTransferDecisions(prisma, s.vault, TransferDecisionKind.LINK);
+    await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [link.id] });
+    const without = await rebuild(s.vault);
+    await approveSuggested(s.vault);
+    const pending = await section(s.vault);
+    expect(pending.links.map((l) => l.status)).toEqual(["PENDING"]);
+    expect(pending.pending).toBe(1);
+    // A rebuild that did not run (busy, failed) gives no count: the stored build predates the change.
+    expect((await readStoredTransferSummary(prisma, s.vault))?.toReview).toBe(1);
+    expect(await transfersToReviewAfter(prisma, s.vault, { status: "BUSY" })).toBeNull();
+    expect(await transfersToReviewAfter(prisma, s.vault, { status: "FAILED" })).toBeNull();
+    const after = await rebuild(s.vault);
+    expect((await section(s.vault)).links.map((l) => l.status)).toEqual(["APPLIED"]);
+    expect(await transfersToReviewAfter(prisma, s.vault, after)).toEqual({ count: 0, runId: after.runId });
+    // A build another request replaced is not the answer either.
+    expect(await transfersToReviewAfter(prisma, s.vault, without)).toBeNull();
+  });
+
+  it("the host script's commands reach every link and every preferred pair, past the page's limit", async () => {
+    const count = TRANSFER_SECTION_MAX_ROWS + 10;
+    const email = "transfers-many@example.test";
+    const amount = (i: number) => (100 + i).toFixed(2);
+    const out = [HEADER, ...Array.from({ length: count }, (_, i) => row("Withdrawal", "2024-01-03", amount(i), `many-out-${i}`))].join("\n");
+    const arrived = [HEADER, ...Array.from({ length: count }, (_, i) => row("Deposit", "2024-01-05", amount(i), `many-in-${i}`))].join("\n");
+    const { vault } = await createVaultUser(prisma, { email });
+    await prisma.institution.upsert({ where: { slug: BROKER }, create: { slug: BROKER, name: "Transfer Broker" }, update: {} });
+    await importCsv(vault, { name: "From", key: `${email}:from` }, out);
+    await importCsv(vault, { name: "To", key: `${email}:to` }, arrived);
+
+    const before = await section(vault);
+    expect([before.suggestions.length, before.suggestionCount, before.toReview]).toEqual([TRANSFER_SECTION_MAX_ROWS, count, count]);
+    // suggest --commit: every preferred pair, a request's worth at a time.
+    expect(count).toBeGreaterThan(5 * MAX_TRANSFER_DECISIONS_PER_REQUEST);
+    const outcome = await linkPreferredTransfers(prisma, vault, cashRowsOf(await loadTransactions(prisma, vault), "Europe/London"), await loadTransferDecisions(prisma, vault));
+    expect(outcome).toEqual({ linked: count, dismissed: 0, unlinked: 0, undismissed: 0 });
+
+    // The page lists the first 500 links; list reads every one.
+    const page = await section(vault);
+    expect([page.links.length, page.linkCount, page.toReview]).toEqual([TRANSFER_SECTION_MAX_ROWS, count, 0]);
+    const all = await section(vault, { limit: Number.POSITIVE_INFINITY });
+    expect(all.links).toHaveLength(count);
+    // unlink finds a link by id whether or not a listing shows it.
+    const listed = new Set(page.links.map((l) => l.id));
+    const unlisted = all.links.find((l) => !listed.has(l.id))!;
+    expect(await getTransferLink(prisma, vault, unlisted.id)).toMatchObject({ id: unlisted.id });
+    expect(await recordTransferDecisions(prisma, vault, { approve: [], dismiss: [], unlink: [unlisted.id] })).toMatchObject({ unlinked: 1 });
+    // Another user's link is not found.
+    const other = await seed();
+    expect(await getTransferLink(prisma, other.vault, all.links[0].id)).toBeNull();
+  }, 120_000);
 });

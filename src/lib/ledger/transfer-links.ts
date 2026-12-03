@@ -37,11 +37,15 @@ import { getTransactions, type VaultTransaction } from "@/lib/vault/repos/transa
 /** How many days after a withdrawal a deposit may be dated and still be suggested as its other end. */
 export const TRANSFER_SUGGESTION_MAX_DAYS = 4;
 
-/** A deposit or withdrawal of the ledger, as transfer detection reads it. */
+/**
+ * A ledger row as transfer review reads it. Detection pairs only deposits and withdrawals; a
+ * link is checked against whatever row now carries its name, so a row corrected to another type
+ * reads as "no longer a withdrawal" (or deposit), not as gone.
+ */
 export type CashRow = {
   id: string;
   accountId: string;
-  type: "DEPOSIT" | "WITHDRAWAL";
+  type: string;
   /** The row's trade date as a calendar day in the user's time zone. */
   date: LocalDate;
   tradeDate: Date;
@@ -53,11 +57,10 @@ export type CashRow = {
 
 type LedgerRow = { id: string; accountId: string; type: string; tradeDate: Date; currency: string; amount: Decimal; dedupKey: string };
 
-/** The ledger's deposits and withdrawals, in ledger order. */
+/** The ledger's rows as transfer review reads them, in ledger order. */
 export function cashRowsOf(rows: readonly LedgerRow[], timeZone: string): CashRow[] {
   const out: CashRow[] = [];
   for (const row of rows) {
-    if (row.type !== "DEPOSIT" && row.type !== "WITHDRAWAL") continue;
     out.push({
       id: row.id,
       accountId: row.accountId,
@@ -510,4 +513,28 @@ export async function recordTransferDecisions(
     const dismissed = await insertTransferDismissals(tx, vault, dismissals);
     return { linked: linked.length, dismissed: dismissed.length, unlinked, undismissed };
   }, { maxWait: TRANSFER_TRANSACTION_LIMITS.maxWaitMs, timeout: TRANSFER_TRANSACTION_LIMITS.timeoutMs });
+}
+
+/**
+ * Links every preferred suggestion (one per row), however many: the review is made without a
+ * limit, and the pairs are recorded a request's worth at a time, each in its own transaction.
+ * For the host script; the caller rebuilds the valuation once afterwards. A pair decided
+ * meanwhile by another request stops it with that request's refusal; what was recorded before
+ * stays recorded.
+ */
+export async function linkPreferredTransfers(
+  prisma: PrismaClient,
+  vault: VaultContext,
+  rows: readonly CashRow[],
+  decisions: readonly DecisionLike[]
+): Promise<TransferDecisionOutcome> {
+  const review = reviewTransfers(rows, decisions, { limit: Number.POSITIVE_INFINITY, preferredOnly: true });
+  const approve = review.suggestions.map((s) => ({ outTransactionId: s.out.id, inTransactionId: s.in.id }));
+  const total: TransferDecisionOutcome = { linked: 0, dismissed: 0, unlinked: 0, undismissed: 0 };
+  for (let i = 0; i < approve.length; i += MAX_TRANSFER_DECISIONS_PER_REQUEST) {
+    const outcome = await recordTransferDecisions(prisma, vault, { approve: approve.slice(i, i + MAX_TRANSFER_DECISIONS_PER_REQUEST), dismiss: [], unlink: [] });
+    total.linked += outcome.linked;
+    total.undismissed += outcome.undismissed;
+  }
+  return total;
 }

@@ -6,7 +6,7 @@ import { commitImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
-import { transfersToReview } from "@/lib/valuation/snapshot-store";
+import { transfersToReviewAfter } from "@/lib/valuation/snapshot-store";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
@@ -52,9 +52,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const options = await commitOptions(request);
     const batch = await commitImportBatch(prisma, vault, id, options);
     const afterCommit = await rebuildAfterLedgerChange(prisma, vault, { backfill: true });
-    // Present only when there are possible transfers to review (the import form's notice).
-    const toReview = await transfersToReview(prisma, vault);
-    return noStoreJson({ ...importBatchOutcome(batch), afterCommit, ...(toReview ? { transfersToReview: toReview } : {}) });
+    // Present only when there are possible transfers to review (the import form's notice), as
+    // counted by the build this commit's rebuild made; with that build's id.
+    const toReview = await transfersToReviewAfter(prisma, vault, afterCommit.valuation);
+    return noStoreJson({ ...importBatchOutcome(batch), afterCommit, ...(toReview?.count ? { transfersToReview: toReview.count, transfersToReviewRunId: toReview.runId } : {}) });
   } catch (error) {
     const code = errorCode(error);
     if (code) return noStoreJson({ error: (error as Error).message, code }, { status: 409 });

@@ -6,7 +6,7 @@ import { log, safeError } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
-import { transfersToReview } from "@/lib/valuation/snapshot-store";
+import { transfersToReviewAfter } from "@/lib/valuation/snapshot-store";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): one
@@ -37,7 +37,8 @@ function statusError(message: string, status: number) {
  * and deposit pairs, `dismiss` marks pairs as not a transfer, and `unlink` deletes recorded links
  * by id. All are recorded in one transaction, all or none, and one valuation rebuild follows.
  * Only row ids come from the body; each row is read back for this user and checked. The answer
- * is counts only: what was recorded, the rebuild's status, and how many pairs are left to review.
+ * is counts only: what was recorded, the rebuild's status, and how many pairs are left to review
+ * with the id of the build that counted them (both null unless that build includes the change).
  */
 export async function POST(request: Request) {
   let userId: string | null = null;
@@ -61,7 +62,10 @@ export async function POST(request: Request) {
 
     const outcome = await recordTransferDecisions(prisma, vault, { approve, dismiss, unlink });
     const afterChange = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
-    return noStoreJson({ ...outcome, afterChange, transfersToReview: await transfersToReview(prisma, vault) });
+    // The count to review comes with the build that counted it, and only from a build that
+    // includes these decisions (null after a busy or failed rebuild).
+    const toReview = await transfersToReviewAfter(prisma, vault, afterChange.valuation);
+    return noStoreJson({ ...outcome, afterChange, transfersToReview: toReview?.count ?? null, transfersToReviewRunId: toReview?.runId ?? null });
   } catch (error) {
     const response = jsonError(error, "Could not record the transfers. Please try again.");
     if (response.status >= 500) log.error("transfers.record_failed", { userId, error: safeError(error) });

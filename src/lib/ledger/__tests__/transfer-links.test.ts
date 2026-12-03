@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { D } from "@/lib/decimal";
 import {
   applicableLinks,
+  cashRowsOf,
   findTransferPairs,
   reviewTransfers,
   suggestTransferPairs,
@@ -236,6 +237,18 @@ describe("reviewTransfers", () => {
     expect(applicableLinks(changed)).toEqual([]);
     // The rows of a recorded link are not suggested elsewhere until it is unlinked.
     expect(changed.suggestions).toEqual([]);
+  });
+
+  it("says a row corrected to another type is no longer a withdrawal or deposit, not that it is gone", () => {
+    const out = row("a", "2025-03-03", "-640.00");
+    const arrived = row("b", "2025-03-05", "640.00");
+    const link = decision(TransferDecisionKind.LINK, out, arrived);
+    // As the ledger loader gives them, read through cashRowsOf.
+    const ledger = (rows: CashRow[]) => cashRowsOf(rows.map(({ date: _date, ...rest }) => rest), "UTC");
+    expect(reviewTransfers(ledger([{ ...out, type: "FEE" }, arrived]), [link]).links.map((l) => l.problem)).toEqual(["NOT_A_WITHDRAWAL"]);
+    expect(reviewTransfers(ledger([out, { ...arrived, type: "DIVIDEND" }]), [link]).links.map((l) => l.problem)).toEqual(["NOT_A_DEPOSIT"]);
+    // Rows of other types are never suggested.
+    expect(suggestTransferPairs(ledger([{ ...out, type: "FEE" }, arrived]), { maxDays: 4 })).toEqual([]);
   });
 
   it("applies only the first of two links that share a row", () => {

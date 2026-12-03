@@ -97,24 +97,46 @@ export async function snapshotHasInstrument(db: Db, vault: VaultContext, instrum
   return new PositionDaysBlob(openBlob(vault, stored.buildId, "positionDays", stored.sealed)).index.some((entry) => entry.instrumentId === instrumentId);
 }
 
+/** What the stored build says about transfers: its id, the links it applied, and its transfer summary. */
+export type StoredTransfers = { buildId: string; applied: ReadonlySet<string>; summary: SnapshotTransferSummary | null };
+
+/**
+ * The stored build's transfers, or null when there is no build. Opens the summary blob only;
+ * throws when it does not authenticate or decode (the caller says the valuation is unavailable).
+ */
+export async function readStoredTransfers(db: Db, vault: VaultContext): Promise<StoredTransfers | null> {
+  const stored = await readSummaryBlob(db, vault);
+  if (!stored) return null;
+  const summary = decodeSummary(openBlob(vault, stored.buildId, "summary", stored.sealed));
+  return { buildId: stored.buildId, applied: new Set(summary.transfers.map((t) => t.linkId)), summary: summary.transferSummary };
+}
+
 /**
  * The stored build's transfer summary (links not applied, suggestions, and their count), or null
  * when there is no build or it was made without a transfer review. Opens the summary blob only.
  */
 export async function readStoredTransferSummary(db: Db, vault: VaultContext): Promise<SnapshotTransferSummary | null> {
-  const stored = await readSummaryBlob(db, vault);
-  if (!stored) return null;
-  return decodeSummary(openBlob(vault, stored.buildId, "summary", stored.sealed)).transferSummary;
+  return (await readStoredTransfers(db, vault))?.summary ?? null;
 }
 
 /**
- * How many possible transfers between the user's accounts the stored build found for review, for
- * the answer of a route that has just changed the ledger or the decisions. Never throws: the
- * change already stands, so a failure is logged and answered as null.
+ * How many possible transfers between the user's accounts there are to review, for the answer
+ * of a route that has just changed the ledger or the decisions, with the build that counted
+ * them. Null unless the rebuild that followed the change produced (or kept) the stored build:
+ * after a busy or failed rebuild the stored build predates the change, and its count is not
+ * the answer. Never throws: the change already stands, so a failure is logged and answered as
+ * null.
  */
-export async function transfersToReview(db: Db, vault: VaultContext): Promise<number | null> {
+export async function transfersToReviewAfter(
+  db: Db,
+  vault: VaultContext,
+  valuation: { status: string; runId?: string }
+): Promise<{ count: number; runId: string } | null> {
+  if ((valuation.status !== "BUILT" && valuation.status !== "SKIPPED_UNCHANGED") || !valuation.runId) return null;
   try {
-    return (await readStoredTransferSummary(db, vault))?.toReview ?? 0;
+    const stored = await readStoredTransfers(db, vault);
+    if (!stored || stored.buildId !== valuation.runId) return null;
+    return { count: stored.summary?.toReview ?? 0, runId: stored.buildId };
   } catch (error) {
     log.error("transfers.review_count_failed", { userId: vault.userId, error: safeError(error) });
     return null;

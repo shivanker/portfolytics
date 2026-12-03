@@ -2,13 +2,44 @@
 
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import type { TransferLinkView, TransferSection, TransferSuggestionView } from "@/lib/ledger/transfer-section";
-import { formatAmount, formatLocalDate, plural } from "@/lib/ui/format";
+import type { TransferLinkStatus, TransferLinkView, TransferSection, TransferSuggestionView } from "@/lib/ledger/transfer-section";
+import { formatExactAmount, formatLocalDate, plural } from "@/lib/ui/format";
 
 type Body = { approve?: Array<{ outTransactionId: string; inTransactionId: string }>; dismiss?: Array<{ outTransactionId: string; inTransactionId: string }>; unlink?: string[] };
 
+/** The route takes at most this many decisions of each kind in one request (`MAX_TRANSFER_DECISIONS_PER_REQUEST`). */
+export const MAX_SELECTED_TRANSFERS = 100;
+
+/** What `POST /api/transfers` answers after recording. */
+type Recorded = { afterChange?: { valuation?: { status?: string } } };
+
+/** What to tell the user once decisions are recorded, from the rebuild's status. */
+export function recordedNotice(body: Recorded): string | null {
+  const status = body.afterChange?.valuation?.status;
+  if (status === "BUILT" || status === "SKIPPED_UNCHANGED") return null;
+  if (status === "BUSY") return "Recorded. The valuation is being rebuilt; the figures will include this once it finishes.";
+  return "Recorded, but the valuation could not be rebuilt; the figures do not include this yet. Use Update now on the trust strip to try again.";
+}
+
+const STATUS_TEXT: Record<Exclude<TransferLinkStatus, "NOT_APPLIED">, { text: string; tone: string }> = {
+  APPLIED: { text: "Applied", tone: "text-emerald-800" },
+  PENDING: { text: "Recorded, valuation pending", tone: "text-slate-700" },
+  UNAVAILABLE: { text: "Recorded; the valuation is unavailable", tone: "text-slate-700" }
+};
+
 const keyOf = (s: Pick<TransferSuggestionView, "outTransactionId" | "inTransactionId">) => `${s.outTransactionId}>${s.inTransactionId}`;
 const pairOf = (s: TransferSuggestionView) => ({ outTransactionId: s.outTransactionId, inTransactionId: s.inTransactionId });
+
+/** The amount: one figure when both rows agree, otherwise each row's own amount and currency. */
+function Amount({ row }: { row: Pick<TransferLinkView, "out" | "in" | "amount" | "currency"> }) {
+  if (row.amount !== null && row.currency !== null) return <>{formatExactAmount(row.amount, row.currency)}</>;
+  return (
+    <>
+      {formatExactAmount(row.out.amount, row.out.currency)} out
+      <span className="block">{formatExactAmount(row.in.amount, row.in.currency)} in</span>
+    </>
+  );
+}
 
 function Legs({ row }: { row: Pick<TransferSuggestionView, "out" | "in"> }) {
   return (
@@ -35,6 +66,7 @@ export function TransferReview({ section }: { section: TransferSection }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Rows already taken by a selected suggestion: a row is an end of one transfer only.
   const takenRows = useMemo(() => {
@@ -46,6 +78,7 @@ export function TransferReview({ section }: { section: TransferSection }) {
   async function send(body: Body) {
     setWorking(true);
     setError(null);
+    setNotice(null);
     try {
       const response = await fetch("/api/transfers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!response.ok) {
@@ -53,6 +86,7 @@ export function TransferReview({ section }: { section: TransferSection }) {
         setError(json.error ?? "Could not record the transfers.");
         return;
       }
+      setNotice(recordedNotice((await response.json().catch(() => ({}))) as Recorded));
       setSelected(new Set());
       router.refresh();
     } finally {
@@ -61,6 +95,7 @@ export function TransferReview({ section }: { section: TransferSection }) {
   }
 
   const chosen = section.suggestions.filter((s) => selected.has(keyOf(s)));
+  const full = chosen.length >= MAX_SELECTED_TRANSFERS;
   const toggle = (s: TransferSuggestionView) =>
     setSelected((current) => {
       const next = new Set(current);
@@ -83,6 +118,11 @@ export function TransferReview({ section }: { section: TransferSection }) {
       {error ? (
         <p className="mx-5 mt-4 rounded bg-red-50 p-3 text-sm text-red-800" role="alert">
           {error}
+        </p>
+      ) : null}
+      {notice ? (
+        <p className="mx-5 mt-4 rounded bg-amber-50 p-3 text-sm text-amber-900" role="status">
+          {notice}
         </p>
       ) : null}
 
@@ -109,12 +149,12 @@ export function TransferReview({ section }: { section: TransferSection }) {
             <tbody>
               {section.suggestions.map((s) => {
                 const isSelected = selected.has(keyOf(s));
-                const blocked = !isSelected && (takenRows.has(s.outTransactionId) || takenRows.has(s.inTransactionId));
+                const blocked = !isSelected && (full || takenRows.has(s.outTransactionId) || takenRows.has(s.inTransactionId));
                 return (
                   <tr className="border-t border-line" key={keyOf(s)}>
                     <td className="px-5 py-3">
                       <input
-                        aria-label={`Select ${formatAmount(s.amount, s.currency)} from ${s.out.account} to ${s.in.account}`}
+                        aria-label={`Select ${formatExactAmount(s.amount, s.currency)} from ${s.out.account} to ${s.in.account}`}
                         checked={isSelected}
                         disabled={working || blocked}
                         onChange={() => toggle(s)}
@@ -123,7 +163,7 @@ export function TransferReview({ section }: { section: TransferSection }) {
                     </td>
                     <Legs row={s} />
                     <td className="px-5 py-3">
-                      {formatAmount(s.amount, s.currency)}
+                      {formatExactAmount(s.amount, s.currency)}
                       {s.alternatives > 0 ? <span className="block text-xs text-amber-800">{plural(s.alternatives, "other possible match", "other possible matches")}</span> : null}
                     </td>
                     <td className="px-5 py-3">
@@ -148,6 +188,7 @@ export function TransferReview({ section }: { section: TransferSection }) {
             <button className="focus-ring rounded border border-line px-3 py-2 text-sm disabled:opacity-60" disabled={working || chosen.length === 0} onClick={() => send({ dismiss: chosen.map(pairOf) })} type="button">
               Selected are not transfers
             </button>
+            {full ? <span className="text-xs text-slate-600">At most {MAX_SELECTED_TRANSFERS} at a time.</span> : null}
             {section.suggestionCount > section.suggestions.length ? (
               <span className="text-xs text-slate-600">Showing the first {section.suggestions.length} of {section.suggestionCount}.</span>
             ) : null}
@@ -160,6 +201,9 @@ export function TransferReview({ section }: { section: TransferSection }) {
         {section.links.length === 0 ? <p className="py-3 text-sm text-slate-600">None recorded.</p> : null}
         {section.notApplied > 0 ? (
           <p className="mt-1 text-sm text-amber-800">{plural(section.notApplied, "recorded transfer is", "recorded transfers are")} not applied; each counts as money out and in again until it is fixed or unlinked.</p>
+        ) : null}
+        {section.pending > 0 ? (
+          <p className="mt-1 text-sm text-slate-700">{plural(section.pending, "recorded transfer is", "recorded transfers are")} not in the figures yet; they will be once the valuation is rebuilt.</p>
         ) : null}
       </div>
       {section.links.length > 0 ? (
@@ -179,9 +223,15 @@ export function TransferReview({ section }: { section: TransferSection }) {
             {section.links.map((link: TransferLinkView) => (
               <tr className="border-t border-line" key={link.id}>
                 <Legs row={link} />
-                <td className="px-5 py-3">{formatAmount(link.amount, link.currency)}</td>
                 <td className="px-5 py-3">
-                  {link.problem ? <span className="text-amber-800">Not applied: {link.problem}</span> : <span className="text-emerald-800">Applied</span>}
+                  <Amount row={link} />
+                </td>
+                <td className="px-5 py-3">
+                  {link.status === "NOT_APPLIED" ? (
+                    <span className="text-amber-800">Not applied: {link.problem}</span>
+                  ) : (
+                    <span className={STATUS_TEXT[link.status].tone}>{STATUS_TEXT[link.status].text}</span>
+                  )}
                 </td>
                 <td className="px-5 py-3">
                   <button className="focus-ring rounded border border-line px-2 py-1 text-xs disabled:opacity-60" disabled={working} onClick={() => send({ unlink: [link.id] })} type="button">
