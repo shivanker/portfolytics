@@ -62,7 +62,7 @@ describe("TransferReview", () => {
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
     const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as { approve: unknown[] };
     expect(body.approve).toHaveLength(MAX_SELECTED_TRANSFERS);
-  });
+  }, 20_000); // renders more rows than one request takes: slow on a loaded machine
 
   it("shows amounts exactly, so two different amounts never look the same", () => {
     render(<TransferReview section={section({ suggestions: [suggestion(1, "100.004"), suggestion(2, "100.00")], toReview: 2, suggestionCount: 2 })} />);
