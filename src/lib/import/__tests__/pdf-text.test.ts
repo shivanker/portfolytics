@@ -67,11 +67,15 @@ describe("readStatementText", () => {
       `if [ "$1" = "-v" ]; then echo "pdftotext version 0.0.1" >&2; exit 0; fi\n` +
         `printf '%s\\n' "$@" > "${argsFile}"\ncat > "${inputFile}"\necho "text out"`
     );
+    const openSpy = vi.spyOn(fs, "openSync");
     const readSpy = vi.spyOn(fs, "readFileSync");
     const { text, extraction } = readStatementText(file, { tool });
-    const reads = readSpy.mock.calls.filter(([target]) => target === file).length;
+    const opens = openSpy.mock.calls.filter(([target]) => target === file).length;
+    const pathReads = readSpy.mock.calls.filter(([target]) => target === file).length;
+    openSpy.mockRestore();
     readSpy.mockRestore();
-    expect(reads).toBe(1);
+    expect(opens).toBe(1);
+    expect(pathReads).toBe(0);
     expect(fs.readFileSync(argsFile, "utf8").trim().split("\n")).toEqual(["-layout", "-", "-"]);
     expect(fs.readFileSync(inputFile).equals(pdf)).toBe(true);
     expect(text.trim()).toBe("text out");
@@ -111,5 +115,38 @@ describe("readStatementText", () => {
     fs.truncateSync(large, MAX_STATEMENT_TEXT_BYTES + 1);
     expect(() => readStatementText(large)).toThrow(/the most read is/);
     fs.rmSync(large);
+  });
+
+  it("refuses a path that is not a regular file before reading or running anything", () => {
+    for (const name of ["folder.txt", "folder.pdf"]) {
+      const folder = path.join(dir, name);
+      fs.mkdirSync(folder);
+      expect(() => readStatementText(folder, { tool: path.join(dir, "no-such-tool") })).toThrow(/is not a regular file$/);
+    }
+  });
+
+  it.skipIf(spawnSync("mkfifo", ["--version"]).error !== undefined)("refuses a named pipe at once instead of waiting for a writer", () => {
+    const pipe = path.join(dir, "pipe.txt");
+    expect(spawnSync("mkfifo", [pipe]).status).toBe(0);
+    expect(() => readStatementText(pipe)).toThrow("the text file is not a regular file");
+  });
+
+  it("reads no more than one byte past the limit from a file larger than its size said when it was opened", () => {
+    const large = path.join(dir, "growing.txt");
+    fs.writeFileSync(large, "");
+    fs.truncateSync(large, MAX_STATEMENT_TEXT_BYTES + 4096);
+    // As if the file grew after it was opened: the descriptor's size is still the small one.
+    const real = fs.fstatSync;
+    const statSpy = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number) => Object.assign(real(fd), { size: 10 })) as typeof fs.fstatSync);
+    const readSpy = vi.spyOn(fs, "readSync");
+    try {
+      expect(() => readStatementText(large)).toThrow(/grew past \d+ bytes while it was read/);
+      const requested = readSpy.mock.calls.reduce((total, call) => total + Number(call[3]), 0);
+      expect(requested).toBeLessThanOrEqual(MAX_STATEMENT_TEXT_BYTES + 1);
+    } finally {
+      statSpy.mockRestore();
+      readSpy.mockRestore();
+      fs.rmSync(large);
+    }
   });
 });
