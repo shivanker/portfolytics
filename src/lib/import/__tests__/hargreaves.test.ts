@@ -140,19 +140,19 @@ describe("buildHargreavesLedger", () => {
     const ledger = build([FIRST]);
     expect(ledger.problems).toEqual([]);
     // 1000 x 2.20 + 0.016 x 12.50 + 500 x 2.00
-    expect(ledger.openingValue.toFixed(2)).toBe("3200.20");
+    expect(ledger.openingValue.toFixed()).toBe("3200.2");
     expect(ledger.opening.map((tx) => [tx.type, time(tx.tradeDate), tx.amount, tx.quantity ?? null, tx.price ?? null, tx.externalId])).toEqual([
-      [TransactionType.DEPOSIT, "2025-01-06T08:00:00", "3200.20", null, null, "hl:9876543:opening:2025-01-06:deposit"],
-      [TransactionType.BUY, "2025-01-06T08:00:01", "-2200.00", "1000", "2.2", `hl:9876543:opening:2025-01-06:${TECH}`],
-      [TransactionType.BUY, "2025-01-06T08:00:02", "-1000.00", "500", "2", `hl:9876543:opening:2025-01-06:${BOND}`],
-      [TransactionType.BUY, "2025-01-06T08:00:03", "-0.20", "0.016", "12.5", `hl:9876543:opening:2025-01-06:${TINY}`]
+      [TransactionType.DEPOSIT, "2025-01-06T08:00:00", "3200.2", null, null, "hl:9876543:opening:2025-01-06:deposit"],
+      [TransactionType.BUY, "2025-01-06T08:00:01", "-2200", "1000", "2.2", `hl:9876543:opening:2025-01-06:${TECH}`],
+      [TransactionType.BUY, "2025-01-06T08:00:02", "-1000", "500", "2", `hl:9876543:opening:2025-01-06:${BOND}`],
+      [TransactionType.BUY, "2025-01-06T08:00:03", "-0.2", "0.016", "12.5", `hl:9876543:opening:2025-01-06:${TINY}`]
     ]);
     expect(ledger.opening[1].metadata).toMatchObject({ hargreaves: { priceSource: "dealt that day", evidence: "test" } });
 
     const rows = ledger.perFile[0];
     expect(rows.map((tx) => [tx.type, time(tx.tradeDate), tx.amount, tx.externalId])).toEqual([
       [TransactionType.SELL, "2025-01-06T12:10:00", "0.20", "hl:9876543:deal:S100000001"],
-      [TransactionType.SELL, "2025-01-06T12:10:01", "2199.80", "hl:9876543:deal:S100000002"],
+      [TransactionType.SELL, "2025-01-06T12:10:00", "2199.80", "hl:9876543:deal:S100000002"],
       [TransactionType.BUY, "2025-01-06T12:20:00", "-2200.00", "hl:9876543:deal:B100000003"],
       [TransactionType.INTEREST, "2025-01-09T12:05:00", "0.25", "hl:9876543:2025-01-09:INTEREST:INTEREST:0.25:1"],
       [TransactionType.DIVIDEND, "2025-02-08T12:00:00", "5.00", "hl:9876543:2025-02-08:REBATE:URIAAAAAAA:5.00:1"],
@@ -196,7 +196,7 @@ describe("buildHargreavesLedger", () => {
     expect(ledger.perFile[0]).toEqual(before.perFile[0]);
     expect(ledger.perFile[1].map((tx) => [tx.type, time(tx.tradeDate), tx.amount])).toEqual([
       [TransactionType.SELL, "2025-03-03T12:10:00", "2.00"],
-      [TransactionType.FEE, "2025-03-03T12:30:02", "-0.50"]
+      [TransactionType.FEE, "2025-03-03T12:30:00", "-0.50"]
     ]);
   });
 
@@ -235,7 +235,7 @@ describe("buildHargreavesLedger", () => {
       row("11/02/2025", "14/02/2025", "B100000004", `${TECH_NAME} 3 @  200.000000`, "200.000000", "3.000000", "-6.00"),
       row("10/02/2025", "14/02/2025", "B100000004", `${TECH_NAME} 2.5 @  200.000000`, "200.000000", "2.500000", "-5.00")
     );
-    expect(build([reused], { opening: undefined, closing: undefined }).problems).toEqual(expect.arrayContaining(["reference B100000004 is on two different deals"]));
+    expect(build([reused], { opening: undefined, closing: undefined }).problems).toEqual(expect.arrayContaining(["reference B100000004 is on two deals in one file"]));
   });
 });
 
@@ -319,5 +319,96 @@ describe("planHargreavesImport", () => {
       files: [{ name: "odd.csv", text: file(row("03/03/2025", "03/03/2025", "TRANSFER", "Something new", "n/a", "n/a", "100.00")) }]
     });
     expect(problems).toEqual(expect.arrayContaining([expect.stringMatching(/^odd\.csv: row 1 .*not one this reader knows/)]));
+  });
+});
+
+describe("figures and headings the history must state exactly", () => {
+  it("refuses a file whose value column is not in pounds", () => {
+    const dollars = FIRST.replace("Value (£)", "Value ($)");
+    const parsed = read(dollars);
+    expect(parsed.problems).toEqual(['the value column is "Value ($)", not "Value (£)": the account is in pounds']);
+    expect(parsed.rows).toEqual([]);
+  });
+
+  it("refuses a figure whose thousands are not grouped in threes", () => {
+    const parsed = read(
+      file(
+        row("09/01/2025", "09/01/2025", "INTEREST", "Interest From 10/12/2024 TO 09/01/2025", "n/a", "n/a", "1,2.00"),
+        row("06/01/2025", "10/01/2025", "B100000003", `${BOND_NAME} 1100 @  200.000000`, "200.000000", "11,00.000000", "-2200.00")
+      )
+    );
+    expect(parsed.rows).toEqual([]);
+    expect(parsed.problems).toEqual([
+      expect.stringMatching(/^row 1 .*: the value is not a number$/),
+      expect.stringMatching(/^row 2 .*: the units or the price is not a positive number$/)
+    ]);
+  });
+});
+
+describe("two files' copies of one row", () => {
+  const deal = (settle: string, price: string, value: string) =>
+    file(row("10/02/2025", settle, "B100000004", `${TECH_NAME} 2.5 @  ${price}`, price, "2.500000", value));
+  const extra = { opening: undefined, closing: undefined, dealingCharges: [{ from: "2025-01-01", amount: "1.95" }] };
+
+  it("refuses a deal reference two files give different settlement dates, prices, or charges", () => {
+    const first = deal("14/02/2025", "200.000000", "-5.00");
+    expect(build([first, first], extra).problems).toEqual([expect.stringContaining("cash ends")]);
+    for (const other of [deal("17/02/2025", "200.000000", "-5.00"), deal("14/02/2025", "122.000000", "-5.00"), deal("14/02/2025", "122.000000", "-3.05")]) {
+      const ledger = build([first, other], extra);
+      expect(ledger.problems).toContain(
+        "reference B100000004 is on two different deals (the files differ in its date, settlement, fund, units, price, value, or charge)"
+      );
+      expect(ledger.repeated).toBe(1);
+    }
+  });
+
+  it("refuses a cash row two files give different settlement dates", () => {
+    const interest = (settle: string) => file(row("09/01/2025", settle, "INTEREST", "Interest From 10/12/2024 TO 09/01/2025", "n/a", "n/a", "0.25"));
+    expect(build([interest("09/01/2025"), interest("09/01/2025")], extra).problems).toEqual([]);
+    expect(build([interest("09/01/2025"), interest("10/01/2025")], extra).problems).toEqual([
+      "the INTEREST row of 2025-01-09 (INTEREST, 0.25) differs between two files in its settlement date"
+    ]);
+  });
+});
+
+describe("the opening's exact value", () => {
+  it("deposits the exact value of a tiny opening holding instead of rounding it to nothing", () => {
+    const ledger = build([], {
+      opening: { date: "2025-01-06", evidence: "test", holdings: [{ isin: TINY, units: "0.001", pricePence: "100", priceSource: "test" }] },
+      closing: { date: "2025-01-06", cash: "0", evidence: "test", holdings: [{ isin: TINY, units: "0.001" }] }
+    });
+    expect(ledger.problems).toEqual([]);
+    expect(ledger.opening.map((tx) => [tx.type, tx.amount])).toEqual([
+      [TransactionType.DEPOSIT, "0.001"],
+      [TransactionType.BUY, "-0.001"]
+    ]);
+  });
+});
+
+describe("a row's identity and time", () => {
+  const buys = [
+    row("10/02/2025", "14/02/2025", "B100000004", `${TECH_NAME} 2.5 @  200.000000`, "200.000000", "2.500000", "-5.00"),
+    row("10/02/2025", "14/02/2025", "B100000007", `${BOND_NAME} 1 @  200.000000`, "200.000000", "1.000000", "-2.00"),
+    row("10/02/2025", "10/02/2025", "INTEREST", "Interest From 10/01/2025 TO 09/02/2025", "n/a", "n/a", "0.10")
+  ];
+  const timed = (text: string) =>
+    new Map(build([text], { opening: undefined, closing: undefined }).perFile[0].map((tx) => [tx.externalId, time(tx.tradeDate)]));
+
+  it("is the same when the file lists a day's rows in another order", () => {
+    expect(timed(file(...buys)).size).toBe(3);
+    expect(timed(file(buys[1], buys[2], buys[0]))).toEqual(timed(file(...buys)));
+  });
+
+  it("is the same when a newer file has more rows on the day", () => {
+    const before = timed(file(...buys));
+    const after = timed(
+      file(
+        row("10/02/2025", "14/02/2025", "B100000003", `${BOND_NAME} 3 @  200.000000`, "200.000000", "3.000000", "-6.00"),
+        ...buys,
+        row("10/02/2025", "10/02/2025", "INTEREST", "Interest From 10/01/2025 TO 09/02/2025", "n/a", "n/a", "0.01")
+      )
+    );
+    for (const [id, when] of before) expect(after.get(id)).toBe(when);
+    expect(after.size).toBe(5);
   });
 });

@@ -34,6 +34,13 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  * recognise is reported as a problem, never skipped silently, and nothing is repaired to make
  * it importable.
  *
+ * The value column must be headed in pounds ("Value (£)"), a figure's thousands must be grouped
+ * in threes, and the opening's value is exact (no broker cash amount stands behind it to round
+ * it to). A deal is named by its reference and a cash row by its facts and its place among
+ * identical rows; a row two files share is loaded once, and only when both copies state the
+ * same date, settlement, fund, units, price, value, and charge. A row's time is its trade date,
+ * its kind's block of minutes, and its place among identical rows, never its place in the file.
+ *
  * Pure: no database, network, or logging. `scripts/import-hargreaves.ts` and
  * `src/lib/import/hargreaves-loader.ts` do the rest.
  */
@@ -125,9 +132,15 @@ export type HargreavesLedger = {
 const ZERO = new Decimal(0);
 const PENNY = new Decimal("0.01");
 const COLUMNS = ["Trade date", "Settle date", "Reference", "Description", "Unit cost (p)", "Quantity"];
-// A quantity below one is written without its zero (".562").
-const TRADE_DESCRIPTION = /^(.*?)\s+(Fee Sale - )?((?:\d[\d,]*(?:\.\d+)?|\.\d+)) @\s+((?:\d[\d,]*(?:\.\d+)?|\.\d+))$/;
-const NUMBER = /^-?(?:\d[\d,]*(?:\.\d+)?|\.\d+)$/;
+/**
+ * A figure as the history writes it: thousands grouped by commas in threes ("1,100.000000") or
+ * not at all, and a quantity below one without its zero (".562"). "1,2.00" is not a figure.
+ */
+const FIGURE = String.raw`(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)`;
+const TRADE_DESCRIPTION = new RegExp(String.raw`^(.*?)\s+(Fee Sale - )?(${FIGURE}) @\s+(${FIGURE})$`);
+const NUMBER = new RegExp(String.raw`^-?${FIGURE}$`);
+/** The value column's heading: the account's currency is pounds (the file is read as Latin-1). */
+const VALUE_HEADING = "Value (\u00a3)";
 const DAY = /^\d{4}-\d\d-\d\d$/;
 
 /* ------------------------------------------------------------------------------------------ */
@@ -247,9 +260,13 @@ export function parseHargreavesHistory(text: string, options: Pick<HargreavesOpt
     return { clientNumber: null, generated: null, from: null, to: null, rows: [], problems: [`not readable as CSV: ${error instanceof Error ? error.message : String(error)}`] };
   }
 
-  const headerIndex = records.findIndex((record) => COLUMNS.every((column, index) => record[index]?.trim() === column) && /^Value \(.\)$/.test(record[6]?.trim() ?? ""));
+  const headerIndex = records.findIndex((record) => COLUMNS.every((column, index) => record[index]?.trim() === column) && /^Value \(.*\)$/.test(record[6]?.trim() ?? ""));
   if (headerIndex === -1) {
     return { clientNumber: null, generated: null, from: null, to: null, rows: [], problems: ["no row of column names (Trade date, Settle date, Reference, Description, Unit cost (p), Quantity, Value)"] };
+  }
+  if (records[headerIndex][6].trim() !== VALUE_HEADING) {
+    const heading = records[headerIndex][6].trim().slice(0, 40);
+    return { clientNumber: null, generated: null, from: null, to: null, rows: [], problems: [`the value column is "${heading}", not "${VALUE_HEADING}": the account is in pounds`] };
   }
   const heading = (label: string) => records.slice(0, headerIndex).find((record) => record[0]?.trim() === label)?.[1]?.trim() || null;
   const clientNumber = heading("Client Number:");
@@ -347,8 +364,10 @@ export function parseHargreavesHistory(text: string, options: Pick<HargreavesOpt
 
 /**
  * Where a row sits within its day. Money arrives before it is spent, and each kind has its
- * own block of seconds so that a row added to a day by a later export does not move the
- * time, and so the identity, of a row already loaded.
+ * own block of minutes. Within its block a row's second is its place among rows identical to
+ * it (a deal, named by its own reference, has none), never its place in the file, so a row
+ * added to a day by a later export, or a file in another order, does not move the time of a
+ * row already loaded.
  */
 const SLOT: Record<"OPENING" | HargreavesRowKind, { hour: number; minute: number }> = {
   OPENING: { hour: 8, minute: 0 },
@@ -358,7 +377,7 @@ const SLOT: Record<"OPENING" | HargreavesRowKind, { hour: number; minute: number
   BUY: { hour: 12, minute: 20 },
   FEE: { hour: 12, minute: 30 }
 };
-/** Rows of one kind a day can hold before its block of seconds would run into the next. */
+/** Identical rows of one kind a day can hold before its block of seconds would run into the next. */
 const SLOT_SECONDS = 5 * 60;
 
 function at(date: string, slot: { hour: number; minute: number }, index: number): Date {
@@ -405,8 +424,14 @@ export function buildHargreavesLedger(files: HargreavesFile[], options: Hargreav
           problems.push(`opening fund ${holding.isin}: the units or the price in pounds has more than ${STORED_DECIMAL_PLACES} decimal places`);
           return [];
         }
-        // The purchase's value in pounds, to the penny (the deposit is the sum of these).
-        return [{ ...holding, units, pricePence, value: units.times(pricePence).div(100).toDecimalPlaces(2) }];
+        // The purchase's value in pounds, exactly (the deposit is the sum of these). No broker
+        // cash amount stands behind it, so nothing justifies rounding it to the penny.
+        const value = units.times(pricePence).div(100);
+        if (value.decimalPlaces() > STORED_DECIMAL_PLACES) {
+          problems.push(`opening fund ${holding.isin}: its value in pounds has more than ${STORED_DECIMAL_PLACES} decimal places`);
+          return [];
+        }
+        return [{ ...holding, units, pricePence, value }];
       });
     openingValue = buys.reduce((total, buy) => total.plus(buy.value), ZERO);
     if (buys.length) {
@@ -414,7 +439,7 @@ export function buildHargreavesLedger(files: HargreavesFile[], options: Hargreav
         ...base,
         type: TransactionType.DEPOSIT,
         tradeDate: at(opening.date, SLOT.OPENING, 0),
-        amount: openingValue.toFixed(2),
+        amount: openingValue.toFixed(),
         description: `Opening holdings on ${opening.date}: value of ${buys.length} funds already held`,
         externalId: `${prefix}:opening:${opening.date}:deposit`,
         metadata: {
@@ -432,7 +457,7 @@ export function buildHargreavesLedger(files: HargreavesFile[], options: Hargreav
           ...base,
           type: TransactionType.BUY,
           tradeDate: at(opening.date, SLOT.OPENING, index + 1),
-          amount: buy.value.negated().toFixed(2),
+          amount: buy.value.negated().toFixed(),
           quantity: buy.units.toFixed(),
           price: buy.pricePence.div(100).toFixed(),
           description: `Opening holding: ${funds[buy.isin]?.name ?? buy.isin}`,
@@ -453,41 +478,49 @@ export function buildHargreavesLedger(files: HargreavesFile[], options: Hargreav
     }
   }
 
-  const references = new Map<string, string>();
-  const emitted = new Set<string>();
+  // Every economic fact a row states, to compare two files' copies of one row before one is
+  // left out: a deal's reference, or a cash row's identity, on rows that differ is a fault.
+  const statedFacts = (row: HargreavesRow) =>
+    [row.tradeDate, row.settleDate, row.kind, row.isin ?? "", row.units?.toFixed() ?? "", row.pricePence?.toFixed() ?? "", row.value.toFixed(2), row.charge?.toFixed(2) ?? "", row.feeSale ? "fee sale" : ""].join(":");
+  const emitted = new Map<string, string>();
   let repeated = 0;
   const perFile = files.map((file) => {
     if (file.clientNumber && file.clientNumber !== clientNumber) problems.push(`a file is of client ${file.clientNumber}, not of ${clientNumber}`);
-    const inSlot = new Map<string, number>();
     const occurrences = new Map<string, number>();
+    const references = new Set<string>();
     const transactions: CanonicalTransaction[] = [];
     for (const row of file.rows) {
-      const slotKey = `${row.tradeDate}:${row.kind}`;
-      const index = inSlot.get(slotKey) ?? 0;
-      inSlot.set(slotKey, index + 1);
-      if (index === SLOT_SECONDS) problems.push(`more than ${SLOT_SECONDS} ${row.kind} rows on ${row.tradeDate}; this reader cannot order them within the day`);
-      const tradeDate = at(row.tradeDate, SLOT[row.kind], index);
       const trade = row.kind === "BUY" || row.kind === "SELL";
       let externalId: string;
+      let occurrence = 1;
       if (trade) {
-        // A deal's reference is its own; the same reference on a different deal is a fault.
-        const facts = [row.tradeDate, row.kind, row.isin, row.units?.toFixed(), row.value.toFixed(2)].join(":");
-        const known = references.get(row.reference);
-        if (known && known !== facts) problems.push(`reference ${row.reference} is on two different deals`);
-        references.set(row.reference, facts);
+        // A deal's reference is its own; the same reference twice in one file is a fault.
+        if (references.has(row.reference)) problems.push(`reference ${row.reference} is on two deals in one file`);
+        references.add(row.reference);
         externalId = `${prefix}:deal:${row.reference}`;
       } else {
         // Cash rows share their references; identical ones on a day are told apart by a counter.
         const facts = [row.tradeDate, row.kind, row.reference, row.value.toFixed(2)].join(":");
-        const occurrence = (occurrences.get(facts) ?? 0) + 1;
+        occurrence = (occurrences.get(facts) ?? 0) + 1;
         occurrences.set(facts, occurrence);
         externalId = `${prefix}:${facts}:${occurrence}`;
       }
-      if (emitted.has(externalId)) {
+      if (occurrence > SLOT_SECONDS) problems.push(`more than ${SLOT_SECONDS} identical ${row.kind} rows on ${row.tradeDate}; this reader cannot place them within the day`);
+      const tradeDate = at(row.tradeDate, SLOT[row.kind], occurrence - 1);
+      const known = emitted.get(externalId);
+      if (known !== undefined) {
+        // An earlier file has this row: it must say exactly the same, or the files disagree.
+        if (known !== statedFacts(row)) {
+          problems.push(
+            trade
+              ? `reference ${row.reference} is on two different deals (the files differ in its date, settlement, fund, units, price, value, or charge)`
+              : `the ${row.kind} row of ${row.tradeDate} (${row.reference}, ${row.value.toFixed(2)}) differs between two files in its settlement date`
+          );
+        }
         repeated += 1;
         continue;
       }
-      emitted.add(externalId);
+      emitted.set(externalId, statedFacts(row));
       const metadata = (rule: string) => ({ hargreaves: { clientNumber, reference: row.reference, line: row.line, rule } });
       const settleDate = row.settleDate === row.tradeDate ? undefined : new Date(Date.parse(`${row.settleDate}T12:00:00Z`));
       let tx: CanonicalTransaction;
