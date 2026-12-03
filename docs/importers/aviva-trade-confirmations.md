@@ -128,8 +128,10 @@ npx tsx scripts/import-aviva-contract-notes.ts --profile ... --file ... --user y
 ```
 
 Pass every confirmation you have, in any order; the ones whose trades the ledger already has are
-skipped. The new trades are loaded as **one** import batch. A re-run with the same files imports
-nothing. Undo with `scripts/rollback-import-batch.ts`, newest batch first.
+skipped. The new trades are loaded as **one** import batch. The commit's transaction matches the
+trades again and loads only if the same trades are still missing and every row is new; if the
+ledger changed meanwhile (another run loaded them, say), nothing is written and the script says
+so. A re-run with the same files imports nothing. Undo with `scripts/rollback-import-batch.ts`, newest batch first.
 
 ## What is matched, and how
 

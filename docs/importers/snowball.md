@@ -128,7 +128,11 @@ npx tsx scripts/import-snowball.ts --file ... --profile ... --user you@example.c
 
 The check prints the ledger rows by type, the rows held out by reason, the instruments it would
 find or create, the positions the file ends with, and any row that leaves a negative quantity.
-A re-run with the same or a newer export imports only rows the ledger does not have. Undo with
+A re-run with the same or a newer export imports only rows the ledger does not have. The commit
+runs the ledger check again in its own transaction and requires every row to be new or an exact
+duplicate of a stored row; if the ledger changed since the check, nothing is written and the
+script says so. An export is "nothing new", and stores nothing, only when every one of its rows
+is already in the ledger exactly. Undo with
 `scripts/rollback-import-batch.ts`, newest batch first.
 
 ## What is checked

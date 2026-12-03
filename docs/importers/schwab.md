@@ -172,6 +172,9 @@ The checks need the whole history: if Schwab stops offering the earliest rows, t
 can no longer reproduce `expected` from the files, and the import refuses. `openingCash` covers
 cash held before the export begins; shares held before it are not handled yet.
 
-Each commit is one import batch per file. Undo one with
+Each commit is one import batch per file, and both commit in one transaction: the ledger check
+runs again inside it and every row must still be new or an exact duplicate of a stored row, or
+nothing is written and the staged batches are discarded. A file is "nothing new", and stores
+nothing, only when every one of its rows is already in the ledger exactly. Undo one with
 `npx tsx scripts/rollback-import-batch.ts --user <email> --batch <id> --commit`; the engine
 refuses while a later batch confirms its rows as duplicates, so roll back the latest batch first.

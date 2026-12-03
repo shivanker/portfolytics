@@ -86,7 +86,14 @@ reference.
 
 Authenticated manual ingestion follows the same path: the route authenticates before
 reading, retains the exact bounded JSON body as `MANUAL_JSON`, then validates and calls
-`storeBrokerSnapshots()`. Parse and validation failures remain auditable `FAILED` raw
+`storeBrokerSnapshots()`. A currency is taken as written and must be an upper-case ISO code
+(`GBp` is refused rather than read as pounds); a position named by ISIN, FIGI, or symbol is
+found as the importers' identity lookup finds it (the instrument's field or a canonical alias),
+among the instruments the user has traded or evidenced. A broker snapshot file
+(`src/lib/ledger/broker-snapshot-file.ts`, `scripts/record-broker-snapshot.ts`) is checked
+offline against the same size limit and schema, and compared with the account's holdings and
+cash from its rows traded up to the file's `asOf`. Reconciliation itself still compares the
+newest complete sets with the ledger's present holdings. Parse and validation failures remain auditable `FAILED` raw
 occurrences; normalized sets are written only after validation. The reconciliation form
 exposes independent completeness controls, including explicit empty domains.
 
@@ -119,6 +126,42 @@ the engine; nothing in the commit path assumes a file upload.
    repeated import add nothing, and a row that lost a race is re-read by that index and
    compared.
 5. Manual corrections are represented as import/repair batches, not hidden transaction edits.
+
+**Strict commits.** A caller that decided from its own reading of the ledger states what every
+row must be at commit (`expect` in `CommitOptions`): `ALL_NEW`, or `NEW_OR_DUPLICATE` (inserted,
+or an exact duplicate of a stored row, so the committed ledger holds every row as staged). A row
+that classifies otherwise inside the serializable transaction (a conflict, an invalid row, or a
+duplicate under `ALL_NEW`) throws `CommitRefused` and the transaction rolls back: nothing is
+written and the batch stays staged. Its problems name rows by number, disposition, and the
+fields that differ, never their values. `commitImportBatches` commits several staged batches in
+one transaction under one expectation, with checks the caller runs inside it before any row is
+written (`before`) and after every batch's rows are (`after`); either every batch commits or
+none does. The Imports page's commit states no expectation and commits each row as it
+classifies.
+
+**The command-line loaders' commit** (`stageAndCommit`, `src/lib/import/loader-commit.ts`).
+The Schwab, Hargreaves Lansdown, Aviva statement, Aviva trade-confirmation, and Snowball loaders
+and `scripts/import-corrections.ts` check against the ledger, then split their batches
+(`planLoaderBatches`): a batch is "nothing new", and stores nothing, only when every row is an
+exact duplicate of a stored row (or of an earlier batch's row); a conflicting or invalid row
+refuses the import before anything is stored. Each remaining batch's exact input is stored and
+staged, and all of them commit in one transaction: the loader's ledger check runs again inside
+it (`before`; the trade-confirmation loader also requires the same trades to load), every row
+must be new or an exact duplicate (`ALL_NEW` for corrections and trade confirmations), and every
+row of a "nothing new" batch must still be stored once the rest are written (`after`). On any
+refusal nothing is written, the staged batches and their stored inputs are discarded, and
+`LoaderCommitRefused` says so; a refusal at the third file leaves the ledger as it was, not with
+the first two committed. All of a loader's files share the commit's 30-second transaction, which
+these files (hundreds to a few thousand rows) stay well inside.
+
+`scripts/import-statement.ts` (`importStatementFiles`, `src/lib/import/statement-cli.ts`)
+commits registry-format files one at a time with `NEW_OR_DUPLICATE`, because each file can be
+up to the 20,000-row cap and a new account's later files go into the account the first file's
+commit made (found from that batch's own rows). A refused file is discarded and stops the run;
+the files before it stay committed, the output names their batches, and the valuation is
+rebuilt for them however the run ends. A check-only run exits non-zero when a file could not be
+read or could not be committed as it is. Without `--show-figures` a warning prints as its kind,
+a conflicting row by the fields that differ, and a self-check problem with its figures masked.
 
 **Cost of a commit.** Within one preview or commit the engine remembers what every row would
 otherwise look up again: the ledger account by key, the account's transactions with the

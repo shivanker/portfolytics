@@ -134,9 +134,12 @@ npx tsx scripts/import-hargreaves.ts --profile profile.json --file first.csv --f
 - a row conflicts with the ledger (the same identity with different economic fields).
 
 With `--commit` it stores the profile's text (for the opening) and each file's exact text as raw
-payloads before anything else, then commits one batch for the opening and one per file, oldest
-first, each holding only that file's rows; a batch whose rows the ledger already has is skipped
-and stores nothing. It then compares the ledger's units and cash for the account, up to the
+payloads before anything else, then stages one batch for the opening and one per file, oldest
+first, each holding only that file's rows, and commits them all in one transaction: the ledger
+check runs again inside it, and every row must still be new or an exact duplicate. If anything
+changed since the check, nothing is written (no file's rows, not even the opening), the staged
+batches and stored files are discarded, and the script says so. A batch is skipped, storing
+nothing, only when every one of its rows is already in the ledger exactly. It then compares the ledger's units and cash for the account, up to the
 closing date, with the closing, and fails loudly if they differ. The valuation is rebuilt after
 a commit.
 

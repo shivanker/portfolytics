@@ -93,10 +93,14 @@ npx tsx scripts/import-aviva-statements.ts --profile ... --file ... --user you@e
 ```
 
 Pass every statement since the plan opened, in any order. With `--commit` each statement that
-has rows the ledger lacks gets one import batch, oldest first, then the ledger's units per fund
-and cash for the account up to the last statement's end are compared with that statement, and
-the valuation is rebuilt. A re-run with the same files imports nothing; adding next year's
-statement imports only its rows. Undo with `scripts/rollback-import-batch.ts`, newest batch
+has a row the ledger lacks gets one import batch, oldest first, and all the batches commit in
+one transaction: the ledger check runs again inside it, and every row must still be new or an
+exact duplicate of a stored row. If anything changed, nothing is written (not even the earlier
+statements), the staged batches are discarded, and the script says so; run it again. Then the
+ledger's units per fund and cash for the account up to the last statement's end are compared
+with that statement, and the valuation is rebuilt. A statement is skipped as nothing new only
+when every one of its rows is already in the ledger exactly. A re-run with the same files
+imports nothing; adding next year's statement imports only its rows. Undo with `scripts/rollback-import-batch.ts`, newest batch
 first.
 
 ## What is checked

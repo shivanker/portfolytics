@@ -37,6 +37,10 @@ difference, import the missing transactions or a correction batch.
   decimal string; `marketValue` is optional and needs its `currency`. An instrument may appear
   once.
 - `cashBalances`: every cash balance, one per currency.
+- A `currency` is an upper-case ISO code (`GBP`, `USD`), taken exactly as written. Pence are given
+  as pounds: a balance of 125p is `{ "currency": "GBP", "balance": "1.25" }`. `GBp`, `gbp`, and
+  any other lower-case form are refused, so a figure in pence can never be read as pounds.
+- The file may be at most 1,000,000 bytes, as in the app; the offline check refuses a larger one.
 - `note`, on the document or on a position: optional free text of at most 2,000 characters for
   your own record. It is kept with the file's text, sealed, and used nowhere else.
 
@@ -49,7 +53,8 @@ A position must name an instrument the user has traded or already recorded evide
 evidence path does not take an instrument the ledger has never held, so a position the broker
 shows and the ledger has never heard of is refused, not recorded; import its transactions first.
 A symbol (or ISIN) that names more than one of the user's instruments is refused too; name it by
-its FIGI or ISIN instead.
+its FIGI or ISIN instead. An ISIN, FIGI, or symbol is found as the importers find it: by the
+instrument's own field or by an alias the catalogue holds for it.
 
 ## Running it
 
@@ -57,12 +62,16 @@ its FIGI or ISIN instead.
 # The file's format only. No database.
 npx tsx scripts/record-broker-snapshot.ts --file snapshot.json
 
-# The broker's figures beside the ledger's for the account, read-only.
+# The broker's figures beside the ledger's for the account as of the file's asOf, read-only.
 npx tsx scripts/record-broker-snapshot.ts --file snapshot.json --user <email> --account <institution slug>:<durable key>
 
 # Record it.
 npx tsx scripts/record-broker-snapshot.ts --file snapshot.json --user <email> --account <institution slug>:<durable key> --commit
 ```
+
+The ledger side of the comparison is the account as the broker saw it: the holdings and cash of
+the account's rows traded up to `asOf`, so a trade after the figures were read is not reported as
+a difference.
 
 `--account` is the ledger account key, for example `hargreaves_lansdown:isa`. `--user` unlocks the
 user's vault with `PORTFOLYTICS_PASSWORD` (or a prompt), or with `--recovery-code`.
