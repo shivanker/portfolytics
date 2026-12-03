@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { TransactionType } from "@prisma/client";
+import { rowsNoLongerWritten } from "@/lib/import/loader-commit";
 import {
   checkSchwabExports,
   parseSchwabExports,
+  schwabCovers,
   schwabProfileSchema,
   type SchwabImportOptions,
   type SchwabProfile
@@ -861,5 +863,31 @@ describe("Schwab rows keep their identity and time whatever else the export hold
     const after = identities(brokerage(rows[0], ["06/10/2013", "Buy", "WIDG", "WIDGET CO", "3", "$50.00", "", "-$150.00"], ...rows.slice(1)));
     for (const [id, time] of before) expect(after.get(id)).toBe(time);
     expect(after.size).toBe(before.size + 2);
+  });
+});
+
+describe("Schwab's covered period", () => {
+  // The award export's first event is the day the shares were posted (03/28); the vest's rows
+  // are dated on the vest date (03/25), before it.
+  const vest = (shares: string) => awards(...deposit("03/28/2013", "03/25/2013", shares, "$90.00"));
+
+  it("includes a vest's rows dated before the export's first event, so a corrected vest finds the old rows", () => {
+    const before = parseSchwabExports({ awards: vest("20") }, options);
+    const after = parseSchwabExports({ awards: vest("21") }, options);
+    expect(before.problems).toEqual([]);
+    expect(after.problems).toEqual([]);
+    expect(after.awards).toMatchObject({ from: "2013-03-28" });
+
+    const stored = before.transactions.map((tx) => ({ externalId: tx.externalId ?? null, tradeDate: tx.tradeDate, importBatchId: "batch-earlier" }));
+    expect(stored.map((row) => row.tradeDate.toISOString().slice(0, 10))).toEqual(["2013-03-25", "2013-03-25"]);
+    const covers = schwabCovers(after, account);
+    for (const row of stored) expect(covers(row.externalId!, "2013-03-25")).toBe(true);
+    // A day before every row of the file stays outside.
+    expect(covers(stored[0].externalId!, "2013-03-24")).toBe(false);
+
+    const problems = rowsNoLongerWritten(stored, { source: "Schwab", accountKey: "schwab:brokerage", covers, writes: after.transactions.map((tx) => tx.externalId) });
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("2 Schwab row(s)");
+    expect(problems[0]).toContain("roll back batch(es) batch-earlier");
   });
 });

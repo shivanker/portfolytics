@@ -1045,14 +1045,31 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
  * completely: a row of a file given here dated within that file's period, or the profile's
  * opening cash (the profile states it whole). Each export lists every movement of its period, so
  * such a row that the exports no longer write was written from an export since corrected.
+ *
+ * A file's period runs from its first event to its last, widened to the ledger date of every
+ * row it writes: a vest's deposit and purchase are dated on the vest date, which can be earlier
+ * than the export's first event (the day Schwab posted the shares). A corrected vest writes its
+ * rows under new identities on that same date, so the rows written from the earlier export must
+ * be inside the period to be found.
  */
 export function schwabCovers(parsed: Pick<SchwabParseResult, SchwabFile>, account: Pick<CanonicalAccount, "institutionSlug" | "durableKey">): (externalId: string, day: string) => boolean {
   const own = `schwab:${account.institutionSlug}:${account.durableKey}:`;
+  const periodOf = (file: SchwabFileResult | undefined) => {
+    if (!file) return undefined;
+    let { from, to } = file;
+    for (const tx of file.transactions) {
+      const date = tx.tradeDate.toISOString().slice(0, 10);
+      if (date < from) from = date;
+      if (date > to) to = date;
+    }
+    return { from, to };
+  };
+  const periods = { brokerage: periodOf(parsed.brokerage), awards: periodOf(parsed.awards) };
   return (externalId, day) => {
     if (!externalId.startsWith(own)) return false;
     const part = externalId.slice(own.length).split(":")[0];
     if (part === "opening-cash") return true;
-    const period = part === "brokerage" || part === "awards" ? parsed[part] : undefined;
+    const period = part === "brokerage" || part === "awards" ? periods[part] : undefined;
     return period !== undefined && day >= period.from && day <= period.to;
   };
 }
