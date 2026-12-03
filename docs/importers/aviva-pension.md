@@ -84,8 +84,10 @@ catalogue's Aviva institution (`src/lib/ledger/institutions.ts`). A synthetic ex
   `aviva_mymoney:<durableKey>`); never change it once rows are loaded.
 - `institutionName` is accepted and not used; the catalogue's name is shown.
 - `funds` is keyed by ISIN. Every fund a trade names needs a `name` here. `statementNames` is
-  needed only for a fund held through a whole year without a trade: the holdings table has no
-  ISIN, so it gives how that table starts the fund's name. `figi` is optional.
+  needed for a fund held through a whole year without a trade: the holdings table has no ISIN, so
+  it gives how that table starts the fund's name. It is also where a name a trade's cash row
+  prints goes when neither the trade table nor the fund's `name` begins it (a fund renamed between
+  the two tables, say); the loader names each such row. `figi` is optional.
 - `internalCash` may be present; the trade-confirmation loader reads it, and this one ignores it.
 
 A profile describes the account holder's accounts, so keep it with the statements in the git-ignored
@@ -131,10 +133,13 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
 
 - **Each statement adds up.** The rows as they will be written equal its summary (payments in,
   charges, interest), read to every place it prints. Each trade has its own cash row of the same
-  side and amount (and units, where the cash row states them, and fund, where the cash row's
-  name is one the reader knows from the trade table or the profile) posted between three days
+  side and amount (and units, where the cash row states them, and fund, where the cash row prints
+  a name) posted between three days
   before and seven days after the day it was priced, and each cash row of a trade has its trade;
-  one without the other is a problem. Trades and cash rows are paired one to one, and a trade is
+  one without the other is a problem. A cash row's printed name must begin, or be the start of, a
+  name the trade table, a fund's `name`, or its `statementNames` give (the PDF cuts names short
+  where it wraps them); a printed name that is none of these is a problem that asks for the name to
+  be added to the fund's `statementNames`. A row that prints no name rules no fund out. Trades and cash rows are paired one to one, and a trade is
   reported unmatched only when no such pairing of them all gives it a row. In the older layout each row's running balance must follow
   from the one before it, from the balance brought forward to the balance carried forward.
   Units times price gives each trade's and holding's value within what the printed figures'

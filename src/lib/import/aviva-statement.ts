@@ -257,8 +257,8 @@ function cashFund(description: string): string {
  * The funds a cash row's printed name can be, by ISIN: those with a name (as the trade table
  * prints it, as the profile gives it, or a statement name from the profile) that the row's name
  * starts with or that starts with the row's name, since either can be cut short where the PDF
- * wraps it. Null, which rules no fund out, when the row prints no name or a name that is none of
- * these: the row's name is then no evidence either way.
+ * wraps it. Null, which rules no fund out, when the row prints no name. A printed name that is
+ * none of these gives an empty set: the caller reports it, since the profile lacks that name.
  */
 function fundNamer(trades: Array<{ isin: string; name: string }>, funds: AvivaStatementOptions["funds"]): (name: string) => Set<string> | null {
   const names: Array<{ name: string; isin: string }> = [];
@@ -268,8 +268,7 @@ function fundNamer(trades: Array<{ isin: string; name: string }>, funds: AvivaSt
   }
   return (name) => {
     if (!name) return null;
-    const isins = new Set(names.filter((entry) => entry.name && (name.startsWith(entry.name) || entry.name.startsWith(name))).map((entry) => entry.isin));
-    return isins.size ? isins : null;
+    return new Set(names.filter((entry) => entry.name && (name.startsWith(entry.name) || entry.name.startsWith(name))).map((entry) => entry.isin));
   };
 }
 
@@ -518,6 +517,16 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
   // reported unmatched only when no pairing of all of them gives it a row.
   const cashSide = periodRows.filter((row) => row.kind === "BUY_CASH" || row.kind === "SELL_CASH");
   const fundsOfName = fundNamer(trades, options.funds);
+  // A cash row that prints a fund name no source of names knows is reported on its own: it is
+  // paired as though it printed none, so the one problem says what to add to the profile.
+  for (const row of cashSide) {
+    if (fundsOfName(cashFund(row.description))?.size === 0) {
+      problems.push(
+        `${row.date} ${row.description} ${row.amount.toFixed(2)}: the fund name it prints is not a name the trade table, the profile's fund names, or their statementNames give; ` +
+          "add the name as the statement prints it to that fund's statementNames in the profile"
+      );
+    }
+  }
   const orderedTrades = [...trades].sort((a, b) => a.date.localeCompare(b.date));
   const pairing = pairTradesWithCash(orderedTrades, cashSide, (trade, row) => {
     const days = daysBetween(trade.date, row.date);
@@ -526,7 +535,7 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
       row.kind === (trade.side === "BUY" ? "BUY_CASH" : "SELL_CASH") &&
       row.amount.abs().eq(trade.value) &&
       (row.units === null || row.units.eq(trade.units)) &&
-      (named === null || named.has(trade.isin)) &&
+      (named === null || named.size === 0 || named.has(trade.isin)) &&
       days <= SETTLEMENT_DAYS_AFTER &&
       days >= -SETTLEMENT_DAYS_BEFORE
     );

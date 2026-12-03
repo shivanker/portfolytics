@@ -367,9 +367,21 @@ describe("pairing trades with their cash rows", () => {
     expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([]);
   });
 
-  it("rules no fund out on a cash row whose name is none it knows", () => {
+  it("asks for a profile name for a cash row whose printed name is none it knows, and accepts it once given", () => {
     const text = withRows([`02/03/2012        Buying GBP 50.00 Some Renamed Fund                          -£50.00`], [buyOne("01/03/2012", "25.0000", "50.00")]);
-    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([]);
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([
+      "2012-03-02 Buying GBP 50.00 Some Renamed Fund -50.00: the fund name it prints is not a name the trade table, the profile's fund names, or their statementNames give; " +
+        "add the name as the statement prints it to that fund's statementNames in the profile"
+    ]);
+    const named = { ...funds, [ONE]: { ...funds[ONE], statementNames: ["Some Renamed Fund"] } };
+    expect(parseAvivaStatement(text, { account, funds: named }).problems).toEqual([]);
+  });
+
+  it("rules no fund out on a cash row that prints no name, and still matches a name cut short", () => {
+    const bare = withRows([`02/03/2012        Buying GBP 50.00                                            -£50.00`], [buyOne("01/03/2012", "25.0000", "50.00")]);
+    expect(parseAvivaStatement(bare, { account, funds }).problems).toEqual([]);
+    const cut = withRows([`02/03/2012        Buying GBP 50.00 Av MyM Fund One Man                       -£50.00`], [buyOne("01/03/2012", "25.0000", "50.00")]);
+    expect(parseAvivaStatement(cut, { account, funds }).problems).toEqual([]);
   });
 });
 
