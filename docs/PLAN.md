@@ -31,7 +31,7 @@ migrating data from the predecessor.
 | Order of work | Refactor to in-memory analytics first (WP3), encrypt second (WP5), so each step is checked against unchanged tests. |
 | History | No deployed database exists. Packages add migrations; WP7 squashes them to one `init` before the first deploy. |
 | Sign-up at launch | Invite code (`SIGNUP_MODE=invite`). Owner, 2026-12-03. |
-| Publication | Open source on the owner's GitHub, built by the owner for their own use and open to others. The remote starts private; the owner makes it public. Commits keep the owner's own author address (owner's choice). |
+| Publication | Open source on the owner's GitHub, built by the owner for their own use and open to others. The remote starts private; the owner makes it public. Commits are authored by the project's automation account with the owner as co-author (owner's choice on 2026-12-03, replacing the owner's own author address: the hosting platform builds a commit only when its author owns the deployment). |
 | Statement importers | Written first for the brokers and file layouts the owner has. Other brokers and layouts come as contributions. A contributed format follows the same rules: it never guesses, and it holds out what it cannot read. |
 | Licence | MIT (owner, 2026-12-03). |
 | Hosting | Vercel Hobby with Neon through Vercel, in the UK region, at the free `vercel.app` address. Not commercial for now, so Hobby's terms fit (owner, 2026-12-03). |

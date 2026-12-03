@@ -167,6 +167,11 @@ day's market price, and say which was used in the row's evidence.
 - Do not accumulate unrelated work into a final catch-all commit.
 - Commit messages describe the change to the product. They never mention a real account,
   balance, or person.
+- Commits are authored by the project's automation account, and the maintainer is named in a
+  `Co-authored-by:` trailer. The author is this clone's local git identity
+  (`git config --local user.name` and `user.email`); never override it with `--author` or a
+  global identity. The hosting platform builds a commit only when its author is the account
+  that owns the deployment, so a commit by anyone else is not deployed.
 
 ## Useful Commands
 
