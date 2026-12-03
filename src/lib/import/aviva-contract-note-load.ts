@@ -452,9 +452,13 @@ export async function commitAvivaTrades(prisma: PrismaClient, vault: VaultContex
     const span = toLoad.length ? toLoad : [...supplying].sort((a, b) => a.executedOn.localeCompare(b.executedOn));
     const filename = `${checked.fromHistory ? "aviva-transaction-history" : "aviva-contract-notes"}${toLoad.length ? "" : "-matches"}-${span[0].executedOn}-to-${span[span.length - 1].executedOn}`;
     // The commit stages exactly the rows the check built and records exactly the matches it found;
-    // the recheck must build the same rows and pair the same orders with the same ledger rows.
+    // the recheck must build the same rows and pair the same orders with the same ledger rows. A
+    // row's id is compared too: the record names the row by id, and the rollback guard finds it by
+    // id, so a row rolled back and loaded again (same import identity, new id) refuses the run
+    // rather than leave a record that names a row no longer there (review finding 5).
     const loadKey = (rows: CanonicalTransaction[]) => rows.map((tx) => tx.externalId).sort().join("\n");
-    const pairsKey = (pairs: AvivaTradesLedgerCheck["matched"]) => pairs.map((pair) => `${pair.orderReference}=${pair.dedupKey}`).sort().join("\n");
+    const pairsKey = (pairs: AvivaTradesLedgerCheck["matched"]) =>
+      pairs.map((pair) => `${pair.orderReference}=${pair.dedupKey}=${pair.transactionId}`).sort().join("\n");
     const firstCheck = check;
     let nothingNew: AvivaTradesLedgerCheck | null = null;
     const committing = stageAndCommit(prisma, vault, {
