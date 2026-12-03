@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
+import { todayIn } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { loadLedgerAggregates, type LedgerAggregates } from "@/lib/ledger/loader";
+import { valuationSettingsOf, type ValuationSettings } from "@/lib/valuation/inputs";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 
 type MarketDataVersionRow = { links: string; listings: string; fx: string };
@@ -56,24 +58,42 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
  * rebuilt) without a figure moving.
  */
 export async function computeValuationInputsHash(prisma: PrismaClient, userId: string, valuationDate: LocalDate): Promise<string> {
-  return (await readValuationInputsHash(prisma, userId, valuationDate)).hash;
+  return (await readValuationFingerprint(prisma, userId, { valuationDate })).hash;
 }
 
+export type ValuationFingerprint = {
+  /** The settings this fingerprint was made from, in the form the valuation uses. */
+  settings: ValuationSettings;
+  /** The valuation date asked for, or today in `settings.timeZone`. */
+  valuationDate: LocalDate;
+  hash: string;
+  /**
+   * The same fingerprint with the transfer decisions' part replaced. A build reads the
+   * fingerprint before its inputs; it then stores the fingerprint with the digest of the
+   * decisions it actually applied (`transferDecisionDigest`), so a decision recorded and deleted
+   * again while it ran cannot leave a build that applied it looking current.
+   */
+  withTransferDecisions: (digest: string) => string;
+};
+
 /**
- * The fingerprint, and the same fingerprint with the transfer decisions' part replaced
- * (`withTransferDecisions`). A build reads the fingerprint before its inputs; it then stores the
- * fingerprint with the digest of the decisions it actually applied (`transferDecisionDigest`),
- * so a decision recorded and deleted again while it ran cannot leave a build that applied it
- * looking current. Comparing the first fingerprint again at the end would not see that.
+ * The fingerprint together with the settings it hashed (base currency and time zone) and the
+ * valuation date they give. A build computes under exactly these settings and stores them as its
+ * metadata, so a settings change while it runs (even one changed back before it ends) can never
+ * leave figures of one currency under another's metadata and a matching fingerprint: either the
+ * build used the settings its fingerprint names, or the next check sees the change.
  */
-export async function readValuationInputsHash(
+export async function readValuationFingerprint(
   prisma: PrismaClient,
   userId: string,
-  valuationDate: LocalDate
-): Promise<{ hash: string; withTransferDecisions: (digest: string) => string }> {
+  at: { valuationDate?: LocalDate; now?: Date }
+): Promise<ValuationFingerprint> {
   const [ledger, marketData] = await Promise.all([loadLedgerAggregates(prisma, { userId }), marketDataVersion(prisma)]);
+  if (ledger.baseCurrency === null) throw new Error(`User ${userId} not found`);
+  const settings = valuationSettingsOf({ baseCurrency: ledger.baseCurrency, timeZone: ledger.timeZone });
+  const valuationDate = at.valuationDate ?? todayIn(settings.timeZone, at.now ?? new Date());
   const hashOf = (transferDecisions: string) => fingerprintOf(valuationDate, ledger, transferDecisions, marketData);
-  return { hash: hashOf(ledger.transferDecisions), withTransferDecisions: hashOf };
+  return { settings, valuationDate, hash: hashOf(ledger.transferDecisions), withTransferDecisions: hashOf };
 }
 
 function fingerprintOf(valuationDate: LocalDate, ledger: LedgerAggregates, transferDecisions: string, marketData: string): string {

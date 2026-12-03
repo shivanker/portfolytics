@@ -2,7 +2,8 @@
  * Builds and stores one user's valuation snapshot (docs/ARCHITECTURE.md "Valuation Snapshot").
  *
  * 1. Fingerprint the inputs; return SKIPPED_UNCHANGED when the stored build has the same
- *    fingerprint (unless `force`).
+ *    fingerprint (unless `force`). The fingerprint's read also gives the settings (base
+ *    currency, time zone) the build computes under and stores as its metadata.
  * 2. Take the user's build lease. One build per user runs at a time; a second answers BUSY. A
  *    lease older than 15 minutes is treated as abandoned (a request that timed out or a
  *    process that died) and taken over.
@@ -18,11 +19,11 @@
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import type { LocalDate } from "@/lib/analytics/types";
-import { todayIn, toDbDate } from "@/lib/analytics/dates";
+import { toDbDate } from "@/lib/analytics/dates";
 import { log, safeError } from "@/lib/log";
 import { computeValuation } from "@/lib/valuation/engine";
-import { computeValuationInputsHash, readValuationInputsHash } from "@/lib/valuation/fingerprint";
-import { loadValuationInputs, loadValuationSettings } from "@/lib/valuation/inputs";
+import { readValuationFingerprint } from "@/lib/valuation/fingerprint";
+import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { encodeValuationSnapshot, transferSummaryOf } from "@/lib/valuation/snapshot";
 import { claimBuildLease, readSnapshotState, releaseFailedBuild, storeBuild, type SnapshotMeta } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
@@ -49,10 +50,12 @@ export async function rebuildValuation(
   opts?: { force?: boolean; now?: Date; hooks?: RebuildHooks }
 ): Promise<RebuildResult> {
   const userId = vault.userId;
-  const { baseCurrency, timeZone } = await loadValuationSettings(prisma, userId);
-  const valuationDate = todayIn(timeZone, opts?.now ?? new Date());
+  // The settings come from the fingerprint's own read: the engine computes under them and the
+  // build stores them as its metadata, so the three never name different settings.
+  const fingerprint = await readValuationFingerprint(prisma, userId, { now: opts?.now });
+  const { settings, valuationDate } = fingerprint;
+  const { baseCurrency, timeZone } = settings;
   // Stored keyed (docs/ARCHITECTURE.md "Valuation Snapshot"); compared in the same form.
-  const fingerprint = await readValuationInputsHash(prisma, userId, valuationDate);
   const inputsHash = fingerprintIndex(vault, fingerprint.hash);
 
   if (!opts?.force) {
@@ -66,7 +69,7 @@ export async function rebuildValuation(
 
   try {
     await opts?.hooks?.afterFingerprint?.();
-    const inputs = await loadValuationInputs(prisma, vault, { valuationDate });
+    const inputs = await loadValuationInputs(prisma, vault, { valuationDate, settings });
     // The fingerprint stored names the transfer decisions this build applied, not those read
     // before it started: they can change while it runs, and change back.
     const builtHash = inputs.transferDecisionsDigest === undefined ? inputsHash : fingerprintIndex(vault, fingerprint.withTransferDecisions(inputs.transferDecisionsDigest));
@@ -118,9 +121,8 @@ export type ValuationState = {
 
 export async function getValuationState(prisma: PrismaClient, vault: VaultContext, opts?: { now?: Date }): Promise<ValuationState> {
   const userId = vault.userId;
-  const { timeZone } = await loadValuationSettings(prisma, userId);
-  const valuationDate = todayIn(timeZone, opts?.now ?? new Date());
-  const [state, currentHash] = await Promise.all([readSnapshotState(prisma, vault), computeValuationInputsHash(prisma, userId, valuationDate)]);
+  const [state, fingerprint] = await Promise.all([readSnapshotState(prisma, vault), readValuationFingerprint(prisma, userId, { now: opts?.now })]);
+  const currentHash = fingerprint.hash;
   return {
     snapshot: state.snapshot,
     currentHash,

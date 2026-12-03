@@ -101,31 +101,40 @@ export function isMarketLink(link: ValuationLink | undefined): link is Valuation
   return Boolean(link && link.marketSymbolId && MARKET_LINK_STATUSES.has(link.status));
 }
 
+/** The settings a valuation is computed under. */
+export type ValuationSettings = { baseCurrency: string; timeZone: string };
+
+/** The settings as stored (the user's base currency, the settings row's time zone or null) in the form a valuation uses. */
+export function valuationSettingsOf(stored: { baseCurrency: string; timeZone: string | null | undefined }): ValuationSettings {
+  return { baseCurrency: stored.baseCurrency.trim().toUpperCase(), timeZone: stored.timeZone ?? DEFAULT_VALUATION_TIME_ZONE };
+}
+
 /** The user's base currency and valuation time zone (settings row optional). */
-export async function loadValuationSettings(prisma: PrismaClient, userId: string) {
+export async function loadValuationSettings(prisma: PrismaClient, userId: string): Promise<ValuationSettings> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: { baseCurrency: true, analyticsSettings: { select: { timeZone: true } } }
   });
   if (!user) throw new Error(`User ${userId} not found`);
-  return {
-    baseCurrency: user.baseCurrency.trim().toUpperCase(),
-    timeZone: user.analyticsSettings?.timeZone ?? DEFAULT_VALUATION_TIME_ZONE
-  };
+  return valuationSettingsOf({ baseCurrency: user.baseCurrency, timeZone: user.analyticsSettings?.timeZone });
 }
 
 /**
  * Reads everything one user's valuation needs: the user's ledger through the ledger loader
  * (`src/lib/ledger/loader.ts`), and shared reference data (the instrument catalogue, links,
  * closes, splits, FX) for the instruments that ledger references. Nothing here writes.
+ *
+ * `settings`: the settings to compute under, as the caller read them. A build passes those its
+ * fingerprint was made from (`readValuationFingerprint`), so the figures, the stored metadata,
+ * and the fingerprint all name one read of them; without it they are read here.
  */
 export async function loadValuationInputs(
   prisma: PrismaClient,
   vault: VaultContext,
-  opts?: { valuationDate?: LocalDate }
+  opts?: { valuationDate?: LocalDate; settings?: ValuationSettings }
 ): Promise<ValuationInputs> {
   const userId = vault.userId;
-  const { baseCurrency, timeZone } = await loadValuationSettings(prisma, userId);
+  const { baseCurrency, timeZone } = opts?.settings ?? (await loadValuationSettings(prisma, userId));
   const valuationDate = opts?.valuationDate ?? todayIn(timeZone);
   const priceCutoff = toDbDate(valuationDate);
 

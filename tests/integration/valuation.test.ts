@@ -360,6 +360,27 @@ describe.sequential("valuation against Postgres", () => {
     expect(await computeValuationInputsHash(prisma, user.id, "2024-01-11")).not.toBe(state.currentHash);
   });
 
+  it("computes under the settings its fingerprint and metadata name, even when they change and change back while it runs", async () => {
+    const { user } = await seedGolden();
+    const setBase = (baseCurrency: string) => prisma.user.update({ where: { id: user.id }, data: { baseCurrency } });
+    const built = await rebuildValuation(prisma, user.vault, {
+      now: NOW,
+      hooks: {
+        // After the fingerprint is read and before the inputs are: dollars.
+        afterFingerprint: async () => void (await setBase("USD")),
+        // Back to pounds before the build is stored, so the fingerprint matches again.
+        beforeStore: async () => void (await setBase("GBP"))
+      }
+    });
+    expect(built.status).toBe("BUILT");
+    const { snapshot } = await readSnapshotState(prisma, user.vault);
+    expect(snapshot).toMatchObject({ baseCurrency: "GBP" });
+    expect((await getValuationState(prisma, user.vault, { now: NOW })).isCurrent).toBe(true);
+    // The figures are the pounds figures the metadata and fingerprint name.
+    const stored = (await storedRows(user.vault, built.runId))!;
+    expect(stored.days.find((d) => d.date === "2024-01-10")!.totalValue.toString()).toBe("10202");
+  });
+
   it("builds byte-identical content twice from the same inputs", async () => {
     const { user } = await seedGolden();
     const first = await rebuildValuation(prisma, user.vault, { now: NOW });
