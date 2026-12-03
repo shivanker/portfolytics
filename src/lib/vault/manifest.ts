@@ -324,7 +324,8 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   }),
   MarketSymbol: sharedModel("provider listings", {
     // The currency the provider states, or for a listing whose provider states none, the one an
-    // admin stated when linking it (`currencyInferred` then true); never a user's trade currency.
+    // admin stated when linking it (no provider text); never a user's trade currency. An earlier
+    // build's trade-inferred currency (`currencyInferred` true) is cleared (`clearTradeInferredCurrency`).
     id: "system", provider: "system", symbol: "provider", quoteCurrency: "provider", providerCurrencyRaw: "provider", currencyInferred: null,
     exchangeName: "provider", exchangeTimezone: "provider", instrumentType: "provider", status: null, historyFrom: null, historyTo: null,
     lastFetchedAt: null, lastSuccessAt: null, lastFullFetchAt: null, consecutiveFailures: null, nextAttemptAt: null, lastError: "provider",

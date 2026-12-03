@@ -41,20 +41,31 @@ export function parseFrankfurterRange(body: string, requested: string[], raw: Ra
   // dropped silently: the answer is then incomplete (`malformed`), and callers credit no coverage
   // from it.
   let malformed = 0;
+  // The requested quotes a malformed entry may belong to (`malformedQuotes`): its own quote, or
+  // every requested one when the entry names none of them.
+  const malformedQuotes = new Set<string>();
   for (const [date, perQuote] of Object.entries(root.rates as Record<string, unknown>)) {
     if (!isLocalDate(date) || perQuote === null || typeof perQuote !== "object") {
       malformed += 1;
+      for (const quote of requested) malformedQuotes.add(quote);
       continue;
     }
     for (const [key, value] of Object.entries(perQuote as Record<string, unknown>)) {
       const quote = key.toUpperCase();
-      if (!wanted.has(quote) || typeof value !== "string" || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) {
+      if (!wanted.has(quote)) {
         malformed += 1;
+        for (const each of requested) malformedQuotes.add(each);
+        continue;
+      }
+      if (typeof value !== "string" || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) {
+        malformed += 1;
+        malformedQuotes.add(quote);
         continue;
       }
       const rate = D(value);
       if (!rate.isFinite() || rate.lte(0)) {
         malformed += 1;
+        malformedQuotes.add(quote);
         continue;
       }
       rates.push({ date, quote, rate: rate.toFixed() });
@@ -62,7 +73,7 @@ export function parseFrankfurterRange(body: string, requested: string[], raw: Ra
     }
   }
   rates.sort((a, b) => a.date.localeCompare(b.date) || a.quote.localeCompare(b.quote));
-  return { kind: "ok", base: "EUR", rates, raw, missingQuotes: requested.filter((quote) => !seen.has(quote)), malformed };
+  return { kind: "ok", base: "EUR", rates, raw, missingQuotes: requested.filter((quote) => !seen.has(quote)), malformed, malformedQuotes: [...malformedQuotes].sort() };
 }
 
 export function createFrankfurterProvider(options: FrankfurterProviderOptions): FxProvider {

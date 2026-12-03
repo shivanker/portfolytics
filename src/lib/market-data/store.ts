@@ -154,9 +154,9 @@ export async function writeListingFetch(
     isFullHistory: boolean;
     /**
      * From a manual link, when the provider states no currency: the currency the admin stated.
-     * Written only while the provider states none (`currencyInferred` then true). A currency
-     * inferred from a user's trades is never stored: the listing is shared, and one user's
-     * trades must not set the unit every holder's closes are read in.
+     * Written only while the provider states none, as an admin's statement (`listingCurrencyOrigin`).
+     * A currency inferred from a user's trades is never stored: the listing is shared, and one
+     * user's trades must not set the unit every holder's closes are read in.
      */
     statedCurrency?: string | null;
   }
@@ -217,7 +217,7 @@ export async function writeListingFetch(
   // provider's answer, and writing its fields back would restore an older currency.
   let currency: { quoteCurrency: string; providerCurrencyRaw: string | null; currencyInferred: boolean } | null = null;
   if (reported) currency = { quoteCurrency: reported, providerCurrencyRaw: meta.currencyRaw, currencyInferred: false };
-  else if (params.statedCurrency) currency = { quoteCurrency: params.statedCurrency, providerCurrencyRaw: null, currencyInferred: true };
+  else if (params.statedCurrency) currency = { quoteCurrency: params.statedCurrency, providerCurrencyRaw: null, currencyInferred: false };
   const currencyChange =
     currency !== null && listing.quoteCurrency !== null && currency.quoteCurrency !== listing.quoteCurrency ? { from: listing.quoteCurrency, to: currency.quoteCurrency } : null;
 
@@ -245,6 +245,45 @@ export async function writeListingFetch(
   });
 
   return { inserted, changed, splitsInserted, splitsChanged, splitsMissingFromProvider, currencyChange, listingChanged };
+}
+
+/**
+ * Where a listing's stored quote currency came from. A provider's answer keeps the provider's
+ * text (`providerCurrencyRaw`); an admin's statement for a listing whose provider states none
+ * has no provider text and `currencyInferred` false. `currencyInferred` true is written by no
+ * current code: it marks a currency an earlier build inferred from one user's trades, which
+ * counts as no currency (`clearTradeInferredCurrency`).
+ */
+export type ListingCurrencyOrigin = "provider" | "admin" | "trade_inferred" | null;
+
+export function listingCurrencyOrigin(listing: Pick<MarketSymbol, "quoteCurrency" | "providerCurrencyRaw" | "currencyInferred">): ListingCurrencyOrigin {
+  if (listing.quoteCurrency === null) return null;
+  if (listing.currencyInferred) return "trade_inferred";
+  return listing.providerCurrencyRaw !== null ? "provider" : "admin";
+}
+
+/** The currency fields a manual link's or a resolution's check compares before publishing over the listing. */
+export type ListingCurrency = Pick<MarketSymbol, "quoteCurrency" | "providerCurrencyRaw" | "currencyInferred">;
+
+/** A listing that does not exist yet records no currency. */
+export const NO_LISTING_CURRENCY: ListingCurrency = { quoteCurrency: null, providerCurrencyRaw: null, currencyInferred: false };
+
+export function sameListingCurrency(a: ListingCurrency, b: ListingCurrency): boolean {
+  return a.quoteCurrency === b.quoteCurrency && a.providerCurrencyRaw === b.providerCurrencyRaw && a.currencyInferred === b.currencyInferred;
+}
+
+/**
+ * Clears a currency an earlier build inferred from one user's trades (`currencyInferred` true),
+ * keeping the listing's closes: until a provider or an admin states one, the listing has no
+ * known currency. Moves `lastChangedAt`, so valuations built on the old unit are stale. Returns
+ * whether it cleared one.
+ */
+export async function clearTradeInferredCurrency(db: Db, now: Date, marketSymbolId: string): Promise<boolean> {
+  const cleared = await db.marketSymbol.updateMany({
+    where: { id: marketSymbolId, currencyInferred: true },
+    data: { quoteCurrency: null, providerCurrencyRaw: null, currencyInferred: false, lastChangedAt: now }
+  });
+  return cleared.count > 0;
 }
 
 /** Records a failed fetch on the listing: NOT_FOUND at once, FAILING after repeated errors. */

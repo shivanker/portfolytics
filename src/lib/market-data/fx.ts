@@ -32,8 +32,12 @@ export type FxRefreshReport = {
   changed: boolean;
   rateLimited: boolean;
   error: string | null;
-  /** The answer had malformed entries (`FxResult.malformed`): its rows are stored, but it credits no coverage. */
+  /**
+   * The answer had malformed entries (`FxResult.malformed`): it credits no coverage, and the
+   * currencies they may belong to (`malformedQuotes`) store none of its rates (`wellFormedFxRates`).
+   */
   incomplete: boolean;
+  malformedQuotes: string[];
 };
 
 /**
@@ -168,6 +172,22 @@ export async function fxFillPending(db: Db, now: Date): Promise<boolean> {
   return plan.from !== null && plan.full;
 }
 
+/**
+ * The rates of an answer that may be stored, fail-closed: a currency with any malformed entry
+ * (`malformedQuotes`; every requested currency when the answer has malformed entries and does not
+ * say whose) keeps none of its rates from this answer, so its range stays unfilled and is asked
+ * for again on the next run. Rates of the other currencies are kept.
+ */
+export function wellFormedFxRates(
+  result: { rates: Array<{ date: LocalDate; quote: string; rate: string }>; malformed?: number; malformedQuotes?: string[] },
+  requested: string[]
+): { rates: Array<{ date: LocalDate; quote: string; rate: string }>; malformedQuotes: Set<string> } {
+  const malformedQuotes = new Set<string>(
+    (result.malformed ?? 0) > 0 || (result.malformedQuotes?.length ?? 0) > 0 ? (result.malformedQuotes ?? requested) : []
+  );
+  return { rates: result.rates.filter((row) => !malformedQuotes.has(row.quote)), malformedQuotes };
+}
+
 /** Upserts EUR-based rows, inserting new ones and updating changed values. */
 export async function writeFxRates(
   db: Db,
@@ -205,11 +225,13 @@ export async function writeFxRates(
  * market link, recorded instrument need, or recorded currency. A fetch's report records its
  * range, the quotes asked for, the ones its answer had rates for (`covered`), the ones it omitted
  * (`missingQuotes`), how many malformed entries it had (`malformed`; such an answer is
- * incomplete and credits no coverage), and the run's clock (`checkedAt`).
+ * incomplete and credits no coverage) and the currencies they may belong to (`malformedQuotes`,
+ * which store none of the answer's rates and stay unfilled for the next run), and the run's clock
+ * (`checkedAt`).
  */
 export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date): Promise<FxRefreshReport> {
   const plan = await planFx(prisma, now);
-  const report: FxRefreshReport = { currencies: plan.currencies, missing: [], range: null, full: false, rowsWritten: 0, changed: false, rateLimited: false, error: null, incomplete: false };
+  const report: FxRefreshReport = { currencies: plan.currencies, missing: [], range: null, full: false, rowsWritten: 0, changed: false, rateLimited: false, error: null, incomplete: false, malformedQuotes: [] };
   if (plan.from === null) return report;
   const { currencies, from, to } = plan;
   report.full = plan.full;
@@ -229,9 +251,12 @@ export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date)
     });
     return report;
   }
-  const answered = new Set(result.rates.map((row) => row.quote));
-  report.missing = currencies.filter((quote) => !answered.has(quote));
-  report.incomplete = (result.malformed ?? 0) > 0;
+  // A currency with a malformed entry stores nothing from this answer (`wellFormedFxRates`).
+  const { rates, malformedQuotes } = wellFormedFxRates(result, currencies);
+  const answered = new Set(rates.map((row) => row.quote));
+  report.missing = currencies.filter((quote) => !answered.has(quote) && !malformedQuotes.has(quote));
+  report.malformedQuotes = [...malformedQuotes].sort();
+  report.incomplete = (result.malformed ?? 0) > 0 || malformedQuotes.size > 0;
   await prisma.$transaction(async (tx) => {
     const fetch = await recordFetch(tx, {
       provider: "frankfurter",
@@ -245,11 +270,12 @@ export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date)
         covered: currencies.filter((quote) => answered.has(quote)),
         missingQuotes: report.missing,
         malformed: result.malformed ?? 0,
-        rates: result.rates.length,
+        malformedQuotes: report.malformedQuotes,
+        rates: rates.length,
         checkedAt: now.toISOString()
       }
     });
-    const written = await writeFxRates(tx, result.rates, fetch.id, now);
+    const written = await writeFxRates(tx, rates, fetch.id, now);
     report.rowsWritten = written.inserted + written.changed;
     report.changed = report.rowsWritten > 0;
     await tx.marketDataFetch.update({ where: { id: fetch.id }, data: { rowsWritten: report.rowsWritten } });

@@ -8,13 +8,16 @@
  * unverified.
  *
  * A listing whose provider states no quote currency is linked only with a currency the admin
- * states (`currency`): the listing then records it as the admin's statement (`currencyInferred`,
- * no provider currency), and no automatic resolution relies on it. A stated currency that
- * contradicts the provider's is refused.
+ * states (`currency`, a three-letter code checked here, before any request): the listing then
+ * records it as the admin's statement (no provider text, `listingCurrencyOrigin` "admin"), and no
+ * automatic resolution relies on it. A stated currency that contradicts the provider's is refused.
  *
  * Every write takes the locks in the order every link writer uses (`lockInstrumentForLink`): the
  * instrument, the link, the listing; and increments the link's revision, so a resolution made
- * meanwhile does not publish over it.
+ * meanwhile does not publish over it. A write publishes only over the link revision read before
+ * its provider request, and a symbol's only while the listing's currency fields are those its
+ * check read (when the chart stated none); otherwise it is refused with 409 and the admin runs it
+ * again.
  */
 import { MarketLinkStatus, Prisma, UserRole, type PrismaClient, type User } from "@prisma/client";
 import type { ProviderHints } from "@/lib/analytics/types";
@@ -22,6 +25,7 @@ import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import { normalizeQuoteCurrency } from "@/lib/market-data/currency";
+import { isCurrencyCode } from "@/lib/ledger/identifiers";
 import {
   createResolutionContext,
   evaluateCandidate,
@@ -32,7 +36,15 @@ import {
   type PriceCheck
 } from "@/lib/market-data/resolution";
 import { instrumentNeeds, lowerInstrumentNeed } from "@/lib/market-data/needs";
-import { TRANSACTION_OPTIONS } from "@/lib/market-data/store";
+import {
+  listingCurrencyOrigin,
+  NO_LISTING_CURRENCY,
+  sameListingCurrency,
+  TRANSACTION_OPTIONS,
+  YAHOO,
+  type ListingCurrency,
+  type ListingCurrencyOrigin
+} from "@/lib/market-data/store";
 
 /** Carries an HTTP status for the API route (`jsonError` reads `status`). */
 export class MarketLinkError extends Error {
@@ -85,6 +97,15 @@ export async function setManualMarketLink(p: {
   if (!instrument) throw new MarketLinkError("Instrument not found", 404);
   const existing = await prisma.instrumentMarketLink.findUnique({ where: { instrumentId: instrument.id } });
   const note = p.note?.trim() ? p.note.trim().slice(0, 500) : existing?.note ?? null;
+  // The decision is made over the link as read here: a decision recorded meanwhile wins.
+  const readRevision = existing?.revision ?? null;
+  const lockUnchangedLink = async (tx: Prisma.TransactionClient) => {
+    await lockInstrumentForLink(tx, instrument.id);
+    const current = await lockLink(tx, instrument.id);
+    if ((current?.revision ?? null) !== readRevision) {
+      throw new MarketLinkError("The instrument's market link changed while this request was made; run it again", 409);
+    }
+  };
 
   if ("noMarketData" in p.input) {
     const data = {
@@ -98,8 +119,7 @@ export async function setManualMarketLink(p: {
       nextAttemptAt: null
     };
     await prisma.$transaction(async (tx) => {
-      await lockInstrumentForLink(tx, instrument.id);
-      await lockLink(tx, instrument.id);
+      await lockUnchangedLink(tx);
       await tx.instrumentMarketLink.upsert({
         where: { instrumentId: instrument.id },
         update: { ...data, revision: { increment: 1 } },
@@ -113,8 +133,10 @@ export async function setManualMarketLink(p: {
   if (!YAHOO_SYMBOL_PATTERN.test(symbol)) throw new MarketLinkError("Not a valid provider symbol", 400);
   let statedCurrency: string | null = null;
   if (p.input.currency !== undefined) {
+    // A three-letter code (`GBp` for pence reads as GBX): nothing else reaches a provider request,
+    // the FX audit, or the shared listing.
     statedCurrency = normalizeQuoteCurrency(p.input.currency.trim());
-    if (!statedCurrency) throw new MarketLinkError("Not a currency code", 400);
+    if (!statedCurrency || !isCurrencyCode(statedCurrency)) throw new MarketLinkError("Not a currency code", 400);
   }
   if (!p.providers) throw new MarketLinkError("Market data is not available", 503);
   const recorded = (await instrumentNeeds(prisma, [instrument.id])).get(instrument.id) ?? null;
@@ -149,6 +171,7 @@ export async function setManualMarketLink(p: {
     fetchId: string | null;
     quoteCurrency: string;
     currencySource: "provider" | "stored" | "admin";
+    currencyRead: ListingCurrency | null;
   };
   if (evaluation.accepted) {
     accepted = evaluation;
@@ -175,10 +198,21 @@ export async function setManualMarketLink(p: {
     ...(accepted.result.meta.instrumentType ? { yahooInstrumentType: accepted.result.meta.instrumentType } : {})
   };
   const previousCandidates = Array.isArray(existing?.candidates) ? (existing!.candidates as unknown as CandidateRecord[]) : [];
+  const listingSymbol = accepted.result.symbol || symbol;
   await prisma.$transaction(async (tx) => {
     // The order every link writer takes its locks in: the instrument, the link, the listing.
-    await lockInstrumentForLink(tx, instrument.id);
-    await lockLink(tx, instrument.id);
+    await lockUnchangedLink(tx);
+    if (accepted.currencyRead !== null) {
+      // The chart stated no currency, so the check read the listing's: it holds only while the
+      // listing records the same currency from the same source. The row is made first (rolled back
+      // on a refusal) so a listing another request creates meanwhile is locked and compared too.
+      await tx.marketSymbol.createMany({ data: [{ provider: YAHOO, symbol: listingSymbol }], skipDuplicates: true });
+      const rows = await tx.$queryRaw<ListingCurrency[]>`
+        SELECT "quoteCurrency", "providerCurrencyRaw", "currencyInferred" FROM "MarketSymbol" WHERE "provider" = ${YAHOO} AND "symbol" = ${listingSymbol} FOR UPDATE`;
+      if (!sameListingCurrency(rows[0] ?? NO_LISTING_CURRENCY, accepted.currencyRead)) {
+        throw new MarketLinkError(`The currency recorded for ${listingSymbol} changed while it was checked; run the command again`, 409, null, candidate);
+      }
+    }
     const stored = await storeAcceptedListing(tx, {
       symbol,
       result: accepted.result,
@@ -239,6 +273,8 @@ export type MarketLinkRow = {
     symbol: string;
     quoteCurrency: string | null;
     currencyInferred: boolean;
+    /** Who stated the currency (`listingCurrencyOrigin`): a provider, an admin, or (an earlier build) a user's trades. */
+    currencyOrigin: ListingCurrencyOrigin;
     exchangeName: string | null;
     status: string;
     historyFrom: string | null;
@@ -289,6 +325,7 @@ export async function listMarketLinks(prisma: PrismaClient): Promise<MarketLinkR
             symbol: listing.symbol,
             quoteCurrency: listing.quoteCurrency,
             currencyInferred: listing.currencyInferred,
+            currencyOrigin: listingCurrencyOrigin(listing),
             exchangeName: listing.exchangeName,
             status: listing.status,
             historyFrom: day(listing.historyFrom),

@@ -21,11 +21,14 @@
  * resolve that user's instruments, `status --user` marks that user's open positions, and
  * `link` cross-checks against the acting admin's own trades. A listing whose provider states no
  * quote currency is linked only with `--currency`, which records that currency as the admin's
- * statement (marked `*` in the CCY column); automatic resolution never takes such a listing.
+ * statement (marked `*` in the CCY column, as is any currency no provider stated); automatic
+ * resolution never takes such a listing.
  *
  * `resolve` prints, per instrument, what happened to its link (WRITTEN): `published`, `kept` (the
  * existing usable link stays, its retry day moved), or `skipped` (another decision was recorded,
- * or the facts or the listing's currency changed, while this one was made: nothing written).
+ * or the facts or the listing's currency changed, while this one was made: nothing written). A
+ * kept link's row shows the kept listing; a listing accepted but not published is listed below
+ * the table as the evaluated candidate.
  */
 import { MarketLinkStatus, UserRole } from "@prisma/client";
 import { env } from "@/lib/env";
@@ -135,6 +138,17 @@ function printResolution(results: LinkResolutionResult[]) {
     ]);
   }
   console.log(table(rows));
+  const kept = results.filter((result) => result.evaluated !== null);
+  if (kept.length) {
+    console.log("\nKept (another listing was accepted while the comparison was incomplete; the row above is the kept link):");
+    for (const result of kept) {
+      const evaluated = result.evaluated!;
+      console.log(
+        `  ${result.ledgerSymbol ?? result.name}: evaluated ${evaluated.symbol} (${evaluated.status}, ${evaluated.method}, ` +
+          `${evaluated.quoteCurrency}${evaluated.currencyInferred ? "*" : ""}), not published; cross-check: ${checkText(evaluated.priceCheck)}`
+      );
+    }
+  }
   const skipped = results.filter((result) => result.publication === "skipped");
   if (skipped.length) {
     console.log("\nNot published (the link, the catalogue's identifiers, or the listing's currency changed while it was resolved; it stays as it was):");
@@ -166,7 +180,7 @@ async function commandStatus(args: Args) {
       row.link?.status ?? "NONE",
       row.link?.method ?? "-",
       row.listing?.symbol ?? "-",
-      row.listing?.quoteCurrency ? `${row.listing.quoteCurrency}${row.listing.currencyInferred ? "*" : ""}` : "-",
+      row.listing?.quoteCurrency ? `${row.listing.quoteCurrency}${row.listing.currencyOrigin === "provider" ? "" : "*"}` : "-",
       row.listing?.status ?? "-",
       row.listing?.historyFrom ? `${row.listing.historyFrom}..${row.listing.historyTo}` : "-",
       row.listing?.lastError ?? check ?? row.link?.note ?? ""

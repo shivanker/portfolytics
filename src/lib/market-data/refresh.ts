@@ -8,6 +8,9 @@
  * staleness, and the benchmarks (which cover from the earliest need). Nothing here reads a
  * user's rows, so the cron route can run it without any user's key.
  *
+ * A listing currency an earlier build inferred from one user's trades is cleared at the start of
+ * every run (`clearTradeInferredCurrency`).
+ *
  * Request-scoped callers pass a time budget (`budget.ts`): the run then stops before the next
  * instrument, FX pass, or listing once the budget is spent and reports what it deferred.
  * Listings are fetched benchmarks first, then stalest first, so repeated budgeted runs work
@@ -25,6 +28,7 @@ import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import { resolveInstrumentLinks, type LinkResolutionReport } from "@/lib/market-data/resolution";
 import {
   YAHOO,
+  clearTradeInferredCurrency,
   fetchOutcome,
   incrementalFrom,
   lastFullFetchFrom,
@@ -289,6 +293,13 @@ export async function refreshMarketData(p: {
     budgetExhausted: false,
     listingsDeferred: 0
   };
+  // A currency an earlier build inferred from one user's trades is no currency: every such listing
+  // loses it before anything else runs, fetched in this run or not (`clearTradeInferredCurrency`;
+  // its closes stay).
+  const cleared: string[] = [];
+  for (const { id } of await prisma.marketSymbol.findMany({ where: { currencyInferred: true }, select: { id: true } })) {
+    if (await clearTradeInferredCurrency(prisma, now, id)) cleared.push(id);
+  }
   let resolution: LinkResolutionReport | null = null;
   if (p.resolveFor) {
     resolution = await resolveInstrumentLinks({ prisma, providers, now, facts: p.resolveFor, budget: p.budget });
@@ -307,7 +318,7 @@ export async function refreshMarketData(p: {
     else report.budgetExhausted = true;
   }
 
-  const state: RunState = { prisma, providers, now, report, changed: new Set(resolution?.changedMarketSymbolIds ?? []) };
+  const state: RunState = { prisma, providers, now, report, changed: new Set([...cleared, ...(resolution?.changedMarketSymbolIds ?? [])]) };
   if (!report.rateLimited && p.listings !== false) {
     const { plans, skipped } = await planListings(prisma, now, {
       full: p.full === true,

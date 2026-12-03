@@ -92,6 +92,12 @@ export type FxResult =
        * date, value, or currency): the answer is incomplete, and no coverage is credited from it.
        */
       malformed?: number;
+      /**
+       * The requested quotes those entries may belong to: a quote whose own value is malformed,
+       * and every requested quote for an entry that names none of them (a malformed date, or an
+       * unrequested currency). Absent with malformed entries, every requested quote counts.
+       */
+      malformedQuotes?: string[];
     }
   | { kind: "error"; retryable: boolean; rateLimited?: boolean; message: string; raw: RawExchange | null };
 

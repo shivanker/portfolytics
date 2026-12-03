@@ -457,7 +457,7 @@ model MarketSymbol {
   symbol              String // provider symbol, exact case
   quoteCurrency       String? // normalised: ISO code, "GBX" for pence
   providerCurrencyRaw String? // as reported: "GBp", "GBP", "USD", null
-  currencyInferred    Boolean                @default(false) // true when provider gave null
+  currencyInferred    Boolean                @default(false) // true: an earlier build inferred it from trades (cleared on refresh); an admin's statement is false with no providerCurrencyRaw
   exchangeName        String? // meta.exchangeName ("LSE", "NMS")
   exchangeTimezone    String? // meta.exchangeTimezoneName ("Europe/London")
   instrumentType      String? // meta.instrumentType ("EQUITY", "ETF", "MUTUALFUND")
