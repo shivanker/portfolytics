@@ -560,7 +560,9 @@ describe("Interactive Brokers activity statements through the registry", () => {
     expect(parsed.evidence[0].positions).toBeNull();
     expect(parsed.evidence[0].cash).not.toBeNull();
     expect(parsed.evidence[0].note).toContain("not stored as complete evidence");
-    expect(parsed.heldOut.map((r) => r.reason)).toContain('Positions in "Equity and Index Options" are not imported yet (only stocks and ETFs are).');
+    expect(parsed.heldOut.map((r) => r.reason)).toContain(
+      'The option "XMPL 250620C00200000" is not described in Financial Instrument Information, so its contract size is not known; the row is not imported.'
+    );
   });
 
   it("refuses a statement that covers several accounts", () => {
