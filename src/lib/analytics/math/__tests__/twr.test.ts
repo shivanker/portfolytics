@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { addDays } from "@/lib/analytics/dates";
 import { annualise, periodMoneyWeightedReturn, periodTimeWeightedReturn, timingEffect, type DailyPoint } from "@/lib/analytics/math/returns";
-import { chainLinkedTwr } from "@/lib/analytics/math/twr";
+import { chainLinkedTwr, dailyReturns, dayFactor } from "@/lib/analytics/math/twr";
 import { D } from "@/lib/decimal";
 
 function series(start: string, rows: Array<[value: number | string, flow?: number | string]>): DailyPoint[] {
@@ -15,7 +15,7 @@ describe("chainLinkedTwr", () => {
     expect(index.map((p) => p.level)).toEqual([1, 1.05, expect.closeTo(1.029, 12), expect.closeTo(1.1, 12)]);
   });
 
-  it("start-of-day convention: deposits take part in that day's return", () => {
+  it("a deposit is there from the start of the day and takes part in that day's return", () => {
     // Opening day 0 (nothing), day 1 deposit 1000 → 1000, day 2 → 1100, day 3 deposit 1100 → 2310.
     const { cumulative, index } = chainLinkedTwr(series("2024-01-01", [[0], [1000, 1000], [1100], [2310, 1100]]));
     expect(cumulative).toBeCloseTo(1.1 * 1.05 - 1, 12);
@@ -28,8 +28,42 @@ describe("chainLinkedTwr", () => {
     expect(cumulative).toBe(0);
   });
 
+  it("a withdrawal leaves at the end of the day, so the day's move is measured on what was held", () => {
+    // 1000 held; the day ends at 1010 before 400 is taken out, leaving 610: +1%.
+    const { cumulative } = chainLinkedTwr(series("2024-01-01", [[1000], [610, -400]]));
+    expect(cumulative).toBeCloseTo(0.01, 12);
+  });
+
+  it("selling everything a little below the previous close is that small loss, not −100%", () => {
+    // Invented: worth 5000 at the previous close, everything sold and withdrawn for 4950 (−1%),
+    // a day with nothing held, then a fresh deposit of 2000 that closes at 1990 and then 2089.5.
+    const points = series("2023-05-08", [[4800], [5000], [0, -4950], [0], [1990, 2000], [2089.5]]);
+    const { cumulative, index } = chainLinkedTwr(points);
+    // Start-of-day timing would have read the sale day as 0 / (5000 − 4950) − 1 = −100%.
+    expect(index[2].level / index[1].level - 1).toBeCloseTo(-0.01, 12);
+    expect(dailyReturns(points).map((d) => d.r)).toEqual([
+      expect.closeTo(5000 / 4800 - 1, 12),
+      expect.closeTo(4950 / 5000 - 1, 12),
+      null,
+      expect.closeTo(1990 / 2000 - 1, 12),
+      expect.closeTo(2089.5 / 1990 - 1, 12)
+    ]);
+    expect(cumulative).toBeCloseTo((5000 / 4800) * 0.99 * 0.995 * 1.05 - 1, 12);
+    expect(index.every((p) => Number.isFinite(p.level))).toBe(true);
+  });
+
+  it("dayFactor times a day's net flow by its sign and returns null with no capital at risk", () => {
+    expect(dayFactor(1000, 1650, 500)).toBeCloseTo(1.1, 12); // 1650 / (1000 + 500)
+    expect(dayFactor(1000, 660, -440)).toBeCloseTo(1.1, 12); // (660 + 440) / 1000
+    expect(dayFactor(0, 0, 0)).toBeNull();
+    expect(dayFactor(0, 0, -10)).toBeNull(); // nothing held the night before
+    expect(dayFactor(100, 0, -100)).toBe(1); // emptied at the close it was worth
+    expect(dayFactor(-50, 0, 40)).toBeNull(); // a deposit that leaves no positive base
+  });
+
   it("full liquidation breaks the chain without NaN", () => {
-    // Day 2 withdraws everything (base 0), day 3 idle, day 4 a fresh deposit then +10%.
+    // Day 2 withdraws everything at the previous close (a 0% day), day 3 holds nothing (no
+    // return), day 4 a fresh deposit then +10%.
     const { cumulative, index } = chainLinkedTwr(series("2024-01-01", [[1000], [1100], [0, -1100], [0], [550, 500]]));
     expect(index.every((p) => Number.isFinite(p.level))).toBe(true);
     expect(cumulative).toBeCloseTo(1.1 * 1.1 - 1, 12);
