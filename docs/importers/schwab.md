@@ -149,7 +149,7 @@ none, the run asks for the value.
 
 Where Schwab takes tax in cash on a vest delivered to the brokerage account (a journal
 `Gencash transaction for SPS RS Lapse Tax` on the day the delivery is posted), that tax was never
-the owner's money (the owner's ruling of 2026-12-03). So it comes off that vest's `DEPOSIT`, the
+the account holder's money. So it comes off that vest's `DEPOSIT`, the
 journal writes no row of its own, and the `BUY` stays at the vest's whole value. The ledger's cash
 is therefore short by the tax from the vest date until those shares are sold: this is expected,
 and the check for missing cash does not count it (the script prints the lowest ledger balance

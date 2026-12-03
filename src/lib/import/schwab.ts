@@ -12,7 +12,7 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  *   awards     Equity Award Center -> Transaction History -> Export (CSV)
  *
  * The brokerage export is a full cash record, so its rows carry real cash. The award export
- * records vests, which arrive with no cash paid, so the owner's rule in `AGENTS.md`
+ * records vests, which arrive with no cash paid, so the rule in `AGENTS.md`
  * "Acquisitions Without A Cash Record" applies to them: a DEPOSIT of the vest's value and a
  * BUY for the same amount, on the vest date, at the fair market value Schwab states.
  *
@@ -27,9 +27,9 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  *                                          deposit is the value less the tax taken on the
  *                                          vest; the purchase is the whole value.
  *     Journal "... RS Lapse Tax"        -> no row: tax on a vest, taken from the account. It
- *                                          was never the owner's money, so it comes off the
- *                                          vest's deposit (owner's ruling, 2026-12-03). Cash
- *                                          is short by it from the vest date until the sale.
+ *                                          was never the account holder's money, so it
+ *                                          comes off the vest's deposit. Cash is short by it
+ *                                          from the vest date until the sale.
  *     Journal named in `externalJournals` -> WITHDRAWAL or DEPOSIT by sign
  *     Service Fee                       -> FEE, unless waived the same day
  *   awards
