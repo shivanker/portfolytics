@@ -1065,39 +1065,58 @@ analytics leave a linked pair out of money in and out when both accounts are in 
 **Detection** (`src/lib/ledger/transfer-links.ts`, pure). A suggested pair is a withdrawal and a
 deposit of the same amount in the same currency in two different accounts, the deposit dated
 from the withdrawal's day to `TRANSFER_SUGGESTION_MAX_DAYS` (4) days after it, in the user's
-time zone. Every candidate is listed; when a row has several, each is shown with how many others
+time zone. Every candidate is counted; when a row has several, each is shown with how many others
 share a row, and one is marked preferred by a one-to-one matching (withdrawals oldest first,
 each taking the oldest free deposit), so equal amounts sent in a row pair up in order. The count
 to review is the number of preferred pairs. Rows that are an end of a recorded link are not
 suggested, and neither is a pair the user dismissed (either of its rows may pair with another).
+`findTransferPairs` indexes deposits by currency, amount, and day, so each withdrawal finds its
+candidates by lookup; it counts the candidates by binary search without building them, keeps at
+most `limit` of them (`TRANSFER_SUGGESTION_LIMIT`, 500, by default), and can keep only the
+preferred ones. A unit test holds 3,000 withdrawals and 3,000 deposits of one amount (nine
+million candidates) to under five seconds.
 
 **Decisions** (`TransferDecision`, `src/lib/vault/repos/transfer-decisions.ts`). A `LINK` says the
 two rows are one movement; a `DISMISSAL` says a suggested pair is not one. A row is named by its
 account id and dedupe key, never by its row id: a rollback deletes the row and a re-import makes
 a new row with a new id and the same name, so a decision survives rebuilds, rollbacks, and
-re-imports. The database enforces "a row is an end of at most one link" with per-user unique
-blind indexes on each end's name (`outEndIndex`, `inEndIndex`, both in the `transfer-end`
-domain), and "a pair is dismissed once" with a unique `pairIndex`; a check constraint ties the
-indexes to the kind. A row cannot be the out end of one link and the in end of another because
-the out end must be a withdrawal and the in end a deposit; the database does not check that
-cross-column case. `recordTransferDecisions` takes row ids only, reads each row back for the user,
-checks the pair (`transferPairProblem`), and records a request's unlinks, links, and dismissals
-in one transaction, all or none (a refused pair is 409, another user's row 404). Deleting an
-account deletes the decisions that name it (its id is sealed, so they are found by decrypting);
-deleting the user cascades.
+re-imports. The database enforces:
+
+- a row is an end of at most one link, in either role: each link holds one `TransferLinkEnd` row
+  per end, keyed by the user and the end's blind index (`transfer-end` domain), so a row cannot
+  be the withdrawal of one link and the deposit of another (an import identity rolled back and
+  re-imported with the other sign); the per-role unique indexes `outEndIndex` and `inEndIndex`
+  stay;
+- a pair is dismissed once (a unique `pairIndex`); a check constraint ties the indexes to the
+  kind.
+
+`recordTransferDecisions` takes row ids only. It reads each row for the user, locks the rows'
+accounts (`lockTransferAccounts`: `FOR NO KEY UPDATE`, in id order), reads the rows again, checks
+each pair (`transferPairProblem`), and records the request's unlinks, links, and dismissals in one
+transaction, all or none. A refused pair is 409; another user's row, or an account deleted while
+the request ran, is 404. The lock conflicts with deleting the account, so a decision is never
+recorded for an account being deleted, and it serialises two requests about the same pair. There
+is one decision per pair: approving a dismissed pair replaces the dismissal (counted as
+`undismissed`), which is how a dismissal is undone; dismissing a linked pair is refused (unlink
+it first). Deleting an account deletes the decisions that name it (its id is sealed, so they are
+found by decrypting); deleting the user cascades.
 
 **At every build** (`loadValuationInputs`), the user's decisions are checked against the ledger
 (`reviewTransfers`): a link applies only when both rows are present and still one movement;
-otherwise it is ignored and its reason kept (a row rolled back, the amounts no longer matching,
-a row in another link). The decisions are a fingerprint input (count and a digest of their ids),
-so recording or deleting one makes the valuation stale. The engine changes no account's
-figures: it records, for each applied link, each leg's day and its value in base currency (they
-differ when the money is not in base currency and the legs fall on different days); a leg the
-engine could not value leaves the link not applied (`NOT_VALUED`). The snapshot summary stores
-the applied legs and the transfer summary: the links not applied and why, the suggested pairs
-(at most 500), and the count to review. Format 2 of the snapshot carries them; a format 1
-summary reads as having none, and the engine version (6) makes such a build stale so it is
-rebuilt rather than misread.
+otherwise it is ignored and its reason kept (a row rolled back, a row corrected to another type
+or amount, a row in another link). The decisions are a fingerprint input (their count and a
+digest of their ids, `transferDecisionDigest`). The build stores the fingerprint with the digest
+of the decisions it actually loaded, not of those it saw when it began, so a decision recorded or
+deleted while the build ran leaves the stored build stale and the next rebuild picks it up.
+
+The engine changes no account's figures. For each applied link it records each leg's day and its
+value in base currency, the link's currency and amount, and, for money not in base currency whose
+legs fall on different days, the money's value in base currency on each day it travels, at that
+day's rate (`transit`). A leg the engine could not value leaves the link not applied
+(`NOT_VALUED`). The snapshot summary stores the applied legs and the transfer summary: the links
+not applied and why, the suggested pairs (at most 500), and the count to review. Format 2 of the
+snapshot carries them; a format 1 summary reads as having none, and the engine version (8) makes
+an older build stale so it is rebuilt rather than misread.
 
 **In the analytics** (`applyOwnTransfers` in `src/lib/analytics/services/load.ts`), a link
 applies when both of its accounts are in the scope, or both are in a group a breakdown combines
@@ -1105,31 +1124,57 @@ applies when both of its accounts are in the scope, or both are in a group a bre
 
 - the out leg comes off gross withdrawals and the in leg off gross deposits, and net flow loses
   both, so the day's return (`dayFactor`) sees no flow for them;
-- while the money is in transit it stays in value and cash; when the broker dates the arrival
-  first, the value that arrived comes off for the days until the money leaves;
-- the base-currency difference between the legs is an FX effect on the later day;
+- while the money is in transit it stays in value and cash once, at each day's rate
+  (`transferInTransit`); when the broker dates the arrival first, the value that arrived comes off
+  for the days until the money leaves;
+- the change in the money's base-currency value from the day it leaves to the day it arrives is
+  an FX effect, day by day; value, gain, and both returns equal holding the money once;
 - flow markers and entry counts lose both legs.
 
-The amount moved is shown where net invested and gain are explained (Overview's summary strip,
-Performance's contributions), as the larger of what left and what arrived in the window; the
-field is present only when positive.
+Combined breakdowns (Overview's allocations, Diversification's account and cash breakdowns and
+its history, Holdings' cash rows) show money in transit at the period's end as its own cash line,
+"Moving between your accounts" (`IN_TRANSIT_BUCKET`, from `transitCashAt`), negative when the
+broker dated the arrival first, so they add up to the summaries.
 
-**Known limit.** Per-account cash rows and per-account breakdowns have no row for money in
-transit, so for a period that ends while money travels between two accounts they can differ
-from the summaries, which hold it in value.
+The amount moved is shown where net invested and gain are explained (Overview's summary strip,
+Performance's contributions) in the user's base currency: the total of the movements with a leg
+in the window, each counted once at the value of its arrival (or of its departure when only that
+is in the window). The field is present only when positive.
 
 **Where the user decides.** The Reconciliation page's "Transfers between your accounts" section
-(`#transfers`) lists the suggestions (dates, the two accounts, amount, currency) with Approve and
-Not a transfer, several at once (one request, one rebuild); the recorded links with Unlink; and
-links recorded but not applied, with the reason. It is computed fresh from the ledger and the
-decisions in the request (`src/lib/ledger/transfer-section.ts`); only "could not be valued"
-comes from the stored build. `POST /api/transfers` records `{ approve, dismiss, unlink }` (at
-most 100 of each, a 64 KiB body) and rebuilds through `rebuildAfterLedgerChange`; its answer is
-counts, the rebuild's status, and the count to review. The Overview evidence strip and the
-import result after a commit show "N possible transfers between your accounts to review",
-linking to the section; the count is read from the stored build and never travels in a URL.
-`scripts/transfer-links.ts` lists, suggests, links, unlinks, and dismisses from the host (checks
-only, unless `--commit`). Undoing a dismissal is not built.
+(`#transfers`) lists the suggestions (dates, the two accounts, the amount with every decimal
+place the ledger holds, currency) with Approve and Not a transfer, several at once (at most 100,
+one request, one rebuild); the recorded links with Unlink; and each link's status. The section
+is computed fresh from the ledger and the decisions in the request
+(`src/lib/ledger/transfer-section.ts`), and the stored build says which links its figures apply
+(`readStoredTransfers`):
+
+- **Applied**: its rows are still one movement and the stored build applied it.
+- **Not applied**, with the reason: its rows are no longer one movement, or the build could not
+  value it.
+- **Recorded, valuation pending**: its rows match, but the stored build was made without it.
+- **Recorded; the valuation is unavailable**: there is no stored build, or it could not be read.
+
+A link whose rows now disagree shows each row's own amount and currency. Lists stop at 500 rows
+(`TRANSFER_SECTION_MAX_ROWS`); the counts stay exact.
+
+`POST /api/transfers` records `{ approve, dismiss, unlink }` (at most 100 of each, a 64 KiB body)
+and rebuilds through `rebuildAfterLedgerChange`. Its answer is counts, the rebuild's status, and
+the count to review with the id of the build that counted it (`transfersToReviewAfter`); both are
+null unless that rebuild built or kept the stored build, since after a busy or failed rebuild the
+stored build predates the change. The import commit route answers the count the same way, only
+when it is positive. The page says when a rebuild did not include the decision. The Overview
+evidence strip and the import result after a commit show "N possible transfers between your
+accounts to review", linking to the section; the count is read from the stored build and never
+travels in a URL.
+
+`scripts/transfer-links.ts` does the same from the host (checks only, unless `--commit`): `list`
+prints every link with its status; `suggest` prints the first 500 suggestions and the counts, and
+with `--commit` links every preferred pair, a hundred per transaction
+(`linkPreferredTransfers`), then rebuilds once; `unlink` finds the link by id for the user
+(`getTransferLink`). A usage mistake, a failed unlock, or a refusal with a 4xx status prints its
+fixed message; any other failure prints only its class, code, and location
+(`operatorErrorText`, `src/lib/script-errors.ts`), never its message.
 
 ### Analytics Access
 
@@ -1147,7 +1192,10 @@ only, unless `--commit`). Undoing a dismissal is not built.
   reads, the decoded snapshot, and the ledger shared by every service call of one server
   render (a page calls the filters, its service, and the trust strip), and nothing outlives the
   request (`src/lib/analytics/services/request.ts`). There is no module-level cache of user
-  data. At about 50,000 position-days and 2,500 transactions each analytics page measured about
+  data: derived figures are cached on the request's own loaded rows (combined account series
+  on an account's daily rows, position figures on a holding's period data), and
+  `services/__tests__/no-module-cache.test.ts` refuses a module-level map or counter in the
+  services. At about 50,000 position-days and 2,500 transactions each analytics page measured about
   100 to 450 ms of server time on the development host before encryption, and about 170 to 430
   ms with everything sealed and the ledger decrypted per request (WP5b, host load 2 to 3.7 on
   4 CPUs; `tests/integration/analytics-latency.test.ts`, docs/PLAN.md "5b outcome"). API

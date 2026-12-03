@@ -160,7 +160,8 @@ names, parse errors and held-out rows, broker evidence, reconciliation results, 
 cache, valuation issues, classification overrides, and which deposits and withdrawals the user
 linked as, or dismissed as, transfers between their own accounts (`TransferDecision`: only its
 kind and creation time are plaintext; each row it names, and that row's date, currency, and
-amount, are sealed).
+amount, are sealed; its `TransferLinkEnd` rows hold only the link's id and an end's blind
+index).
 
 The line can move. A field becomes metadata only with a reason recorded in the vault
 manifest; the default for a new field is private.
@@ -220,7 +221,7 @@ It is stable for one user and different for every other user.
 | Content identity | hash of an uploaded file | noticing the same file uploaded twice |
 | Valuation fingerprint | SHA-256 of a valuation's inputs (counts, timestamps, preferences) | telling a current valuation from a stale one, without storing a stable digest of the user's metadata |
 | Debug-window tag | user id and the debug window's end | proving the user's key opened the window (not used for lookups) |
-| Transfer end | a ledger row's account id and dedupe key | the unique constraint that makes a row an end of at most one transfer link |
+| Transfer end | a ledger row's account id and dedupe key | the unique constraints that make a row an end of at most one transfer link, in either role (`TransferDecision`'s per-role indexes and `TransferLinkEnd`'s key) |
 | Transfer pair | both rows' account ids and dedupe keys, out then in | the unique constraint that records a dismissed pair once |
 
 Indexes are never shared across users: a shared key would let the server look up who holds a
@@ -271,7 +272,9 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   two end indexes are HMACs of row names that appear nowhere else (the import identity index is
   another domain), so they do not say which ledger rows a link joins; equal indexes across a
   user's decisions say only that the same row was named twice (a dismissal and a later link of
-  the same pair, which use different domains, cannot be matched to each other). The number of
+  the same pair, which use different domains, cannot be matched to each other).
+  `TransferLinkEnd` holds the same end indexes again, one row per end with its link's id, so it
+  says nothing the link row does not. The number of
   links bounds how many of the user's deposits are transfers, which with the visible transaction
   types and dates narrows which rows they are.
 - **URLs.** Pages and routes name an instrument by the user's own instrument token (their
