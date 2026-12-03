@@ -10,7 +10,7 @@
  * checked on every read.
  */
 import { createHash } from "node:crypto";
-import { Prisma, RawPayloadKind, ReplayStatus } from "@prisma/client";
+import { ImportBatchStatus, Prisma, RawPayloadKind, ReplayStatus } from "@prisma/client";
 import { z } from "zod";
 import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
@@ -124,6 +124,20 @@ export async function createRawPayload(
 export async function getRawPayload(db: Db, vault: VaultContext, id: string): Promise<VaultRawPayload | null> {
   const row = await db.rawPayload.findFirst({ where: { id, userId: vault.userId }, select: SELECT });
   return row ? decode(vault, row) : null;
+}
+
+/**
+ * The raw payloads, without their content, of the user's committed import batches other than
+ * `exceptBatchId`, each with its batch id. For the rollback's check of match records
+ * (`MATCH_RECORD_KEY` in src/lib/ledger/ingestion.ts): only the sealed `payload` column is opened.
+ */
+export async function listCommittedBatchPayloads(db: Db, vault: VaultContext, exceptBatchId: string): Promise<Array<VaultRawPayload & { importBatchId: string }>> {
+  const rows = await db.rawPayload.findMany({
+    where: { userId: vault.userId, importBatch: { status: ImportBatchStatus.COMMITTED, id: { not: exceptBatchId } } },
+    select: { ...SELECT, importBatch: { select: { id: true } } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+  });
+  return rows.flatMap((row) => (row.importBatch ? [{ ...decode(vault, row), importBatchId: row.importBatch.id }] : []));
 }
 
 /** One of the user's raw payloads with its content, decrypted and inflated, or null. For replay and export. */

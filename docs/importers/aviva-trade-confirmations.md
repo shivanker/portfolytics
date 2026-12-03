@@ -149,8 +149,10 @@ own: a `BUY` or `SELL` in pounds of the plan's account on that day, of that fund
 with no `deposit`, `withdrawal`, or `fee` beside it (a sale whose proceeds a fee already took has
 none left for a switch). Each ledger trade stands for one missing trade at most, so a profile that
 names one sale twice needs two. Otherwise the run is refused: give that trade's confirmation too,
-or correct the switch in the profile. This is checked within a run: a sale that completed one
-switch in an earlier run is not known to be spent when a later run names it in another switch.
+or correct the switch in the profile. This is checked within a run only. A run does not know which
+ledger trades an earlier run let stand for a switch's missing trade, so a profile that names one
+sale in two switches lets that sale fund both when the two switches are completed in separate runs
+(each run finds it in the ledger with no cash leg of its own). Name each sale in one switch only.
 
 ## Running it
 
@@ -176,8 +178,9 @@ batch. The commit's transaction matches the trades again and loads only if it wo
 rows, every one is new, and every matched order is answered by the same ledger row as at the
 check; if the ledger changed meanwhile (another run loaded them, say), nothing is written and the
 script says so. A run whose every trade is already in the ledger still commits a batch with no rows
-when it found a match no earlier run recorded, so the match is kept (below). A re-run with the same
-files imports nothing and records nothing. Undo with
+when it found a match no earlier run recorded, so the match is kept (below). When an identical run
+recorded the same matches between this run's check and its commit, this run writes nothing and
+reports nothing new. A re-run with the same files imports nothing and records nothing. Undo with
 `scripts/rollback-import-batch.ts`, newest batch first.
 
 ## Identity and times
@@ -200,8 +203,12 @@ now in a switch) is refused while the earlier rows stand: the loader names each 
 would differ and the batches to roll back first. So is a re-run of the same kind of evidence that
 prints a loaded order differently: a confirmation's execution date and time, settlement date, order
 type, or name, or a history row's page date, execution date, fund code, or name, as the stored rows
-record them. The same order from the other kind of evidence is compared on its fund, side, units,
-value, and a date within five days.
+record them. An order answered by another source's row (a yearly statement's, say) is compared the
+same way: the record of the match keeps what its confirmation or history row printed, and a re-run
+of that kind of evidence that prints it differently is refused, naming the batch that recorded the
+match to roll back first. (A match recorded before the record kept this is not compared.) The same
+order from the other kind of evidence is compared on its fund, side, units, value, and a date within
+five days.
 
 ## What is matched, and how
 
@@ -228,7 +235,11 @@ kind of Aviva evidence.
   run recorded commits a record of which row answered for which order (with no rows of its own
   when it loads nothing), a row recorded for one order is not offered to another, and an order
   recorded against a row that no longer agrees with it is refused rather than matched to another
-  row. Rolling back the batch that recorded a match releases the row. When a trade could be any of several rows that
+  row. Rolling back the batch that recorded a match releases the row. The batch the answering row
+  belongs to (a yearly statement's, say) cannot be rolled back while a committed record names one
+  of its rows: the rollback is refused and names the batch that recorded the match, to roll back
+  first. A record naming a row this loader wrote does not hold its batch, since that row names its
+  order itself. When a trade could be any of several rows that
   are not copies of one another, or a row could answer for several trades that are not copies of
   one another, the run is refused with the candidates named; the importer does not choose.
   Copies (the same fund, side, units, value, and day) are paired one for one, the closest date

@@ -399,6 +399,72 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
     expect(committed).toHaveLength(1);
   });
 
+  it("writes nothing and reports nothing new when an identical match-only run recorded the same matches between its check and its commit", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-match-twin-race@example.com" });
+    await loadFirstStatement(vault);
+    const racing = racingClient(prisma);
+    let other: Awaited<ReturnType<typeof commitAvivaTrades>> | undefined;
+    racing.beforeNextCommit(async () => {
+      other = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN], profile()));
+    });
+    const before = await listRawPayloadIds(prisma, vault);
+    const result = await commitAvivaTrades(racing.client, vault, checkAvivaContractNotes([KNOWN], profile()));
+    expect(racing.fired).toBe(1);
+    expect(other?.batchId).not.toBeNull();
+    expect(result).toMatchObject({ batchId: null, rawPayloadId: null, inserted: 0, check: { newMatches: 0, newMatchKeys: [] } });
+    const committed = (await listImportBatches(prisma, vault)).filter((batch) => batch.filename?.startsWith("aviva-contract-notes"));
+    expect(committed.map((batch) => [batch.id, batch.status])).toEqual([[other?.batchId, "COMMITTED"]]);
+    // Only the other run's evidence was kept; this run's staged input was discarded.
+    expect((await listRawPayloadIds(prisma, vault)).length).toBe(before.length + 1);
+  });
+
+  it("keeps what a match-only order's confirmation printed and refuses a re-run that prints it differently", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-match-printed@example.com" });
+    await loadFirstStatement(vault);
+    const first = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN], profile()));
+    const raw = await getRawPayloadWithContent(prisma, vault, first.rawPayloadId as string);
+    expect(raw?.metadata).toMatchObject({ alreadyInLedger: [{ orderReference: "800000001", printed: expect.stringContaining("12 Mar 2011") }] });
+
+    expect((await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([KNOWN], profile()))).problems).toEqual([]);
+    const retimed = note("a2.txt", block("PURCHASED", "ONE", "800000001", "12 Mar 2011", "400.0000", "2.5000", "1,000.00").map((line) => line.replace("23:59:00.000", "12:00:00.000")));
+    const changed = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([retimed], profile()));
+    expect(changed.problems).toEqual([
+      `order 800000001 was matched to a ledger row from a confirmation that prints it differently (execution date or time, settlement date, order type, fund code, or name); roll back batch(es) ${first.batchId} first, then load again`
+    ]);
+    // A history of the same order is another kind of evidence and prints other things.
+    const fromHistory = checkAvivaTransactionHistory(historyFile({ ...HISTORY, rows: [HISTORY.rows[0]] }), profile());
+    expect((await checkAvivaTradesAgainstLedger(prisma, vault, fromHistory)).problems).toEqual([]);
+
+    await rollbackImportBatch(prisma, vault, first.batchId as string);
+    expect((await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([retimed], profile()))).batchId).not.toBeNull();
+  });
+
+  it("refuses to roll back the batch whose row a committed match record names, until the match's batch is rolled back", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-match-rollback@example.com" });
+    await loadFirstStatement(vault);
+    const [statement] = (await listImportBatches(prisma, vault)).filter((batch) => batch.status === "COMMITTED");
+    const match = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN], profile()));
+    expect(match.batchId).not.toBeNull();
+
+    await expect(rollbackImportBatch(prisma, vault, statement.id)).rejects.toMatchObject({
+      status: 409,
+      code: "MATCH_RECORDED",
+      message: `This batch cannot be rolled back while committed batch(es) ${match.batchId} record one of its rows as answering for a trade they confirm; roll back that batch first`
+    });
+    await rollbackImportBatch(prisma, vault, match.batchId as string);
+    await expect(rollbackImportBatch(prisma, vault, statement.id)).resolves.toMatchObject({ status: "ROLLED_BACK" });
+  });
+
+  it("lets a confirmation batch be rolled back though a later run's record names its rows, which name their own order", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-own-rollback@example.com" });
+    await loadFirstStatement(vault);
+    const loaded = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([LATER], profile()));
+    // A later run that records a new match also records the orders loaded earlier.
+    const later = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN, LATER], profile()));
+    expect(later.check.matched.map((pair) => pair.source).sort()).toEqual(["aviva", "aviva-note", "aviva-note"]);
+    await expect(rollbackImportBatch(prisma, vault, loaded.batchId as string)).resolves.toMatchObject({ status: "ROLLED_BACK" });
+  });
+
   it("never completes a switch with a sale whose proceeds a fee already spent, nor with one sale for two legs", async () => {
     const { vault } = await createVaultUser(prisma, { email: "aviva-notes-switch-cash@example.com" });
     await loadFirstStatement(vault);

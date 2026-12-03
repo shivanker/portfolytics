@@ -12,7 +12,7 @@ import { computeDedupKey } from "@/lib/ledger/dedup";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
-import { claimRawPayload, deleteRawPayloadIfUnreferenced, getRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
+import { claimRawPayload, deleteRawPayloadIfUnreferenced, getRawPayload, getRawPayloadForClaim, listCommittedBatchPayloads } from "@/lib/vault/repos/raw-payloads";
 import {
   countConfirmingDuplicates,
   createImportBatch,
@@ -860,6 +860,44 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
   return committed;
 }
 
+/**
+ * The key, in a committed batch's raw payload metadata (sealed), of its match record: the ledger
+ * rows of other batches that answer for trades the batch's evidence confirms, as
+ * `{ orderReference, transactionId, dedupKey, source, printed? }` (the Aviva trade-confirmation
+ * loader, src/lib/import/aviva-contract-note-load.ts). A later run relies on the record, so the
+ * batch a recorded row belongs to is not rolled back while the record stands.
+ */
+export const MATCH_RECORD_KEY = "alreadyInLedger";
+
+/**
+ * Sources (an external id's prefix) whose rows name in their own identity the order they answer
+ * for. A record naming such a row adds nothing a later run relies on, so it does not hold the
+ * row's batch.
+ */
+const SELF_NAMING_SOURCES = new Set(["aviva-note", "aviva-history"]);
+
+/**
+ * The committed batches whose match record names one of `transactionIds` (rows of another
+ * source). It opens every other committed batch's raw payload metadata, never content: a rollback
+ * is rare and a user's batches number in the hundreds at most.
+ */
+async function batchesRecordingMatchesTo(tx: Prisma.TransactionClient, vault: VaultContext, transactionIds: Set<string>, exceptBatchId: string): Promise<string[]> {
+  if (!transactionIds.size) return [];
+  const found: string[] = [];
+  for (const raw of await listCommittedBatchPayloads(tx, vault, exceptBatchId)) {
+    const metadata = raw.metadata;
+    const record = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata[MATCH_RECORD_KEY] : undefined;
+    if (!Array.isArray(record)) continue;
+    const names = record.some((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+      const { transactionId, source } = entry as { transactionId?: unknown; source?: unknown };
+      return typeof transactionId === "string" && transactionIds.has(transactionId) && !(typeof source === "string" && SELF_NAMING_SOURCES.has(source));
+    });
+    if (names) found.push(raw.importBatchId);
+  }
+  return found;
+}
+
 export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
   return withSerializableRetry(prisma, async (tx) => {
     const batch = await getImportBatch(tx, vault, importBatchId);
@@ -879,6 +917,16 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
           "This batch cannot be rolled back while another committed batch confirms its transactions"
         ),
         { status: 409 }
+      );
+    }
+
+    const recordedBy = await batchesRecordingMatchesTo(tx, vault, new Set(transactionIds), importBatchId);
+    if (recordedBy.length) {
+      throw Object.assign(
+        new Error(
+          `This batch cannot be rolled back while committed batch(es) ${recordedBy.join(", ")} record one of its rows as answering for a trade they confirm; roll back ${recordedBy.length === 1 ? "that batch" : "those batches"} first`
+        ),
+        { status: 409, code: "MATCH_RECORDED" }
       );
     }
 

@@ -320,7 +320,11 @@ summary, so a commit at the row cap cannot exceed the platform's 4.5 MB response
 - **Idempotent and reversible.** The same file again adds no row and no evidence; an
   overlapping later statement adds only its new rows; an economic difference is a conflict.
   Rollback removes exactly a committed batch's rows and evidence (below); a staged batch is
-  discarded, never rolled back (409).
+  discarded, never rolled back (409). A rollback is refused (409) while another committed batch
+  confirms one of its rows as a duplicate, or while another committed batch's match record
+  (`MATCH_RECORD_KEY`, the Aviva trade-confirmation loader's record of which row answers for which
+  order) names one of its rows of another source; the refusal names those batches. The check
+  opens the sealed metadata of every other committed batch's stored input, never its content.
 - **Failures leave a trace.** The import routes log one redacted line (`safeError`, the user id)
   for a 5xx outcome and nothing for a 4xx (`src/lib/import/route-errors.ts`).
 
