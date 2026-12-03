@@ -19,6 +19,7 @@ import {
   type CandidateRecord,
   type PriceCheck
 } from "@/lib/market-data/resolution";
+import { lowerInstrumentNeed } from "@/lib/market-data/needs";
 import { TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 
 /** Carries an HTTP status for the API route (`jsonError` reads `status`). */
@@ -152,10 +153,11 @@ export async function setManualMarketLink(p: {
       manualByUserId: p.actor.id,
       note,
       checkedAt: now,
-      nextAttemptAt: null,
-      neededFrom: facts.neededFrom
+      nextAttemptAt: null
     };
-    await tx.instrumentMarketLink.upsert({ where: { instrumentId: instrument.id }, update: data, create: { instrumentId: instrument.id, ...data } });
+    await tx.instrumentMarketLink.upsert({ where: { instrumentId: instrument.id }, update: data, create: { instrumentId: instrument.id, ...data, neededFrom: facts.neededFrom } });
+    // The need only ever moves earlier: an import may have lowered it since it was read.
+    await lowerInstrumentNeed(tx, instrument.id, facts.neededFrom);
   }, TRANSACTION_OPTIONS);
   return {
     status: MarketLinkStatus.MANUAL,

@@ -152,7 +152,12 @@ export async function writeListingFetch(
     fetchId: string;
     now: Date;
     isFullHistory: boolean;
-    /** From resolution, when the provider reports no currency. */
+    /**
+     * From resolution, when the provider reports no currency: one user's trades' currency. Kept
+     * only on a listing that records no currency yet; it never replaces one the provider gave or
+     * an earlier inference (the listing is shared, and one user's trades must not change the unit
+     * every holder's closes are read in).
+     */
     inferredCurrency?: string | null;
   }
 ): Promise<ListingWriteResult> {
@@ -214,7 +219,7 @@ export async function writeListingFetch(
     quoteCurrency = reported;
     providerCurrencyRaw = meta.currencyRaw;
     currencyInferred = false;
-  } else if (params.inferredCurrency) {
+  } else if (params.inferredCurrency && listing.quoteCurrency === null) {
     quoteCurrency = params.inferredCurrency;
     providerCurrencyRaw = null;
     currencyInferred = true;

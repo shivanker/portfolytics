@@ -177,24 +177,35 @@ function ledgerTickerRoot(symbol: string | null | undefined): string | null {
   return symbol?.split(".")[0]?.trim().toUpperCase() || null;
 }
 
+/** Every non-US Yahoo venue suffix the maps above name (".L", ".DE", ...). */
+const YAHOO_VENUE_SUFFIXES: ReadonlySet<string> = new Set(
+  [...Object.values(LEDGER_EXCHANGE_SUFFIX), ...Object.values(FIGI_EXCH_SUFFIX), ...Object.values(SUFFIX_REWRITES)].filter((suffix) => suffix !== "")
+);
+
 /**
  * Whether a Yahoo symbol is the instrument's own listing: the ledger's whole ticker, share
  * class included, on the ledger's exchange when the instrument has one that maps to a Yahoo
  * suffix. A ledger ticker's class separator (`QRS.B`, `QRS B`, `QRS/B`) is compared in Yahoo's
- * spelling (`QRS-B`), so `QRS` is never the own listing of `QRS.B`. `undefined` when the
- * instrument has no ticker to compare with.
+ * spelling (`QRS-B`), so `QRS` is never the own listing of `QRS.B`. A ledger ticker written with
+ * a Yahoo venue suffix (`VUSA.L`, or `.SE` for `.SW`) names that listing, unless the ledger's
+ * exchange is another venue (then the suffix reads as a class); a trailing dot (`RR.`) is not part
+ * of the ticker. `undefined` when the instrument has no ticker to compare with.
  */
 export function ownListingTest(instrument: { symbol?: string | null; exchange?: string | null }): ((symbol: string) => boolean) | undefined {
-  const ledger = instrument.symbol?.trim().toUpperCase();
+  const ledger = instrument.symbol?.trim().toUpperCase().replace(/\.$/, "");
   if (!ledger) return undefined;
-  const ledgerTicker = ledger.replace(/[ ./]+/g, "-");
   const exchangeSuffix = yahooSuffixForExchange(instrument.exchange)?.toUpperCase();
+  const dot = ledger.lastIndexOf(".");
+  const written = dot > 0 ? SUFFIX_REWRITES[ledger.slice(dot)] ?? ledger.slice(dot) : undefined;
+  const writtenSuffix = written !== undefined && YAHOO_VENUE_SUFFIXES.has(written) && (exchangeSuffix === undefined || exchangeSuffix === written) ? written : undefined;
+  const ledgerTicker = (writtenSuffix === undefined ? ledger : ledger.slice(0, dot)).replace(/[ ./]+/g, "-");
+  const venue = writtenSuffix ?? exchangeSuffix;
   return (symbol) => {
     const candidate = symbol.trim().toUpperCase();
-    const dot = candidate.lastIndexOf(".");
-    const ticker = dot > 0 ? candidate.slice(0, dot) : candidate;
-    const suffix = dot > 0 ? candidate.slice(dot) : "";
-    return ticker === ledgerTicker && (exchangeSuffix === undefined || suffix === exchangeSuffix);
+    const at = candidate.lastIndexOf(".");
+    const ticker = at > 0 ? candidate.slice(0, at) : candidate;
+    const suffix = at > 0 ? candidate.slice(at) : "";
+    return ticker === ledgerTicker && (venue === undefined || suffix === venue);
   };
 }
 

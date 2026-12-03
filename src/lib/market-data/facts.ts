@@ -6,6 +6,7 @@
  * identifiers, and date ranges.
  */
 import { TransactionType } from "@prisma/client";
+import { isFigi, isIsin } from "@/lib/ledger/identifiers";
 import { neededFromDate } from "@/lib/market-data/needs";
 
 export type PricedTrade = { tradeDate: Date; price: string; currency: string };
@@ -75,4 +76,33 @@ export function buildInstrumentFacts(
   }
   for (const facts of out.values()) facts.trades.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
   return out;
+}
+
+/** A canonical alias of a catalogue instrument, as `withCanonicalIdentifiers` reads it. */
+export type CanonicalIdentifierAlias = { instrumentId: string; aliasType: string; aliasValue: string };
+
+/**
+ * The instrument with the ISIN and FIGI the catalogue knows for it: its column, or, when the
+ * column is empty, the canonical alias an import attached after the instrument was created (an
+ * instrument first known by a broker's contract id gains its ISIN that way). The identifiers must
+ * agree: an alias that differs from the column is ignored (the column is the instrument's
+ * identifier of record), and aliases that differ from each other with no column give none. Only a
+ * value of its identifier's shape is taken (an ISIN whose check digit agrees, a FIGI's twelve
+ * characters), as resolution would send nothing else.
+ */
+export function withCanonicalIdentifiers(instrument: InstrumentFacts["instrument"], aliases: CanonicalIdentifierAlias[]): InstrumentFacts["instrument"] {
+  const pick = (field: "isin" | "figi", shape: (value: string) => boolean): string | null => {
+    const column = instrument[field];
+    if (column?.trim()) return column;
+    const values = new Set(
+      aliases
+        .filter((alias) => alias.instrumentId === instrument.id && alias.aliasType.toLowerCase() === field)
+        .map((alias) => alias.aliasValue.trim().toUpperCase())
+        .filter(shape)
+    );
+    return values.size === 1 ? [...values][0] : column;
+  };
+  const isin = pick("isin", isIsin);
+  const figi = pick("figi", isFigi);
+  return isin === instrument.isin && figi === instrument.figi ? instrument : { ...instrument, isin, figi };
 }

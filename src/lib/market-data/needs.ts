@@ -71,6 +71,18 @@ export async function recordMarketDataNeeds(db: Db, needs: MarketDataNeeds): Pro
   }
 }
 
+/**
+ * Lowers one instrument link's need to `neededFrom` if it is later or unset, in one statement:
+ * the comparison is made on the row as it is when the update takes its lock, so a need an import
+ * recorded meanwhile is never raised again. Does nothing when the link does not exist.
+ */
+export async function lowerInstrumentNeed(db: Db, instrumentId: string, neededFrom: Date): Promise<void> {
+  await db.instrumentMarketLink.updateMany({
+    where: { instrumentId, OR: [{ neededFrom: null }, { neededFrom: { gt: neededFrom } }] },
+    data: { neededFrom }
+  });
+}
+
 /** The earliest need of any instrument link or currency: where benchmarks and FX start. */
 export async function earliestNeededFrom(db: Db): Promise<Date | null> {
   const [links, currencies] = await Promise.all([

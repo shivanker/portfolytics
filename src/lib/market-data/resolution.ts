@@ -11,7 +11,7 @@
  * (`chooseCandidate`). Each instrument's link records every attempt and whether the
  * cross-check passed; the figures go back to the request only.
  */
-import { MarketDataFetchOutcome, MarketLinkStatus, Prisma, type PrismaClient } from "@prisma/client";
+import { MarketDataFetchOutcome, MarketLinkStatus, Prisma, type InstrumentMarketLink, type PrismaClient } from "@prisma/client";
 import { addDays, daysBetween, toLocalDate, todayIn } from "@/lib/analytics/dates";
 import type { LocalDate, ProviderHints } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
@@ -19,6 +19,7 @@ import { majorCurrency, minorDivisor, normalizeQuoteCurrency, resolveQuoteCurren
 import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
+import { lowerInstrumentNeed } from "@/lib/market-data/needs";
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts, PricedTrade } from "@/lib/market-data/facts";
 import type { DailyBarsResult, FigiJob, FigiListing, IsinMatch, MarketDataProviders } from "@/lib/market-data/providers/types";
@@ -334,7 +335,8 @@ export type ResolutionContext = {
   now: Date;
   dryRun: boolean;
   cache: Map<string, CachedFetch>;
-  fx: { rows: Array<{ date: LocalDate; quote: string; rate: Decimal }>; quotes: Set<string>; from: LocalDate | null; fetched: boolean };
+  /** `failed`: this run's one FX request failed, so a rate it would have given is missing (`fxLookupFor`). */
+  fx: { rows: Array<{ date: LocalDate; quote: string; rate: Decimal }>; quotes: Set<string>; from: LocalDate | null; fetched: boolean; failed: boolean };
   requests: { yahoo: number; openfigi: number; frankfurter: number };
 };
 
@@ -345,7 +347,7 @@ export function createResolutionContext(p: { prisma: PrismaClient; providers: Ma
     now: p.now,
     dryRun: p.dryRun === true,
     cache: new Map(),
-    fx: { rows: [], quotes: new Set(), from: null, fetched: false },
+    fx: { rows: [], quotes: new Set(), from: null, fetched: false, failed: false },
     requests: { yahoo: 0, openfigi: 0, frankfurter: 0 }
   };
 }
@@ -375,15 +377,25 @@ async function fetchCandidate(ctx: ResolutionContext, symbol: string, range: { f
   return entry;
 }
 
-/** EUR-based rates for the cross-check, from the database or (when absent) one Frankfurter request. */
-async function fxLookupFor(ctx: ResolutionContext, quotes: string[], from: LocalDate): Promise<EcbLookup> {
+/** The quotes among `quotes` with no rate in `rows` near `start` (within a week after it). */
+function lackingQuotes(rows: ResolutionContext["fx"]["rows"], quotes: string[], start: LocalDate): string[] {
+  return quotes.filter((quote) => !rows.some((row) => row.quote === quote && row.date <= addDays(start, 7)));
+}
+
+/**
+ * EUR-based rates for the cross-check, from the database or (when absent) one Frankfurter
+ * request. `incomplete` when a wanted rate is missing because that request failed (not because
+ * the provider has no such currency): a trade the missing rate would have converted was not
+ * compared, so the comparison is retried (`resolveInstrumentLinks`).
+ */
+async function fxLookupFor(ctx: ResolutionContext, quotes: string[], from: LocalDate): Promise<{ lookup: EcbLookup; incomplete: boolean }> {
   const wanted = quotes.filter((quote) => quote !== "EUR");
   const covered = wanted.every((quote) => ctx.fx.quotes.has(quote)) && ctx.fx.from !== null && ctx.fx.from <= from;
   if (!covered) {
     const allQuotes = [...new Set([...ctx.fx.quotes, ...wanted])].sort();
     const start = ctx.fx.from && ctx.fx.from < from ? ctx.fx.from : from;
     let rows = await loadEcbRows(ctx.prisma, allQuotes, start);
-    const lacking = allQuotes.filter((quote) => !rows.some((row) => row.quote === quote && row.date <= addDays(start, 7)));
+    const lacking = lackingQuotes(rows, allQuotes, start);
     if (lacking.length > 0 && !ctx.fx.fetched) {
       ctx.fx.fetched = true;
       const range = { from: addDays(start, -7), to: todayIn("UTC", ctx.now) };
@@ -406,8 +418,9 @@ async function fxLookupFor(ctx: ResolutionContext, quotes: string[], from: Local
         } else {
           rows = [...rows, ...result.rates.map((row) => ({ date: row.date, quote: row.quote, rate: D(row.rate) }))];
         }
-      } else if (!ctx.dryRun) {
-        await recordFetch(ctx.prisma, {
+      } else {
+        ctx.fx.failed = true;
+        if (!ctx.dryRun) await recordFetch(ctx.prisma, {
           provider: "frankfurter",
           requestKey: `EUR->${allQuotes.join(",")} ${range.from}..${range.to}`,
           raw: result.raw,
@@ -418,7 +431,7 @@ async function fxLookupFor(ctx: ResolutionContext, quotes: string[], from: Local
     }
     ctx.fx = { ...ctx.fx, rows, quotes: new Set(allQuotes), from: start };
   }
-  return createEcbLookup(ctx.fx.rows);
+  return { lookup: createEcbLookup(ctx.fx.rows), incomplete: ctx.fx.failed && lackingQuotes(ctx.fx.rows, wanted, from).length > 0 };
 }
 
 export type CandidateEvaluation =
@@ -435,6 +448,8 @@ export type CandidateEvaluation =
       quoteCurrency: string;
       currencyInferred: boolean;
       priceCheck: PriceCheck;
+      /** The cross-check lacked FX rates because the FX request failed (`fxLookupFor`). */
+      fxIncomplete?: boolean;
     }
   | {
       accepted: false;
@@ -442,6 +457,7 @@ export type CandidateEvaluation =
       sharedRecord: CandidateRecord;
       failure: "not_found" | "transient" | "error" | "data" | "price_check";
       priceCheck: PriceCheck | null;
+      fxIncomplete?: boolean;
       /** Present when the listing fetched (a currency or cross-check failure). */
       fetched?: { result: OkBars; processed: ProcessedBars; range: { from: LocalDate; to: LocalDate }; fetchId: string | null; quoteCurrency: string | null; currencyInferred: boolean };
     };
@@ -470,7 +486,7 @@ export async function evaluateCandidate(
   const ledgerFrom = addDays(todayIn("UTC", facts.firstTransaction), -LEDGER_RANGE_MARGIN_DAYS);
   const ledgerTo = facts.held ? today : addDays(todayIn("UTC", facts.lastTransaction), LEDGER_RANGE_MARGIN_DAYS);
   const inRange = processed.closes.filter((row) => row.date >= ledgerFrom && row.date <= ledgerTo);
-  const currency = resolveQuoteCurrency(result.meta.currencyRaw, facts.trades.map((trade) => trade.currency));
+  const currency = await candidateCurrency(ctx, result, symbol, facts);
   const fetched = {
     result,
     processed,
@@ -496,18 +512,23 @@ export async function evaluateCandidate(
   );
   // Rates from the instrument's need (1 January of the first trade year), less the price
   // fetch's lead, never from a trade's own date: the request and its audit are shared.
-  const fx = foreign.length > 0 && facts.trades.length > 0
+  const rates = foreign.length > 0 && facts.trades.length > 0
     ? await fxLookupFor(ctx, [...foreign, quoteMajor], range.from)
     : null;
+  const fxIncomplete = rates?.incomplete ?? false;
   const priceCheck = crossCheckTrades({
     trades: facts.trades,
     closes: processed.closes,
     ranges: processed.ranges,
     quoteCurrency: currency.currency,
     timeZone: result.meta.exchangeTimezone ?? "UTC",
-    fx
+    fx: rates?.lookup ?? null
   });
-  const currencyNote = currency.inferred ? `; currency ${currency.currency} inferred from ledger trades` : "";
+  const currencyNote = currency.source === "trades"
+    ? `; currency ${currency.currency} inferred from ledger trades`
+    : currency.source === "stored"
+      ? `; currency ${currency.currency} as the listing records it`
+      : "";
   if (priceCheck.anchors === 0) {
     const record: CandidateRecord = { symbol, method, outcome: "unverified", detail: `${describePriceCheck(priceCheck)}${currencyNote}` };
     return {
@@ -521,7 +542,8 @@ export async function evaluateCandidate(
       fetchId,
       quoteCurrency: currency.currency,
       currencyInferred: currency.inferred,
-      priceCheck
+      priceCheck,
+      fxIncomplete
     };
   }
   if (priceCheck.passed) {
@@ -537,11 +559,37 @@ export async function evaluateCandidate(
       fetchId,
       quoteCurrency: currency.currency,
       currencyInferred: currency.inferred,
-      priceCheck
+      priceCheck,
+      fxIncomplete
     };
   }
   const record: CandidateRecord = { symbol, method, outcome: "price_check_failed", detail: `${describePriceCheck(priceCheck)}${currencyNote}` };
-  return { accepted: false, failure: "price_check", priceCheck, fetched, record, sharedRecord: sharedCandidateRecord(record) };
+  return { accepted: false, failure: "price_check", priceCheck, fetched, record, sharedRecord: sharedCandidateRecord(record), fxIncomplete };
+}
+
+type CandidateCurrency =
+  | { ok: true; currency: string; inferred: boolean; source: "provider" | "stored" | "trades" }
+  | { ok: false; reason: "no_trades" | "mixed_trade_currencies"; currencies: string[] };
+
+/**
+ * The currency a candidate's closes are read in. The provider's own answer wins. When the chart
+ * omits it, the currency the shared listing already records is used (a provider's earlier answer,
+ * or the inference its first resolution made): the listing is shared, and valuation reads its
+ * closes in that currency for every holder, so this user's check must read them the same way.
+ * Only a listing that records no currency at all takes one inferred from this user's priced trades
+ * (`resolveQuoteCurrency`), and storage keeps that inference only while the listing has no other
+ * (`writeListingFetch`).
+ */
+async function candidateCurrency(ctx: ResolutionContext, result: OkBars, symbol: string, facts: InstrumentFacts): Promise<CandidateCurrency> {
+  const reported = normalizeQuoteCurrency(result.meta.currencyRaw);
+  if (reported) return { ok: true, currency: reported, inferred: false, source: "provider" };
+  const stored = await ctx.prisma.marketSymbol.findUnique({
+    where: { provider_symbol: { provider: YAHOO, symbol: result.symbol || symbol } },
+    select: { quoteCurrency: true, currencyInferred: true }
+  });
+  if (stored?.quoteCurrency) return { ok: true, currency: stored.quoteCurrency, inferred: stored.currencyInferred, source: "stored" };
+  const inferred = resolveQuoteCurrency(null, facts.trades.map((trade) => trade.currency));
+  return inferred.ok ? { ...inferred, source: "trades" } : inferred;
 }
 
 /**
@@ -653,6 +701,46 @@ export type LinkResolutionReport = {
 };
 
 const USABLE: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.RESOLVED_UNVERIFIED, MarketLinkStatus.MANUAL];
+
+/** The fields that make a link's decision: who or what set it, to which listing, and when it is next tried. */
+type LinkDecision = Pick<InstrumentMarketLink, "status" | "marketSymbolId" | "method" | "manualByUserId" | "checkedAt" | "nextAttemptAt">;
+
+function sameDay(a: Date | null, b: Date | null): boolean {
+  return a === null || b === null ? a === b : a.getTime() === b.getTime();
+}
+
+/** Whether a link still holds the decision `read` had. Its need (`neededFrom`) is not part of it. */
+export function sameDecision(current: LinkDecision, read: LinkDecision): boolean {
+  return (
+    current.status === read.status &&
+    current.marketSymbolId === read.marketSymbolId &&
+    current.method === read.method &&
+    current.manualByUserId === read.manualByUserId &&
+    sameDay(current.checkedAt, read.checkedAt) &&
+    sameDay(current.nextAttemptAt, read.nextAttemptAt)
+  );
+}
+
+/** A filter that matches the link only while it holds `read`'s decision. */
+function decisionWhere(read: LinkDecision): Prisma.InstrumentMarketLinkWhereInput {
+  return {
+    status: read.status,
+    marketSymbolId: read.marketSymbolId,
+    method: read.method,
+    manualByUserId: read.manualByUserId,
+    checkedAt: read.checkedAt,
+    nextAttemptAt: read.nextAttemptAt
+  };
+}
+
+/** Locks an instrument's link row for the rest of the transaction and reads it; null when there is none. */
+async function lockLink(tx: Prisma.TransactionClient, instrumentId: string): Promise<LinkDecision | null> {
+  await tx.$queryRaw`SELECT 1 FROM "InstrumentMarketLink" WHERE "instrumentId" = ${instrumentId} FOR UPDATE`;
+  return tx.instrumentMarketLink.findUnique({
+    where: { instrumentId },
+    select: { status: true, marketSymbolId: true, method: true, manualByUserId: true, checkedAt: true, nextAttemptAt: true }
+  });
+}
 
 /**
  * Resolves links for the instruments in `facts` (one user's ledger, loaded in that user's
@@ -783,6 +871,8 @@ export async function resolveInstrumentLinks(p: {
         evaluations.push(evaluation);
         records.push(evaluation.record);
         sharedRecords.push(evaluation.sharedRecord);
+        // A failed FX request left trades this listing's check would have converted uncompared.
+        if (evaluation.fxIncomplete) sawTransient = true;
         if (evaluation.accepted) {
           // With no priced trade at all no later candidate could be verified either: take the
           // first unverified one an identifier provider gave, without fetching the rest.
@@ -839,8 +929,9 @@ export async function resolveInstrumentLinks(p: {
     else report.unresolved += 1;
 
     if (!ctx.dryRun && keepExisting) {
-      // The re-check could not finish: the link stays as it was and is tried again the next day.
-      await prisma.instrumentMarketLink.update({ where: { instrumentId: instrument.id }, data: { nextAttemptAt: retryDay(now, RETRY_AFTER_TRANSIENT_DAYS) } });
+      // The re-check could not finish: the link stays as it was and is tried again the next day,
+      // unless it changed since it was read (then whoever changed it decided).
+      await prisma.instrumentMarketLink.updateMany({ where: { instrumentId: instrument.id, ...decisionWhere(link!) }, data: { nextAttemptAt: retryDay(now, RETRY_AFTER_TRANSIENT_DAYS) } });
     }
     if (!ctx.dryRun && !keepExisting) {
       // An incomplete comparison is retried the next day, even after a candidate was taken or a
@@ -851,7 +942,29 @@ export async function resolveInstrumentLinks(p: {
           ? null
           : retryDay(now, status === MarketLinkStatus.RESOLVED_UNVERIFIED ? RECHECK_UNVERIFIED_DAYS : RETRY_UNRESOLVED_DAYS);
       let marketSymbolId: string | null = null;
-      await prisma.$transaction(async (tx) => {
+      const published = await prisma.$transaction(async (tx) => {
+        // The link is published only while it is still the decision read before the provider
+        // requests: a manual link, a NO_MARKET_DATA decision, another resolution, or a link made
+        // due by an improved identifier that arrived meanwhile is left as it is. The row's lock
+        // holds until this transaction ends. Either way this user's need is recorded.
+        const current = await lockLink(tx, instrument.id);
+        const unchanged = link ? current !== null && sameDecision(current, link) : current === null;
+        if (!unchanged) {
+          await lowerInstrumentNeed(tx, instrument.id, entry.neededFrom);
+          return false;
+        }
+        if (!link) {
+          // No link was read and none is there: claim the row, or step back if another
+          // transaction's insert of it wins (it waits for that one to commit or roll back).
+          const claimed = await tx.instrumentMarketLink.createMany({
+            data: [{ instrumentId: instrument.id, status, candidates: [], checkedAt: now, neededFrom: entry.neededFrom }],
+            skipDuplicates: true
+          });
+          if (claimed.count === 0) {
+            await lowerInstrumentNeed(tx, instrument.id, entry.neededFrom);
+            return false;
+          }
+        }
         if (accepted) {
           const stored = await storeAcceptedListing(tx, {
             symbol: accepted.record.symbol,
@@ -866,27 +979,27 @@ export async function resolveInstrumentLinks(p: {
           marketSymbolId = stored.marketSymbolId;
           if (stored.listingChanged) report.changedMarketSymbolIds.push(stored.marketSymbolId);
         }
-        const data = {
-          marketSymbolId,
-          status,
-          method: accepted ? accepted.record.method : null,
-          candidates: sharedRecords as unknown as Prisma.InputJsonValue,
-          priceCheckPassed: result.priceCheck?.passed ?? null,
-          providerHints: hints as Prisma.InputJsonValue,
-          checkedAt: now,
-          nextAttemptAt,
-          neededFrom: entry.neededFrom
-        };
-        await tx.instrumentMarketLink.upsert({
+        await tx.instrumentMarketLink.update({
           where: { instrumentId: instrument.id },
-          update: data,
-          create: { instrumentId: instrument.id, ...data }
+          data: {
+            marketSymbolId,
+            status,
+            method: accepted ? accepted.record.method : null,
+            candidates: sharedRecords as unknown as Prisma.InputJsonValue,
+            priceCheckPassed: result.priceCheck?.passed ?? null,
+            providerHints: hints as Prisma.InputJsonValue,
+            checkedAt: now,
+            nextAttemptAt
+          }
         });
+        // The need only ever moves earlier (an import may have lowered it meanwhile).
+        await lowerInstrumentNeed(tx, instrument.id, entry.neededFrom);
         const named = providerName(figiListings, instrument);
         if (named && named !== instrument.name) await tx.instrument.update({ where: { id: instrument.id }, data: { name: named } });
+        return true;
       }, TRANSACTION_OPTIONS);
-      result.written = true;
-      if (!link || link.status !== status || link.marketSymbolId !== marketSymbolId) {
+      result.written = published;
+      if (published && (!link || link.status !== status || link.marketSymbolId !== marketSymbolId)) {
         report.changedInstrumentIds.push(instrument.id);
       }
     }
