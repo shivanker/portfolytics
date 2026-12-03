@@ -303,11 +303,18 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   out.
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
   cross-check (`cross-check.ts`, also run per user by the valuation), un-adjustment, storage,
-  refresh, FX, and pruning. Resolution tries candidates in the order of `candidateSymbols` in
+  refresh, FX, and pruning. Resolution takes candidates in the order of `candidateSymbols` in
   `resolution.ts`: the fund matches of Yahoo's ISIN search (`searchIsin` in
   `providers/yahoo.ts`, sent only for an ISIN whose check digit agrees), then OpenFIGI's
-  listings, then the search's listed matches; the file's own symbol only when none of those
-  exist and neither provider failed. A shared link stores outcomes only, never a user's figures. No module here reads a
+  listings (the ledger's own ticker first), then the search's listed matches; the file's own
+  symbol only when none of those exist and neither provider failed. It fetches at most
+  `MAX_CANDIDATES` (5) per instrument, tries them all, and keeps the passing one closest to the
+  trades (`chooseCandidate`, `agreesBetter` in `cross-check.ts`); an unverified candidate is
+  the last resort and never one only the search found. `linkIsDue` is the one rule for which
+  links resolution and `pendingInstruments` pick up, and an incomplete comparison schedules a
+  retry. The ISIN search follows no redirect, reads at most 256 KiB, and considers six entries;
+  provider text is shape-checked before a shared row stores it. A shared link stores outcomes
+  only, never a user's figures. No module here reads a
   user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
   the shared needs (`needs.ts`: `InstrumentMarketLink.neededFrom`, `FxCurrencyNeed`). `jobs.ts`
   holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;

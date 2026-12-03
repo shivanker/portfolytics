@@ -536,8 +536,10 @@ model InstrumentMarketLink {
   /// Day-granular: the day the link was last resolved or set (a resolution runs in one user's
   /// request, so an exact time could be matched with that user's import).
   checkedAt        DateTime         @db.Date
-  /// When an UNRESOLVED or PRICE_CHECK_FAILED link is retried: a day, rounded up, for the same
-  /// reason as `checkedAt`.
+  /// When the link is tried again: a day, rounded up, for the same reason as `checkedAt`. Set on
+  /// an UNRESOLVED or PRICE_CHECK_FAILED link, on a RESOLVED_UNVERIFIED one (re-checked once a
+  /// trade price could confirm it), and on a RESOLVED one whose comparison of candidates could
+  /// not finish.
   nextAttemptAt    DateTime?        @db.Date
   /// How far back prices are needed: 1 January of the earliest trade year any user imported.
   /// Lowered by import commits and resolution; the refresh plans from it (never raised).
