@@ -208,7 +208,14 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   its formats: `ibkr-activity.ts` (over `src/lib/import/ibkr-statement.ts`), `trading212.ts`,
   `generic-csv.ts`; `types.ts` is the contract, `values.ts` strict cell parsing (exact decimals of
   at most twelve places, currency codes with `GBp` as pence, cell-count checks, occurrence
-  numbering). Formats are pure: no database, network, or logging, and they never repair a row: a
+  numbering). `ibkr-statement.ts` keys instruments by the broker's contract id (so a renamed
+  ticker or a changed CUSIP/ISIN stays one instrument), reads stocks, mutual funds (by ISIN),
+  options (contracts times multiplier at the per-share price; named by contract id and
+  description, never a ticker), and splits it can verify against the holding; it holds out
+  option expiry, exercise, and assignment. `checkIbkrStatementChain` checks a run of statements.
+  A format may return `openingBalances`; the upload warns when a statement does not open where
+  the account's previous committed statement ended (`openingDifferences` in `statements.ts`).
+  Formats are pure: no database, network, or logging, and they never repair a row: a
   contradictory sign, an unknowable currency, an ambiguous date order, or a row that does not line
   up with its header is held out or refuses the file.
 - `src/lib/import/statements.ts`: the upload flow (`previewStatementUpload`: format, account
@@ -223,9 +230,34 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/import/`: the other parsers: the legacy generic CSV (`csv.ts`, `parseTransactionsCsv`,
   used by tests and fixtures), Snowball Analytics exports and manual correction batches (both
   script-only).
+- Script-only importers for sources that need a profile the account holder writes once
+  (`docs/importers/` has one guide each). Each has a pure library (reader, profile schema,
+  offline check) and a loader that checks against the ledger, stores the exact input as a raw
+  payload first, and commits one batch per file. A profile's institution must be in the
+  catalogue; a loader never adds one.
+  - `src/lib/import/schwab.ts` and `schwab-import.ts`: Charles Schwab's brokerage and Equity
+    Award Center exports into one account, compared with the profile's `expected` cash and
+    positions (`scripts/import-schwab.ts`).
+  - `src/lib/import/hargreaves.ts` and `hargreaves-loader.ts`: Hargreaves Lansdown's transaction
+    history, with the opening holdings and the closing units and cash from the profile
+    (`scripts/import-hargreaves.ts`).
+  - `src/lib/import/aviva-statement.ts` and `aviva-statement-load.ts`: Aviva workplace pension
+    yearly statements, from the text `pdftotext -layout` makes of the PDF, each checked against
+    its own summary and all of them as a chain from the plan's opening
+    (`scripts/import-aviva-statements.ts`). `pdf-text.ts` (`readStatementText`) runs the host's
+    `pdftotext`, for command-line loaders only; the app never does.
+- `src/lib/ledger/broker-snapshot-file.ts`: a broker's positions and cash from a JSON file,
+  checked offline, set beside the ledger's, and recorded through `ingestManualSnapshot`
+  (`scripts/record-broker-snapshot.ts`). Manual evidence names a position by exactly one of
+  `instrumentId`, `isin`, `figi`, or `symbol`, resolved only among instruments the user has
+  traded or evidenced.
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
   cross-check (`cross-check.ts`, also run per user by the valuation), un-adjustment, storage,
-  refresh, FX, and pruning. A shared link stores outcomes only, never a user's figures. No module here reads a
+  refresh, FX, and pruning. Resolution tries candidates in the order of `candidateSymbols` in
+  `resolution.ts`: the fund matches of Yahoo's ISIN search (`searchIsin` in
+  `providers/yahoo.ts`, sent only for an ISIN whose check digit agrees), then OpenFIGI's
+  listings, then the search's listed matches; the file's own symbol only when none of those
+  exist and neither provider failed. A shared link stores outcomes only, never a user's figures. No module here reads a
   user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
   the shared needs (`needs.ts`: `InstrumentMarketLink.neededFrom`, `FxCurrencyNeed`). `jobs.ts`
   holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;
@@ -277,7 +309,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/api/response.ts`: `noStoreJson`, `jsonError`, and `PRIVATE_NO_STORE`; every API
   response is `Cache-Control: private, no-store`.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,
-  holding returns, concentration. Pure functions.
+  holding returns, concentration. Pure functions. `dayFactor` in `twr.ts` is the one daily-return
+  formula (money in counts from the start of its day, money out at the end, and a day with no
+  positive base has no return); every time-weighted chain goes through it.
 - `src/lib/analytics/classification/`: taxonomy, curated seed, per-field resolution.
 - `src/lib/analytics/services/`: the only entry point pages use to read analytics.
   `load.ts` holds the in-memory readers over the snapshot and the ledger; `memo.ts` and
@@ -305,9 +339,13 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/vault/context.ts`: the request-scoped `VaultContext` and `unlockScriptVault()`
   for scripts.
 - `scripts/`: operations CLIs, run on the host with `npx tsx`; `bootstrap-user.ts` creates
-  the first user and prints the recovery code once; `check-ibkr-statement.ts` checks an
-  Interactive Brokers statement offline through the registry; `import-snowball.ts` and
-  `import-corrections.ts` are the script-only importers; `test-integration.sh` is behind
+  the first user and prints the recovery code once; `check-ibkr-statement.ts` checks
+  Interactive Brokers statements offline through the registry, each against itself and several
+  as a chain; `import-statement.ts` runs files of a registry format through the same preview,
+  self-check, and commit as an upload in the app; `import-snowball.ts`, `import-schwab.ts`,
+  `import-hargreaves.ts`, `import-aviva-statements.ts`, and `import-corrections.ts`
+  (`--new-instruments` to add one named by ISIN or FIGI) are the script-only importers;
+  `record-broker-snapshot.ts` records a broker's positions and cash from a file; `test-integration.sh` is behind
   `npm run test:integration`; `deploy-migrations.ts` is the Vercel build's migration gate;
   `synthetic-statement.ts` writes a synthetic cash-only CSV for checking a deployment.
 - `src/components/ImportForm.tsx` (gzips the file, previews, commits with the self-check

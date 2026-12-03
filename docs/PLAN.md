@@ -80,14 +80,14 @@ an unlocked script, never by an operator alone.
 | WP9 | Fixes from the security review | done |
 | WP10 | Fixes from the second review pass | done |
 | WP11 | Dependency upgrade: no production advisory left | done |
-| WP12 | Time-weighted return timing; a fund's price listing by ISIN | in progress |
-| WP13 | Interactive Brokers statements: every kind of row | in progress |
+| WP12 | Time-weighted return timing; a fund's price listing by ISIN | done |
+| WP13 | Interactive Brokers statements: every kind of row | done |
 | WP14 | Transfers between own accounts, suggested and approved in the app | in progress |
-| WP15 | Charles Schwab importer | queued |
-| WP16 | Hargreaves Lansdown importer; broker positions and cash from a file | queued |
-| WP17 | Aviva pension statements importer | queued |
-| WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | queued |
-| WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | queued |
+| WP15 | Charles Schwab importer | done |
+| WP16 | Hargreaves Lansdown importer; broker positions and cash from a file | done |
+| WP17 | Aviva pension statements importer | done |
+| WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | in progress |
+| WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | in progress |
 | WP20 | Security review of WP12 to WP18, and fixes | queued |
 | WP21 | Publication: contributing guide, security contact, continuous integration | queued |
 
