@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { TransferNotice } from "@/components/analytics/shared/TransferNotice";
 import type { StatementPreview } from "@/lib/import/statements";
 import { MAX_COMPRESSED_BYTES, MAX_INFLATED_BYTES } from "@/lib/import/limits";
 
@@ -59,7 +60,7 @@ async function compress(file: File): Promise<Blob> {
   return new Response(stream).blob();
 }
 
-type CommitResult = { insertedCount: number; duplicateCount: number; conflictCount: number; evidence: { stored: number; duplicate: number; conflict: number } };
+type CommitResult = { insertedCount: number; duplicateCount: number; conflictCount: number; evidence: { stored: number; duplicate: number; conflict: number }; transfersToReview: number };
 
 export function ImportForm({ accounts, institutions, baseCurrency }: { accounts: ImportAccountOption[]; institutions: ImportInstitutionOption[]; baseCurrency: string }) {
   const router = useRouter();
@@ -132,7 +133,8 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
         return;
       }
       const evidence = { stored: json.evidence?.stored ?? 0, duplicate: json.evidence?.duplicate ?? 0, conflict: json.evidence?.conflict ?? 0 };
-      setCommitted({ insertedCount: json.insertedCount, duplicateCount: json.duplicateCount, conflictCount: json.conflictCount, evidence });
+      const transfersToReview = typeof json.transfersToReview === "number" ? json.transfersToReview : 0;
+      setCommitted({ insertedCount: json.insertedCount, duplicateCount: json.duplicateCount, conflictCount: json.conflictCount, evidence, transfersToReview });
       setPreview(null);
       await prepareMarketData();
       router.refresh();
@@ -308,6 +310,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
             : ""}
         </p>
       ) : null}
+      {committed ? <TransferNotice count={committed.transfersToReview} className="mt-2" /> : null}
 
       {preview ? <PreviewPanel preview={preview} /> : null}
       {preview ? (

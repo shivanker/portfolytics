@@ -1,11 +1,13 @@
 import { RunReconciliationButton } from "@/components/RunReconciliationButton";
 import { ManualSnapshotForm } from "@/components/ManualSnapshotForm";
 import { Nav } from "@/components/Nav";
+import { TransferReview } from "@/components/TransferReview";
 import { prisma } from "@/lib/prisma";
 import { compareNames } from "@/lib/ledger/accounts";
 import { requirePageSession } from "@/lib/security/auth";
 import { loadTransactions } from "@/lib/ledger/loader";
 import { latestPresentedRun } from "@/lib/ledger/reconciliation";
+import { loadTransferSection } from "@/lib/ledger/transfer-section";
 import { listAccounts } from "@/lib/vault/repos/accounts";
 import { evidenceInstrumentIds } from "@/lib/vault/repos/broker-evidence";
 import { formatDecimal, formatMoney, formatDate } from "@/lib/ui/format";
@@ -38,18 +40,21 @@ function formatOptionalMoney(value: unknown, currency?: string | null) {
 
 export default async function ReconciliationPage() {
   const { user, vault } = await requirePageSession();
-  const [latestRun, allAccounts, instruments] = await Promise.all([
+  const ledgerRows = loadTransactions(prisma, vault);
+  const [latestRun, allAccounts, instruments, ledger] = await Promise.all([
     latestPresentedRun(prisma, vault),
     listAccounts(prisma, vault),
     // Instruments in the user's ledger or broker positions (both decrypted).
-    Promise.all([loadTransactions(prisma, vault), evidenceInstrumentIds(prisma, vault)]).then(([ledger, evidenced]) =>
+    Promise.all([ledgerRows, evidenceInstrumentIds(prisma, vault)]).then(([ledger, evidenced]) =>
       prisma.instrument.findMany({
         where: { id: { in: [...new Set([...ledger.map((tx) => tx.instrumentId).filter((id): id is string => id !== null), ...evidenced])] } },
         orderBy: { name: "asc" },
         select: { id: true, name: true, symbol: true },
       }),
     ),
+    ledgerRows,
   ]);
+  const transfers = await loadTransferSection(prisma, vault, ledger, new Map(allAccounts.map((account) => [account.id, account.name])));
   const accounts = allAccounts
     .filter((account) => account.isActive)
     .sort((a, b) => compareNames(a.name, b.name))
@@ -129,6 +134,7 @@ export default async function ReconciliationPage() {
             </tbody>
           </table>
         </section>
+        <TransferReview section={transfers} />
       </main>
     </>
   );

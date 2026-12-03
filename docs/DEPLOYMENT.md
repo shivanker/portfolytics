@@ -181,6 +181,7 @@ derives each route's worst case from the code's own limits and checks it fits.
 | `POST /api/imports/[id]/discard` | 180 | four serializable attempts (140 s) | not measured |
 | `POST /api/imports/preview` | 120 | the staging transaction (35 s) plus parsing and sealing | 7.2 s; 6.4 s through `next start` |
 | `POST /api/analytics/recompute` | 120 | a forced rebuild | 5.4 s (18,000 trades over ten years, 20 instruments) |
+| `POST /api/transfers` | 120 | one transaction recording the decisions (5 s wait + 30 s) and the rebuild | not measured; at most 100 decisions of each kind |
 | `POST /api/market-data/prepare` | 120 | one 8 s step, one provider request, then the rebuild | not measured separately |
 | `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
 

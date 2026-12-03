@@ -238,3 +238,9 @@ export async function readPositionBlob(db: Db, vault: VaultContext): Promise<{ b
   const row = await db.valuationSnapshot.findUnique({ where: { userId: vault.userId }, select: { buildId: true, positionDays: true } });
   return row?.positionDays && row.buildId ? { buildId: row.buildId, sealed: row.positionDays } : null;
 }
+
+/** The stored build's id and its sealed summary blob, or null when there is none. */
+export async function readSummaryBlob(db: Db, vault: VaultContext): Promise<{ buildId: string; sealed: Uint8Array } | null> {
+  const row = await db.valuationSnapshot.findUnique({ where: { userId: vault.userId }, select: { buildId: true, summary: true } });
+  return row?.summary && row.buildId ? { buildId: row.buildId, sealed: row.summary } : null;
+}

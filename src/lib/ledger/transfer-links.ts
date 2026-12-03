@@ -262,6 +262,9 @@ export function applicableLinks(review: TransferReview): Array<{ linkId: string;
 /** At most this many pairs or links in each list of one request. */
 export const MAX_TRANSFER_DECISIONS_PER_REQUEST = 100;
 
+/** The one transaction that records a request's decisions: as long as one ledger transaction may wait and run. */
+export const TRANSFER_TRANSACTION_LIMITS = { maxWaitMs: 5_000, timeoutMs: 30_000 } as const;
+
 export type TransferPairRequest = { outTransactionId: string; inTransactionId: string };
 export type TransferDecisionRequest = { approve: TransferPairRequest[]; dismiss: TransferPairRequest[]; unlink: string[] };
 export type TransferDecisionOutcome = { linked: number; dismissed: number; unlinked: number };
@@ -311,5 +314,5 @@ export async function recordTransferDecisions(prisma: PrismaClient, vault: Vault
     const linked = await insertTransferLinks(tx, vault, links);
     const dismissed = await insertTransferDismissals(tx, vault, dismissals);
     return { linked: linked.length, dismissed: dismissed.length, unlinked };
-  });
+  }, { maxWait: TRANSFER_TRANSACTION_LIMITS.maxWaitMs, timeout: TRANSFER_TRANSACTION_LIMITS.timeoutMs });
 }

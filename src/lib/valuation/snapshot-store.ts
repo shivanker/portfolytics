@@ -12,10 +12,12 @@ import {
   decodeSummary,
   PositionDaysBlob,
   type AccountSeries,
-  type EncodedSnapshot
+  type EncodedSnapshot,
+  type SnapshotTransferSummary
 } from "@/lib/valuation/snapshot";
+import { log, safeError } from "@/lib/log";
 import type { VaultContext } from "@/lib/vault/context";
-import { openBlob, readPositionBlob, readSealedBlobs, type BlobColumn, type SealedBlobs } from "@/lib/vault/repos/valuation-snapshots";
+import { openBlob, readPositionBlob, readSealedBlobs, readSummaryBlob, type BlobColumn, type SealedBlobs } from "@/lib/vault/repos/valuation-snapshots";
 
 export {
   claimBuildLease,
@@ -93,4 +95,28 @@ export async function snapshotHasInstrument(db: Db, vault: VaultContext, instrum
   const stored = await readPositionBlob(db, vault);
   if (!stored) return false;
   return new PositionDaysBlob(openBlob(vault, stored.buildId, "positionDays", stored.sealed)).index.some((entry) => entry.instrumentId === instrumentId);
+}
+
+/**
+ * The stored build's transfer summary (links not applied, suggestions, and their count), or null
+ * when there is no build or it was made without a transfer review. Opens the summary blob only.
+ */
+export async function readStoredTransferSummary(db: Db, vault: VaultContext): Promise<SnapshotTransferSummary | null> {
+  const stored = await readSummaryBlob(db, vault);
+  if (!stored) return null;
+  return decodeSummary(openBlob(vault, stored.buildId, "summary", stored.sealed)).transferSummary;
+}
+
+/**
+ * How many possible transfers between the user's accounts the stored build found for review, for
+ * the answer of a route that has just changed the ledger or the decisions. Never throws: the
+ * change already stands, so a failure is logged and answered as null.
+ */
+export async function transfersToReview(db: Db, vault: VaultContext): Promise<number | null> {
+  try {
+    return (await readStoredTransferSummary(db, vault))?.toReview ?? 0;
+  } catch (error) {
+    log.error("transfers.review_count_failed", { userId: vault.userId, error: safeError(error) });
+    return null;
+  }
 }

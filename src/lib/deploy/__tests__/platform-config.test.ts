@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { LEDGER_TRANSACTION_LIMITS } from "@/lib/ledger/ingestion";
+import { TRANSFER_TRANSACTION_LIMITS } from "@/lib/ledger/transfer-links";
 import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 
@@ -51,6 +52,7 @@ const EXPECTED: Record<string, number> = {
   "api/imports/[id]/discard/route.ts": LEDGER_WORST_MS,
   "api/imports/preview/route.ts": ONE_LEDGER_TRANSACTION_MS + PARSE_ALLOWANCE_MS,
   "api/analytics/recompute/route.ts": REBUILD_ALLOWANCE_MS,
+  "api/transfers/route.ts": TRANSFER_TRANSACTION_LIMITS.maxWaitMs + TRANSFER_TRANSACTION_LIMITS.timeoutMs + REBUILD_ALLOWANCE_MS,
   "api/market-data/prepare/route.ts": PREPARE_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + REBUILD_ALLOWANCE_MS,
   // Streams for as long as the client downloads: the plan's maximum.
   "api/export/route.ts": HOBBY_MAX_DURATION_S * 1000

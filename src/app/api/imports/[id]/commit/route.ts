@@ -6,6 +6,7 @@ import { commitImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
+import { transfersToReview } from "@/lib/valuation/snapshot-store";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
@@ -51,7 +52,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const options = await commitOptions(request);
     const batch = await commitImportBatch(prisma, vault, id, options);
     const afterCommit = await rebuildAfterLedgerChange(prisma, vault, { backfill: true });
-    return noStoreJson({ ...importBatchOutcome(batch), afterCommit });
+    return noStoreJson({ ...importBatchOutcome(batch), afterCommit, transfersToReview: await transfersToReview(prisma, vault) });
   } catch (error) {
     const code = errorCode(error);
     if (code) return noStoreJson({ error: (error as Error).message, code }, { status: 409 });
