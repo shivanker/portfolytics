@@ -11,7 +11,7 @@ PDF into text.
 
 The yearly statements come first: load them with `scripts/import-aviva-statements.ts`
 ([aviva-pension.md](aviva-pension.md)). This loader refuses a plan whose account does not exist
-yet.
+yet, and a plan that no committed yearly statement ties to the profile's account.
 
 ## Which document
 
@@ -21,7 +21,20 @@ named only, often several trades in one PDF). Aviva posts one to the plan's docu
 account after each trade. Each trade block runs from "You have SOLD" or "You have PURCHASED" to its
 consideration, and gives the fund, the plan's account number, the order reference, the execution
 date, the units, the price, and the consideration. Units times price must give the consideration
-within a few pence.
+within what the printed figures allow: |units × price − consideration| may be at most
+units × δprice + price × δunits + δunits × δprice + £0.01, where δ is one unit of the last place
+each figure is printed to. A whole unit rather than half, because some confirmations truncate
+rather than round. Units are digits (grouped by commas or not) with a fraction and no `£`; the
+price carries a `£`; the consideration is pounds and pence with a `£`.
+
+The reader reads the layout strictly. A trade's field (an order reference, an execution date,
+and so on), or a "You have ..." heading it does not recognise, outside a trade block is a problem,
+not something skipped. A fund name that runs onto a second line must continue directly below the
+name's value, with no blank line between; any other line inside a block is an unreadable line.
+The execution date and time and any settlement date must be real dates, and an ISIN printed on a
+confirmation must have a valid check digit, be one of the profile's funds, and agree with the
+SEDOL and the name. Messages name the file and its line, and every row records the file and line
+it came from.
 
 A confirmation records the trade and nothing else: no contribution, no charge, no cash balance. So
 the plan is, for these months, a source without a cash record, and its rows follow the rule for
@@ -56,13 +69,26 @@ with synthetic values:
 - `funds` maps each fund code the page shows to the fund's ISIN (its check digit must agree).
 - The page dates a trade in one of Aviva's own funds a working day after it was priced;
   `shownWorkingDaysAfterExecution` says how many, and the execution date is the page's date less
-  that many working days (Saturdays and Sundays are skipped; bank holidays are not known). A **new**
-  trade in a fund without it is refused, since its date cannot be placed; a trade the ledger
-  already has is matched within five days either way.
+  that many working days, skipping Saturdays and Sundays. A **new** trade in a fund without it is
+  refused, since its date cannot be placed; a trade the ledger already has is matched within five
+  days either way.
+- **Bank holidays.** The importer knows the England and Wales bank holidays (computed from the
+  rules, with the one-off holidays listed in `bankHolidays` in `aviva-contract-note.ts`). When one
+  falls between the computed execution date and the page's date, the date is uncertain: the page
+  may count it as a working day or not. A **new** trade with an uncertain date is refused rather
+  than dated by a guess. Give that row its execution date in `executedOn` (`YYYY-MM-DD`, a weekday
+  on or before the page's date and at most ten days earlier), read from the trade's confirmation or
+  from the plan's own record; a row with `executedOn` uses it as given. A one-off holiday announced
+  after the list was written is not known; add it to the list.
 - `units` is a decimal with a fraction (at most twelve places), `value` pounds and pence, `order`
-  digits; `type` is `Buy` or `Sell`; each row's date lies between `from` and `to`. An order listed
-  twice must be listed the same way.
+  digits; `type` is `Buy` or `Sell`; dates are real `YYYY-MM-DD` days, `from` is not after `to`,
+  and each row's date lies between them. An order listed twice must be listed the same way. A
+  fund code must carry one name throughout, and that name must not name another of the profile's
+  funds than the code's. `rowCount` (optional) is the number of rows the page said it listed; the
+  file is refused when it holds a different number.
 - The page gives no price, so a row's price is its value over its units, to four places.
+- A history row's order number is the order number on the trade's confirmation: both are Aviva's
+  order reference for the trade.
 
 A history row's id is `aviva-history:<plan>:<order>`, a confirmation's `aviva-note:<plan>:<order>`.
 Each kind matches the other's rows as trades the ledger already has, so loading both never counts a
@@ -104,10 +130,17 @@ and `funds` is keyed by ISIN with a full `name` for each. Two fields matter more
 }
 ```
 
-Here `fund` is the ISIN and `date` the execution date. The trades of a named switch get no cash
-row: the sale's proceeds stay in the plan and pay for the purchases. Every other sale is taken to
-pay a charge, so the `SELL` is followed by a `FEE` for its proceeds, not a `WITHDRAWAL`; a sale
-above `chargeSalesUpTo` that is in no named switch stops the import.
+Here `fund` is the ISIN and `date` the execution date. With `internalCash` the profile's
+`accountType` must be `PENSION`, and `chargeSalesUpTo` is required. The trades of a named switch
+get no cash row: the sale's proceeds stay in the plan and pay for the purchases. Every other sale
+is taken to pay a charge, so the `SELL` is followed by a `FEE` for its proceeds, not a
+`WITHDRAWAL`; a sale above `chargeSalesUpTo` that is in no named switch stops the import.
+
+A switch is never written by halves. When some of a named switch's trades are among the new trades
+and others are not, each missing trade must already be in the ledger without a cash leg of its
+own: a `BUY` or `SELL` of the plan's account on that day, of that fund, for that value, with no
+`deposit` or `withdrawal` beside it. Otherwise the run is refused: give that trade's confirmation
+too, or correct the switch in the profile.
 
 ## Running it
 
@@ -128,42 +161,90 @@ npx tsx scripts/import-aviva-contract-notes.ts --profile ... --file ... --user y
 ```
 
 Pass every confirmation you have, in any order; the ones whose trades the ledger already has are
-skipped. The new trades are loaded as **one** import batch. The commit's transaction matches the
-trades again and loads only if the same trades are still missing and every row is new; if the
-ledger changed meanwhile (another run loaded them, say), nothing is written and the script says
-so. A re-run with the same files imports nothing. Undo with `scripts/rollback-import-batch.ts`, newest batch first.
+skipped. Two files with the same name are refused. The new trades are loaded as **one** import
+batch. The commit's transaction matches the trades again and loads only if it would write the same
+rows and every one is new; if the ledger changed meanwhile (another run loaded them, say), nothing
+is written and the script says so. A re-run with the same files imports nothing. Undo with
+`scripts/rollback-import-batch.ts`, newest batch first.
+
+## Identity and times
+
+A trade's rows are `aviva-note:<plan>:<order>:<leg>` (from a confirmation) or
+`aviva-history:<plan>:<order>:<leg>` (from a history), where the leg is `deposit`, `buy`, `sell`,
+`fee`, or `withdrawal`. Each leg has a fixed time on the execution day: a deposit at noon UTC, the
+trade one second after noon, and a fee or withdrawal two seconds after noon. So a trade's rows are
+the same whichever other trades a run loads, in whatever order the files come, and the trade's own
+row keeps its time under a changed cash rule.
+
+Earlier versions gave a day's legs consecutive seconds from noon in the order the trades were
+loaded, so a trade's time depended on the other trades of its day in the same run. The ids are
+unchanged. Rows loaded by those versions on a day with more than one trade, or any sale, have
+other times than this version writes, and a re-run reports them as conflicts: roll those batches
+back and load again.
+
+A re-run under a changed `internalCash` (a sale that was a withdrawal is now a fee, or a trade is
+now in a switch) is refused while the earlier rows stand: the loader names each order whose rows
+would differ and the batches to roll back first.
 
 ## What is matched, and how
 
 Each trade is looked for among the `BUY` and `SELL` rows the plan's account already holds, from any
 source (the yearly statements, a Snowball export, the other kind of Aviva evidence), except rows
-this loader wrote from the same kind of evidence. A ledger row answers for a trade when it has the
-same fund (by the catalogue instrument's ISIN), the same direction, the same units to within
-0.0006 (other sources round units to three places), and a date within five days (other sources date
-a trade by its posting or settlement); the closest date wins, and each ledger row answers for one
-trade at most. A trade with no such row is new.
+this loader wrote from the same kind of evidence.
 
-Rows this loader wrote earlier are left out of that search on purpose: a re-run finds them by their
-import identity (`aviva-note:<plan>:<order>:<leg>`) instead, counts them as loaded by an earlier
+- **By order reference first.** A row this loader wrote from the other kind of evidence records
+  its order. It answers only for that order, and only when it agrees exactly: the same fund, side,
+  units, and value, and a date within five days. An order whose row disagrees is a problem, not a
+  new trade. A trade with another order number but the economics of such a row (by the test
+  below, within five days) is a problem too (a lookalike): it may be the same trade under a
+  misread number.
+- **Otherwise by economics.** A row with no order reference answers for a trade when it has the
+  same fund (by the catalogue instrument's ISIN), the same side, the same units at the coarser of
+  the two precisions (other sources print units to three places or more), a cash value within
+  £0.01 plus what the row's own price allows over its units (half a unit of its last place, four
+  places at least), and a date within five days (other sources date a trade by its posting or
+  settlement).
+- **Never twice, never by choice.** One ledger row answers for one trade at most, across runs as
+  well as within one: each run that commits records which row answered for which order, and a row
+  recorded for one order is not offered to another. When a trade could be any of several rows that
+  are not copies of one another, or a row could answer for several trades that are not copies of
+  one another, the run is refused with the candidates named; the importer does not choose.
+  Copies (the same fund, side, units, value, and day) are paired one for one, the closest date
+  first; copies of a trade left over when the rows run out are new trades.
+
+A trade with no row is new.
+
+Rows this loader wrote earlier from the same kind of evidence are left out of that search on
+purpose: a re-run finds them by their import identity instead, counts them as loaded by an earlier
 run, and writes nothing.
 
 ## What is checked
 
 The loader refuses to go further (and with `--commit` writes nothing) unless all of these hold:
 
-- **The files read.** Every trade block has its fields, units times price gives the consideration,
-  figures are positive with at most twelve decimal places, and every trade is of the profile's plan
-  and one of its funds. An order in two files must agree.
+- **The files read.** Every trade block has its fields and nothing else, units times price gives
+  the consideration within the printed precision, dates are real, figures are positive with at
+  most twelve decimal places, and every trade is of the profile's plan and one of its funds. An
+  order in two files must agree in every printed field.
 - **The profile fits.** `institutionSlug` is `aviva_mymoney`, every fund's ISIN has a check digit
-  that agrees and a name that is a security name, and `internalCash` balances.
-- **The plan's account exists** and matches the profile (its statements are loaded first).
+  that agrees and a name that is a security name with no surrounding spaces, and `internalCash`
+  balances and is on a pension.
+- **The plan's account exists** and matches the profile, and a committed yearly statement of the
+  plan is in that account. A statement of the plan in another account is a problem: the profile's
+  account and plan do not belong together.
+- **Matching is unambiguous** (above), and no ledger row answers for two orders.
+- **Switches are whole** across the files given and the ledger (above).
+- **The cash rule has not changed** for an order already loaded (above).
 - **A statement's period is complete.** A new trade dated on or before the end of the last
   committed yearly statement of the plan is a problem: the statement is the complete record of its
   year, so the trade should already be there.
-- **History dates can be placed** for every new history trade.
+- **History dates can be placed** for every new history trade, and are certain (bank holidays,
+  above).
 - **The internal cash fits**: no new sale above `chargeSalesUpTo` outside a named switch.
-- **The ledger agrees.** Every fund resolves to one catalogue instrument or none, and no row
-  conflicts with a stored one.
+- **Every figure can be stored exactly**: at most twelve decimal places and fewer than twenty-five
+  integer digits (`src/lib/import/storable.ts`), checked before anything is stored.
+- **The ledger agrees.** Every fund resolves to one catalogue instrument or none, and every row
+  this run writes is new to the ledger.
 
 ## What is stored
 
@@ -177,7 +258,9 @@ payload before any of its rows is written:
 
 The PDFs themselves are not stored: the rows are derived from the text alone, so the text is the
 evidence that replays them, and the hash ties it to the file it came from. The metadata also lists
-the trades found already in the ledger and the row that answered for each.
+the trades found already in the ledger and the row that answered for each; later runs read that
+record so a row never answers for a second order. A run that loads nothing commits nothing, so it
+records nothing either.
 
 ## When the yearly statement arrives
 

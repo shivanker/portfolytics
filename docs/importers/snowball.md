@@ -20,14 +20,26 @@ It is weaker evidence than a broker statement, and the importer is built around 
   as a source without a cash record (AGENTS.md "Acquisitions Without A Cash Record"): every
   purchase is funded by a `DEPOSIT` of its cost, and every sale's proceeds and every dividend
   leave in a `WITHDRAWAL`. The account never holds cash.
-- **Dates only.** Rows are dated to the day; rows of one day keep the file's order (noon UTC plus
-  one second per ledger row).
+- **Dates only.** Rows are dated to the day (the time Snowball prints, usually midnight, only
+  orders them). A day's rows are put in a fixed order that does not depend on the file's: the
+  printed time, then dividends before purchases before sales before splits, then the row's own
+  facts. Each row then owns three seconds after noon UTC by its place in that order: the cash leg
+  before the trade (a deposit), the trade, and the cash leg after it (a withdrawal or a fee). So a
+  trade keeps its time whichever cash rule applies and whichever rows of its day are held out.
 - **Prices as recorded.** A trade's price is the one Snowball recorded for that day, which may
   carry rounding noise; cash amounts are rounded to the penny.
 - **No account identifiers**, and shares are named by symbol and exchange (funds by ISIN). The
-  profile supplies the account and any FIGI or name the file lacks.
-- **Dividends on shares it never bought.** A dividend on a symbol the file has no purchase of
-  before that day is held out (`DIVIDEND_WITHOUT_HOLDING`) unless the profile keeps them.
+  profile supplies the account and any FIGI or name the file lacks. Holdings are kept per listing
+  (the ISIN, or the symbol, exchange, and currency together), so the same ticker on two exchanges
+  is two holdings.
+- **Amounts in a currency's main unit.** A row in `GBp` or `GBX` (pence) is refused rather than
+  converted or taken as pounds. A blank `FeeCurrency` is the trade's currency, as Snowball's
+  import format defines it ([help.snowball-analytics.com/import-custom](https://help.snowball-analytics.com/import-custom));
+  a fee in any other currency is refused.
+- **Dividends on shares it never bought.** A dividend on a listing the file has no purchase of
+  on an earlier day is held out (`DIVIDEND_WITHOUT_HOLDING`) unless the profile keeps them. A
+  purchase on the dividend's own day does not count, whichever the file lists first: the shares
+  bought that day did not earn it.
 
 Custom prices and holding settings (`CUSTOM_HOLDING_PRICE`, `CUSTOM_HOLDING_SETTINGS`) are not
 ledger events and are held out; a fund's name is taken from its holding settings. A split on
@@ -78,22 +90,54 @@ whose own statements are loaded up to the end of January 2024:
 | `supersededFrom` | Holds out every row dated on or after this day (`SUPERSEDED`): the broker's own statement covers the account from then on and is loaded by its own importer. |
 | `supersededThrough` | Holds out every row dated on or before this day (`SUPERSEDED`): the broker's own statements cover the account up to then, and this file supplies only what came after. |
 | `keepDividendsWithoutHolding` | `true` imports dividends on shares the file never recorded buying, for an account whose holder says the income was real although the export has no record of the shares that paid it. |
-| `internalCash` | For an account that pays nothing out (a pension); see below. |
+| `internalCash` | For an account that pays nothing out; `accountType` must then be `PENSION`. See below. |
 
-A field the format does not know refuses the profile. A profile describes a real account, so keep
+Both cutoffs must be real `YYYY-MM-DD` dates, and `supersededFrom` must be after
+`supersededThrough`. A field the format does not know refuses the profile. A profile describes a real account, so keep
 it with the export in the git-ignored `exports/` directory, never in the repository.
 
 ## The cutoffs
 
 A Snowball export usually overlaps a broker's own files, and the ledger must not hold both. The
 cutoffs split the account's history by date: the broker's statements for their period, Snowball
-for the rest. A row's id and time depend only on its own date and facts, so the rows kept are
-exactly the rows a whole-file import would write for those days; moving a cutoff later only holds
-more rows out.
+for the rest. A row's id and time depend only on its own day and facts, so the rows kept are
+exactly the rows a whole-file import would write for those days.
 
 With `supersededThrough`, the rows held out still count towards what the file holds: a sale
 after the cutoff of shares bought before it is not oversold, and a later dividend has its
-holding. The positions the script prints are the file's own, across the cutoff.
+holding. Those rows are read as strictly as rows that are imported (an event the reader does not
+know stops the file there too). The positions the script prints are the file's own, across the
+cutoff, and so are the positions at the handoff.
+
+With `--user`, the loader checks the cutoffs against the ledger:
+
+- **The handoff.** At `supersededThrough`, what the file holds of each instrument must be what
+  the ledger holds in the account from its other sources (the broker's statements), to the unit.
+  An instrument the file holds and the ledger never has, or one the ledger holds and the file
+  never mentions, is a problem too. An account that does not exist yet cannot take over shares,
+  so a file that holds any at the handoff is refused until the statements are loaded.
+- **One source per period.** A row of another source in the account dated inside the file's
+  period (after `supersededThrough`, before `supersededFrom`) refuses the file: it would be the
+  same event twice. Move the cutoff, or roll the other batch back.
+
+## Identity, re-runs, and rollback
+
+A row's id is `snowball:<institutionSlug>:<durableKey>:<facts>:<occurrence>:<leg>`, where the
+facts are the row's day, symbol, exchange, currency, event, price, quantity, and fee, and the
+occurrence counts identical rows of one day (1, 2, ...). The leg is `deposit`, `buy`, `sell`,
+`withdrawal`, `fee`, `dividend`, or `split`. Neither the file's order nor which other rows a run
+loads changes a row's id or time.
+
+Earlier versions built the facts from the day, symbol, event, price, quantity, and fee alone,
+numbered identical rows in file order, and gave a day's rows consecutive seconds in file order.
+Rows loaded by those versions do not have today's ids or times: roll their batches back and load
+the file again.
+
+A re-run with the same export, cutoffs, and cash rule writes nothing. A re-run that would write
+any row differently (a tighter cutoff, a corrected export, a changed `internalCash`) is refused
+while the earlier rows stand: the loader lists the Snowball rows of the account this run would not
+write and the batches they came from. Roll those back with `scripts/rollback-import-batch.ts`,
+newest first, then load again. A newer export that only adds rows loads just the new ones.
 
 ## Internal cash: switches and charge sales
 
@@ -101,17 +145,20 @@ In a pension no money leaves the plan, so two kinds of trade must not be recorde
 and back in:
 
 - **A switch.** Units of one fund are sold and the proceeds buy other funds. The profile names
-  each switch trade by trade (`date`, `fund` as the export's `Symbol`, `side`, and `value`, the
-  trade's cash value to the penny); the sales and the purchases of one switch must be equal. A
-  named trade gets no `DEPOSIT` or `WITHDRAWAL`: the sale's proceeds stay as cash and pay for the
-  purchases. A named trade the file does not import stops the import.
-- **A charge sale.** Units are sold to pay the provider's charge. With `chargeSalesUpTo`, every
-  sale that is in no named switch is taken to pay a charge: the `SELL` is followed by a `FEE`
-  for its proceeds, not a `WITHDRAWAL`. A sale larger than `chargeSalesUpTo` that is in no named
-  switch stops the import, rather than being guessed at; name its switch or raise the limit.
+  each switch trade by trade (`date`, a real day; `fund` as the export's `Symbol`; `side`; and
+  `value`, the trade's positive cash value in pounds and pence); the sales and the purchases of
+  one switch must be equal. A named trade gets no `DEPOSIT` or `WITHDRAWAL`: the sale's proceeds
+  stay as cash and pay for the purchases. A named trade the file does not import stops the
+  import, so a switch is never written by halves.
+- **A charge sale.** Units are sold to pay the provider's charge. `chargeSalesUpTo` is required:
+  every sale that is in no named switch is taken to pay a charge, so the `SELL` is followed by a
+  `FEE` for its proceeds, not a `WITHDRAWAL`. A sale larger than `chargeSalesUpTo` that is in no
+  named switch stops the import, rather than being guessed at; name its switch or raise the limit.
 
-Purchases outside a switch are still contributions (a `DEPOSIT` then the `BUY`). Without
-`internalCash`, every trade follows the plain rule above.
+Switch values and the limit are in the account's currency. A purchase in another currency is a
+contribution; a sale in another currency stops the import, since it can neither be placed in a
+switch nor compared with the limit. Purchases outside a switch are still contributions (a
+`DEPOSIT` then the `BUY`). Without `internalCash`, every trade follows the plain rule above.
 
 ## Running it
 
@@ -127,8 +174,8 @@ npx tsx scripts/import-snowball.ts --file ... --profile ... --user you@example.c
 ```
 
 The check prints the ledger rows by type, the rows held out by reason, the instruments it would
-find or create, the positions the file ends with, and any row that leaves a negative quantity.
-A re-run with the same or a newer export imports only rows the ledger does not have. The commit
+find or create, the positions the file ends with (by symbol and exchange), the cash left in each
+currency, and any row that leaves a negative quantity. Re-runs are described above. The commit
 runs the ledger check again in its own transaction and requires every row to be new or an exact
 duplicate of a stored row; if the ledger changed since the check, nothing is written and the
 script says so. An export is "nothing new", and stores nothing, only when every one of its rows
@@ -139,16 +186,27 @@ is already in the ledger exactly. Undo with
 
 The loader refuses to go further (and with `--commit` writes nothing) unless all of these hold:
 
-- **The profile fits.** Its keys are known and its institution is in the catalogue.
-- **The file reads.** Known events only, `YYYY-MM-DD HH:MM:SS` dates, currency codes, plain
-  decimals of at most twelve places, positive quantities, fees in the trade's currency, and
+- **The profile fits.** Its keys are known, its institution is in the catalogue, its dates are
+  real, and `internalCash` is only on a pension.
+- **The file reads.** Known events only; `YYYY-MM-DD HH:MM:SS` dates that are real days and
+  times; currency codes, with pence refused; plain decimals of at most twelve places; a positive
+  price and quantity on every trade and a positive ratio on every split; fees that are not
+  negative and are in the trade's currency; a sale whose proceeds after fees are positive; an
+  exchange that is an exchange code (upper-case letters and digits, at most 24 characters); and
   instrument identities of the shapes `src/lib/ledger/identifiers.ts` requires (an ISIN's check
-  digit must agree, a symbol must be a ticker, a name a security name). Nothing is repaired.
+  digit must agree, a symbol must be a ticker, a name a security name). The values checked are
+  the values passed on, trimmed as checked. Line numbers in messages are the file's physical
+  lines, counting blank lines and notes that span lines. Nothing is repaired.
+- **Every figure can be stored exactly.** Each amount, quantity, price, fee, and tax the rows
+  would carry, including a split's added shares, has at most twelve decimal places and fewer than
+  twenty-five integer digits (`src/lib/import/storable.ts`), checked before anything is stored.
 - **The internal cash fits.** Every switch balances and every named trade is in the file; no sale
   above `chargeSalesUpTo` is outside a switch.
-- **No cash is left.** The rows' amounts sum to zero.
-- **The ledger agrees** (with `--user`). The stored account matches the profile, every instrument
-  resolves to one catalogue instrument or none, and no row conflicts with a stored one.
+- **No cash is left** in any currency: the rows' amounts sum to zero per currency.
+- **The ledger agrees** (with `--user`). The stored account matches the profile; the handoff and
+  the period agree with the account's other sources; no Snowball row of an earlier run would be
+  left standing; every instrument resolves to one catalogue instrument or none; and no row
+  conflicts with a stored one.
 
 ## What is stored
 
