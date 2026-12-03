@@ -63,8 +63,8 @@ describe("Schwab brokerage export", () => {
     // "Wire Received" is not an action this parser has seen, so it is reported, not guessed.
     expect(result.problems).toEqual(['brokerage line 2: unsupported action "Wire Received"']);
     expect(summary(result)).toEqual([
-      [TransactionType.BUY, "-500", "2013-03-04T12:00:00.000Z"],
-      [TransactionType.SELL, "239.97", "2013-03-06T12:00:00.000Z"]
+      [TransactionType.BUY, "-500", "2013-03-04T12:05:00.000Z"],
+      [TransactionType.SELL, "239.97", "2013-03-06T12:10:00.000Z"]
     ]);
     const sell = result.transactions[1];
     expect(sell.quantity).toBe("4");
@@ -147,7 +147,7 @@ describe("Schwab brokerage export", () => {
       [2, "FEE_WAIVED", "-15"],
       [3, "FEE_WAIVED", "15"]
     ]);
-    expect(summary(result)).toEqual([[TransactionType.FEE, "-15", "2013-03-07T12:00:00.000Z"]]);
+    expect(summary(result)).toEqual([[TransactionType.FEE, "-15", "2013-03-07T12:30:00.000Z"]]);
   });
 
   it("records a vest delivered to the brokerage account at the vest date's value, with the tax taken off its deposit", () => {
@@ -166,15 +166,15 @@ describe("Schwab brokerage export", () => {
     // The deposit is what the owner kept; the purchase is the whole vest; the tax writes no row.
     expect(summary(result)).toEqual([
       [TransactionType.DEPOSIT, "1300", "2013-04-25T12:00:00.000Z"],
-      [TransactionType.BUY, "-2000", "2013-04-25T12:00:01.000Z"],
-      [TransactionType.SELL, "2199.97", "2013-04-26T12:00:00.000Z"]
+      [TransactionType.BUY, "-2000", "2013-04-25T12:05:00.000Z"],
+      [TransactionType.SELL, "2199.97", "2013-04-26T12:10:00.000Z"]
     ]);
     expect(result.transactions[1].price).toBe("100");
     expect(result.transactions[0].description).toBe(
-      "Vest delivered to the brokerage account: value of 20 ACME at 100 (2000.00) less 700.00 tax taken on the vest"
+      "Vest delivered to the brokerage account: value of 20 ACME at 100 (2000) less 700.00 tax taken on the vest"
     );
     expect(result.transactions[0].metadata).toMatchObject({
-      schwab: { line: 3, vestValue: "2000.00", vestTax: { line: 4, amount: "700.00", row: { Amount: "-$700.00" } } }
+      schwab: { line: 3, vestValue: "2000", vestTax: { line: 4, amount: "700.00", row: { Amount: "-$700.00" } } }
     });
     expect(result.brokerage?.heldOut.map((row) => [row.line, row.reason, row.amount])).toEqual([[4, "VEST_TAX_NETTED", "-700"]]);
     expect(result.vests).toEqual([
@@ -189,7 +189,7 @@ describe("Schwab brokerage export", () => {
     expect(result.lowestCash?.balance.toFixed(2)).toBe("0.00");
   });
 
-  it("gives each of a day's tax journals to the delivery of its size", () => {
+  it("gives each of a day's tax journals to the delivery of its value", () => {
     const result = parseSchwabExports(
       {
         brokerage: brokerage(
@@ -204,8 +204,8 @@ describe("Schwab brokerage export", () => {
     expect(result.problems).toEqual([]);
     expect(summary(result).map(([type, amount]) => [type, amount])).toEqual([
       [TransactionType.DEPOSIT, "1950"],
-      [TransactionType.BUY, "-3000"],
       [TransactionType.DEPOSIT, "650"],
+      [TransactionType.BUY, "-3000"],
       [TransactionType.BUY, "-1000"]
     ]);
     expect(result.lapseTaxRates.map((entry) => entry.rate.toFixed(2))).toEqual(["0.35", "0.35"]);
@@ -243,7 +243,7 @@ describe("Schwab brokerage export", () => {
       { ...options, vestFairMarketValues: { "2013-03-25": "90.00" } }
     );
     expect(result.problems).toEqual([
-      "brokerage line 2: no fair market value for the vest delivered on 2013-04-30; add its vest date to vestFairMarketValues in the profile"
+      "brokerage line 2: no fair market value for a vest of ACME delivered on 2013-04-30; add its vest date to vestFairMarketValues in the profile"
     ]);
     expect(result.transactions).toEqual([]);
   });
@@ -319,9 +319,9 @@ describe("Schwab equity award export", () => {
     expect(result.problems).toEqual([]);
     expect(summary(result).slice(0, 4)).toEqual([
       [TransactionType.DEPOSIT, "1800", "2013-03-25T11:00:00.000Z"],
-      [TransactionType.BUY, "-1800", "2013-03-25T11:00:01.000Z"],
+      [TransactionType.BUY, "-1800", "2013-03-25T11:05:00.000Z"],
       [TransactionType.DEPOSIT, "550", "2013-04-25T11:00:00.000Z"],
-      [TransactionType.BUY, "-550", "2013-04-25T11:00:01.000Z"]
+      [TransactionType.BUY, "-550", "2013-04-25T11:05:00.000Z"]
     ]);
     const buy = result.transactions[1];
     expect(buy.quantity).toBe("20");
@@ -398,7 +398,7 @@ describe("Schwab equity award export", () => {
     expect(result.problems).toEqual([]);
     expect(summary(result).slice(0, 2)).toEqual([
       [TransactionType.DEPOSIT, "240", "2013-02-27T12:00:00.000Z"],
-      [TransactionType.BUY, "-240", "2013-02-27T12:00:01.000Z"]
+      [TransactionType.BUY, "-240", "2013-02-27T12:05:00.000Z"]
     ]);
     expect(result.positions[0].quantity.toFixed()).toBe("13.5");
   });
@@ -425,7 +425,7 @@ describe("Schwab equity award export", () => {
 
     expect(summary(result)).toEqual([
       [TransactionType.DEPOSIT, "2.63", "2013-03-31T10:00:00.000Z"],
-      [TransactionType.INTEREST, "0.04", "2013-04-01T12:00:00.000Z"]
+      [TransactionType.INTEREST, "0.04", "2013-04-01T12:25:00.000Z"]
     ]);
     expect(result.transactions[0].externalId).toBe("schwab:schwab:brokerage:opening-cash:2013-03-31");
     expect(result.transactions[0].metadata).toEqual({
@@ -444,14 +444,14 @@ describe("Schwab equity award export", () => {
 });
 
 describe("Schwab award sales over several lots", () => {
-  it("prices a sale of two lots at their average and takes each lot's shares", () => {
+  it("prices a sale of two lots sold at different prices at their exact average, and takes each lot's shares", () => {
     const result = parseSchwabExports(
       {
         awards: awards(
-          award({ Date: "07/01/2013", Action: "Sale", Symbol: "ACME", Description: "Share Sale", Quantity: "15", FeesAndCommissions: "$0.13", DisbursementElection: "Cash", Amount: "$1,689.87" }),
+          award({ Date: "07/01/2013", Action: "Sale", Symbol: "ACME", Description: "Share Sale", Quantity: "16", FeesAndCommissions: "$0.13", DisbursementElection: "Cash", Amount: "$1,803.87" }),
           award({ VestDate: "03/25/2013", VestFairMarketValue: "$90.00", Type: "RS", Shares: "10", SalePrice: "$112.00", GrantId: "A1", TotalCostBasis: "$900.00", RealizedGainLoss: "$220.00", HoldingPeriod: "Short Term" }),
-          award({ VestDate: "04/25/2013", VestFairMarketValue: "$100.00", Type: "RS", Shares: "5", SalePrice: "$114.00", GrantId: "A1", TotalCostBasis: "$500.00", RealizedGainLoss: "$70.00", HoldingPeriod: "Short Term" }),
-          ...deposit("04/29/2013", "04/25/2013", "5", "$100.00"),
+          award({ VestDate: "04/25/2013", VestFairMarketValue: "$100.00", Type: "RS", Shares: "6", SalePrice: "$114.00", GrantId: "A1", TotalCostBasis: "$600.00", RealizedGainLoss: "$84.00", HoldingPeriod: "Short Term" }),
+          ...deposit("04/29/2013", "04/25/2013", "6", "$100.00"),
           ...deposit("03/28/2013", "03/25/2013", "10", "$90.00")
         )
       },
@@ -460,7 +460,9 @@ describe("Schwab award sales over several lots", () => {
 
     expect(result.problems).toEqual([]);
     const sell = result.transactions.find((tx) => tx.type === TransactionType.SELL);
-    expect(sell).toMatchObject({ amount: "1689.87", quantity: "15", fees: "0.13", price: "112.666667" });
+    // (10 x 112 + 6 x 114) / 16 = 112.75, exactly.
+    expect(sell).toMatchObject({ amount: "1803.87", quantity: "16", fees: "0.13", price: "112.75" });
+    expect((sell?.metadata as { schwab: { rule: string } }).schwab.rule).toMatch(/^Sale of lots Schwab sold at different prices: the price is their average per share/);
     expect(result.positions[0].quantity.toFixed()).toBe("0");
   });
 
@@ -574,14 +576,290 @@ describe("Schwab profile and offline check", () => {
   it("names every difference from the expected closing state", () => {
     const result = checkSchwabExports({ brokerage: file }, { ...profile, expected: { ...profile.expected!, cash: "499.99", positions: { WIDG: "9", ACME: "1" } } });
     expect(result.problems).toEqual([
-      "after the last row cash is 500.00, expected 499.99 (a synthetic statement)",
-      "after the last row WIDG is 10, expected 9 (a synthetic statement)",
-      "after the last row ACME is 0, expected 1 (a synthetic statement)"
+      "on 2013-03-31 cash is 500.00, expected 499.99 (a synthetic statement)",
+      "on 2013-03-31 WIDG is 10, expected 9 (a synthetic statement)",
+      "on 2013-03-31 ACME is 0, expected 1 (a synthetic statement)"
     ]);
   });
 
   it("refuses cash that goes negative with no rule to explain it", () => {
     const result = checkSchwabExports({ brokerage: brokerage(["03/04/2013", "Buy", "WIDG", "WIDGET CO", "10", "$50.00", "", "-$500.00"]) }, { ...profile, expected: undefined });
     expect(result.problems).toEqual(["cash falls to -500.00 on 2013-03-04; a deposit, sale, or the opening cash is missing"]);
+  });
+});
+
+describe("Schwab vests are valued from a vest of their own security", () => {
+  const twoSecurities = awards(
+    ...deposit("05/09/2013", "05/07/2013", "1", "$20.00", "W1").map((row) => row.replace('"ACME"', '"WIDG"')),
+    ...deposit("05/07/2013", "05/05/2013", "1", "$100.00", "A1")
+  );
+
+  it("takes a delivery's date and value from its own security's vest, not a nearer vest of another", () => {
+    const result = parseSchwabExports(
+      { awards: twoSecurities, brokerage: brokerage(["05/08/2013", "Stock Plan Activity", "ACME", "ACME INC", "10", "", "", ""]) },
+      options
+    );
+    expect(result.problems).toEqual([]);
+    const delivered = result.transactions.filter((tx) => (tx.metadata as { schwab: { file: string } }).schwab.file === "brokerage");
+    expect(delivered.map((tx) => [tx.type, tx.amount, tx.tradeDate.toISOString().slice(0, 10)])).toEqual([
+      [TransactionType.DEPOSIT, "1000", "2013-05-05"],
+      [TransactionType.BUY, "-1000", "2013-05-05"]
+    ]);
+  });
+
+  it("refuses a delivery with no vest of its own security to pair with", () => {
+    const result = parseSchwabExports(
+      { awards: twoSecurities, brokerage: brokerage(["05/08/2013", "Stock Plan Activity", "WIDG", "WIDGET CO", "10", "", "", ""]) },
+      { ...options, instruments: { ...options.instruments } }
+    );
+    // WIDG vested on 05/07 (within the window): that pairs. A third security with no vest does not.
+    expect(result.problems).toEqual([]);
+    const third = parseSchwabExports(
+      { awards: twoSecurities, brokerage: brokerage(["05/08/2013", "Stock Plan Activity", "GIZM", "GIZMO CO", "10", "", "", ""]) },
+      { ...options, instruments: { ...options.instruments, GIZM: { exchange: "NYSE" } } }
+    );
+    expect(third.problems).toEqual([
+      "brokerage line 2: no fair market value for a vest of GIZM delivered on 2013-05-08; add its vest date to vestFairMarketValues in the profile"
+    ]);
+    expect(third.transactions.filter((tx) => tx.instrument?.symbol === "GIZM")).toEqual([]);
+  });
+
+  it("refuses a delivery that two vests of its security could be", () => {
+    const result = parseSchwabExports(
+      { brokerage: brokerage(["05/08/2013", "Stock Plan Activity", "ACME", "ACME INC", "10", "", "", ""]) },
+      { ...options, vestFairMarketValues: { "2013-05-01": "90", "2013-05-06": "95" } }
+    );
+    expect(result.problems).toEqual([
+      "brokerage line 2: ACME vested on 2013-05-01 and 2013-05-06, both within 10 days before the delivery on 2013-05-08; cannot tell which vest it is"
+    ]);
+  });
+
+  it("lets two securities vest on one day at their own values, and asks whose a bare profile price is", () => {
+    const sameDay = awards(
+      ...deposit("05/09/2013", "05/07/2013", "1", "$20.00", "W1").map((row) => row.replace('"ACME"', '"WIDG"')),
+      ...deposit("05/09/2013", "05/07/2013", "1", "$100.00", "A1")
+    );
+    expect(parseSchwabExports({ awards: sameDay }, options).problems).toEqual([]);
+
+    const bare = parseSchwabExports({ awards: sameDay }, { ...options, vestFairMarketValues: { "2013-06-07": "101" } });
+    expect(bare.problems).toEqual(['vestFairMarketValues 2013-06-07: the exports deliver vests of 2 securities; name the security, as { "<Symbol>": "<price>" }']);
+    const named = parseSchwabExports(
+      { awards: sameDay, brokerage: brokerage(["06/10/2013", "Stock Plan Activity", "WIDG", "WIDGET CO", "2", "", "", ""]) },
+      { ...options, vestFairMarketValues: { "2013-06-07": { WIDG: "21" } } }
+    );
+    expect(named.problems).toEqual([]);
+    expect(named.vests.at(-1)).toMatchObject({ vestDate: "2013-06-07", file: "brokerage", valueSource: "profile" });
+    expect(named.vests.at(-1)?.fairMarketValue.toFixed()).toBe("21");
+  });
+});
+
+describe("Schwab vest tax", () => {
+  const lapse = (amount: string) => ["04/30/2013", "Journal", "", "Gencash transaction for SPS RS Lapse Tax", "", "", "", amount];
+
+  it("refuses tax on a vest that is not less than the vest's value", () => {
+    const result = parseSchwabExports(
+      { brokerage: brokerage(["04/30/2013", "Stock Plan Activity", "ACME", "ACME INC", "1", "", "", ""], lapse("-$120.00")) },
+      { ...options, openingCash: { date: "2013-01-01", amount: "500", evidence: "synthetic" }, vestFairMarketValues: { "2013-04-25": "100" } }
+    );
+    expect(result.problems).toEqual(["brokerage line 3: the tax taken (120.00) is not less than the value of the vest it is for (100.00)"]);
+    expect(result.transactions.filter((tx) => tx.type === TransactionType.DEPOSIT && String(tx.amount).startsWith("-"))).toEqual([]);
+  });
+
+  it("pairs a day's tax journals with deliveries by their value, not their share count", () => {
+    // 10 ACME at 100 (1,000) and 30 WIDG at 20 (600), each taxed at 35%.
+    const result = parseSchwabExports(
+      {
+        brokerage: brokerage(
+          ["04/30/2013", "Stock Plan Activity", "ACME", "ACME INC", "10", "", "", ""],
+          ["04/30/2013", "Stock Plan Activity", "WIDG", "WIDGET CO", "30", "", "", ""],
+          lapse("-$350.00"),
+          lapse("-$210.00")
+        )
+      },
+      { ...options, vestFairMarketValues: { "2013-04-25": { ACME: "100", WIDG: "20" } } }
+    );
+    expect(result.problems).toEqual([]);
+    expect(result.transactions.filter((tx) => tx.type === TransactionType.DEPOSIT).map((tx) => tx.amount)).toEqual(["650", "390"]);
+    expect(result.lapseTaxRates.map((entry) => entry.rate.toFixed(2))).toEqual(["0.35", "0.35"]);
+  });
+
+  it("refuses to choose between two deliveries of equal value given different tax", () => {
+    const result = parseSchwabExports(
+      {
+        brokerage: brokerage(
+          ["04/30/2013", "Stock Plan Activity", "ACME", "ACME INC", "10", "", "", ""],
+          ["04/30/2013", "Stock Plan Activity", "ACME", "ACME INC", "10", "", "", ""],
+          lapse("-$350.00"),
+          lapse("-$300.00")
+        )
+      },
+      { ...options, vestFairMarketValues: { "2013-04-25": "100" } }
+    );
+    expect(result.problems).toEqual(["brokerage line 3: deliveries of equal value on 2013-04-30 had different tax taken; cannot tell which tax is whose"]);
+  });
+});
+
+describe("Schwab rows are checked against what they state", () => {
+  it("refuses a dollar export loaded into an account in another currency", () => {
+    const result = parseSchwabExports(
+      { brokerage: brokerage(["06/10/2013", "Qualified Dividend", "WIDG", "WIDGET CO", "", "", "", "$100.00"]) },
+      { ...options, account: { ...account, currency: "GBP" } }
+    );
+    expect(result.problems).toEqual(["the exports write their amounts in dollars ($); the profile's account is in GBP"]);
+  });
+
+  it("refuses a date that is not on the calendar", () => {
+    expect(() =>
+      parseSchwabExports({ brokerage: brokerage(["02/30/2024", "Credit Interest", "", "SCHWAB1 INT", "", "", "", "$1.00"]) }, options)
+    ).toThrow('brokerage line 2: "02/30/2024" is not a day on the calendar');
+    expect(schwabProfileSchema.shape.expected.unwrap().shape.asOf.safeParse("2024-02-30").success).toBe(false);
+  });
+
+  it.each([
+    ["Credit Interest", "", "-$1.00", "Credit Interest needs a positive amount and no quantity, price, or fee"],
+    ["Qualified Dividend", "", "-$1.00", "Qualified Dividend needs a positive amount and no quantity, price, or fee"],
+    ["Foreign Tax Paid", "", "$1.00", "Foreign Tax Paid needs a negative amount and no quantity, price, or fee"],
+    ["NRA Tax Adj", "", "$1.00", "NRA Tax Adj needs a negative amount and no quantity, price, or fee"],
+    ["Service Fee", "", "$15.00", "Service Fee needs a negative amount and no quantity, price, or fee"],
+    ["Wire Sent", "", "$15.00", "Wire Sent needs a negative amount and no quantity, price, or fee"],
+    ["MoneyLink Transfer", "", "$0.00", "MoneyLink Transfer needs a non-zero amount and no quantity, price, or fee"],
+    ["Credit Interest", "3", "$1.00", "Credit Interest needs a positive amount and no quantity, price, or fee"]
+  ])("refuses a %s whose amount or quantity contradicts the action (case %#)", (action, quantity, amount, message) => {
+    const result = parseSchwabExports({ brokerage: brokerage(["06/10/2013", action, "WIDG", "WIDGET CO", quantity, "", "", amount]) }, options);
+    expect(result.problems).toEqual([`brokerage line 2: ${message}`]);
+    expect(result.transactions).toEqual([]);
+  });
+
+  it("refuses award rows whose sign contradicts the action", () => {
+    const result = parseSchwabExports(
+      {
+        awards: awards(
+          award({ Date: "06/10/2013", Action: "Dividend", Symbol: "ACME", Description: "Credit", Amount: "-$4.00" }),
+          award({ Date: "06/10/2013", Action: "Tax Withholding", Symbol: "ACME", Description: "Debit", Amount: "$0.60" }),
+          award({ Date: "06/11/2013", Action: "Journal", Symbol: "ACME", Description: "Journal To Account ...111", Amount: "$5.00" })
+        )
+      },
+      options
+    );
+    expect(result.problems).toEqual([
+      "award line 2: Dividend needs a positive amount and no quantity",
+      "award line 3: Tax Withholding needs a negative amount and no quantity",
+      'award line 4: journal "Journal To Account ...111" is not a movement of shares, or of cash out, to the brokerage account'
+    ]);
+  });
+
+  it("compares expected with the state on its own date, and counts the rows after it", () => {
+    const profile: SchwabProfile = {
+      account: { institutionSlug: "schwab", durableKey: "brokerage", name: "Schwab", accountType: "GIA", currency: "USD" },
+      instruments: { WIDG: { exchange: "NYSE" } },
+      expected: { asOf: "2013-03-02", source: "a synthetic statement", cash: "1000", positions: {} }
+    };
+    const file = brokerage(
+      ["03/01/2013", "MoneyLink Transfer", "", "Tfr SOME BANK", "", "", "", "$1,000.00"],
+      ["03/04/2013", "Buy", "WIDG", "WIDGET CO", "10", "$50.00", "", "-$500.00"]
+    );
+    const result = checkSchwabExports({ brokerage: file }, profile);
+    expect(result.problems).toEqual([]);
+    expect(result.rowsAfterExpected).toBe(1);
+    // The same expected placed after the purchase no longer agrees.
+    expect(checkSchwabExports({ brokerage: file }, { ...profile, expected: { ...profile.expected!, asOf: "2013-03-04" } }).problems).toEqual([
+      "on 2013-03-04 cash is 500.00, expected 1000 (a synthetic statement)",
+      "on 2013-03-04 WIDG is 10, expected 0 (a synthetic statement)"
+    ]);
+  });
+
+  it("refuses a reinvestment whose amount is not its shares at its price", () => {
+    const result = parseSchwabExports(
+      { brokerage: brokerage(["09/15/2012", "Reinvest Shares", "WIDG", "WIDGET CO", "1", "$10.00", "", "-$100.00"]) },
+      options
+    );
+    expect(result.problems).toEqual(["brokerage line 2: quantity times price plus fees is -10.00, not -100"]);
+    expect(result.transactions).toEqual([]);
+  });
+
+  it("cancels a fee only against an entry that says it waives one", () => {
+    const result = parseSchwabExports(
+      {
+        brokerage: brokerage(
+          ["03/06/2013", "Service Fee", "", "WIRED FUNDS FEE", "", "", "", "-$15.00"],
+          ["03/06/2013", "Misc Cash Entry", "", "CASH ADJUSTMENT", "", "", "", "$15.00"]
+        )
+      },
+      options
+    );
+    expect(result.brokerage?.heldOut).toEqual([]);
+    expect(result.transactions.map((tx) => [tx.type, tx.amount])).toEqual([[TransactionType.FEE, "-15"]]);
+    expect(result.problems).toEqual(['brokerage line 3: unsupported action "Misc Cash Entry"']);
+  });
+});
+
+describe("Schwab values are exact", () => {
+  it("deposits the exact value of a tiny vest instead of rounding it to nothing", () => {
+    const result = parseSchwabExports(
+      { brokerage: brokerage(["04/30/2013", "Stock Plan Activity", "ACME", "ACME INC", "0.001", "", "", ""]) },
+      { ...options, vestFairMarketValues: { "2013-04-25": "1" } }
+    );
+    expect(result.problems).toEqual([]);
+    expect(result.transactions.map((tx) => [tx.type, tx.amount])).toEqual([
+      [TransactionType.DEPOSIT, "0.001"],
+      [TransactionType.BUY, "-0.001"]
+    ]);
+  });
+
+  it("refuses a vest value with more decimal places than the ledger stores", () => {
+    const result = parseSchwabExports(
+      { brokerage: brokerage(["04/30/2013", "Stock Plan Activity", "ACME", "ACME INC", "0.0000001", "", "", ""]) },
+      { ...options, vestFairMarketValues: { "2013-04-25": "1.000000000001" } }
+    );
+    expect(result.problems).toEqual([
+      "brokerage line 2: 0.0000001 shares at 1.000000000001 is 0.0000001000000000001, more than 12 decimal places, which the ledger cannot store exactly"
+    ]);
+    expect(result.transactions).toEqual([]);
+  });
+
+  it("gives a sale of lots at one price that price, and refuses lots at different prices whose average is not exact", () => {
+    const sale = (prices: [string, string]) =>
+      parseSchwabExports(
+        {
+          awards: awards(
+            award({ Date: "07/01/2013", Action: "Sale", Symbol: "ACME", Description: "Share Sale", Quantity: "3", Amount: "$31.00" }),
+            award({ VestDate: "03/25/2013", VestFairMarketValue: "$9.00", Type: "RS", Shares: "1", SalePrice: prices[0], GrantId: "A1" }),
+            award({ VestDate: "04/25/2013", VestFairMarketValue: "$9.00", Type: "RS", Shares: "2", SalePrice: prices[1], GrantId: "A1" }),
+            ...deposit("04/29/2013", "04/25/2013", "2", "$9.00"),
+            ...deposit("03/28/2013", "03/25/2013", "1", "$9.00")
+          )
+        },
+        options
+      );
+    expect(sale(["$11.00", "$10.00"]).problems).toEqual([
+      "award line 2: its lots were sold at different prices whose average per share has more than 12 decimal places"
+    ]);
+    const single = sale(["$10.3333", "$10.3333"]);
+    expect(single.transactions.find((tx) => tx.type === TransactionType.SELL)?.price).toBe("10.3333");
+  });
+});
+
+describe("Schwab rows keep their identity and time whatever else the export holds", () => {
+  const rows = [
+    ["06/10/2013", "Qualified Dividend", "WIDG", "WIDGET CO", "", "", "", "$10.00"],
+    ["06/10/2013", "Buy", "WIDG", "WIDGET CO", "1", "$50.00", "", "-$50.00"],
+    ["06/10/2013", "Buy", "WIDG", "WIDGET CO", "2", "$50.00", "", "-$100.00"],
+    ["06/10/2013", "Credit Interest", "", "SCHWAB1 INT", "", "", "", "$0.10"]
+  ];
+  const identities = (content: string) =>
+    new Map(parseSchwabExports({ brokerage: content }, options).transactions.map((tx) => [tx.externalId, tx.tradeDate.toISOString()]));
+
+  it("gives each row the same identity and time when the export is re-ordered", () => {
+    const forward = identities(brokerage(...rows));
+    const swapped = identities(brokerage(rows[0], rows[2], rows[1], rows[3]));
+    expect(forward.size).toBe(4);
+    expect(swapped).toEqual(forward);
+  });
+
+  it("keeps every row's identity and time when a newer export adds a row on the same day", () => {
+    const before = identities(brokerage(...rows.slice(1)));
+    const after = identities(brokerage(rows[0], ["06/10/2013", "Buy", "WIDG", "WIDGET CO", "3", "$50.00", "", "-$150.00"], ...rows.slice(1)));
+    for (const [id, time] of before) expect(after.get(id)).toBe(time);
+    expect(after.size).toBe(before.size + 2);
   });
 });

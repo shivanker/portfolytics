@@ -23,15 +23,19 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  *     Credit Interest                   -> INTEREST
  *     MoneyLink Transfer, Wire Sent     -> WITHDRAWAL or DEPOSIT by sign
  *     Stock Plan Activity               -> DEPOSIT + BUY: a vest delivered here, dated the
- *                                          vest date at that date's fair market value. The
- *                                          deposit is the value less the tax taken on the
- *                                          vest; the purchase is the whole value.
+ *                                          vest date at the fair market value of a vest of
+ *                                          the same security that date (exactly one such
+ *                                          vest in the days before; none or two is a
+ *                                          problem). The deposit is the value less the tax
+ *                                          taken on the vest; the purchase is the whole
+ *                                          value.
  *     Journal "... RS Lapse Tax"        -> no row: tax on a vest, taken from the account. It
  *                                          was never the account holder's money, so it
  *                                          comes off the vest's deposit. Cash is short by it
  *                                          from the vest date until the sale.
  *     Journal named in `externalJournals` -> WITHDRAWAL or DEPOSIT by sign
- *     Service Fee                       -> FEE, unless waived the same day
+ *     Service Fee                       -> FEE, unless an entry that says it waives the fee
+ *                                          gives it back the same day
  *   awards
  *     Deposit                           -> DEPOSIT + BUY on the vest date at Schwab's value
  *     Sale                              -> SELL
@@ -45,9 +49,18 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  *
  * Nothing is repaired to make it importable: a cell that is not a plain dollar figure, a figure
  * with more than twelve decimal places (more than the ledger stores exactly), a row whose cells
- * do not line up with the header, or a date that is not MM/DD/YYYY refuses the file, and an
- * instrument identity in the profile that is not of the shape `src/lib/ledger/identifiers.ts`
- * requires is a problem. Pure: no database, network, or logging.
+ * do not line up with the header, or a date that is not an MM/DD/YYYY day on the calendar
+ * refuses the file. A problem stops the import: an instrument identity in the profile that is
+ * not of the shape `src/lib/ledger/identifiers.ts` requires, an amount or quantity whose sign
+ * contradicts its action, an export written in dollars loaded into an account in another
+ * currency, tax on a vest that is not less than the vest's value, and a vest value or sale price
+ * that would have to be rounded to fit the ledger.
+ *
+ * A row's identity is its file, the facts it states, and its place among identical rows; its
+ * time is its date, its file's hour, its type's block of minutes, and that same place (see
+ * `emitter`). Neither depends on the other rows of the export, so a re-ordered export or a newer
+ * one with more rows gives every row it shares with an older one the same identity and time.
+ * Pure: no database, network, or logging.
  */
 export const SCHWAB_PROVIDER = "schwab-export";
 
@@ -65,9 +78,11 @@ export type SchwabImportOptions = {
   awardsRef?: string;
   /**
    * Fair market value per share for vest dates the award export does not list (vests
-   * delivered straight to the brokerage account). Checked against the tax taken on them.
+   * delivered straight to the brokerage account), by vest date: a price, when the exports
+   * deliver vests of one security, or `{ "<Symbol>": "<price>" }`. Checked against the tax
+   * taken on them.
    */
-  vestFairMarketValues?: Record<string, string>;
+  vestFairMarketValues?: Record<string, string | Record<string, string>>;
   /** Brokerage journals that left or entered the portfolio, by exact Description. */
   externalJournals?: Record<string, string>;
   /** Cash the account held before its export begins, and how that is known. */
@@ -175,6 +190,36 @@ const DIVIDEND_ACTIONS = new Set(["Qualified Dividend", "Qual Div Reinvest"]);
 const DIVIDEND_TAX_ACTIONS = new Set(["NRA Tax Adj", "Foreign Tax Paid"]);
 const EXTERNAL_TRANSFER_ACTIONS = new Set(["MoneyLink Transfer", "Wire Sent"]);
 const LAPSE_TAX = /^Gencash transaction for SPS RS Lapse/i;
+/** How a brokerage "Misc Cash Entry" says it waives a fee. */
+const WAIVER = /\bWAIVE/i;
+/** The columns that hold money; Schwab writes them with a dollar sign. */
+const MONEY_COLUMNS = ["Amount", "Price", "Fees & Comm", "FeesAndCommissions", "VestFairMarketValue", "SalePrice"];
+/**
+ * The minute within its file's hour at which each type of row sits: money arrives, shares are
+ * bought before any are sold (a vest sold the day it vests), then income, charges, and money
+ * leaving. Each block holds `SLOT_SECONDS` identical rows.
+ */
+const SLOT_MINUTE: Record<TransactionType, number> = {
+  [TransactionType.DEPOSIT]: 0,
+  [TransactionType.TRANSFER_IN]: 0,
+  [TransactionType.VEST]: 0,
+  [TransactionType.BUY]: 5,
+  [TransactionType.SELL]: 10,
+  [TransactionType.DIVIDEND]: 15,
+  [TransactionType.TAX]: 20,
+  [TransactionType.INTEREST]: 25,
+  [TransactionType.FEE]: 30,
+  [TransactionType.WITHDRAWAL]: 35,
+  [TransactionType.TRANSFER_OUT]: 35,
+  [TransactionType.FX]: 40,
+  [TransactionType.SPLIT]: 40,
+  [TransactionType.ADJUSTMENT]: 40,
+  [TransactionType.UNKNOWN]: 40
+};
+const SLOT_SECONDS = 5 * 60;
+
+type RowId = { id: string; occurrence: number };
+
 /** Days a vest may precede the day the brokerage account shows its delivery. */
 const VEST_DELIVERY_DAYS = 10;
 /** Days between the two accounts' records of one journal. */
@@ -182,10 +227,19 @@ const JOURNAL_DAYS = 3;
 /** How far one vest's tax rate may sit from the median before its value is doubted. */
 const LAPSE_RATE_TOLERANCE = new Decimal("0.01");
 
+/** True for a YYYY-MM-DD text that names a day on the calendar (not 2024-02-30). */
+function isCalendarDay(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const time = Date.parse(`${iso}T00:00:00Z`);
+  return !Number.isNaN(time) && new Date(time).toISOString().slice(0, 10) === iso;
+}
+
 function isoDate(text: string, what: string): string {
   const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(text.trim());
   if (!match) throw new Error(`${what}: "${text}" is not a MM/DD/YYYY date`);
-  return `${match[3]}-${match[1]}-${match[2]}`;
+  const iso = `${match[3]}-${match[1]}-${match[2]}`;
+  if (!isCalendarDay(iso)) throw new Error(`${what}: "${text}" is not a day on the calendar`);
+  return iso;
 }
 
 /** A dollar figure as Schwab writes it: `-$1,234.56`, `$0.07`, `12.5`, `0.0007`. */
@@ -220,11 +274,6 @@ function identityProblems(instruments: Record<string, SchwabInstrumentHint>): st
     if (!isExchangeCode(hint.exchange)) problems.push(`${label}: the exchange "${hint.exchange.slice(0, 40)}" is not an exchange code (upper-case letters and digits)`);
   }
   return problems;
-}
-
-/** Cash moves in whole cents. */
-function money(value: Decimal): Decimal {
-  return value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 }
 
 function daysBetween(from: string, to: string): number {
@@ -320,34 +369,48 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
     return { symbol, exchange: hint.exchange, figi: hint.figi, isin: hint.isin, name: hint.name, currency };
   }
 
+  /**
+   * A vest's or an arrival's value: shares times price, exactly. A value the ledger cannot store
+   * exactly (more than twelve decimal places) is a problem rather than a rounded deposit.
+   */
+  function exactValue(quantity: Decimal, price: Decimal, what: string): Decimal | null {
+    const value = quantity.mul(price);
+    if (value.decimalPlaces() > STORED_DECIMAL_PLACES) {
+      problems.push(`${what}: ${quantity.toFixed()} shares at ${price.toFixed()} is ${value.toFixed()}, more than ${STORED_DECIMAL_PLACES} decimal places, which the ledger cannot store exactly`);
+      return null;
+    }
+    return value;
+  }
+
   function emitter(file: SchwabFile, hour: string) {
     const transactions: CanonicalTransaction[] = [];
     const heldOut: SchwabHeldOut[] = [];
-    const emittedOnDate = new Map<string, number>();
     const occurrences = new Map<string, number>();
 
     /**
-     * One second per ledger row keeps the file's order within a day. The award export's rows
-     * come an hour before the brokerage export's, so shares exist before they are sold.
+     * A row's time depends only on what it states: its date, the hour of its file (the award
+     * export's rows come an hour before the brokerage export's, so shares exist before they are
+     * sold), the block of minutes of its type (money in, then purchases, then sales, then income
+     * and charges, then money out), and its place among identical rows. A row added to a day by
+     * a newer export, or a re-ordered export, leaves every other row's time as it was.
      */
-    function nextTime(date: string): Date {
-      const index = emittedOnDate.get(date) ?? 0;
-      emittedOnDate.set(date, index + 1);
-      if (index >= 3600) throw new Error(`${file}: too many rows on ${date}`);
-      return new Date(Date.parse(`${date}T${hour}:00:00Z`) + index * 1000);
+    function timeOf(date: string, type: TransactionType, occurrence: number): Date {
+      if (occurrence > SLOT_SECONDS) throw new Error(`${file}: more than ${SLOT_SECONDS} identical rows on ${date}`);
+      return new Date(Date.parse(`${date}T${hour}:00:00Z`) + (SLOT_MINUTE[type] * 60 + occurrence - 1) * 1000);
     }
 
     /** Stable across re-exports: the row's own facts, plus a counter for identical rows. */
-    function rowId(facts: Array<string | null | undefined>): string {
+    function rowId(facts: Array<string | null | undefined>): RowId {
       const key = facts.map((fact) => fact ?? "").join(":");
       const occurrence = (occurrences.get(key) ?? 0) + 1;
       occurrences.set(key, occurrence);
-      return `schwab:${accountKey}:${file}:${key}:${occurrence}`;
+      return { id: `schwab:${accountKey}:${file}:${key}:${occurrence}`, occurrence };
     }
 
     function emit(
       source: { line: number; record: Record<string, unknown> },
-      externalId: string,
+      row: RowId,
+      suffix: string,
       date: string,
       fields: Pick<CanonicalTransaction, "type" | "amount" | "description"> &
         Partial<Pick<CanonicalTransaction, "quantity" | "price" | "fees" | "taxes" | "instrument">>,
@@ -357,11 +420,11 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
       transactions.push({
         source: TransactionSource.CSV,
         account,
-        tradeDate: nextTime(date),
+        tradeDate: timeOf(date, fields.type, row.occurrence),
         currency,
         fees: "0",
         taxes: "0",
-        externalId,
+        externalId: `${row.id}${suffix}`,
         metadata: { schwab: { file, line: source.line, row: source.record, rule, ...evidence } },
         ...fields
       });
@@ -374,7 +437,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
      */
     function arrive(
       source: { line: number; record: Record<string, unknown> },
-      id: string,
+      id: RowId,
       date: string,
       symbol: string,
       quantity: Decimal,
@@ -384,25 +447,28 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
       tax?: { line: number; amount: Decimal; record: Record<string, unknown> }
     ) {
       const instrument = instrumentFor(symbol, `${file} line ${source.line}`);
-      const value = money(quantity.mul(price));
+      const value = exactValue(quantity, price, `${file} line ${source.line}`);
+      if (!value) return;
       if (tax) {
         emit(
           source,
-          `${id}:deposit`,
+          id,
+          ":deposit",
           date,
           {
             type: TransactionType.DEPOSIT,
             amount: value.minus(tax.amount).toFixed(),
-            description: `${what}: value of ${quantity.toFixed()} ${symbol} at ${price.toFixed()} (${value.toFixed(2)}) less ${tax.amount.toFixed(2)} tax taken on the vest`
+            description: `${what}: value of ${quantity.toFixed()} ${symbol} at ${price.toFixed()} (${value.toFixed()}) less ${tax.amount.toFixed(2)} tax taken on the vest`
           },
           `Shares arrived with no cash paid: deposit of their value after the tax Schwab took on the vest (line ${tax.line}), then the purchase at the whole value. ` +
             `Cash is short by the tax until the shares are sold. ${priceRule}`,
-          { vestValue: value.toFixed(2), vestTax: { line: tax.line, amount: tax.amount.toFixed(2), row: tax.record } }
+          { vestValue: value.toFixed(), vestTax: { line: tax.line, amount: tax.amount.toFixed(2), row: tax.record } }
         );
       } else {
         emit(
           source,
-          `${id}:deposit`,
+          id,
+          ":deposit",
           date,
           { type: TransactionType.DEPOSIT, amount: value.toFixed(), description: `${what}: value of ${quantity.toFixed()} ${symbol} at ${price.toFixed()}` },
           `Shares arrived with no cash paid: deposit of their value, then the purchase. ${priceRule}`
@@ -410,7 +476,8 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
       }
       emit(
         source,
-        `${id}:buy`,
+        id,
+        ":buy",
         date,
         {
           type: TransactionType.BUY,
@@ -431,32 +498,62 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
     return { transactions, heldOut, emit, arrive, holdOut, rowId };
   }
 
-  // ---- Fair market values per vest date: the award export's, then the profile's. ----
+  // ---- Currency: an export that writes "$" states dollars, whatever the profile says. ----
+  const records = [...(brokerageRows ?? []).map((row) => row.record), ...(awardEvents ?? []).flatMap((event) => [event.record, ...event.lots])];
+  if (records.some((record) => MONEY_COLUMNS.some((column) => (record[column] ?? "").includes("$"))) && currency !== "USD") {
+    problems.push(`the exports write their amounts in dollars ($); the profile's account is in ${currency}`);
+  }
+
+  // ---- Fair market values per security and vest date: the award export's, then the profile's. ----
+  const valueKey = (symbol: string, date: string) => `${symbol} ${date}`;
   const fairMarketValues = new Map<string, { value: Decimal; source: "awards" | "profile" }>();
+  function addValue(symbol: string, date: string, value: Decimal, source: "awards" | "profile", what: string) {
+    const key = valueKey(symbol, date);
+    const known = fairMarketValues.get(key);
+    if (!known) fairMarketValues.set(key, { value, source });
+    else if (!known.value.eq(value)) {
+      problems.push(
+        source === "profile"
+          ? `${what}: the profile says ${value.toFixed()}, the award export ${known.value.toFixed()}`
+          : `${what}: ${symbol} vested on ${date} at two fair market values (${known.value.toFixed()}, ${value.toFixed()})`
+      );
+    }
+  }
   for (const event of awardEvents ?? []) {
     if (event.action !== "Deposit") continue;
     for (const lot of event.lots) {
       if (!lot.VestDate || !lot.VestFairMarketValue) continue;
       const what = `award line ${event.line}`;
-      const date = isoDate(lot.VestDate, what);
       const value = number(lot.VestFairMarketValue, what) as Decimal;
-      const known = fairMarketValues.get(date);
-      if (known && !known.value.eq(value)) problems.push(`${what}: vest date ${date} has two fair market values (${known.value.toFixed()}, ${value.toFixed()})`);
-      fairMarketValues.set(date, { value, source: "awards" });
+      if (!value.gt(0)) problems.push(`${what}: the vest fair market value ${value.toFixed()} is not positive`);
+      else addValue(event.symbol, isoDate(lot.VestDate, what), value, "awards", what);
     }
   }
-  for (const [date, text] of Object.entries(options.vestFairMarketValues ?? {})) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`vestFairMarketValues: "${date}" is not a YYYY-MM-DD date`);
-    const value = number(text, `vestFairMarketValues ${date}`);
-    if (!value || !value.gt(0)) throw new Error(`vestFairMarketValues ${date}: needs a positive value`);
-    const known = fairMarketValues.get(date);
-    if (known && !known.value.eq(value)) {
-      problems.push(`vestFairMarketValues ${date}: the profile says ${value.toFixed()}, the award export ${known.value.toFixed()}`);
-    } else if (!known) {
-      fairMarketValues.set(date, { value, source: "profile" });
+  // The securities the exports deliver vests of. A bare price in the profile is for the one
+  // security there is; with more than one, the profile must say whose price it is.
+  const planSymbols = new Set([
+    ...(awardEvents ?? []).filter((event) => event.action === "Deposit").map((event) => event.symbol),
+    ...(brokerageRows ?? []).filter((row) => row.action === "Stock Plan Activity").map((row) => row.symbol)
+  ]);
+  for (const [date, entry] of Object.entries(options.vestFairMarketValues ?? {})) {
+    if (!isCalendarDay(date)) throw new Error(`vestFairMarketValues: "${date}" is not a YYYY-MM-DD day on the calendar`);
+    let prices: Array<[string, string]>;
+    if (typeof entry !== "string") prices = Object.entries(entry);
+    else if (planSymbols.size > 1) {
+      problems.push(`vestFairMarketValues ${date}: the exports deliver vests of ${planSymbols.size} securities; name the security, as { "<Symbol>": "<price>" }`);
+      continue;
+    } else prices = planSymbols.size ? [[[...planSymbols][0], entry]] : [];
+    for (const [symbol, text] of prices) {
+      const value = number(text, `vestFairMarketValues ${date}`);
+      if (!value || !value.gt(0)) throw new Error(`vestFairMarketValues ${date}: needs a positive value`);
+      addValue(symbol, date, value, "profile", `vestFairMarketValues ${date}`);
     }
   }
-  const vestDates = [...fairMarketValues.keys()].sort();
+  const vestDatesOf = new Map<string, string[]>();
+  for (const key of [...fairMarketValues.keys()].sort()) {
+    const [symbol, date] = [key.slice(0, key.lastIndexOf(" ")), key.slice(key.lastIndexOf(" ") + 1)];
+    vestDatesOf.set(symbol, [...(vestDatesOf.get(symbol) ?? []), date]);
+  }
 
   // ---- Award export ----
   const awards = emitter("awards", "11");
@@ -470,9 +567,11 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
     const total = event.lots.reduce((sum, lot) => sum.plus(number(lot.Shares, what) ?? ZERO), ZERO);
     if (!total.eq(quantity)) problems.push(`${what}: its lots add up to ${total.toFixed()}, not ${quantity.toFixed()}`);
     for (const lot of event.lots) {
+      const shares = number(lot.Shares, what);
+      if (!shares?.gt(0)) problems.push(`${what}: a lot needs a positive number of shares`);
       if (!lot.VestDate) continue;
       const key = lotKey(lot.GrantId, isoDate(lot.VestDate, what));
-      lots.set(key, (lots.get(key) ?? ZERO).minus(number(lot.Shares, what) ?? ZERO));
+      lots.set(key, (lots.get(key) ?? ZERO).minus(shares ?? ZERO));
     }
   }
 
@@ -482,12 +581,13 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
     switch (event.action) {
       case "Deposit": {
         const lot = event.lots[0];
-        if (event.lots.length !== 1 || !lot.VestDate || !lot.VestFairMarketValue || !event.quantity?.gt(0)) {
-          problems.push(`${what}: a deposit needs a quantity and one detail line with its vest date and fair market value`);
+        if (event.lots.length !== 1 || !lot.VestDate || !lot.VestFairMarketValue || !event.quantity?.gt(0) || !event.amount.isZero()) {
+          problems.push(`${what}: a deposit needs a quantity, no amount, and one detail line with its vest date and fair market value`);
           break;
         }
         const vestDate = isoDate(lot.VestDate, what);
         const value = number(lot.VestFairMarketValue, what) as Decimal;
+        if (!value.gt(0)) break;
         const key = lotKey(lot.AwardId, vestDate);
         lots.set(key, (lots.get(key) ?? ZERO).plus(event.quantity));
         vests.push({ vestDate, shares: event.quantity, fairMarketValue: value, file: "awards", valueSource: "awards" });
@@ -504,39 +604,60 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
         break;
       }
       case "Sale": {
-        if (!event.quantity?.gt(0) || !event.lots.length) {
-          problems.push(`${what}: a sale needs a quantity and its lots`);
+        if (!event.quantity?.gt(0) || !event.lots.length || !event.amount.gt(0) || event.fee.isNegative()) {
+          problems.push(`${what}: a sale needs a quantity, its lots, a positive amount, and no negative fee`);
           break;
         }
         takeLots(event, what);
-        const gross = event.lots.reduce((sum, lot) => sum.plus((number(lot.Shares, what) ?? ZERO).mul(number(lot.SalePrice, what) ?? ZERO)), ZERO);
+        const lotPrices = event.lots.map((lot) => number(lot.SalePrice, what) ?? ZERO);
+        if (lotPrices.some((price) => !price.gt(0))) {
+          problems.push(`${what}: every lot of a sale needs a positive sale price`);
+          break;
+        }
+        const gross = event.lots.reduce((sum, lot, index) => sum.plus((number(lot.Shares, what) ?? ZERO).mul(lotPrices[index])), ZERO);
         const expected = gross.minus(event.fee);
         if (expected.minus(event.amount).abs().gt(new Decimal("0.01").plus(event.quantity.mul("0.00005")))) {
           problems.push(`${what}: ${event.quantity.toFixed()} shares at the lots' prices less fees is ${expected.toFixed(2)}, not ${event.amount.toFixed()}`);
         }
+        // One price for every lot is the price Schwab states. Lots sold at different prices
+        // have no one price; the row carries their average when it is exact, and says so.
+        const single = lotPrices.every((price) => price.eq(lotPrices[0]));
+        const average = gross.div(event.quantity);
+        if (!single && !(average.decimalPlaces() <= STORED_DECIMAL_PLACES && average.mul(event.quantity).eq(gross))) {
+          problems.push(`${what}: its lots were sold at different prices whose average per share has more than ${STORED_DECIMAL_PLACES} decimal places`);
+          break;
+        }
         awards.emit(
           source,
           awards.rowId([event.date, "Sale", event.symbol, event.quantity.toFixed(), event.amount.toFixed()]),
+          "",
           event.date,
           {
             type: TransactionType.SELL,
             amount: event.amount.toFixed(),
             quantity: event.quantity.toFixed(),
-            price: gross.div(event.quantity).toDecimalPlaces(6).toFixed(),
+            price: (single ? lotPrices[0] : average).toFixed(),
             fees: event.fee.toFixed(),
             description: `Sell ${event.quantity.toFixed()} ${event.symbol}`,
             instrument: instrumentFor(event.symbol, what)
           },
-          "Sale at the price Schwab states; the proceeds stay in the account"
+          single
+            ? "Sale at the price Schwab states for its lots; the proceeds stay in the account"
+            : "Sale of lots Schwab sold at different prices: the price is their average per share (the lots' gross over the shares), exact; the proceeds stay in the account"
         );
         break;
       }
       case "Dividend":
       case "Tax Withholding": {
         const dividend = event.action === "Dividend";
+        if (event.quantity !== null || (dividend ? !event.amount.gt(0) : !event.amount.isNegative())) {
+          problems.push(`${what}: ${event.action} needs ${dividend ? "a positive" : "a negative"} amount and no quantity`);
+          break;
+        }
         awards.emit(
           source,
           awards.rowId([event.date, event.action, event.symbol, event.amount.toFixed()]),
+          "",
           event.date,
           {
             type: dividend ? TransactionType.DIVIDEND : TransactionType.TAX,
@@ -549,15 +670,15 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
         break;
       }
       case "Journal": {
-        if (event.description === "Share Transfer" && event.quantity?.gt(0)) {
+        if (event.description === "Share Transfer" && event.quantity?.gt(0) && event.amount.isZero()) {
           takeLots(event, what);
           awardShareJournals.push(event);
           awards.holdOut(event.line, event.date, event.action, "INTERNAL_SHARES", event.quantity);
-        } else if (options.brokerageRef && event.description === `Journal To Account ${options.brokerageRef}` && !event.amount.isZero()) {
+        } else if (options.brokerageRef && event.description === `Journal To Account ${options.brokerageRef}` && event.amount.isNegative() && event.quantity === null) {
           awardCashJournals.push(event);
           awards.holdOut(event.line, event.date, event.action, "INTERNAL_CASH", null, event.amount);
         } else {
-          problems.push(`${what}: journal "${event.description}" is not a movement to the brokerage account`);
+          problems.push(`${what}: journal "${event.description}" is not a movement of shares, or of cash out, to the brokerage account`);
         }
         break;
       }
@@ -581,11 +702,13 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
   const brokerageFrom = rows.length ? rows.reduce((first, row) => (row.asOf && row.asOf < first ? row.asOf : first), rows[0].posted) : null;
   const brokerageTo = rows.length ? rows[rows.length - 1].posted : null;
 
-  // A fee and the entry that waives it the same day cancel; neither is a ledger row.
+  // A fee and the entry that waives it the same day cancel; neither is a ledger row. The
+  // waiver must say it is one: an unrelated credit of the same amount is not a waiver.
   const waived = new Set<BrokerageRow>();
-  for (const fee of rows.filter((row) => row.action === "Service Fee")) {
+  for (const fee of rows.filter((row) => row.action === "Service Fee" && row.amount.isNegative())) {
     const waiver = rows.find(
-      (row) => row.action === "Misc Cash Entry" && !waived.has(row) && row.posted === fee.posted && row.amount.eq(fee.amount.negated())
+      (row) =>
+        row.action === "Misc Cash Entry" && WAIVER.test(row.description) && !waived.has(row) && row.posted === fee.posted && row.amount.eq(fee.amount.negated())
     );
     if (waiver) {
       waived.add(fee);
@@ -596,27 +719,54 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
   const unmatchedShareJournals = new Set(awardShareJournals);
   const unmatchedCashJournals = new Set(awardCashJournals);
 
+  // Each delivered vest's date and value: a vest of the delivery's own security, on a date
+  // within the days before the delivery. None, or more than one, is a problem.
+  const vestOf = new Map<BrokerageRow, { vestDate: string; value: Decimal; source: "awards" | "profile" }>();
+  for (const row of rows.filter((candidate) => candidate.action === "Stock Plan Activity" && candidate.quantity?.gt(0))) {
+    const what = `brokerage line ${row.line}`;
+    const dates = (vestDatesOf.get(row.symbol) ?? []).filter((date) => date <= row.posted && daysBetween(date, row.posted) <= VEST_DELIVERY_DAYS);
+    if (!dates.length) {
+      problems.push(`${what}: no fair market value for a vest of ${row.symbol || "(no symbol)"} delivered on ${row.posted}; add its vest date to vestFairMarketValues in the profile`);
+    } else if (dates.length > 1) {
+      problems.push(`${what}: ${row.symbol} vested on ${dates.join(" and ")}, both within ${VEST_DELIVERY_DAYS} days before the delivery on ${row.posted}; cannot tell which vest it is`);
+    } else {
+      const known = fairMarketValues.get(valueKey(row.symbol, dates[0])) as { value: Decimal; source: "awards" | "profile" };
+      vestOf.set(row, { vestDate: dates[0], value: known.value, source: known.source });
+    }
+  }
+  const vestValue = (row: BrokerageRow) => (row.quantity as Decimal).mul((vestOf.get(row) as { value: Decimal }).value);
+
   // Schwab takes the tax on each delivered vest as its own journal on the day it posts the
-  // delivery. The tax is a fixed share of the vest's value, so on a day with several of
-  // each, the smallest journal belongs to the smallest delivery, and so on up.
+  // delivery, and the journal names no vest. The tax is one share of a vest's value, so on a
+  // day with several of each, the smallest journal belongs to the delivery of least value,
+  // and so on up. Two deliveries of equal value given different tax cannot be told apart.
   const taxOf = new Map<BrokerageRow, BrokerageRow>();
   const nettedTax = new Set<BrokerageRow>();
   const isLapseTax = (row: BrokerageRow) => row.action === "Journal" && LAPSE_TAX.test(row.description) && !waived.has(row);
   for (const posted of new Set(rows.filter(isLapseTax).map((row) => row.posted))) {
     const journals = rows.filter((row) => isLapseTax(row) && row.posted === posted).sort((a, b) => b.amount.cmp(a.amount));
-    const deliveries = rows
-      .filter((row) => row.action === "Stock Plan Activity" && row.posted === posted && row.quantity?.gt(0))
-      .sort((a, b) => (a.quantity as Decimal).cmp(b.quantity as Decimal));
+    const deliveries = rows.filter((row) => row.action === "Stock Plan Activity" && row.posted === posted && row.quantity?.gt(0));
     if (journals.some((row) => !row.amount.isNegative())) {
       problems.push(`brokerage: a tax journal on ${posted} does not take cash out of the account`);
     } else if (!deliveries.length) {
       problems.push(`brokerage: tax on a vest was taken on ${posted} but no stock plan delivery was posted that day`);
     } else if (journals.length !== deliveries.length) {
       problems.push(`brokerage: ${journals.length} tax journal(s) for ${deliveries.length} stock plan deliveries on ${posted}; cannot tell which vest each is for`);
-    } else {
+    } else if (deliveries.every((row) => vestOf.has(row))) {
+      deliveries.sort((a, b) => vestValue(a).cmp(vestValue(b)));
       deliveries.forEach((delivery, index) => {
-        taxOf.set(delivery, journals[index]);
-        nettedTax.add(journals[index]);
+        const journal = journals[index];
+        const tie = deliveries.findIndex((other) => vestValue(other).eq(vestValue(delivery)));
+        if (!journals[tie].amount.eq(journal.amount)) {
+          problems.push(`brokerage line ${delivery.line}: deliveries of equal value on ${posted} had different tax taken; cannot tell which tax is whose`);
+        } else if (journal.amount.negated().gte(vestValue(delivery))) {
+          problems.push(
+            `brokerage line ${journal.line}: the tax taken (${journal.amount.negated().toFixed(2)}) is not less than the value of the vest it is for (${vestValue(delivery).toFixed(2)})`
+          );
+        } else {
+          taxOf.set(delivery, journal);
+          nettedTax.add(journal);
+        }
       });
     }
   }
@@ -624,20 +774,40 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
   /** Tax owed on a vest from its vest date until Schwab takes it: [from, until, amount]. */
   const taxOwed: Array<{ from: string; until: string; amount: Decimal }> = [];
 
-  function trade(row: BrokerageRow, what: string, check: boolean) {
+  /**
+   * A cash row: no shares, no price, no fee, and an amount whose sign is what the action means
+   * (a dividend in, a fee out, and so on). Anything else is a problem and writes no row.
+   */
+  function cashOk(row: BrokerageRow, what: string, sign: "positive" | "negative" | "non-zero"): boolean {
+    const signOk = sign === "positive" ? row.amount.gt(0) : sign === "negative" ? row.amount.isNegative() : !row.amount.isZero();
+    if (row.quantity !== null || row.price !== null || !row.fee.isZero() || !signOk) {
+      problems.push(`${what}: ${row.action} needs ${sign === "non-zero" ? "a non-zero" : `a ${sign}`} amount and no quantity, price, or fee`);
+      return false;
+    }
+    return true;
+  }
+
+  function trade(row: BrokerageRow, what: string) {
     const buy = row.action !== "Sell";
+    const reinvest = row.action === "Reinvest Shares";
     const date = row.asOf ?? row.posted;
-    if (!row.quantity?.gt(0) || !row.price?.gt(0) || row.amount.isZero() || row.amount.isNegative() !== buy) {
-      problems.push(`${what}: ${row.action} needs a positive quantity and price and ${buy ? "a negative" : "a positive"} amount`);
+    if (!row.quantity?.gt(0) || !row.price?.gt(0) || row.amount.isZero() || row.amount.isNegative() !== buy || row.fee.isNegative()) {
+      problems.push(`${what}: ${row.action} needs a positive quantity and price, ${buy ? "a negative" : "a positive"} amount, and no negative fee`);
       return;
     }
     const expected = buy ? row.quantity.mul(row.price).plus(row.fee).negated() : row.quantity.mul(row.price).minus(row.fee);
-    if (check && expected.minus(row.amount).abs().gt(new Decimal("0.01").plus(row.quantity.mul("0.00005")))) {
+    // Schwab rounds a reinvested quantity to four places, so price times quantity is the cash
+    // only to within one unit of the quantity's last printed place at that price.
+    const unit = new Decimal(10).pow(-Math.max(row.quantity.decimalPlaces(), 4));
+    const slack = reinvest ? unit.mul(row.price).plus("0.01") : new Decimal("0.01").plus(row.quantity.mul("0.00005"));
+    if (expected.minus(row.amount).abs().gt(slack)) {
       problems.push(`${what}: quantity times price ${buy ? "plus" : "less"} fees is ${expected.toFixed(2)}, not ${row.amount.toFixed()}`);
+      return;
     }
     brokerage.emit(
       row,
       brokerage.rowId([row.posted, row.asOf, row.action, row.symbol, row.quantity.toFixed(), row.price.toFixed(), row.amount.toFixed()]),
+      "",
       date,
       {
         type: buy ? TransactionType.BUY : TransactionType.SELL,
@@ -645,7 +815,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
         quantity: row.quantity.toFixed(),
         price: row.price.toFixed(),
         fees: row.fee.toFixed(),
-        description: row.action === "Reinvest Shares" ? `Dividend reinvested in ${row.quantity.toFixed()} ${row.symbol}` : `${row.action} ${row.quantity.toFixed()} ${row.symbol}`,
+        description: reinvest ? `Dividend reinvested in ${row.quantity.toFixed()} ${row.symbol}` : `${row.action} ${row.quantity.toFixed()} ${row.symbol}`,
         instrument: instrumentFor(row.symbol, what)
       },
       row.asOf ? `Dated the trade date ${row.asOf}; Schwab posted it on ${row.posted}` : "Trade as Schwab states it"
@@ -657,6 +827,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
       row,
       // The description is left out: Schwab words the same bank differently from row to row.
       brokerage.rowId([row.posted, row.action, row.symbol, row.amount.toFixed()]),
+      "",
       row.posted,
       { type, amount: row.amount.toFixed(), description, instrument: symbol ? instrumentFor(symbol, `brokerage line ${row.line}`) : undefined },
       rule
@@ -670,37 +841,35 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
       continue;
     }
     if (DIVIDEND_ACTIONS.has(row.action)) {
-      cashRow(row, TransactionType.DIVIDEND, `${row.symbol} dividend`, "Dividend before tax", row.symbol);
+      if (cashOk(row, what, "positive")) cashRow(row, TransactionType.DIVIDEND, `${row.symbol} dividend`, "Dividend before tax", row.symbol);
     } else if (DIVIDEND_TAX_ACTIONS.has(row.action)) {
-      cashRow(row, TransactionType.TAX, `Tax withheld on the ${row.symbol} dividend (${row.action})`, "Tax withheld on a dividend", row.symbol);
+      // Tax given back (a positive adjustment) has not been seen and is not handled.
+      if (cashOk(row, what, "negative")) {
+        cashRow(row, TransactionType.TAX, `Tax withheld on the ${row.symbol} dividend (${row.action})`, "Tax withheld on a dividend", row.symbol);
+      }
     } else if (row.action === "Credit Interest") {
-      cashRow(row, TransactionType.INTEREST, "Interest on cash", "Interest as Schwab states it");
+      if (cashOk(row, what, "positive")) cashRow(row, TransactionType.INTEREST, "Interest on cash", "Interest as Schwab states it");
     } else if (EXTERNAL_TRANSFER_ACTIONS.has(row.action)) {
-      if (row.amount.isZero()) problems.push(`${what}: ${row.action} moves no cash`);
-      else cashRow(row, row.amount.isNegative() ? TransactionType.WITHDRAWAL : TransactionType.DEPOSIT, `${row.action}: ${row.description}`, "Cash moved to or from a bank");
+      if (cashOk(row, what, row.action === "Wire Sent" ? "negative" : "non-zero")) {
+        cashRow(row, row.amount.isNegative() ? TransactionType.WITHDRAWAL : TransactionType.DEPOSIT, `${row.action}: ${row.description}`, "Cash moved to or from a bank");
+      }
     } else if (row.action === "Service Fee") {
-      cashRow(row, TransactionType.FEE, row.description, "Fee as Schwab states it");
-    } else if (row.action === "Buy" || row.action === "Sell") {
-      trade(row, what, true);
-    } else if (row.action === "Reinvest Shares") {
-      // Schwab rounds the reinvested quantity to four places, so price times quantity is not the cash.
-      trade(row, what, false);
+      if (cashOk(row, what, "negative")) cashRow(row, TransactionType.FEE, row.description, "Fee as Schwab states it");
+    } else if (row.action === "Buy" || row.action === "Sell" || row.action === "Reinvest Shares") {
+      trade(row, what);
     } else if (row.action === "Stock Plan Activity") {
-      if (!row.quantity?.gt(0)) {
-        problems.push(`${what}: a stock plan delivery needs a positive quantity`);
+      if (!row.quantity?.gt(0) || row.price !== null || !row.amount.isZero()) {
+        problems.push(`${what}: a stock plan delivery needs a positive quantity and no price or amount`);
         continue;
       }
-      const vestDate = vestDates.filter((date) => date <= row.posted && daysBetween(date, row.posted) <= VEST_DELIVERY_DAYS).pop();
-      const known = vestDate ? fairMarketValues.get(vestDate) : undefined;
-      if (!vestDate || !known) {
-        problems.push(`${what}: no fair market value for the vest delivered on ${row.posted}; add its vest date to vestFairMarketValues in the profile`);
-        continue;
-      }
-      vests.push({ vestDate, shares: row.quantity, fairMarketValue: known.value, file: "brokerage", valueSource: known.source });
+      const vest = vestOf.get(row);
+      if (!vest) continue;
+      const { vestDate } = vest;
+      vests.push({ vestDate, shares: row.quantity, fairMarketValue: vest.value, file: "brokerage", valueSource: vest.source });
       const journal = taxOf.get(row);
       const tax = journal ? { line: journal.line, amount: journal.amount.negated(), record: journal.record } : undefined;
       if (tax) {
-        lapseTaxRates.push({ vestDate, rate: tax.amount.div(row.quantity.mul(known.value)) });
+        lapseTaxRates.push({ vestDate, rate: tax.amount.div(row.quantity.mul(vest.value)) });
         taxOwed.push({ from: vestDate, until: row.posted, amount: tax.amount });
       }
       brokerage.arrive(
@@ -709,16 +878,16 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
         vestDate,
         row.symbol,
         row.quantity,
-        known.value,
+        vest.value,
         "Vest delivered to the brokerage account",
-        known.source === "awards"
-          ? `Dated the vest date ${vestDate} at the fair market value the award export states for it; Schwab posted the delivery on ${row.posted}`
-          : `Dated the vest date ${vestDate} at the fair market value the profile gives for it; Schwab posted the delivery on ${row.posted}`,
+        vest.source === "awards"
+          ? `Dated the vest date ${vestDate} at the fair market value the award export states for a vest of ${row.symbol} that day; Schwab posted the delivery on ${row.posted}`
+          : `Dated the vest date ${vestDate} at the fair market value the profile gives for ${row.symbol} that day; Schwab posted the delivery on ${row.posted}`,
         tax
       );
     } else if (row.action === "Journaled Shares") {
-      if (!row.quantity?.gt(0)) {
-        problems.push(`${what}: shares journaled out of the account are not supported`);
+      if (!row.quantity?.gt(0) || !row.amount.isZero()) {
+        problems.push(`${what}: shares journaled into the account need a positive quantity and no amount; shares journaled out are not supported`);
         continue;
       }
       const date = row.asOf ?? row.posted;
@@ -745,7 +914,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
     } else if (row.action === "Journal") {
       const internal = options.awardsRef && (row.description === `JOURNAL FRM ${options.awardsRef}` || row.description === `JOURNAL TO ${options.awardsRef}`);
       const external = options.externalJournals?.[row.description];
-      if (row.amount.isZero()) {
+      if (row.amount.isZero() || row.quantity !== null) {
         problems.push(`${what}: journal "${row.description}" moves no cash`);
       } else if (internal) {
         const match = [...unmatchedCashJournals].find(
@@ -802,7 +971,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
   if (options.openingCash) {
     const { date, amount, evidence } = options.openingCash;
     const value = number(amount, "openingCash amount");
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !value || value.isZero()) throw new Error("openingCash needs a YYYY-MM-DD date and a non-zero amount");
+    if (!isCalendarDay(date) || !value || value.isZero()) throw new Error("openingCash needs a YYYY-MM-DD day on the calendar and a non-zero amount");
     const target = brokerageRows ? brokerage : awards;
     target.transactions.push({
       source: TransactionSource.CSV,
@@ -873,7 +1042,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
 
 // ---- The profile: what the exports lack, written once per account by its owner ----
 
-const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { error: "needs a YYYY-MM-DD date" });
+const day = z.string().refine(isCalendarDay, { error: "needs a YYYY-MM-DD day on the calendar" });
 /** A plain decimal of at most twelve places (the ledger stores no more exactly). */
 const amount = z.string().regex(/^-?\d+(\.\d{1,12})?$/, { error: "needs a plain decimal of at most twelve places" });
 
@@ -903,7 +1072,7 @@ export const schwabProfileSchema = z
         .object({ exchange: z.string().min(1), figi: z.string().min(1).optional(), isin: z.string().min(1).optional(), name: z.string().min(1).optional() })
         .strict()
     ),
-    vestFairMarketValues: z.record(day, amount).optional(),
+    vestFairMarketValues: z.record(day, z.union([amount, z.record(z.string(), amount)])).optional(),
     externalJournals: z.record(z.string(), z.string().min(1)).optional(),
     openingCash: z.object({ date: day, amount, evidence: z.string().min(1) }).strict().optional(),
     expected: z
@@ -955,16 +1124,51 @@ export function differencesFromExpected(
   return differences;
 }
 
+/** The end of a YYYY-MM-DD day, UTC: the instant `expected` describes. */
+export function endOfDay(date: string): Date {
+  return new Date(Date.parse(`${date}T23:59:59.999Z`));
+}
+
+/** Cash and positions after every row dated on or before `asOf` (the whole of that day), and how many rows come later. */
+export function stateAsOf(
+  transactions: CanonicalTransaction[],
+  asOf: string
+): { cash: Decimal; positions: Array<{ symbol: string; quantity: Decimal }>; rowsAfter: number } {
+  const end = endOfDay(asOf).getTime();
+  const quantities = new Map<string, Decimal>();
+  let cash = ZERO;
+  let rowsAfter = 0;
+  for (const tx of transactions) {
+    if (tx.tradeDate.getTime() > end) {
+      rowsAfter += 1;
+      continue;
+    }
+    cash = cash.plus(new Decimal(tx.amount as Decimal.Value));
+    const symbol = tx.instrument?.symbol;
+    if (symbol && (tx.type === TransactionType.BUY || tx.type === TransactionType.SELL)) {
+      const quantity = new Decimal(tx.quantity as Decimal.Value);
+      quantities.set(symbol, (quantities.get(symbol) ?? ZERO).plus(tx.type === TransactionType.BUY ? quantity : quantity.negated()));
+    }
+  }
+  return { cash, positions: [...quantities.entries()].map(([symbol, quantity]) => ({ symbol, quantity })), rowsAfter };
+}
+
 export type SchwabCheck = {
   parsed: SchwabParseResult;
   /** The parser's problems, cash that goes missing, and every difference from `expected`. */
   problems: string[];
+  /**
+   * Rows dated after `expected.asOf`. `expected` is compared with the cash and positions as of
+   * its own date, so these rows are imported but not covered by it; null without `expected`.
+   */
+  rowsAfterExpected: number | null;
 };
 
 /**
  * The offline check: both exports against each other, against themselves, and against the
- * profile's opening and expected closing state. No database. An import goes no further while
- * `problems` is not empty.
+ * profile's opening and expected state (as of `expected.asOf`; rows after it are counted in
+ * `rowsAfterExpected`, not refused). No database. An import goes no further while `problems`
+ * is not empty.
  */
 export function checkSchwabExports(files: { brokerage?: string; awards?: string }, profile: SchwabProfile): SchwabCheck {
   const parsed = parseSchwabExports(files, schwabParseOptions(profile));
@@ -972,10 +1176,13 @@ export function checkSchwabExports(files: { brokerage?: string; awards?: string 
   if (parsed.lowestCash?.balance.lt("-0.005")) {
     problems.push(`cash falls to ${parsed.lowestCash.balance.toFixed(2)} on ${parsed.lowestCash.date}; a deposit, sale, or the opening cash is missing`);
   }
+  let rowsAfterExpected: number | null = null;
   if (profile.expected) {
-    for (const difference of differencesFromExpected(profile.expected, parsed.cash, parsed.positions)) {
-      problems.push(`after the last row ${difference} (${profile.expected.source})`);
+    const state = stateAsOf(parsed.transactions, profile.expected.asOf);
+    rowsAfterExpected = state.rowsAfter;
+    for (const difference of differencesFromExpected(profile.expected, state.cash, state.positions)) {
+      problems.push(`on ${profile.expected.asOf} ${difference} (${profile.expected.source})`);
     }
   }
-  return { parsed, problems };
+  return { parsed, problems, rowsAfterExpected };
 }

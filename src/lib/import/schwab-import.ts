@@ -12,6 +12,7 @@ import { Decimal } from "@/lib/decimal";
 import {
   checkSchwabExports,
   differencesFromExpected,
+  endOfDay,
   schwabAccount,
   SCHWAB_PROVIDER,
   type SchwabCheck,
@@ -20,7 +21,7 @@ import {
   type SchwabProfile
 } from "@/lib/import/schwab";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
-import { getLedgerHoldings } from "@/lib/ledger/holdings";
+import { computeLedgerHoldings, loadLedgerInputs } from "@/lib/ledger/holdings";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
@@ -135,7 +136,7 @@ export async function checkSchwabAgainstLedger(
   const dispositions: SchwabLedgerCheck["dispositions"] = {};
   for (const file of FILE_ORDER) if (byFile[file]) dispositions[file] = tallyOf(byFile[file]);
 
-  return { parsed: offline.parsed, problems, accountKey, accountExists: stored !== null, instruments, dispositions };
+  return { parsed: offline.parsed, problems, rowsAfterExpected: offline.rowsAfterExpected, accountKey, accountExists: stored !== null, instruments, dispositions };
 }
 
 /**
@@ -198,7 +199,7 @@ export async function importSchwabExports(
   return { status: ledgerDifferences.length ? "LEDGER_DIFFERS" : "COMMITTED", check, batches, ledgerDifferences, valuation };
 }
 
-/** The ledger's holdings and cash for the account against `expected`, instruments named by the profile's symbols. */
+/** The ledger's holdings and cash for the account as of `expected.asOf` against it, instruments named by the profile's symbols. */
 async function ledgerDifferencesFromExpected(
   prisma: PrismaClient,
   vault: VaultContext,
@@ -217,7 +218,10 @@ async function ledgerDifferencesFromExpected(
     if (lookup.status === "RESOLVED") symbols.set(lookup.instrumentId, symbol);
   }
 
-  const ledger = await getLedgerHoldings(prisma, vault);
+  // Only rows up to the end of `expected.asOf`: a later row is not part of the state it describes.
+  const end = endOfDay(expected.asOf);
+  const { transactions, inputs } = await loadLedgerInputs(prisma, vault);
+  const ledger = computeLedgerHoldings(inputs.filter((_, index) => transactions[index].tradeDate <= end));
   const differences: string[] = [];
   let cash = new Decimal(0);
   for (const line of ledger.cash.filter((line) => line.accountId === account.id)) {

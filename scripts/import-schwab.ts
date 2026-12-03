@@ -53,7 +53,7 @@ function tally(values: string[] | Record<string, number> | undefined): string {
   return Object.entries(counts).map(([key, count]) => `${key}=${count}`).join(" ") || "none";
 }
 
-function printParse(parsed: SchwabParseResult, files: SchwabExportFiles, profile: SchwabProfile) {
+function printParse(parsed: SchwabParseResult, files: SchwabExportFiles, profile: SchwabProfile, rowsAfterExpected: number | null) {
   const account = schwabAccount(profile);
   const { transactions } = parsed;
   const sum = (type: string) => transactions.filter((tx) => tx.type === type).reduce((total, tx) => total.plus(D(tx.amount ?? 0)), new Decimal(0));
@@ -101,7 +101,10 @@ function printParse(parsed: SchwabParseResult, files: SchwabExportFiles, profile
   for (const position of parsed.positions) {
     if (!position.quantity.isZero()) console.log(`  ${position.symbol.padEnd(12)} ${position.quantity.toFixed()}`);
   }
-  if (profile.expected) console.log(`Expected on ${profile.expected.asOf}: ${profile.expected.source}`);
+  if (profile.expected) {
+    console.log(`Expected on ${profile.expected.asOf}: ${profile.expected.source} (compared with the rows up to that day)`);
+    if (rowsAfterExpected) console.log(`  ${rowsAfterExpected} rows are dated after it: they are imported, and expected does not check them`);
+  }
 }
 
 function printLedgerCheck(check: SchwabLedgerCheck) {
@@ -145,8 +148,8 @@ async function main() {
   }
 
   if (!email) {
-    const { parsed, problems } = checkSchwabExports({ brokerage: files.brokerage?.content, awards: files.awards?.content }, profile);
-    printParse(parsed, files, profile);
+    const { parsed, problems, rowsAfterExpected } = checkSchwabExports({ brokerage: files.brokerage?.content, awards: files.awards?.content }, profile);
+    printParse(parsed, files, profile, rowsAfterExpected);
     refuseOnProblems(problems);
     console.log("Offline check passed. Re-run with --user <email> to check against the ledger.");
     return;
@@ -160,7 +163,7 @@ async function main() {
 
     if (!commit) {
       const check = await checkSchwabAgainstLedger(prisma, vault, files, profile);
-      printParse(check.parsed, files, profile);
+      printParse(check.parsed, files, profile, check.rowsAfterExpected);
       printLedgerCheck(check);
       refuseOnProblems(check.problems);
       console.log("Check only. Re-run with --commit to apply.");
@@ -168,7 +171,7 @@ async function main() {
     }
 
     const outcome = await importSchwabExports(prisma, vault, files, profile);
-    printParse(outcome.check.parsed, files, profile);
+    printParse(outcome.check.parsed, files, profile, outcome.check.rowsAfterExpected);
     printLedgerCheck(outcome.check);
     if (outcome.status === "REFUSED") return refuseOnProblems(outcome.check.problems);
     for (const batch of outcome.batches) {

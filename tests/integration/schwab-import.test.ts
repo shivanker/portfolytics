@@ -232,12 +232,22 @@ describe.sequential("Schwab refusals before anything is written", () => {
 
     expect(outcome.status).toBe("REFUSED");
     expect(outcome.check.problems).toEqual([
-      "after the last row cash is 1421.83, expected 1421.82 (a synthetic closing statement)",
-      "after the last row WIDG is 10, expected 0 (a synthetic closing statement)"
+      "on 2013-06-30 cash is 1421.83, expected 1421.82 (a synthetic closing statement)",
+      "on 2013-06-30 WIDG is 10, expected 0 (a synthetic closing statement)"
     ]);
     expect(await listLedger(prisma, vault)).toEqual([]);
     expect(await listRawPayloadIds(prisma, vault)).toEqual([]);
     expect(await findAccountByKey(prisma, vault, "schwab:brokerage")).toBeNull();
+  });
+
+  it("compares the ledger with expected as of its own date when the exports run past it", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "schwab-as-of@example.com" });
+    // The newer export has two rows after the profile's 2013-06-30 closing state.
+    const outcome = committed(await importSchwabExports(prisma, vault, NEWER, PROFILE, { rebuild: false }));
+
+    expect(outcome.check.rowsAfterExpected).toBe(2);
+    expect(outcome.status).toBe("COMMITTED");
+    expect(outcome.ledgerDifferences).toEqual([]);
   });
 
   it("reports a ledger that differs from the expected state after a commit", async () => {
