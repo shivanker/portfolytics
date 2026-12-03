@@ -70,6 +70,8 @@ Ledger:
   reason the user can read. Rows without a file id are numbered by exactly what their identity
   hashes (`identityFacts`), and a preview classifies a file's repeated identities as the commit
   will.
+- A row's import identity never depends on an identifier a format learns later. Formats whose
+  rows have file ids keep `computeDedupKey` fixed (`row-identity-pins.test.ts`).
 - A price quoted in another currency than the row's cash (`priceCurrency`, Trading 212) is read
   only by price anchors and the cross-check; the ledger loader gives every other reader no price
   for such a row, so cash and cost never depend on it.
@@ -214,9 +216,18 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   an import never adds to it) and display names.
 - `src/lib/ledger/instruments.ts`: the shared instrument catalogue's resolution by aliases (an
   unknown strong identifier makes a new instrument even when its bare symbol is another's; a
-  catalogue broker's own alias for another instrument is a contradiction); `identifiers.ts`: the
-  shapes an instrument's symbol, ISIN, FIGI, and name must have before they reach the catalogue
-  or a provider (formats hold out, the catalogue refuses, resolution sends only these).
+  catalogue broker's own alias for another instrument is a contradiction). One security is one
+  instrument across brokers: the ISIN merges them in any import order. A broker's contract id
+  (`conid`) is authoritative within its broker: it finds its instrument when the ISIN is new
+  (attaching the ISIN only if the instrument has none), an ISIN or FIGI naming another
+  instrument contradicts it, and a reused ticker with a different contract id is a new
+  instrument. An instrument with no identifier it can be found by is refused. `identifiers.ts`:
+  the shapes an instrument's symbol, ISIN, FIGI, and name must have before they reach the
+  catalogue or a provider (formats hold out, the catalogue refuses, resolution sends only
+  these). `checkInstrumentIdentity` there is the catalogue's write boundary: CUSIP and FIGI
+  check digits (`isValidFigi`; `isFigi` is the shape market data uses), exchange, currency, and
+  asset-type shapes, and aliases by source, type (canonical `isin`/`cusip`/`figi`/`symbol`, a
+  broker's `symbol`, `ibkr` `conid`), and value.
 - `src/lib/ledger/dedup.ts`: the import identity (`computeDedupKey`) and `identityFacts`, which
   formats number rows without a file id by (`numberOccurrences` in `formats/values.ts`).
 - `src/lib/ledger/instrument-token.ts`: instrument tokens, the form every URL and route

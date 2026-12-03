@@ -90,7 +90,7 @@ an unlocked script, never by an operator alone.
 | WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | in progress |
 | WP20 | Security review of WP12 to WP18, and fixes | in progress |
 | WP21 | Publication: contributing guide, security contact, continuous integration | in progress |
-| WP22 | One security, one instrument across brokers | in progress |
+| WP22 | One security, one instrument across brokers | done |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1268,3 +1268,23 @@ money out. The app now suggests such pairs and the user approves them
   a switch whose legs come from two sources is not balanced across them; a history trade in a
   fund whose profile entry gives no settlement lag is refused.
 - Tests: 40 new unit tests and two Postgres suites (nine cases) with a vault user.
+
+## WP22: one security, one instrument across brokers (done 2026-12-03)
+
+A rehearsal found the same share catalogued two or three times when it was held at several
+brokers, because each importer named it with different identifiers. Each copy was priced
+separately and shown separately.
+
+- Interactive Brokers stocks and ETFs now carry the ISIN the statement states, and a Schwab
+  profile may give one. With the same ISIN from two sources, the second import resolves to the
+  first's instrument in any order and attaches its own alias.
+- A broker's contract id is authoritative within its broker; an ISIN or FIGI that names another
+  instrument contradicts it and the import refuses. A ticker reused by a different contract is a
+  new instrument. An instrument with nothing to find it by is refused.
+- Every field of an instrument's identity is checked at the catalogue's write boundary
+  (`checkInstrumentIdentity`), including FIGI and CUSIP check digits and every alias.
+- A correction file's identities are checked before any row is classified, and
+  `--new-instruments` needs a valid ISIN or FIGI.
+- Row import identities did not move (`row-identity-pins.test.ts`).
+- Limit: instruments already twinned in a database are not merged by an import, and an
+  Interactive Brokers import of such a share refuses until they are.
