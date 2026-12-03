@@ -14,6 +14,7 @@
  */
 import { D, Decimal } from "@/lib/decimal";
 import { addDays, addMonths, daysBetween, endOfMonth, startOfMonth } from "@/lib/analytics/dates";
+import { toStatFloat } from "@/lib/analytics/math/boundary";
 import { dayFactor } from "@/lib/analytics/math/twr";
 import type {
   AccountType,
@@ -500,7 +501,7 @@ function sumAgg(a: DayAgg, b: DayAgg): DayAgg {
 const r2 = (d: Decimal) => d.toDecimalPlaces(2);
 const money = (d: Decimal): DecimalString => r2(d).toFixed(2);
 const qtyString = (d: Decimal): DecimalString => d.toDecimalPlaces(6).toString();
-const chart2 = (d: Decimal): number => Number(r2(d).toFixed(2));
+const chart2 = (d: Decimal): number => toStatFloat(r2(d));
 const round6 = (x: number): number => Math.round(x * 1e6) / 1e6;
 
 function splitFactor(instrument: DemoInstrument, d: LocalDate): number {
@@ -615,7 +616,7 @@ for (const date of GRID) {
       if (s.kind === "BUY" && s.accountId === account.id) total += s.amount;
     }
     if (total === 0) continue;
-    const need = total - (Number(cash.get(account.id)!.GBP.toFixed(2)) - cashFloor(account.id, date));
+    const need = total - (toStatFloat(r2(cash.get(account.id)!.GBP)) - cashFloor(account.id, date));
     if (need <= 0) continue;
     const amount = D(Math.ceil(need / 100) * 100);
     const agg = aggs.get(account.id)!;
@@ -892,13 +893,13 @@ function periodMwr(start: LocalDate, end: LocalDate, accountIds?: string[]): Ret
   const effectiveStart = start < DEMO_INCEPTION ? DEMO_INCEPTION : start;
   const days = daysBetween(effectiveStart, end) + 1;
   const opening = valueAt(addDays(effectiveStart, -1), accountIds);
-  const flows: Flow[] = [{ date: addDays(effectiveStart, -1), amount: -Number(opening.toFixed(2)) }];
+  const flows: Flow[] = [{ date: addDays(effectiveStart, -1), amount: -toStatFloat(r2(opening)) }];
   for (const d of gridBetween(effectiveStart, end)) {
     const agg = accountIds ? portfolioDay(d, accountIds) : PORTFOLIO.get(d)!;
     const f = netFlow(agg);
-    if (!f.isZero()) flows.push({ date: d, amount: -Number(f.toFixed(2)) });
+    if (!f.isZero()) flows.push({ date: d, amount: -toStatFloat(r2(f)) });
   }
-  flows.push({ date: end, amount: Number(valueAt(end, accountIds).toFixed(2)) });
+  flows.push({ date: end, amount: toStatFloat(r2(valueAt(end, accountIds))) });
   const sums = windowSums(effectiveStart, end, accountIds);
   return returnFigure(xirr(flows, days >= 365 ? 365 : days), "MWR", { start: effectiveStart, end }, sums.estimated);
 }
@@ -906,12 +907,12 @@ function periodMwr(start: LocalDate, end: LocalDate, accountIds?: string[]): Ret
 /** Chain-linked TWR with the flow timing of `math/twr.ts`; returns the cumulative and index. */
 function twrIndex(start: LocalDate, end: LocalDate, accountIds?: string[]): { cumulative: number; index: Map<LocalDate, number> } {
   let level = 1;
-  let previous = Number(valueAt(addDays(start, -1), accountIds).toFixed(2));
+  let previous = toStatFloat(r2(valueAt(addDays(start, -1), accountIds)));
   const index = new Map<LocalDate, number>();
   for (const d of gridBetween(start, end)) {
     const agg = accountIds ? portfolioDay(d, accountIds) : PORTFOLIO.get(d)!;
-    const v = Number(agg.holdings.plus(agg.cash).toFixed(2));
-    const factor = dayFactor(previous, v, Number(netFlow(agg).toFixed(2)));
+    const v = toStatFloat(r2(agg.holdings.plus(agg.cash)));
+    const factor = dayFactor(previous, v, toStatFloat(r2(netFlow(agg))));
     if (factor !== null) level *= factor;
     index.set(d, level);
     previous = v;
@@ -1021,11 +1022,11 @@ function positionEstimated(instrument: DemoInstrument): boolean {
 }
 
 function holdingIrr(ps: PositionState[], terminal: Decimal, end: LocalDate, estimated: boolean): ReturnFigure {
-  const flows: Flow[] = ps.flatMap((p) => p.irrFlows.map((f) => ({ date: f.date, amount: Number(f.amount) })));
+  const flows: Flow[] = ps.flatMap((p) => p.irrFlows.map((f) => ({ date: f.date, amount: toStatFloat(D(f.amount)) })));
   const first = ps.map((p) => p.firstDate).sort()[0];
   const open = !terminal.isZero() || ps.some((p) => !p.qty.isZero());
   const last = open ? end : ps.map((p) => p.lastDisposal ?? end).sort().at(-1)!;
-  if (open) flows.push({ date: end, amount: Number(terminal.toFixed(2)) });
+  if (open) flows.push({ date: end, amount: toStatFloat(r2(terminal)) });
   const days = daysBetween(first, last) + 1;
   return returnFigure(xirr(flows, days >= 365 ? 365 : days), "MWR", { start: first, end: last }, estimated);
 }
@@ -1057,7 +1058,7 @@ const TOTAL = valueAt(END);
 const END_AGG = PORTFOLIO.get(END)!;
 const SECURITIES = END_AGG.holdings;
 const CASH_VALUE = END_AGG.cash;
-const weightOf = (d: Decimal): number => (TOTAL.isZero() ? 0 : round6(Number(d.div(TOTAL).toFixed(10))));
+const weightOf = (d: Decimal): number => (TOTAL.isZero() ? 0 : round6(toStatFloat(d.div(TOTAL).toDecimalPlaces(10))));
 
 type InstrumentAggregate = {
   instrument: DemoInstrument;
@@ -1133,7 +1134,7 @@ export const demoTrust: TrustSummary = {
   valuation: { state: "CURRENT", runId: RUN_ID, builtAt: BUILT_AT, valuationDate: END, latestPriceDate: LATEST_PRICE_DATE },
   coverage: {
     asOf: END,
-    marketShare: round6(Number(BY_SOURCE.MARKET.div(BY_SOURCE.MARKET.plus(ESTIMATED_VALUE)).toFixed(10))),
+    marketShare: round6(toStatFloat(BY_SOURCE.MARKET.div(BY_SOURCE.MARKET.plus(ESTIMATED_VALUE)).toDecimalPlaces(10))),
     bySource: Object.fromEntries(PRICE_SOURCES.map((s) => [s, money(BY_SOURCE[s])])) as Record<PriceSource, DecimalString>,
     securitiesValue: money(SECURITIES),
     marketValue: money(BY_SOURCE.MARKET),
@@ -1219,8 +1220,8 @@ for (const d of GRID) {
 }
 const SHADOW_FINAL = shadowValues.get(END)!;
 const SHADOW_IRR = (() => {
-  const flows: Flow[] = GRID.map((d) => ({ date: d, amount: -Number(netFlow(PORTFOLIO.get(d)!).toFixed(2)) })).filter((f) => f.amount !== 0);
-  flows.push({ date: END, amount: Number(SHADOW_FINAL.toFixed(2)) });
+  const flows: Flow[] = GRID.map((d) => ({ date: d, amount: -toStatFloat(r2(netFlow(PORTFOLIO.get(d)!))) })).filter((f) => f.amount !== 0);
+  flows.push({ date: END, amount: toStatFloat(r2(SHADOW_FINAL)) });
   return returnFigure(xirr(flows), "MWR", { start: START, end: END }, false);
 })();
 const BENCHMARK_COVERAGE: BenchmarkCoverage = { status: "FULL", reason: null, firstQuoteDate: "2019-07-23", coverageStart: START, clampedWithdrawals };
@@ -1260,7 +1261,7 @@ const GROWTH_POINTS: OverviewData["growth"]["points"] = SAMPLE_DATES.map((d) => 
       periodGain: chart2(value.minus(reference)),
       shadow: chart2(shadowValues.get(d)!),
       twrIndex: round6(TWR_INDEX.get(d)!),
-      benchmarkIndex: round6(Number(benchmarkClose(d).div(BENCH_OPEN).toFixed(10)))
+      benchmarkIndex: round6(toStatFloat(benchmarkClose(d).div(BENCH_OPEN).toDecimalPlaces(10)))
     },
     quality(agg)
   );
@@ -1468,7 +1469,7 @@ const TREEMAP: TreemapNode[] = [
   }))
 ];
 
-const securityWeightsSq = OPEN_INSTRUMENTS.reduce((s, a) => s + Math.pow(Number(a.value.div(SECURITIES).toFixed(12)), 2), 0);
+const securityWeightsSq = OPEN_INSTRUMENTS.reduce((s, a) => s + Math.pow(toStatFloat(a.value.div(SECURITIES).toDecimalPlaces(12)), 2), 0);
 const topWeight = (n: number) => weightOf(OPEN_INSTRUMENTS.slice(0, n).reduce((s, a) => s.plus(a.value), new Decimal(0)));
 const stockValue = OPEN_INSTRUMENTS.filter((a) => a.instrument.classification.vehicle.value === "STOCK").reduce((s, a) => s.plus(a.value), new Decimal(0));
 const THRESHOLD = 0.1;
@@ -1500,7 +1501,7 @@ function overTime(dimension: Dimension): DiversificationData["overTime"] {
       date: d,
       total: money(total),
       complete: total.gt(0),
-      weights: Object.fromEntries([...values].map(([k, v]) => [k, total.gt(0) ? round6(Number(v.div(total).toFixed(10))) : 0])),
+      weights: Object.fromEntries([...values].map(([k, v]) => [k, total.gt(0) ? round6(toStatFloat(v.div(total).toDecimalPlaces(10))) : 0])),
       values: Object.fromEntries([...values].map(([k, v]) => [k, money(v)]))
     };
   });
@@ -1561,7 +1562,7 @@ export const demoDiversification: DiversificationData = {
       accountIds: a.results.filter((r) => r.isOpen).map((r) => r.account.id).sort(),
       value: money(a.value),
       weight: weightOf(a.value),
-      securitiesWeight: round6(Number(a.value.div(SECURITIES).toFixed(10)))
+      securitiesWeight: round6(toStatFloat(a.value.div(SECURITIES).toDecimalPlaces(10)))
     }))
   },
   overTime: overTime("sector"),
@@ -1587,12 +1588,12 @@ export const demoOverview: OverviewData = {
     lifetimeDeposits: money(ALL_SUMS.deposits),
     lifetimeWithdrawals: money(ALL_SUMS.withdrawals),
     gainAllTime: money(TOTAL.minus(NET_FLOWS)),
-    gainAllTimePct: round6(Number(TOTAL.minus(NET_FLOWS).div(NET_FLOWS).toFixed(10))),
+    gainAllTimePct: round6(toStatFloat(TOTAL.minus(NET_FLOWS).div(NET_FLOWS).toDecimalPlaces(10))),
     grossDeposits: money(ALL_SUMS.deposits),
     grossWithdrawals: money(ALL_SUMS.withdrawals),
     netFlows: money(NET_FLOWS),
     periodGain: money(PERIOD_GAIN),
-    gainOnCapital: round6(Number(PERIOD_GAIN.div(OPENING.plus(ALL_SUMS.deposits)).toFixed(10))),
+    gainOnCapital: round6(toStatFloat(PERIOD_GAIN.div(OPENING.plus(ALL_SUMS.deposits)).toDecimalPlaces(10))),
     irr: IRR_ALL,
     twr: TWR_ALL,
     timing: { effect: IRR_ALL.value !== null && TWR_ALL.value !== null ? round6(IRR_ALL.value - TWR_ALL.value) : null, comparable: "ANNUALISED" },
@@ -1701,21 +1702,21 @@ const PERIOD_TABLE: PeriodRow[] = [...YEARS].reverse().map((y) => {
 function shadowWindowIrr(w: Window): ReturnFigure {
   const opening = valueAt(addDays(w.start, -1));
   let units = opening.div(benchmarkClose(addDays(w.start, -1)));
-  const flows: Flow[] = [{ date: addDays(w.start, -1), amount: -Number(opening.toFixed(2)) }];
+  const flows: Flow[] = [{ date: addDays(w.start, -1), amount: -toStatFloat(r2(opening)) }];
   for (const d of gridBetween(w.start, w.end)) {
     const f = netFlow(PORTFOLIO.get(d)!);
     if (f.isZero()) continue;
     units = Decimal.max(0, units.plus(f.div(benchmarkClose(d))));
-    flows.push({ date: d, amount: -Number(f.toFixed(2)) });
+    flows.push({ date: d, amount: -toStatFloat(r2(f)) });
   }
-  flows.push({ date: w.end, amount: Number(units.mul(benchmarkClose(w.end)).toFixed(2)) });
+  flows.push({ date: w.end, amount: toStatFloat(r2(units.mul(benchmarkClose(w.end)))) });
   const days = daysBetween(w.start, w.end) + 1;
   return returnFigure(xirr(flows, days >= 365 ? 365 : days), "MWR", { start: w.start, end: w.end }, false);
 }
 
 function benchmarkReturn(w: Window): ReturnFigure {
   const days = daysBetween(w.start, w.end) + 1;
-  const cumulative = Number(benchmarkClose(w.end).div(benchmarkClose(addDays(w.start, -1))).toFixed(10)) - 1;
+  const cumulative = toStatFloat(benchmarkClose(w.end).div(benchmarkClose(addDays(w.start, -1))).toDecimalPlaces(10)) - 1;
   const rate = days >= 365 ? Math.pow(1 + cumulative, 365 / days) - 1 : cumulative;
   return returnFigure({ rate, status: "OK" }, "TWR", { start: w.start, end: w.end }, false);
 }
@@ -1917,9 +1918,9 @@ function sparkline(instrument: DemoInstrument): Sparkline {
     if (instrument.estimate === "TRADE_CARRIED") {
       // No market data: the path is the last trade price carried forward.
       const last = trades.filter((t) => t.date <= d).sort((a, b) => (a.date < b.date ? -1 : 1)).at(-1);
-      return last ? Number(last.price) : null;
+      return last ? toStatFloat(D(last.price)) : null;
     }
-    return Number(marketQuote(instrument, d).toFixed(4)) / splitFactor(instrument, d);
+    return toStatFloat(marketQuote(instrument, d).toDecimalPlaces(4)) / splitFactor(instrument, d);
   });
   const points = adjusted.slice(-53).map((x) => (x === null ? null : round6(x)));
   const known = points.filter((x): x is number => x !== null);
@@ -1964,7 +1965,7 @@ const HOLDING_ROWS_ALL: HoldingRow[] = POSITION_RESULTS.map((r) => {
     averageCost: r.isOpen ? p.pool.div(p.qty).toDecimalPlaces(6).toString() : null,
     costBasis: money(p.pool),
     unrealised: money(r.unrealised),
-    unrealisedPct: r.isOpen && p.pool.gt(0) ? round6(Number(r.unrealised.div(p.pool).toFixed(10))) : null,
+    unrealisedPct: r.isOpen && p.pool.gt(0) ? round6(toStatFloat(r.unrealised.div(p.pool).toDecimalPlaces(10))) : null,
     realised: money(p.realised),
     income: money(income),
     totalReturn: money(totalReturn),
@@ -2033,7 +2034,7 @@ export function demoHoldingDetailFor(instrumentId: string, accountId?: string): 
     .sort()
     .map((d) => {
       const carried = instrument.estimate === "TRADE_CARRIED" ? [...ps.flatMap((p) => p.trades)].filter((t) => t.date <= d).at(-1) : undefined;
-      const price = carried ? Number(carried.price) : Number(marketQuote(instrument, d).toFixed(4));
+      const price = carried ? toStatFloat(D(carried.price)) : toStatFloat(marketQuote(instrument, d).toDecimalPlaces(4));
       return { date: d, price, source: priceSource, splitFactor: splitFactor(instrument, d) };
     });
   const seriesDates = [...new Set(ps.flatMap((p) => [...p.series.keys()]))].sort().filter((d) => d >= first && (WEEKLY.has(d) || ps.some((p) => p.trades.some((t) => t.date === d)) || d === END || d === lastDisposal));
@@ -2048,7 +2049,7 @@ export function demoHoldingDetailFor(instrumentId: string, accountId?: string): 
       v = v.plus(entry.value);
       c = c.plus(entry.pool);
     }
-    return withQuality({ date: d, quantity: round6(Number(q.toFixed(6))), value: chart2(v), costBasis: chart2(c) }, estimated && !q.isZero() ? "ESTIMATED" : "MARKET");
+    return withQuality({ date: d, quantity: round6(toStatFloat(q.toDecimalPlaces(6))), value: chart2(v), costBasis: chart2(c) }, estimated && !q.isZero() ? "ESTIMATED" : "MARKET");
   });
   const accountIds = new Set(results.map((r) => r.account.id));
   const txs = transactions.filter((t) => t.instrumentId === instrumentId && accountIds.has(t.accountId)).reverse();
@@ -2088,7 +2089,7 @@ export function demoHoldingDetailFor(instrumentId: string, accountId?: string): 
       averageCost: isOpen && !qty.isZero() ? pool.div(qty).toDecimalPlaces(6).toString() : null,
       realised: money(realised),
       unrealised: money(unrealised),
-      unrealisedPct: isOpen && pool.gt(0) ? round6(Number(unrealised.div(pool).toFixed(10))) : null,
+      unrealisedPct: isOpen && pool.gt(0) ? round6(toStatFloat(unrealised.div(pool).toDecimalPlaces(10))) : null,
       income: money(income),
       periodContribution: money(results.reduce((s, r) => s.plus(r.contribution), new Decimal(0))),
       capitalDeployed: money(ps.reduce((s, p) => s.plus(p.purchaseOutlay), new Decimal(0))),

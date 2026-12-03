@@ -31,9 +31,9 @@ describe("Decimal-to-float boundary", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("no ad-hoc Number()/parseFloat() of decimals in the analytics services, maths, or classification", () => {
+  it("no ad-hoc Number()/parseFloat() of decimals in the analytics services, maths, classification, or demo fixtures", () => {
     const pattern = /(?:Number|parseFloat)\([^)]*\.(?:toFixed|toString|toDecimalPlaces)\(/;
-    const offenders = ["math", "services", "classification"]
+    const offenders = ["math", "services", "classification", "fixtures"]
       .flatMap((dir) => sourceFiles(path.join(root, "src/lib/analytics", dir)))
       .filter((file) => !file.includes(`${path.sep}__tests__${path.sep}`))
       .filter((file) => pattern.test(readFileSync(file, "utf8")))
