@@ -25,6 +25,26 @@ import { listTransferDecisions, transferDecisionAggregates, type VaultTransferDe
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
+/** A snapshot read's transaction: how long it may wait for a connection and how long it may run. */
+export const LEDGER_SNAPSHOT_LIMITS = { maxWaitMs: 10_000, timeoutMs: 120_000 } as const;
+
+/**
+ * Runs `read` against one state of the database: a read-only `REPEATABLE READ` transaction, so
+ * every query it makes sees the same committed rows, whatever commits or rolls back meanwhile.
+ * A caller that compares or fingerprints two reads (a valuation build's fingerprint and its
+ * inputs, reconciliation's ledger and evidence) makes both here, then computes outside it.
+ * Nothing here writes, and no lock is taken: writers are never blocked by it.
+ */
+export async function readLedgerSnapshot<T>(prisma: PrismaClient, read: (db: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SET TRANSACTION READ ONLY`);
+      return read(tx);
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: LEDGER_SNAPSHOT_LIMITS.maxWaitMs, timeout: LEDGER_SNAPSHOT_LIMITS.timeoutMs }
+  );
+}
+
 export type LoadedAccount = {
   id: string;
   name: string;

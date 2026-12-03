@@ -273,6 +273,55 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     expect((await latestPresentedRun(prisma, user.vault))?.items.map((item) => item.ledgerThrough)).toEqual(early.items.map((item) => item.ledgerThrough));
   });
 
+  it("reads the ledger and the evidence from one state of the database, so a statement committed between them is wholly in or wholly out", async () => {
+    const { user, account } = await createContext("one-read@example.com");
+    const fund = await createInstrument("ONEREAD");
+    const shares = (quantity: string, key: string) =>
+      seedTransaction(prisma, user.vault, {
+        accountId: account.id,
+        instrumentId: fund.id,
+        source: TransactionSource.MANUAL,
+        type: TransactionType.ADJUSTMENT,
+        tradeDate: new Date("2026-08-03T10:00:00.000Z"),
+        currency: "GBP",
+        quantity,
+        amount: "0",
+        dedupKey: key,
+      });
+    await shares("8", "first-eight");
+    const now = new Date("2026-08-20T12:00:00.000Z");
+    let statement: { id: string } | null = null;
+    // After the ledger is read and before the evidence is, a statement commits two more shares
+    // on Monday and Monday's closing evidence of eight: the ledger through Monday holds ten.
+    const run = await runReconciliation(prisma, user.vault, {
+      now,
+      hooks: {
+        afterLedger: async () => {
+          await shares("2", "two-more");
+          statement = await seedSnapshotSet(prisma, user.vault, {
+            accountId: account.id,
+            source: TransactionSource.MANUAL,
+            asOf: new Date("2026-08-03T20:00:00.000Z"),
+            positionsComplete: true,
+            cashComplete: false,
+            positions: [{ instrumentId: fund.id, quantity: "8" }],
+          });
+        },
+      },
+    });
+    expect(statement).not.toBeNull();
+    // The run saw neither the rows nor the evidence: no item compares the evidence with the
+    // ledger before its rows, and nothing is stored as matched.
+    expect(run.items.some((item) => item.brokerSnapshotSetId === statement!.id)).toBe(false);
+    expect(run.items.find((item) => item.kind === "POSITION")).toMatchObject({ status: "STALE" });
+    expect(run.status).toBe("STALE");
+    // The next run sees both, and the difference.
+    const next = await runReconciliation(prisma, user.vault, { now });
+    const position = next.items.find((item) => item.kind === "POSITION")!;
+    expect(position).toMatchObject({ brokerSnapshotSetId: statement!.id, status: "MISMATCHED", ledgerThrough: "2026-08-03" });
+    expect(position.ledgerQuantity?.toString()).toBe("10");
+  });
+
   it("adds up broker positions that are one instrument", async () => {
     // A broker reports two trading lines of one security as two positions; the ledger holds one.
     const { user, account } = await createContext("two-lines@example.com");

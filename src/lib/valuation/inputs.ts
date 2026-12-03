@@ -1,4 +1,4 @@
-import type { AccountType, MarketLinkStatus, PrismaClient } from "@prisma/client";
+import type { AccountType, MarketLinkStatus, Prisma, PrismaClient } from "@prisma/client";
 import type { LocalDate } from "@/lib/analytics/types";
 import { fromDbDate, todayIn, toDbDate, toLocalDate } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
@@ -9,7 +9,6 @@ import type { PricedTrade } from "@/lib/market-data/facts";
 import { createEcbLookup } from "@/lib/market-data/fx";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
-import { transferDecisionDigest } from "@/lib/vault/repos/transfer-decisions";
 
 /** The default for users without a `UserAnalyticsSettings` row (TECH_PLAN 1.2). */
 export const DEFAULT_VALUATION_TIME_ZONE = "Europe/London";
@@ -82,12 +81,6 @@ export type ValuationInputs = {
    * (`transferSummaryOf` in `src/lib/valuation/snapshot.ts`).
    */
   transferReview?: TransferReview;
-  /**
-   * `transferDecisionDigest` of the decisions `transferReview` was made from. The build stores
-   * it in its fingerprint in place of the one read before the inputs, so the stored fingerprint
-   * names the decisions the build applied.
-   */
-  transferDecisionsDigest?: string;
 };
 
 /** Link statuses whose listing is used for market prices (TECH_PLAN 3.1). */
@@ -110,7 +103,7 @@ export function valuationSettingsOf(stored: { baseCurrency: string; timeZone: st
 }
 
 /** The user's base currency and valuation time zone (settings row optional). */
-export async function loadValuationSettings(prisma: PrismaClient, userId: string): Promise<ValuationSettings> {
+export async function loadValuationSettings(prisma: PrismaClient | Prisma.TransactionClient, userId: string): Promise<ValuationSettings> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: { baseCurrency: true, analyticsSettings: { select: { timeZone: true } } }
@@ -129,7 +122,7 @@ export async function loadValuationSettings(prisma: PrismaClient, userId: string
  * and the fingerprint all name one read of them; without it they are read here.
  */
 export async function loadValuationInputs(
-  prisma: PrismaClient,
+  prisma: PrismaClient | Prisma.TransactionClient,
   vault: VaultContext,
   opts?: { valuationDate?: LocalDate; settings?: ValuationSettings }
 ): Promise<ValuationInputs> {
@@ -321,8 +314,7 @@ export async function loadValuationInputs(
       .map(({ instrumentId, date, price, currency }) => ({ instrumentId, date, price, currency })),
     transferLinks: applicableLinks(transferReview),
     transferLinksRecorded: transferReview.links.length,
-    transferReview,
-    transferDecisionsDigest: transferDecisionDigest(decisions.map((decision) => decision.id))
+    transferReview
   };
 }
 

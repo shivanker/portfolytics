@@ -21,6 +21,7 @@ import { resetReferenceData } from "./helpers/reference-data";
 import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedCommittedBatch, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
+import { deleteAccountIfEmpty } from "@/lib/vault/repos/accounts";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -378,6 +379,39 @@ describe.sequential("valuation against Postgres", () => {
     expect((await getValuationState(prisma, user.vault, { now: NOW })).isCurrent).toBe(true);
     // The figures are the pounds figures the metadata and fingerprint name.
     const stored = (await storedRows(user.vault, built.runId))!;
+    expect(stored.days.find((d) => d.date === "2024-01-10")!.totalValue.toString()).toBe("10202");
+  });
+
+  it("stores no figure of rows committed and rolled back while it runs, though the fingerprint returns to what it read", async () => {
+    const { user, account } = await seedGolden();
+    let added: { batchId: string; accountId: string } | null = null;
+    const built = await rebuildValuation(prisma, user.vault, {
+      now: NOW,
+      hooks: {
+        // After the fingerprint is read and before the inputs are: an import opens a new
+        // account with a deposit.
+        afterFingerprint: async () => {
+          const raw = await storeRawPayload({ prisma, vault: user.vault, kind: RawPayloadKind.CSV_TEXT, provider: "test", content: "extra" });
+          const batch = await seedCommittedBatch(prisma, user.vault, raw.id);
+          const extra = await createT212Account(user.vault, "t212-extra");
+          await addTransaction({ vault: user.vault, accountId: extra.id, type: "DEPOSIT", date: "2024-01-09", amount: "5000", importBatchId: batch.id });
+          added = { batchId: batch.id, accountId: extra.id };
+        },
+        // Before the build is stored, the import is rolled back and the empty account deleted:
+        // every count and newest timestamp the fingerprint reads is as it was.
+        beforeStore: async () => {
+          await rollbackImportBatch(prisma, user.vault, added!.batchId);
+          expect(await deleteAccountIfEmpty(prisma, user.vault, added!.accountId)).toBe(true);
+        }
+      }
+    });
+    expect(built.status).toBe("BUILT");
+    expect(added).not.toBeNull();
+    // The build is current, so its figures must be those of the ledger it names: no deposit.
+    expect((await getValuationState(prisma, user.vault, { now: NOW })).isCurrent).toBe(true);
+    const stored = (await storedRows(user.vault, built.runId))!;
+    expect(stored.days.some((d) => d.accountId === added!.accountId)).toBe(false);
+    expect(new Set(stored.days.map((d) => d.accountId))).toEqual(new Set([account.id]));
     expect(stored.days.find((d) => d.date === "2024-01-10")!.totalValue.toString()).toBe("10202");
   });
 

@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import type { Decimal } from "@/lib/decimal";
 import { loadAccounts, loadTransactions, type LoadedTransaction } from "@/lib/ledger/loader";
 import { LedgerStepper, type LedgerTransactionInput } from "@/lib/ledger/stepper";
@@ -80,7 +80,7 @@ export function computeLedgerHoldings(transactions: LedgerTransactionInput[]) {
  * The user's whole ledger as stepper inputs, in ledger order (trade date, then id),
  * with account and instrument names joined from the user's accounts and the shared catalogue.
  */
-export async function loadLedgerInputs(prisma: PrismaClient, vault: VaultContext): Promise<{ transactions: LoadedTransaction[]; inputs: LedgerTransactionInput[]; catalogue: Map<string, CatalogueInstrument> }> {
+export async function loadLedgerInputs(prisma: PrismaClient | Prisma.TransactionClient, vault: VaultContext): Promise<{ transactions: LoadedTransaction[]; inputs: LedgerTransactionInput[]; catalogue: Map<string, CatalogueInstrument> }> {
   const [transactions, accounts] = await Promise.all([loadTransactions(prisma, vault), loadAccounts(prisma, vault)]);
   const ids = [...new Set(transactions.map((tx) => tx.instrumentId).filter((id): id is string => id !== null))];
   // The instrument catalogue is shared reference data.

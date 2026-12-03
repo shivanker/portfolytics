@@ -459,7 +459,7 @@ describe.sequential("transfer decisions under change and concurrency, against Po
     return { outTransactionId: ledger.find((t) => t.type === "WITHDRAWAL")!.id, inTransactionId: ledger.find((t) => t.accountId === to)!.id };
   };
 
-  it("a build stores the fingerprint of the decisions it applied, so one recorded and deleted while it ran leaves it stale", async () => {
+  it("a build reads its decisions with its fingerprint, so one recorded and deleted while it ran is in neither", async () => {
     const s = await seed();
     const pair = await pairIds(s.vault, s.to);
     await rebuild(s.vault);
@@ -468,7 +468,8 @@ describe.sequential("transfer decisions under change and concurrency, against Po
       now: NOW,
       force: true,
       hooks: {
-        // Recorded after the fingerprint is read and before the inputs are: the build applies it.
+        // Recorded after the fingerprint is read and before the inputs are: the inputs come from
+        // the fingerprint's own read of the database, so the build does not see it.
         afterFingerprint: async () => {
           await recordTransferDecisions(prisma, s.vault, { approve: [pair], dismiss: [], unlink: [] });
           linkId = (await listTransferDecisions(prisma, s.vault, TransferDecisionKind.LINK))[0].id;
@@ -480,12 +481,11 @@ describe.sequential("transfer decisions under change and concurrency, against Po
       }
     });
     expect(built.status).toBe("BUILT");
-    expect((await storedTransfers(s.vault)).transfers.map((t) => t.linkId)).toEqual([linkId]);
-    // The stored build applied a link that no longer exists: it is not current, and an ordinary
-    // rebuild makes it again rather than skipping.
-    expect((await getValuationState(prisma, s.vault, { now: NOW })).isCurrent).toBe(false);
-    expect((await rebuild(s.vault)).status).toBe("BUILT");
+    expect(linkId).not.toBe("");
+    // The build applied no link, and its fingerprint names no decision: it is current, as the
+    // decisions are back where it read them.
     expect((await storedTransfers(s.vault)).transfers).toEqual([]);
+    expect((await storedTransfers(s.vault)).transferSummary).toMatchObject({ recorded: 0, applied: 0 });
     expect((await getValuationState(prisma, s.vault, { now: NOW })).isCurrent).toBe(true);
     expect((await rebuild(s.vault)).status).toBe("SKIPPED_UNCHANGED");
   });

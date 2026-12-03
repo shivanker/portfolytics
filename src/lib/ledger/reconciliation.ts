@@ -3,6 +3,7 @@ import { ReconciliationItemKind, ReconciliationStatus } from "@prisma/client";
 import { D, Decimal, isEffectivelyZero } from "@/lib/decimal";
 import { withAccounts } from "@/lib/ledger/accounts";
 import { computeLedgerHoldings, loadLedgerInputs, type LedgerCash, type LedgerHolding } from "@/lib/ledger/holdings";
+import { readLedgerSnapshot } from "@/lib/ledger/loader";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
 import { latestCompleteSets, type VaultSnapshotSet } from "@/lib/vault/repos/broker-evidence";
@@ -90,19 +91,31 @@ function ledgerViews(rows: ReadonlyArray<{ input: LedgerTransactionInput; tradeD
  * without a usable date (`evidenceCutoff`) is compared with the present ledger, and each of its
  * items records which ledger it was compared with (`ledgerThrough`). Accounts without evidence
  * show their present figures as STALE.
+ *
+ * The ledger and both evidence domains are read from one state of the database
+ * (`readLedgerSnapshot`): a statement that commits its rows and its evidence together is either
+ * wholly in the comparison or wholly out of it, never its evidence against a ledger without its
+ * rows. `hooks.afterLedger` (a test seam) runs inside that read, after the ledger is read and
+ * before the evidence is.
  */
-export async function runReconciliation(prisma: PrismaClient, vault: VaultContext, opts: { now?: Date } = {}) {
+export async function runReconciliation(prisma: PrismaClient, vault: VaultContext, opts: { now?: Date; hooks?: { afterLedger?: () => Promise<void> | void } } = {}) {
   const now = opts.now ?? new Date();
-  const { transactions, inputs } = await loadLedgerInputs(prisma, vault);
+  const { transactions, inputs, positionSets, cashSets } = await readLedgerSnapshot(prisma, async (db) => {
+    const ledgerRead = await loadLedgerInputs(db, vault);
+    await opts.hooks?.afterLedger?.();
+    // Newest complete set per account, positions and cash chosen independently, on the
+    // authenticated as-of time (then creation time, then id).
+    const positionSets = await latestCompleteSets(db, vault, "positions");
+    const cashSets = await latestCompleteSets(db, vault, "cash");
+    return { ...ledgerRead, positionSets, cashSets };
+  });
   const views = ledgerViews(
     inputs.map((input, index) => ({ input, tradeDate: transactions[index].tradeDate })),
     now
   );
   const ledger = views.present;
-  // Newest complete set per account, positions and cash chosen independently, on the
-  // authenticated as-of time (then creation time, then id). Accounts in id order.
+  // Accounts in id order.
   const byAccount = (sets: Map<string, VaultSnapshotSet>) => [...sets.values()].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
-  const [positionSets, cashSets] = await Promise.all([latestCompleteSets(prisma, vault, "positions"), latestCompleteSets(prisma, vault, "cash")]);
   const latestPositionSets = byAccount(positionSets);
   const latestCashSets = byAccount(cashSets);
 

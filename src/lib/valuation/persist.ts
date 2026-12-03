@@ -2,13 +2,17 @@
  * Builds and stores one user's valuation snapshot (docs/ARCHITECTURE.md "Valuation Snapshot").
  *
  * 1. Fingerprint the inputs; return SKIPPED_UNCHANGED when the stored build has the same
- *    fingerprint (unless `force`). The fingerprint's read also gives the settings (base
- *    currency, time zone) the build computes under and stores as its metadata.
+ *    fingerprint (unless `force`).
  * 2. Take the user's build lease. One build per user runs at a time; a second answers BUSY. A
  *    lease older than 15 minutes is treated as abandoned (a request that timed out or a
  *    process that died) and taken over.
- * 3. Load the inputs (the user's ledger through the ledger loader, shared reference data),
- *    compute with the pure engine, and encode the three blobs, all outside any transaction.
+ * 3. Read the fingerprint again and every input (the user's ledger through the ledger loader,
+ *    shared reference data) from one state of the database (`readLedgerSnapshot`), so the
+ *    fingerprint the build stores describes exactly the rows it computed from: rows committed
+ *    and rolled back again while it ran cannot be in its figures under a fingerprint that
+ *    matches. The fingerprint's read also gives the settings (base currency, time zone) the
+ *    build computes under and stores as its metadata. Then compute with the pure engine and
+ *    encode the three blobs outside any transaction.
  * 4. Store the build and release the lease in one statement. Readers see either the old build
  *    or the new one, never a mixture.
  *
@@ -20,6 +24,7 @@ import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import type { LocalDate } from "@/lib/analytics/types";
 import { toDbDate } from "@/lib/analytics/dates";
+import { readLedgerSnapshot } from "@/lib/ledger/loader";
 import { log, safeError } from "@/lib/log";
 import { computeValuation } from "@/lib/valuation/engine";
 import { readValuationFingerprint } from "@/lib/valuation/fingerprint";
@@ -35,8 +40,9 @@ export type RebuildStatus = "SKIPPED_UNCHANGED" | "BUILT" | "BUSY";
 export type RebuildResult = { status: RebuildStatus; runId?: string };
 
 /**
- * Test seams: `afterFingerprint` runs once the fingerprint is read, before the inputs are;
- * `beforeStore` after the build is computed and encoded, while it holds the lease.
+ * Test seams: `afterFingerprint` runs inside the build's snapshot read once its fingerprint is
+ * read, before the inputs are; `beforeStore` after the build is computed and encoded, while it
+ * holds the lease.
  */
 export type RebuildHooks = { afterFingerprint?: () => Promise<void> | void; beforeStore?: (buildId: string) => Promise<void> | void };
 
@@ -50,17 +56,11 @@ export async function rebuildValuation(
   opts?: { force?: boolean; now?: Date; hooks?: RebuildHooks }
 ): Promise<RebuildResult> {
   const userId = vault.userId;
-  // The settings come from the fingerprint's own read: the engine computes under them and the
-  // build stores them as its metadata, so the three never name different settings.
-  const fingerprint = await readValuationFingerprint(prisma, userId, { now: opts?.now });
-  const { settings, valuationDate } = fingerprint;
-  const { baseCurrency, timeZone } = settings;
-  // Stored keyed (docs/ARCHITECTURE.md "Valuation Snapshot"); compared in the same form.
-  const inputsHash = fingerprintIndex(vault, fingerprint.hash);
-
   if (!opts?.force) {
+    const current = await readValuationFingerprint(prisma, userId, { now: opts?.now });
     const { snapshot } = await readSnapshotState(prisma, vault);
-    if (snapshot && snapshot.inputsHash === inputsHash) return { status: "SKIPPED_UNCHANGED", runId: snapshot.id };
+    // Stored keyed (docs/ARCHITECTURE.md "Valuation Snapshot"); compared in the same form.
+    if (snapshot && snapshot.inputsHash === fingerprintIndex(vault, current.hash)) return { status: "SKIPPED_UNCHANGED", runId: snapshot.id };
   }
 
   const buildId = randomUUID();
@@ -68,11 +68,18 @@ export async function rebuildValuation(
   if (!(await claimBuildLease(prisma, userId, buildId, started))) return { status: "BUSY" };
 
   try {
-    await opts?.hooks?.afterFingerprint?.();
-    const inputs = await loadValuationInputs(prisma, vault, { valuationDate, settings });
-    // The fingerprint stored names the transfer decisions this build applied, not those read
-    // before it started: they can change while it runs, and change back.
-    const builtHash = inputs.transferDecisionsDigest === undefined ? inputsHash : fingerprintIndex(vault, fingerprint.withTransferDecisions(inputs.transferDecisionsDigest));
+    // The fingerprint and every input from one state of the database. The settings come from
+    // the fingerprint's own read: the engine computes under them and the build stores them as
+    // its metadata, so the three never name different settings.
+    const { fingerprint, inputs } = await readLedgerSnapshot(prisma, async (db) => {
+      const fingerprint = await readValuationFingerprint(db, userId, { now: opts?.now });
+      await opts?.hooks?.afterFingerprint?.();
+      const inputs = await loadValuationInputs(db, vault, { valuationDate: fingerprint.valuationDate, settings: fingerprint.settings });
+      return { fingerprint, inputs };
+    });
+    const { baseCurrency, timeZone } = fingerprint.settings;
+    // Read in the same snapshot, the decisions the build applied are those its fingerprint names.
+    const builtHash = fingerprintIndex(vault, fingerprint.hash);
     const computeStarted = Date.now();
     const result = computeValuation(inputs);
     const computeMs = Date.now() - computeStarted;

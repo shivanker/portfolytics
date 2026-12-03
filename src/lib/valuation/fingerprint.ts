@@ -67,24 +67,17 @@ export type ValuationFingerprint = {
   /** The valuation date asked for, or today in `settings.timeZone`. */
   valuationDate: LocalDate;
   hash: string;
-  /**
-   * The same fingerprint with the transfer decisions' part replaced. A build reads the
-   * fingerprint before its inputs; it then stores the fingerprint with the digest of the
-   * decisions it actually applied (`transferDecisionDigest`), so a decision recorded and deleted
-   * again while it ran cannot leave a build that applied it looking current.
-   */
-  withTransferDecisions: (digest: string) => string;
 };
 
 /**
  * The fingerprint together with the settings it hashed (base currency and time zone) and the
- * valuation date they give. A build computes under exactly these settings and stores them as its
- * metadata, so a settings change while it runs (even one changed back before it ends) can never
- * leave figures of one currency under another's metadata and a matching fingerprint: either the
- * build used the settings its fingerprint names, or the next check sees the change.
+ * valuation date they give. A build reads it and its inputs from one state of the database
+ * (`readLedgerSnapshot`), computes under exactly these settings, and stores them as its metadata,
+ * so nothing changed while it runs (even changed back before it ends: settings, rows, accounts,
+ * or decisions) can leave figures that differ from what the stored fingerprint names.
  */
 export async function readValuationFingerprint(
-  prisma: PrismaClient,
+  prisma: PrismaClient | Prisma.TransactionClient,
   userId: string,
   at: { valuationDate?: LocalDate; now?: Date }
 ): Promise<ValuationFingerprint> {
@@ -92,11 +85,10 @@ export async function readValuationFingerprint(
   if (ledger.baseCurrency === null) throw new Error(`User ${userId} not found`);
   const settings = valuationSettingsOf({ baseCurrency: ledger.baseCurrency, timeZone: ledger.timeZone });
   const valuationDate = at.valuationDate ?? todayIn(settings.timeZone, at.now ?? new Date());
-  const hashOf = (transferDecisions: string) => fingerprintOf(valuationDate, ledger, transferDecisions, marketData);
-  return { settings, valuationDate, hash: hashOf(ledger.transferDecisions), withTransferDecisions: hashOf };
+  return { settings, valuationDate, hash: fingerprintOf(valuationDate, ledger, marketData) };
 }
 
-function fingerprintOf(valuationDate: LocalDate, ledger: LedgerAggregates, transferDecisions: string, marketData: string): string {
+function fingerprintOf(valuationDate: LocalDate, ledger: LedgerAggregates, marketData: string): string {
   const payload = JSON.stringify({
     engineVersion: VALUATION_ENGINE_VERSION,
     valuationDate,
@@ -105,7 +97,7 @@ function fingerprintOf(valuationDate: LocalDate, ledger: LedgerAggregates, trans
     transactions: ledger.transactions,
     accounts: ledger.accounts,
     evidence: ledger.evidence,
-    transferDecisions,
+    transferDecisions: ledger.transferDecisions,
     marketData
   });
   return createHash("sha256").update(payload).digest("hex");
