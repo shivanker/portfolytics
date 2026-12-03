@@ -131,6 +131,8 @@ Privacy (details and rationale in `docs/PRIVACY_MODEL.md`):
   call.
 - Every schema field is classified in the vault manifest as shared, metadata, or private.
   A new field is private unless there is a recorded reason for it not to be.
+- Which listing resolution chooses never depends on whether FX rates happen to be stored when
+  the instrument's own listing in the trades' currency passes.
 - Market prices and FX are shared reference data. Only tickers, FIGI or ISIN identifiers,
   currency codes, and date ranges leave the host; nothing user-identifying does.
 - No per-user broker or aggregator API keys (no "bring your own key"). A future live
@@ -254,10 +256,14 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`conid`) is authoritative within its broker: it finds its instrument when the ISIN is new
   (attaching the ISIN only if the instrument has none), an ISIN or FIGI naming another
   instrument contradicts it, and a reused ticker with a different contract id is a new
-  instrument. An instrument with no identifier it can be found by is refused. `identifiers.ts`:
+  instrument. A catalogue broker's own ticker that belongs to another instrument than the one
+  an ISIN or contract id found is a contradiction too, and attaching an ISIN or FIGI to an
+  instrument that had none makes its market link due again (manual decisions are left alone).
+  An instrument with no identifier it can be found by is refused. `identifiers.ts`:
   the shapes an instrument's symbol, ISIN, FIGI, and name must have before they reach the
   catalogue or a provider (formats hold out, the catalogue refuses, resolution sends only
-  these). `checkInstrumentIdentity` there is the catalogue's write boundary: CUSIP and FIGI
+  these). `checkInstrumentIdentity` there is the catalogue's write boundary, and returns the
+  normalised identity that lookup, aliases, and insertion all use: CUSIP and FIGI
   check digits (`isValidFigi`; `isFigi` is the shape market data uses), exchange, currency, and
   asset-type shapes, and aliases by source, type (canonical `isin`/`cusip`/`figi`/`symbol`, a
   broker's `symbol`, `ibkr` `conid`), and value.
@@ -426,7 +432,16 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   trades (`chooseCandidate`, `agreesBetter` in `cross-check.ts`), except that the instrument's
   own listing (`ownListingTest` in `exchanges.ts`: the ledger's ticker, on its exchange when
   known) is kept over one closer by less than `NEAR_TIE_MARGIN`; an unverified candidate is
-  the last resort and never one only the search found. `linkIsDue` is the one rule for which
+  the last resort and never one only the search found. The own listing on a known exchange
+  (`ownListingOnExchangeTest`), given by OpenFIGI, in the trades' currency, and passing, beats
+  every listing whose check needed a currency conversion, whatever the margin; the margin
+  applies only among listings in the trades' currency, or when the exchange is unknown.
+  Resolution publishes a link only over the decision it read (a manual link or a newer
+  resolution made meanwhile is kept), only lowers `neededFrom`, reads a chart without a currency
+  in the currency the listing records, and takes the catalogue's canonical ISIN and FIGI aliases
+  as facts. `refreshFx` (`fx.ts`) backfills the whole needed range when a currency's stored
+  rates begin more than a week after it, unless a full fetch from that start already asked for
+  the currency (its report records `range` and `quotes`). `linkIsDue` is the one rule for which
   links resolution and `pendingInstruments` pick up, and an incomplete comparison schedules a
   retry. The ISIN search follows no redirect, reads at most 256 KiB, and considers six entries;
   provider text is shape-checked before a shared row stores it. A shared link stores outcomes
