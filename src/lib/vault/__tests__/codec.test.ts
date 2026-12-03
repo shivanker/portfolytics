@@ -331,7 +331,7 @@ describe("definePayloadCodec", () => {
       "SCHEMA_MISMATCH"
     );
     expect(error.payload).toBe("syntheticTransaction");
-    expect(error.issueCodes).toEqual(expect.arrayContaining(["invalid_enum_value", "custom"]));
+    expect(error.issueCodes).toEqual(expect.arrayContaining(["invalid_value", "custom"]));
     const rendered = `${error.message} ${JSON.stringify(error)} ${error.stack ?? ""}`;
     expect(rendered).not.toContain(canary);
     expect(rendered).not.toContain("Infinity");
