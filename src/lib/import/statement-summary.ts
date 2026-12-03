@@ -6,6 +6,7 @@
  * exact strings and dates ISO strings.
  */
 import { z } from "zod";
+import { zInteger } from "@/lib/zod-compat";
 import { zJson } from "@/lib/vault/repos/json";
 
 const decimalText = z.string().regex(/^-?\d+(\.\d+)?$/);
@@ -91,6 +92,12 @@ export const statementSummarySchema = z
     period: z.object({ from: z.string(), to: z.string() }).strict().nullable(),
     accounts: z.array(z.object({ accountKey: z.string(), name: z.string(), institutionSlug: z.string(), existingAccountId: z.string().nullable() }).strict()),
     heldOut: z.array(heldOutRow),
+    /**
+     * How many of the staged rows are period totals (figures the file gives only for its whole
+     * period), so the commit can check the overlap decision again. Absent on batches staged before
+     * it was recorded; the commit then counts the rows the reader marked.
+     */
+    stagedPeriodTotals: zInteger().nonnegative().optional(),
     notes: z.array(z.string()),
     warnings: z.array(z.string()),
     selfCheck: selfCheck.nullable(),

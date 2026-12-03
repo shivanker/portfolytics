@@ -37,6 +37,7 @@ import {
   type StatementSummary
 } from "@/lib/import/statement-summary";
 import { isTimeZone, nextDay } from "@/lib/import/ibkr-statement";
+import { overlappingPeriods, PERIOD_TOTAL_LOCATION, stagedUnderEarlierRules } from "@/lib/import/statement-commit";
 import { assertLineLimit, MAX_STAGED_IMPORTS, MAX_STATEMENT_ROWS, MAX_STORED_UPLOAD_BYTES, UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeDedupKey } from "@/lib/ledger/dedup";
@@ -139,8 +140,7 @@ async function refuseEarlierIdentityRules(prisma: PrismaClient, vault: VaultCont
   const earlier = (await listImportBatches(prisma, vault)).filter((batch) => {
     if (batch.status !== ImportBatchStatus.COMMITTED) return false;
     const summary = readStatementSummary(batch.statement);
-    const since = summary ? ROW_IDENTITY_SINCE.get(summary.format) : undefined;
-    return summary !== null && since !== undefined && summary.version < since && summary.accounts.some((a) => a.accountKey === key);
+    return summary !== null && stagedUnderEarlierRules(summary) && summary.accounts.some((a) => a.accountKey === key);
   });
   if (earlier.length) {
     throw bad(
@@ -185,10 +185,6 @@ export function parseWithOptions(format: StatementFormat, content: string, optio
     accountType: (options.accountType ?? undefined) as AccountType | undefined,
     ...(options.timeZone ? { timeZone: options.timeZone } : {})
   });
-}
-
-function overlaps(a: { from: string; to: string }, b: { from: string; to: string }): boolean {
-  return a.from <= b.to && b.from <= a.to;
 }
 
 /** The keys two statements may both name one instrument by: its aliases (a broker's own id first), its ISIN, its listing. */
@@ -411,22 +407,18 @@ async function stageParsed(
   if (parsed.period && parsed.periodTotals.length) {
     const period = parsed.period;
     const keys = new Set(parsed.accounts.map(ledgerAccountKey));
-    const earlier: Array<{ from: string; to: string }> = [];
-    for (const batch of await listImportBatches(prisma, vault)) {
-      if (batch.status !== ImportBatchStatus.COMMITTED) continue;
-      const summary = readStatementSummary(batch.statement);
-      if (!summary?.period || summary.format !== format.id) continue;
-      if (!summary.accounts.some((account) => keys.has(account.accountKey))) continue;
-      const other = summary.period;
-      if (overlaps(period, other) && (other.from !== period.from || other.to !== period.to)) earlier.push(other);
-    }
+    // The commit asks the same question again inside its transaction (`recheckStatementPreview`).
+    const committed = (await listImportBatches(prisma, vault, { status: ImportBatchStatus.COMMITTED }))
+      .map((batch) => readStatementSummary(batch.statement))
+      .filter((summary): summary is StatementSummary => summary !== null);
+    const earlier = overlappingPeriods(committed, format.id, keys, period);
     if (earlier.length) {
       const totals = new Set(parsed.periodTotals);
       transactions = transactions.filter((tx) => !totals.has(tx));
       const covered = [...new Set(earlier.map((p) => `${p.from} to ${p.to}`))].sort().join(", ");
       for (const tx of parsed.periodTotals) {
         heldOut.push({
-          location: "Cash Report (a total for the whole period)",
+          location: PERIOD_TOTAL_LOCATION,
           reason: `This total covers ${period.from} to ${period.to}, which overlaps a statement already imported for this account (${covered}). A total cannot be split by date, so it is held out rather than counted twice; the self-check shows the difference.`,
           text: `${tx.description ?? tx.type}: ${D(tx.amount as Decimal.Value).toFixed()} ${tx.currency}`
         });
@@ -553,6 +545,7 @@ async function stageParsed(
       existingAccountId: existingByKey.get(ledgerAccountKey(account))?.id ?? null
     })),
     heldOut,
+    stagedPeriodTotals: parsed.periodTotals.filter((tx) => transactions.includes(tx)).length,
     notes: parsed.notes,
     warnings,
     selfCheck: check ? figureJson(check) : null,
@@ -692,7 +685,7 @@ export function replayStoredUpload(content: string, summary: StatementSummary, s
   const format = getFormat(summary.format);
   if (!format) throw new Error("The batch's format is no longer registered");
   const parsed = parseWithOptions(format, content, summary.options);
-  const heldTotals = new Set(summary.heldOut.filter((row) => row.location.startsWith("Cash Report (a total")).map((row) => row.text));
+  const heldTotals = new Set(summary.heldOut.filter((row) => row.location === PERIOD_TOTAL_LOCATION).map((row) => row.text));
   const rows = parsed.transactions.filter(
     (tx) => !(parsed.periodTotals.includes(tx) && heldTotals.has(`${tx.description ?? tx.type}: ${D(tx.amount as Decimal.Value).toFixed()} ${tx.currency}`))
   );

@@ -42,6 +42,7 @@ import {
 } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction, ClassifiedTransaction, IngestionCounts } from "@/lib/ledger/types";
 import { UNFINISHED_UPLOAD_MINUTES } from "@/lib/import/limits";
+import { recheckStatementPreview } from "@/lib/import/statement-commit";
 import { readStatementSummary } from "@/lib/import/statement-summary";
 import { commitStagedEvidence, rollbackStatementEvidence } from "@/lib/ledger/statement-evidence";
 import type { JsonValue } from "@/lib/vault/repos/json";
@@ -652,6 +653,9 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
       { status: 409, code: "SELF_CHECK_FAILED" }
     );
   }
+  // The preview's checks against other committed imports (identity rules, overlapping period
+  // totals), asked again where the answer cannot change underneath: a refusal writes nothing.
+  if (summary) await recheckStatementPreview(tx, vault, batch, summary);
   const counts: IngestionCounts = { inserted: 0, skipped: 0, duplicate: 0, conflict: 0, error: 0 };
   // Shared market-data needs of the inserted rows (instrument and currency, by year), so the
   // market-data refresh can plan without reading anyone's ledger.
