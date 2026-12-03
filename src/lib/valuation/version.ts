@@ -13,4 +13,6 @@
 //    short position carries no cost into a later holding.
 // 8: an applied transfer of foreign money whose legs fall on different days stores the money's
 //    daily value between them (`transit`), so the analytics hold it once at each day's rate.
-export const VALUATION_ENGINE_VERSION = 8;
+// 9: a row that leaves a position closed or short (a negative adjustment through zero as much
+//    as a sale) clears its cost pool at that row, so no cost carries into a later holding.
+export const VALUATION_ENGINE_VERSION = 9;

@@ -551,6 +551,10 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
             // market residual.
             acc.otherCash = acc.otherCash.plus(amount);
         }
+        // A position that this row left closed or short holds nothing at cost, as the stepper
+        // says (`bookCostAfter`): whatever took it there (a negative adjustment as much as a
+        // sale), no cost carries into a holding a later row opens, the same day or after.
+        if (position && track && position.quantityAfter.lte(0)) track.pool = ZERO;
       }
 
       // 2. Value positions held at the close or touched today.

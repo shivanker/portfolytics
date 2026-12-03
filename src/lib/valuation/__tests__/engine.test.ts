@@ -304,6 +304,30 @@ describe("computeValuation: further cases", () => {
     expect(computeLedgerHoldings(inputs.transactions).holdings[0]).toMatchObject({ quantity: D(100), bookCost: D(100) });
   });
 
+  it("a negative adjustment that takes a long position through zero leaves no cost, even when a purchase reopens it that day", () => {
+    const FUND = { id: "inst-fund", name: "Synthetic Fund", symbol: null, currency: "GBP" };
+    const inputs = buildInputs({
+      transactions: [
+        tx({ date: "2024-03-01", type: "DEPOSIT", amount: "1000" }),
+        tx({ date: "2024-03-01", type: "BUY", instrument: FUND, quantity: "10", price: "50", amount: "-500" }),
+        // Through zero to a short of 2: the long is exhausted.
+        tx({ date: "2024-03-04", type: "ADJUSTMENT", instrument: FUND, quantity: "-12", amount: "0" }),
+        // The same day a purchase covers the short and opens a long of 3.
+        tx({ date: "2024-03-04", type: "BUY", instrument: FUND, quantity: "5", price: "20", amount: "-100" }),
+        // Another adjustment through zero on a later day, then a purchase on the next.
+        tx({ date: "2024-03-05", type: "ADJUSTMENT", instrument: FUND, quantity: "-3", amount: "0" }),
+        tx({ date: "2024-03-06", type: "BUY", instrument: FUND, quantity: "1", price: "30", amount: "-30" })
+      ],
+      valuationDate: "2024-03-06"
+    });
+    const result = computeValuation(inputs);
+    // 100 paid for 5, 2 of which covered the short: 60 is the cost of the 3 held.
+    expect(position(result, "2024-03-04")).toMatchObject({ quantity: "3", costBasis: "60" });
+    expect(position(result, "2024-03-06")).toMatchObject({ quantity: "1", costBasis: "30" });
+    expect(computeLedgerHoldings(inputs.transactions).holdings[0]).toMatchObject({ quantity: D(1), bookCost: D(30) });
+    expectConsistent(inputs, result);
+  });
+
   it("INTEREST and FEE rows hit income and fees; embedded trade fees convert at the trade's fxRate", () => {
     const inputs = buildInputs({
       transactions: [
