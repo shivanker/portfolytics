@@ -240,6 +240,17 @@ export function avivaIdPrefix(planNumber: string): string {
   return `aviva:${planNumber}:`;
 }
 
+/**
+ * Whether a stored row (by external id and UTC day) is one these statements account for
+ * completely: a row of the plan dated within a statement's period. A statement is the whole
+ * record of its year, so such a row the statements no longer write was written from a statement
+ * read differently or since corrected.
+ */
+export function avivaStatementsCover(planNumber: string, periods: Array<{ from: string; to: string }>): (externalId: string, day: string) => boolean {
+  const own = avivaIdPrefix(planNumber);
+  return (externalId, day) => externalId.startsWith(own) && periods.some((period) => day >= period.from && day <= period.to);
+}
+
 export function parseAvivaStatement(text: string, options: AvivaStatementOptions): AvivaStatementResult {
   const { account } = options;
   const lines = text.split(/\r?\n/);

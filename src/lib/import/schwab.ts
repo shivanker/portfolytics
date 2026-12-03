@@ -1040,6 +1040,23 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
   };
 }
 
+/**
+ * Whether a stored row (by external id and UTC day) is one these exports, as parsed, account for
+ * completely: a row of a file given here dated within that file's period, or the profile's
+ * opening cash (the profile states it whole). Each export lists every movement of its period, so
+ * such a row that the exports no longer write was written from an export since corrected.
+ */
+export function schwabCovers(parsed: Pick<SchwabParseResult, SchwabFile>, account: Pick<CanonicalAccount, "institutionSlug" | "durableKey">): (externalId: string, day: string) => boolean {
+  const own = `schwab:${account.institutionSlug}:${account.durableKey}:`;
+  return (externalId, day) => {
+    if (!externalId.startsWith(own)) return false;
+    const part = externalId.slice(own.length).split(":")[0];
+    if (part === "opening-cash") return true;
+    const period = part === "brokerage" || part === "awards" ? parsed[part] : undefined;
+    return period !== undefined && day >= period.from && day <= period.to;
+  };
+}
+
 // ---- The profile: what the exports lack, written once per account by its owner ----
 
 const day = z.string().refine(isCalendarDay, { error: "needs a YYYY-MM-DD day on the calendar" });

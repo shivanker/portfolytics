@@ -4,7 +4,8 @@
  * one user's ledger, and committed through the import engine.
  *
  * - `checkHargreavesAgainstLedger` is read-only: the account as stored, rows of another source
- *   in the account up to the closing, each fund's catalogue instrument, and each row's
+ *   in the account up to the closing, rows of this client in a file's period (or of the opening)
+ *   that the plan no longer writes, each fund's catalogue instrument, and each row's
  *   disposition (NEW, DUPLICATE, CONFLICT, INVALID).
  * - `commitHargreavesImport` refuses while the plan or that check has a problem. Otherwise,
  *   for the opening (from the profile) and for each file, oldest first, that has a row the
@@ -17,8 +18,8 @@
  */
 import { RawPayloadKind, TransactionSource, TransactionType, type PrismaClient } from "@prisma/client";
 import { D, Decimal } from "@/lib/decimal";
-import { HARGREAVES_PROVIDER, hargreavesIdPrefix, type HargreavesPlan } from "@/lib/import/hargreaves";
-import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
+import { HARGREAVES_PROVIDER, hargreavesCovers, hargreavesIdPrefix, type HargreavesPlan } from "@/lib/import/hargreaves";
+import { planLoaderBatches, rowsNoLongerWritten, stageAndCommit } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
@@ -26,6 +27,7 @@ import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/type
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import type { Db } from "@/lib/vault/rows";
+import { listLedger } from "@/lib/vault/repos/transactions";
 
 export type HargreavesBatchPlan = {
   /** The batch's filename: a history file's name, or the profile's name with the opening date. */
@@ -105,15 +107,24 @@ export async function checkHargreavesAgainstLedger(prisma: Db, vault: VaultConte
   }
 
   if (existing) {
+    const rows = (await listLedger(prisma, vault)).filter((tx) => tx.accountId === existing.id);
     // Rows of another source in the period would be counted on top of the history's rows.
     const end = endOfDay(plan.profile.closing.date);
     const own = hargreavesIdPrefix(plan.profile.clientNumber);
-    const foreign = (await loadTransactions(prisma, vault)).filter(
-      (tx) => tx.accountId === existing.id && tx.tradeDate <= end && !(tx.externalId ?? "").startsWith(own)
-    ).length;
+    const foreign = rows.filter((tx) => tx.tradeDate <= end && !(tx.externalId ?? "").startsWith(own)).length;
     if (foreign) {
       problems.push(`the account already has ${foreign} rows from another source dated on or before ${plan.profile.closing.date}; roll their batch back first`);
     }
+    // A file is the whole record of its period: a row of this client in that period the plan no
+    // longer writes (a file or an opening since corrected) would stand beside its corrected row.
+    problems.push(
+      ...rowsNoLongerWritten(rows, {
+        source: "Hargreaves Lansdown",
+        accountKey: plan.accountKey,
+        covers: hargreavesCovers(plan.profile.clientNumber, plan.files.map((file) => file.parsed)),
+        writes: plan.transactions.map((tx) => tx.externalId)
+      })
+    );
   }
 
   const identities = new Map<string, InstrumentIdentity>();

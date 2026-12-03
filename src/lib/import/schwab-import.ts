@@ -14,6 +14,7 @@ import {
   differencesFromExpected,
   endOfDay,
   schwabAccount,
+  schwabCovers,
   SCHWAB_PROVIDER,
   type SchwabCheck,
   type SchwabFile,
@@ -25,11 +26,12 @@ import { computeLedgerHoldings, loadLedgerInputs } from "@/lib/ledger/holdings";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
-import { planLoaderBatches, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
+import { planLoaderBatches, rowsNoLongerWritten, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import type { Db } from "@/lib/vault/rows";
+import { listLedger } from "@/lib/vault/repos/transactions";
 
 export type SchwabExportFile = { filename: string; content: string };
 export type SchwabExportFiles = Partial<Record<SchwabFile, SchwabExportFile>>;
@@ -88,8 +90,9 @@ function identitiesOf(transactions: CanonicalTransaction[]): Map<string, Instrum
 
 /**
  * The offline check, then the ledger: the stored account must agree with the profile, every
- * instrument must resolve to one catalogue instrument or none, and no row may conflict with a
- * ledger row of its identity. Read-only.
+ * Schwab row the account holds in a period these exports cover must be one they write
+ * (`rowsNoLongerWritten`), every instrument must resolve to one catalogue instrument or none,
+ * and no row may conflict with a ledger row of its identity. Read-only.
  */
 export async function checkSchwabAgainstLedger(
   prisma: Db,
@@ -106,6 +109,16 @@ export async function checkSchwabAgainstLedger(
   if (stored && (stored.name !== account.name || stored.currency !== account.currency || stored.accountType !== account.accountType)) {
     problems.push(
       `account ${accountKey} is stored as (${stored.name}, ${stored.currency}, ${stored.accountType}); committing this profile would overwrite it`
+    );
+  }
+  if (stored) {
+    // Each export is the whole record of its period: a Schwab row of that period the exports no
+    // longer write (an export since corrected) would stand beside its corrected row.
+    problems.push(
+      ...rowsNoLongerWritten(
+        (await listLedger(prisma, vault)).filter((tx) => tx.accountId === stored.id),
+        { source: "Schwab", accountKey, covers: schwabCovers(offline.parsed, account), writes: offline.parsed.transactions.map((tx) => tx.externalId) }
+      )
     );
   }
 

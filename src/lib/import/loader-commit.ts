@@ -134,6 +134,35 @@ export async function stillStored(tx: Prisma.TransactionClient, vault: VaultCont
   );
 }
 
+/** A stored row as `rowsNoLongerWritten` needs it. */
+export type StoredSourceRow = { externalId: string | null; tradeDate: Date; importBatchId: string | null };
+
+/**
+ * The rows of a source that claims to be the complete record of a period (a whole-history export,
+ * a yearly statement) which the account already holds for that period and which this run would
+ * not write. A row's identity includes facts such as its amount, so a corrected export writes
+ * its corrected row beside the old one, which still stands; left in place the event would count
+ * twice. One problem naming the batches to roll back, or none.
+ *
+ * `covers` says whether a stored row (by external id and UTC day) is one of the source's rows in
+ * the period these files cover; `writes` is every external id this run writes or found already
+ * stored. Callers run it in their ledger check, which `stageAndCommit` runs again inside the
+ * commit's transaction (`recheck`).
+ */
+export function rowsNoLongerWritten(
+  stored: StoredSourceRow[],
+  params: { source: string; accountKey: string; covers: (externalId: string, day: string) => boolean; writes: Iterable<string | null | undefined> }
+): string[] {
+  const writes = new Set(params.writes);
+  const stale = stored.filter((tx) => tx.externalId !== null && params.covers(tx.externalId, tx.tradeDate.toISOString().slice(0, 10)) && !writes.has(tx.externalId));
+  if (!stale.length) return [];
+  const batches = [...new Set(stale.map((tx) => tx.importBatchId ?? "none"))];
+  return [
+    `the ledger holds ${stale.length} ${params.source} row(s) of account ${params.accountKey} in the period these files cover that these files do not write ` +
+      `(an earlier run of an export or statement since corrected or replaced); roll back batch(es) ${batches.join(", ")} with scripts/rollback-import-batch.ts first, then load again`
+  ];
+}
+
 /**
  * Stages each batch (raw payload, then preview) and commits them all in one transaction. With no
  * batches it writes nothing and returns an empty list.

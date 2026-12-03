@@ -14,14 +14,15 @@
  */
 import { RawPayloadKind, TransactionSource, TransactionType, type PrismaClient } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
-import { AVIVA_STATEMENT_PROVIDER, avivaIdPrefix, endOfStatements, type CheckedAvivaStatements } from "@/lib/import/aviva-statement";
-import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
+import { AVIVA_STATEMENT_PROVIDER, avivaIdPrefix, avivaStatementsCover, endOfStatements, type CheckedAvivaStatements } from "@/lib/import/aviva-statement";
+import { planLoaderBatches, rowsNoLongerWritten, stageAndCommit } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import type { Db } from "@/lib/vault/rows";
+import { listLedger } from "@/lib/vault/repos/transactions";
 
 export type AvivaLedgerCheck = {
   account: "exists" | "will be created";
@@ -59,8 +60,10 @@ function tally(values: string[]): Record<string, number> {
 /**
  * The statements against the user's ledger, read-only: the stored account must match the
  * profile, the account must hold no rows from another source up to the last statement's end
- * (they would be counted on top of the statements' rows), every fund must resolve to one
- * catalogue instrument or none, and no row may conflict with the ledger or be invalid.
+ * (they would be counted on top of the statements' rows) and no row of the plan in a
+ * statement's year that the statements no longer write (`rowsNoLongerWritten`), every fund must
+ * resolve to one catalogue instrument or none, and no row may conflict with the ledger or be
+ * invalid.
  */
 export async function checkAvivaStatementsAgainstLedger(prisma: Db, vault: VaultContext, checked: CheckedAvivaStatements): Promise<AvivaLedgerCheck> {
   const problems = [...checked.problems];
@@ -71,15 +74,24 @@ export async function checkAvivaStatementsAgainstLedger(prisma: Db, vault: Vault
   }
 
   if (existing && checked.statements.length) {
+    const rows = (await listLedger(prisma, vault)).filter((tx) => tx.accountId === existing.id);
     const end = endOfStatements(checked);
     const ownPrefix = avivaIdPrefix(profile.planNumber);
-    const foreign = (await loadTransactions(prisma, vault)).filter(
-      (tx) => tx.accountId === existing.id && tx.tradeDate <= end && !tx.externalId?.startsWith(ownPrefix)
-    ).length;
+    const foreign = rows.filter((tx) => tx.tradeDate <= end && !tx.externalId?.startsWith(ownPrefix)).length;
     if (foreign) {
       const to = checked.statements[checked.statements.length - 1].parsed.statement.to;
       problems.push(`the account already has ${foreign} rows from another source dated on or before ${to}; roll their batch back first`);
     }
+    // A statement is the whole record of its year: a row of the plan in that year the statements
+    // no longer write (a statement since corrected) would stand beside its corrected row.
+    problems.push(
+      ...rowsNoLongerWritten(rows, {
+        source: "Aviva statement",
+        accountKey,
+        covers: avivaStatementsCover(profile.planNumber, checked.statements.map((statement) => statement.parsed.statement)),
+        writes: checked.transactions.map((tx) => tx.externalId)
+      })
+    );
   }
 
   const funds: AvivaLedgerCheck["funds"] = [];

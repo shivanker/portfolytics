@@ -389,6 +389,19 @@ export function hargreavesIdPrefix(clientNumber: string): string {
   return `hl:${clientNumber}:`;
 }
 
+/**
+ * Whether a stored row (by external id and UTC day) is one a plan accounts for completely: a row
+ * of the client dated within a file's period (a file lists every movement of its period), or the
+ * opening (the profile states it whole). Such a row the plan no longer writes was written from a
+ * file or an opening since corrected.
+ */
+export function hargreavesCovers(clientNumber: string, files: Array<Pick<HargreavesFile, "from" | "to">>): (externalId: string, day: string) => boolean {
+  const own = hargreavesIdPrefix(clientNumber);
+  const periods = files.flatMap((file) => (file.from && file.to ? [{ from: file.from, to: file.to }] : []));
+  return (externalId, day) =>
+    externalId.startsWith(own) && (externalId.startsWith(`${own}opening:`) || periods.some((period) => day >= period.from && day <= period.to));
+}
+
 /** Turn the opening and the files into ledger rows, and check them against the closing. */
 export function buildHargreavesLedger(files: HargreavesFile[], options: HargreavesOptions): HargreavesLedger {
   const problems: string[] = [];
