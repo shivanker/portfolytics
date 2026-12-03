@@ -91,7 +91,7 @@ export type IbkrSelfCheck = {
   positions: IbkrPositionLine[];
   /** One sentence per figure that disagrees, then every other problem. Empty when the rows reproduce the statement. */
   problems: string[];
-  /** The problems that are not a disagreeing figure (an instrument the statement does not describe, a dividend with no payer). */
+  /** The problems that are not a disagreeing figure (an instrument the statement does not describe). */
   otherProblems: string[];
 };
 
@@ -771,19 +771,31 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     };
   }
 
-  /** "EXI2(DE0006289382) Cash Dividend ..." names the payer by ticker and ISIN. */
-  function payer(description: string, what: string): string | undefined {
+  /**
+   * "EXI2(DE0006289382) Cash Dividend ..." names the payer by ticker and ISIN. A row whose payer
+   * cannot be found in Financial Instrument Information is held out: written without its
+   * instrument it would be income from nothing, and the statement that describes the payer would
+   * write the same row with it.
+   */
+  function payer(description: string): string {
     const match = /^(\S+?)\s*\(([A-Z]{2}[A-Z0-9]{9}\d)\)/.exec(description);
     if (!match) {
-      problems.push(`${what}: no instrument in "${description}"`);
-      return undefined;
+      throw new RowError(
+        "The description does not name the paying instrument by ticker and ISIN, so the income cannot be given to a holding; download the statement again from the broker's Activity Statement"
+      );
     }
     const [, ticker, isin] = match;
     const sameIsin = [...byId.values()].filter((instrument) => instrument.isin === isin);
     const found =
       sameIsin.find((instrument) => instrument.symbols.includes(ticker)) ?? (sameIsin.length === 1 ? sameIsin[0] : undefined);
-    if (!found) problems.push(`${what}: cannot tell which listing of ${isin} paid "${description}"`);
-    return found?.id;
+    if (!found) {
+      throw new RowError(
+        sameIsin.length
+          ? `Financial Instrument Information lists more than one instrument with ISIN ${isin} and none as ${ticker.slice(0, 40)}, so which one paid cannot be told`
+          : `The paying instrument (ISIN ${isin}) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included`
+      );
+    }
+    return found.id;
   }
 
   const transactions: CanonicalTransaction[] = [];
@@ -1165,7 +1177,7 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       const date = isoDate(row.Date, what);
       const amount = decimal(row.Amount, what, "Amount");
       const currency = currencyCode(row.Currency, what);
-      const id = instrument ? payer(row.Description ?? "", what) : undefined;
+      const id = instrument ? payer(row.Description ?? "") : undefined;
       const identified = id ? identity(id) : undefined;
       emit(
         `${type.toLowerCase()}:${currency}:${date}:${amount.toFixed()}:${shortHash(row.Description ?? "")}`,

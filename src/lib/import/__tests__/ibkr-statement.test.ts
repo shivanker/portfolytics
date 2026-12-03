@@ -1010,12 +1010,37 @@ describe("Interactive Brokers instruments without a contract id", () => {
   it("holds out the rows of a stock Financial Instrument Information does not describe, and still reports it", () => {
     const result = parse(LINES.filter((line) => line !== ABC_INFO));
 
-    expect(result.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Trades 1", "Trades 3", "Open Positions 1"]);
+    expect(result.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Trades 1", "Trades 3", "Dividends 1", "Withholding Tax 1", "Open Positions 1"]);
     expect(result.heldOut[0].reason).toBe(
       "ABC is not described in Financial Instrument Information, so it has no contract id to identify its rows to a later statement; the row is not imported."
     );
     expect(result.transactions.some((tx) => tx.type === TransactionType.BUY || tx.type === TransactionType.SELL)).toBe(false);
     expect(result.problems).toContain("symbol ABC is missing from Financial Instrument Information");
+  });
+
+  it("holds out a dividend and its tax whose payer is not in Financial Instrument Information instead of writing income from no instrument", () => {
+    const result = parse(LINES.filter((line) => line !== ABC_INFO));
+
+    expect(result.heldOut.filter((row) => row.section === "Dividends" || row.section === "Withholding Tax").map((row) => row.reason)).toEqual([
+      "The paying instrument (ISIN US0000000001) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included; the row is not imported.",
+      "The paying instrument (ISIN US0000000001) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included; the row is not imported."
+    ]);
+    expect(result.transactions.filter((tx) => tx.description?.includes("Cash Dividend"))).toEqual([]);
+  });
+
+  it("holds out a dividend whose description names no instrument", () => {
+    const result = parse(
+      replace(
+        "Dividends,Data,USD,2024-02-15,ABC(US0000000001) Cash Dividend USD 0.50 per Share (Ordinary Dividend),7.5",
+        "Dividends,Data,USD,2024-02-15,Cash Dividend USD 0.50 per Share (Ordinary Dividend),7.5"
+      )
+    );
+
+    expect(result.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Dividends 1"]);
+    expect(result.heldOut[0].reason).toContain("does not name the paying instrument by ticker and ISIN");
+    expect(result.transactions.filter((tx) => tx.type === TransactionType.DIVIDEND)).toEqual([]);
+    // The tax row's payer is found and it is written with its instrument.
+    expect(result.transactions.find((tx) => tx.type === TransactionType.TAX)?.instrument?.symbol).toBe("ABC");
   });
 });
 
