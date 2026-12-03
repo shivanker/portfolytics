@@ -407,6 +407,16 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     expect(await aliasesOf(xa.id)).not.toContain("trading212/symbol/WPOT");
     expect(await aliasesOf(xa.id)).not.toContain("canonical/symbol/WPOT");
 
+    // A broker's ticker held by an instrument with no identifier to tell them apart may be the same
+    // security known so far by its ticker alone: that stays a conflict to review.
+    const tickerOnly = await prisma.$transaction((tx) =>
+      resolveInstrument(tx, { symbol: "WPNF", name: "WP22 Ticker Only", aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "WPNF" }] })
+    );
+    const unanchored: InstrumentIdentity = { symbol: "WPNF", isin: XA.isin, aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "WPNF" }] };
+    await expect(findInstrumentByIdentity(prisma, unanchored)).resolves.toEqual({ status: "CONTRADICTORY", fields: ["symbol"] });
+    await expect(prisma.$transaction((tx) => resolveInstrument(tx, unanchored))).rejects.toMatchObject({ status: 409 });
+    expect(await aliasesOf(tickerOnly!.id)).not.toContain(`canonical/isin/${XA.isin}`);
+
     // A bare ticker another instrument holds is no conflict either, and is left off silently.
     await expect(findInstrumentByIdentity(prisma, { symbol: "WPOT", isin: XA.isin })).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [] });
     // Another catalogue broker's own ticker for the same share resolves to it and is attached.
@@ -432,13 +442,14 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
       ]
     ] satisfies Array<[InstrumentIdentity, string, { source: string; aliasType: string; aliasValue: string }]>) {
       const note = [{ ...held, reason: "HELD_BY_ANOTHER_INSTRUMENT" }];
-      const first = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
-      expect(first.instrument!.id).not.toBe(owner);
-      expect(first.unattached).toEqual(note);
-      expect(await aliasesOf(first.instrument!.id)).not.toContain(`${held.source}/${held.aliasType}/${held.aliasValue}`);
+      const first = await prisma.$transaction((tx) => resolveInstrument(tx, identity));
+      expect(first!.id).not.toBe(owner);
+      expect(await aliasesOf(first!.id)).not.toContain(`${held.source}/${held.aliasType}/${held.aliasValue}`);
       // The replay finds the instrument the first pass made, by the identifier it holds, and reports the ticker.
-      const second = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
-      expect(second).toEqual({ instrument: expect.objectContaining({ id: first.instrument!.id }), unattached: note });
+      await expect(prisma.$transaction((tx) => resolveInstrument(tx, identity))).resolves.toMatchObject({ id: first!.id });
+      await expect(findInstrumentByIdentity(prisma, identity)).resolves.toMatchObject({ status: "RESOLVED", instrumentId: first!.id, unattached: note });
+      const again = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
+      expect(again).toEqual({ instrument: expect.objectContaining({ id: first!.id }), unattached: note });
       // The ticker's owner keeps it.
       expect(await aliasesOf(owner)).toContain(`${held.source}/${held.aliasType}/${held.aliasValue}`);
     }

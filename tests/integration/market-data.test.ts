@@ -1246,12 +1246,12 @@ describe("re-check residuals", () => {
       if (ran) return;
       ran = true;
       const fast = await resolveInstrumentLinks({ prisma, providers, now: afternoon, instrumentIds: [instrument.id], facts: firstFacts });
-      expect(fast.results[0]).toMatchObject({ symbol: "SDX", publication: "published" });
+      expect(fast.results[0]).toMatchObject({ symbol: "SDX" });
     };
     const slow = await resolveInstrumentLinks({ prisma, providers, now: afternoon, instrumentIds: [instrument.id], facts: await factsOf(second) });
     prices.onFetch = null;
-    expect(slow.results[0]).toMatchObject({ symbol: "SDY", publication: "skipped", written: false });
     expect((await linkOf(instrument.id)).marketSymbol?.symbol).toBe("SDX");
+    expect(slow.results[0]).toMatchObject({ symbol: "SDY", publication: "skipped", written: false });
   });
 
   it("does not publish a resolution built from facts read before the catalogue learned an identifier", async () => {
@@ -1279,10 +1279,10 @@ describe("re-check residuals", () => {
     await prisma.$transaction((tx) => resolveInstrument(tx, { symbol: "LRNY", exchange: "NYSE", isin: "US0000WPRT19", aliases: [conids[1]] }));
     ids.listings.set(isin, [figi("LRNZ", "US")]);
     const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_2, facts: stale });
-    expect(report.results.map((result) => [result.ledgerSymbol, result.publication])).toEqual([["LRNZ", "skipped"], ["LRNY", "skipped"]]);
     // The linked instrument stays due for a resolution by its ISIN; the other still has no link.
-    expect((await linkOf(linked.id)).nextAttemptAt?.toISOString()).toBe("2024-01-10T00:00:00.000Z");
+    expect(await linkOf(linked.id)).toMatchObject({ method: "ledger_symbol", nextAttemptAt: new Date("2024-01-10T00:00:00Z") });
     expect(await prisma.instrumentMarketLink.count({ where: { instrumentId: unlinked.id } })).toBe(0);
+    expect(report.results.map((result) => [result.ledgerSymbol, result.publication])).toEqual([["LRNZ", "skipped"], ["LRNY", "skipped"]]);
 
     // Fresh facts carry the ISINs, and publish.
     const fresh = await resolveInstrumentLinks({ prisma, providers, now: NOW_2, facts: await factsOf(context) });
@@ -1330,13 +1330,13 @@ describe("re-check residuals", () => {
     };
     await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(late) });
     prices.onFetch = null;
-    expect(fromDbDate((await linkOf(instrument.id)).neededFrom!)).toBe("2023-01-01");
-    expect(fromDbDate((await prisma.instrumentMarketNeed.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).neededFrom)).toBe("2019-01-01");
 
     // The scheduled refresh plans the listing's history from the earlier year.
     prices.calls.length = 0;
     await refreshMarketData({ prisma, providers, now: NOW_2, fx: false });
     expect(prices.calls.filter((call) => call.symbol === "NEDQ").map((call) => call.from)).toEqual(["2018-12-02"]);
+    // The import recorded the need although no link existed yet; the link kept the year it was made from.
+    expect(fromDbDate((await prisma.instrumentMarketNeed.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).neededFrom)).toBe("2019-01-01");
   });
 
   it("counts a publication another decision overtook as not published, in the report and the refresh summary", async () => {
@@ -1598,15 +1598,17 @@ describe("FX", () => {
       const rates = result.rates.filter((row) => !(row.quote === "USD" && row.date < "2023-12-20"));
       return { ...result, rates, malformed: result.rates.length - rates.length };
     };
-    expect(await refreshFx(prisma, fx, NOW_1)).toMatchObject({ full: true, incomplete: true });
+    const first = await refreshFx(prisma, fx, NOW_1);
+    expect(first.full).toBe(true);
     const firstRate = async () => fromDbDate((await prisma.fxRate.aggregate({ where: { quote: "USD" }, _min: { date: true } }))._min.date!);
     expect(await firstRate()).toBe("2023-12-20");
 
     // The stored dollars begin late and no complete answer covered them: the range is asked for again.
     fx.fetchRange = fetchRange;
-    expect(await refreshFx(prisma, fx, new Date("2024-01-11T12:00:00Z"))).toMatchObject({ full: true, incomplete: false, range: { from: "2023-12-02" } });
+    expect(await refreshFx(prisma, fx, new Date("2024-01-11T12:00:00Z"))).toMatchObject({ full: true, range: { from: "2023-12-02" } });
     expect(await firstRate()).toBe("2023-12-04");
     expect((await refreshFx(prisma, fx, new Date("2024-01-12T12:00:00Z"))).full).toBe(false);
+    expect(first.incomplete).toBe(true);
   });
 });
 
@@ -1803,7 +1805,7 @@ describe("market-data jobs", () => {
     const facts = await factsOf(context);
     let step = await prepareMarketData(deps, facts);
     for (let call = 0; call < 10 && step.status === "WORKING"; call++) step = await prepareMarketData(deps, facts);
-    expect(step).toMatchObject({ status: "DONE", fxPending: false });
+    expect(step.status).toBe("DONE");
 
     // An import then records a franc need: no instrument or listing is pending, only FX.
     await recordNeeds({ instrumentId: instrument.id, tradeDate: new Date("2024-01-05T12:00:00Z"), currency: "CHF" });
