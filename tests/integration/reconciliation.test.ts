@@ -215,6 +215,32 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     expect(omitted?.deltaQuantity?.toString()).toBe("5");
   });
 
+  it("adds up broker positions that are one instrument", async () => {
+    // A broker reports two trading lines of one security as two positions; the ledger holds one.
+    const { user, account } = await createContext("two-lines@example.com");
+    const fund = await createInstrument("TWOLINE");
+    await addLedgerPosition({ vault: user.vault, accountId: account.id, instrumentId: fund.id, quantity: "12.5", key: "two-lines" });
+    await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-10T00:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [
+        { instrumentId: fund.id, quantity: "10" },
+        { instrumentId: fund.id, quantity: "2.5" },
+      ],
+    });
+
+    const run = await runReconciliation(prisma, user.vault);
+    const items = run.items.filter((item) => item.instrumentId === fund.id);
+
+    expect(items).toHaveLength(1);
+    expect(items[0].status).toBe("MATCHED");
+    expect(items[0].brokerQuantity?.toString()).toBe("12.5");
+    expect(items[0].deltaQuantity?.toString()).toBe("0");
+  });
+
   it("selects complete position and cash domains independently", async () => {
     const { user, account } = await createContext("independent@example.com");
     const instrument = await createInstrument("INDEPENDENT");

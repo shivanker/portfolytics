@@ -49,11 +49,18 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
         .map((holding) => [holding.instrumentId, holding])
     );
 
-    for (const broker of set.positions) {
+    // A broker can report one security as several positions (two trading lines of one ISIN, in
+    // different currencies); the ledger holds it as one instrument, so their quantities add up.
+    const brokerByInstrument = new Map<string, Decimal>();
+    for (const position of set.positions) {
+      brokerByInstrument.set(position.instrumentId, (brokerByInstrument.get(position.instrumentId) ?? new Decimal(0)).plus(D(position.quantity)));
+    }
+
+    for (const [instrumentId, brokerQuantity] of brokerByInstrument) {
+      const broker = { instrumentId };
       const ledgerHolding = ledgerByInstrument.get(broker.instrumentId);
       ledgerByInstrument.delete(broker.instrumentId);
       const ledgerQuantity = ledgerHolding?.quantity ?? new Decimal(0);
-      const brokerQuantity = D(broker.quantity);
       const deltaQuantity = ledgerQuantity.minus(brokerQuantity);
       items.push({
         accountId: set.accountId,
