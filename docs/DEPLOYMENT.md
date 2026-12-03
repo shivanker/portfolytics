@@ -163,6 +163,23 @@ time the old code runs on the new schema. It also runs if the deployment step af
 fails. Make every migration backward compatible: add columns and tables, then remove them in a
 later deployment ("expand, then contract").
 
+**Before upgrading a database loaded by an earlier build: aliases with surrounding white space.**
+The catalogue now looks identities up in their normalised form (trimmed text, upper-case ISIN,
+CUSIP, and FIGI), so an alias an earlier build stored with surrounding white space is no longer
+found, and the next import of that security would make a second instrument. Run this read-only
+check against the production database before deploying:
+
+```sql
+SELECT id, "instrumentId", source, "aliasType", "aliasValue" FROM "InstrumentAlias" WHERE "aliasValue" ~ '^\s|\s$' OR ("aliasType" IN ('isin', 'cusip', 'figi') AND "aliasValue" <> upper("aliasValue"));
+```
+
+No rows: deploy. For each row it returns, look up the normalised value (trimmed, and upper-cased
+for the three identifier types) under the same `source` and `aliasType`. If no row holds it,
+update the alias to the normalised value. If a row of the same instrument holds it, delete the
+padded row. If another instrument holds it, the catalogue already has that security twice: do not
+deploy until the two are reconciled by hand (there is no merge tool), because the new build would
+keep resolving to one of them. Do this in one transaction, with a backup taken first (section 7).
+
 ### Function durations
 
 All functions run on Fluid compute. The Hobby limit is 300 s, both the default and the maximum

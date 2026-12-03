@@ -384,9 +384,17 @@ the catalogue does not know creates a new instrument even when its bare symbol b
 another (two instruments may share a ticker, and one user's file must not decide what another
 can import); the new instrument takes only aliases no other instrument holds, so a symbol-only
 file still resolves to one row. A catalogue broker's own ticker (Trading 212's) that belongs to
-another instrument contradicts the identity, whether its strong identifier is new or already names
-an instrument: the row is a conflict to review, and a commit of a new row with it is refused. A
-bare (canonical) ticker another instrument holds is never a conflict; it is only left unattached.
+another instrument is left off when that instrument is another security by an identifier (it
+holds a different ISIN, CUSIP, or FIGI, or a different contract id of the same broker): the ISIN or
+contract id decides the instrument, the import goes ahead, and the ticker is reported as an
+`UnattachedTicker` (`HELD_BY_ANOTHER_INSTRUMENT`) on the lookup and from
+`resolveInstrumentWithNotes`, for a caller that has somewhere to show it (`resolveInstrument`
+drops it). An identity that made a new instrument this way finds it again on a replay, by the
+identifier it now holds. When the ticker's holder has no identifier to tell the two apart, it may
+be the same security known so far by its ticker alone, and the row stays a conflict to review (a
+commit of a new row with it is refused): an identifier reaches an instrument only through a
+strong anchor. A bare (canonical) ticker another instrument holds is never a conflict; it is only
+left unattached.
 
 One security is one instrument across brokers (WP22). The ISIN is what lets files from different
 brokers meet: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,
@@ -428,8 +436,11 @@ values have no normal form and must be of their shape as given.
 
 When an import attaches an ISIN or FIGI to an instrument that had none of that kind (an instrument
 first known by a contract id), its market link is made due again (`nextAttemptAt` set to its
-`checkedAt`, unless it is `MANUAL` or `NO_MARKET_DATA`), so resolution searches by the new
-identifier (see "Market Data").
+`checkedAt`, unless it is `MANUAL` or `NO_MARKET_DATA`) and its revision is incremented, so
+resolution searches by the new identifier and a resolution built from facts read before it does
+not publish (see "Market Data"). The step is `markMarketLinkDue` in
+`src/lib/ledger/instruments.ts`; it writes the instrument's row first, in the lock order every link
+writer uses.
 
 Two listings of one ISIN at one broker (two contract ids, two exchanges) resolve to one instrument,
 as two brokers' rows do: the ISIN names the security, not the listing.
@@ -725,12 +736,14 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
 - **Prepare.** `POST /api/market-data/prepare` (signed in) runs one short budgeted step (8 s,
   4 s reserve) of `prepareMarketData` for the session user: resolve the user's pending
   instruments against their own trades (with the FX fill), else backfill listings whose stored
-  history does not yet reach back to their need (without FX, so repeated calls make no needless
-  request). It answers `{ status: "WORKING" | "DONE" | "DISABLED", instrumentsPending,
-  listingsPending, run, valuation }`; once nothing is left it rebuilds the valuation if its
-  inputs changed. The import form calls it after a commit, showing progress, until it is done.
-  A listing that keeps failing backs off and stops counting, so the loop ends; a rate limit
-  answers DONE for now.
+  history does not yet reach back to their need (with the FX fill only when FX itself still needs
+  one, so repeated calls make no needless request), else fill FX alone when it still needs a
+  full-range fill (`fxFillPending`). It answers `{ status: "WORKING" | "DONE" | "DISABLED",
+  instrumentsPending, listingsPending, fxPending, run, valuation }` and is not DONE while only FX
+  is outstanding; once nothing is left it rebuilds the valuation if its inputs changed. The import
+  form calls it after a commit, showing progress, until it is done. A listing that keeps failing
+  backs off and stops counting, so the loop ends; a rate limit, or an FX fill this call made that
+  failed or came back incomplete, answers DONE for now.
 - **Valuation** (`src/lib/valuation/jobs.ts`). `rebuildAfterLedgerChange` runs after an import
   commit (backfill first, with the user's facts, so the build can use new closes, then the
   rebuild) and after a rollback (rebuild only). It never throws: the ledger change already
@@ -889,33 +902,64 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   Such a link stays `UNRESOLVED`, retried weekly, until a trade price confirms the match. With no
   priced trade at all, the first unverified candidate an identifier provider gave is taken
   without fetching the rest. A link is `RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL` (set by an
-  admin), `PRICE_CHECK_FAILED`, `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying).
+  admin), `PRICE_CHECK_FAILED`, `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying). A symbol two
+  sources gave is tried once and keeps every source (`Candidate.sources`), and the rules above
+  ("an identifier provider gave", "the search alone found") read all of them, not only the first.
 - **Retry days** (`nextAttemptAt`). An incomplete comparison is retried the next day, even when a
-  listing was taken: OpenFIGI or the search failed, a candidate's fetch failed transiently, or the
-  FX request failed so a listing that needed conversion had trades it could not compare
-  (`fxLookupFor` reports it; a currency the FX provider does not publish is not a failure), so
-  a closer listing may not have been compared. Otherwise a `RESOLVED_UNVERIFIED` link is
-  re-checked after seven days (a later trade may now check it), `UNRESOLVED` and
-  `PRICE_CHECK_FAILED` links are retried after seven days, and a `RESOLVED` link has no retry day.
-  An unverified link with no retry day (stored before unverified links had one) is due at once.
-  When the re-check of a usable link cannot finish, the link is kept and only its retry day moves
-  to the next day. `resolve --all` in `scripts/market-data.ts` re-checks every link of the named
-  user's instruments regardless of its retry day. A link is also due once its instrument gains an
-  ISIN or FIGI it did not have (see "Identity").
-- **A link is published only over the decision that was read.** Resolution reads the links before
-  its provider requests, which can take a while. In the transaction that writes the outcome it
-  locks the link row and compares it with what it read (status, listing, method, who set it,
-  `checkedAt`, `nextAttemptAt`); if anything changed (an admin's `MANUAL` or `NO_MARKET_DATA`
-  decision, another resolution, a link made due by an improved identifier) or a link appeared
-  where none was read, nothing is published for that instrument (`written: false`). Either way
-  the user's need is recorded, and `neededFrom` is only ever lowered in one conditional update
-  (`lowerInstrumentNeed` in `needs.ts`), so an import that lowered it meanwhile keeps its year. A
-  manual link lowers the need the same way.
+  listing was taken: OpenFIGI or the search failed, a candidate's fetch failed transiently, or a
+  listing that needed conversion had trades it could not convert. Each skipped conversion records
+  its reason (`FxSkipReason`, `fxSkipReasons` in `resolution.ts`): the run's FX request failed
+  (`request_failed`); the run's one FX request did not ask for the currency, because a later
+  candidate needed one the first did not (`not_requested`); or no rate lies within
+  `FX_MAX_CARRY_DAYS` before the trade's own date (`no_rate_near_date`; rates near the range's
+  start do not count for a later trade, and the cross-check's lookup never carries a rate further).
+  Each of these is retried the next day. A currency the FX provider does not publish
+  (`not_published`) is not a failure, and the link is re-checked weekly. The run makes at most one
+  FX request, made the first time a candidate needs a conversion it cannot make from stored rates.
+  Otherwise a `RESOLVED_UNVERIFIED` link is re-checked after seven days (a later trade may now
+  check it), `UNRESOLVED` and `PRICE_CHECK_FAILED` links are retried after seven days, and a
+  `RESOLVED` link has no retry day. An unverified link with no retry day (stored before unverified
+  links had one) is due at once. `resolve --all` in `scripts/market-data.ts` re-checks every link
+  of the named user's instruments regardless of its retry day. A link is also due once its
+  instrument gains an ISIN or FIGI it did not have (see "Identity").
+- **A usable link is kept when the re-check could not settle it** (`publication: "kept"`). The
+  stored listing stays, and only the retry day and the revision move, when: no candidate was
+  accepted and the comparison was incomplete; no candidate was accepted and the stored listing
+  was not itself rejected (only a failed price check or a listing the provider no longer has
+  rejects it); or the accepted candidate differs from the stored one, the comparison was
+  incomplete, and the stored listing was not rejected (the winner may have won only because
+  another candidate, the stored one included, could not be compared). The retry day is the next
+  day when the comparison was incomplete.
+- **Links written before revisions existed are re-checked once.** An automatic link at revision 0
+  whose instrument's ISIN or FIGI is known only as a canonical alias (so its resolution could not
+  have used it) is due once (`dueForResolution` in `resolution.ts`, the rule both
+  `resolveInstrumentLinks` and `pendingInstruments` use; `linkIsDue` is unchanged). The re-check
+  bumps the revision whatever it finds, and keeps a usable link unless a candidate replaces it, so
+  a working link is never dropped.
+- **A link is published only over the decision that was read.** Every write to a link increments
+  `InstrumentMarketLink.revision` (resolution, the kept path, a manual link, and
+  `markMarketLinkDue`). The facts carry the revision they were read at
+  (`InstrumentFacts.linkRevision`, null when there was no link), and resolution reads the links
+  before its provider requests, which can take a while. In the transaction that writes the outcome
+  it takes its locks in one order, the order every link writer uses (`lockInstrumentForLink`, then
+  `lockLink`, then the listing row `FOR UPDATE`; the manual link in `links.ts` and
+  `markMarketLinkDue` do the same), and publishes only when the revision is the one read (or no
+  link exists when none was read), the catalogue's ISIN and FIGI for the instrument (column or
+  canonical alias) are those the resolution used, and, for a candidate read in the currency the
+  listing recorded, that currency is still the stored provider currency. Otherwise nothing is
+  published for that instrument (`written: false`, `publication: "skipped"`). Either way the
+  user's need is recorded, and needs are only ever lowered (`lowerInstrumentNeed` in `needs.ts`),
+  so an import that lowered one meanwhile keeps its year. A manual link lowers the need the same
+  way. The report counts `published`, `kept`, and `publicationSkipped` beside the statuses; the
+  refresh's `linksResolved` and `linksUnresolved` count only written outcomes, and the CLI shows a
+  WRITTEN column and lists the outcomes it did not publish.
 - **Market facts carry the catalogue's identifiers.** `loadUserInstrumentFacts` adds to each
   instrument the canonical ISIN and FIGI aliases the shared catalogue holds when its column is
   empty (`withCanonicalIdentifiers`): an ISIN learned after the instrument was created is an
   alias, and resolution searches by it. An alias that disagrees with the column is ignored, and
-  aliases that disagree with each other give none.
+  aliases that disagree with each other give none. The facts record which identifiers came from
+  aliases (`identifiersFromAliases`) and the link's revision, read with the identifiers in
+  `src/lib/ledger/instrument-facts.ts`.
 - **Resolution runs in a user's request with that user's trades.** `resolveInstrumentLinks`
   takes the requesting user's instrument facts as an argument (`src/lib/market-data/facts.ts`,
   built through the ledger loader); no market-data code reads `Transaction` or any other
@@ -941,37 +985,64 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   price as quoted (`LoadedTransaction.priceQuote`): a Trading 212 share priced in another currency
   than its cash is checked in its own currency. Engine version 5.
 - **Shared needs** (`src/lib/market-data/needs.ts`). Each market link records `neededFrom`: 1
-  January of the earliest trade year any user imported for the instrument. `FxCurrencyNeed`
-  records each currency some ledger moves cash in (transaction, account, and base currencies)
-  with the same granularity. An import commit lowers both, in its serializable transaction,
-  for the rows it inserted; resolution sets a new link's need from the importing user's first
-  trade year. Needs are never raised (a rollback leaves them). They are shared and plaintext
-  and carry no user id; the privacy model lists the year as a residual leak.
+  January of the earliest trade year any user imported for the instrument. An instrument's need is
+  also kept in `InstrumentMarketNeed`, which an import writes whether or not a link exists, so a
+  need recorded while another user's resolution is still fetching is not lost when that
+  resolution creates the link from its own, later year. Planning, resolution, and manual links
+  take the earlier of the two (`instrumentNeeds`); which links are due (`linkIsDue`) does not read
+  it. `FxCurrencyNeed` records each currency some ledger moves cash in (transaction, account, and
+  base currencies) with the same granularity. An import commit lowers all three, in its
+  serializable transaction, for the rows it inserted; resolution sets a new link's need from the
+  importing user's first trade year. Needs are never raised (a rollback leaves them). They are
+  shared and plaintext and carry no user id; the privacy model lists the year as a residual leak.
 - **Planning.** A refresh fetches each listing with a usable link from 30 days before its
   earliest `neededFrom`, and benchmarks and FX from 30 days before the earliest need of any
   link or currency. Listings go benchmarks first, then stalest first. Resolution fetches a
   candidate over the same range, so an accepted listing's history already covers its plan.
-  FX (`refreshFx`) fetches that whole range when a needed currency has no stored rates, or its
-  stored rates begin more than a week after the range starts (resolution's cross-check stores
-  only the range it compares, and an import can lower a need after rates exist); otherwise it
-  fetches from the oldest of the currencies' newest stored days less five. A full fetch's report
-  records its range and the quotes it asked for, and a currency a full fetch from that start (or
-  earlier) already asked for is not asked again: the provider began publishing it later, and
-  re-asking on every run would refetch the whole history each time. A need earlier than any
-  full fetch asked for is a new gap and is filled once.
+  FX (`refreshFx`, planned by `planFx` in `fx.ts`) fetches that whole range when a needed currency
+  is unfilled: it has no stored rates, or its stored rates begin more than a week after the range
+  starts (resolution's cross-check stores only the range it compares, and an import can lower a
+  need after rates exist) and no complete full fetch from that start had rates for it. Otherwise
+  it fetches from the oldest of the currencies' newest stored days less five (today less five when
+  nothing is stored). Coverage is read per currency from what each answer contained, never from
+  what was asked for: a fetch's report records its range, the quotes asked for, those its answer
+  had rates for (`covered`), those it omitted (`missingQuotes`), its count of malformed entries,
+  and the run's clock (`checkedAt`). A complete full answer that had rates for a currency covers
+  it from that start: the provider began publishing it later, and re-asking on every run would
+  refetch the whole history each time. An answer with malformed entries (the Frankfurter parser
+  counts each entry that is not a positive rate of a requested currency on a date) is incomplete:
+  its rows are stored, but it covers nothing and the range is asked for again. A currency a
+  complete full answer omitted is not asked for the full range again until
+  `FX_OMITTED_RECHECK_DAYS` (seven) have passed, a bounded recheck; incremental requests keep
+  asking for it, so an answer that starts to carry it shows up. A need earlier than any full fetch
+  covered is a new gap and is filled once.
 - **Closes are stored un-adjusted.** Yahoo's closes are split-adjusted; each fetch converts
   them back with the split events in the same response
   (`raw = adjusted × Π ratio of splits after that date`), so a stored close is the price that
   actually traded and never needs rewriting. The ledger holds pre-split quantities plus
   explicit `SPLIT` rows, so quantity times stored close is right on every date.
 - Quote currency comes from the provider response (`GBp` is stored as `GBX`), not from
-  `Instrument.currency`. When a chart omits it, the candidate is read in the currency the listing
-  already records (an earlier provider answer, or the first inference), because every holder's
-  valuation reads the listing's closes in that unit. Only a listing that records no currency
-  takes one inferred from the resolving user's priced trades (`currencyInferred`), and storage
-  (`writeListingFetch`) never replaces a recorded currency with an inference: only the provider's
-  own answer changes it. The first inference is still shared, because valuation reads the quote
-  currency from the listing alone.
+  `Instrument.currency`, and never from a user's trades. When a chart omits it, the candidate is
+  read in the currency the listing already records from a provider (`currencyInferred` false),
+  because every holder's valuation reads the listing's closes in that unit. A candidate with no
+  provider currency on a listing that records none is not accepted (`no_currency`: the provider
+  stated no quote currency, and the listing records none a provider stated); an admin can link it
+  by stating its currency (`scripts/market-data.ts link --currency`, `currency` in the route's
+  body), which is stored as an admin's statement (`currencyInferred` true, no provider text) and
+  refused when the provider states another. Storage (`writeListingFetch`) changes the currency
+  fields only with a provider's answer or an admin's statement: a refresh whose answer has no
+  currency leaves them as they are. A resolution that read a candidate in the listing's recorded
+  currency does not publish if that currency changed before its transaction (see publication
+  above).
+- **One shared link per instrument.** The first resolving user's trades choose among listings
+  that pass, so another holder who trades the same security on another venue is valued from the
+  listing the first chose (their own cross-check still runs, and a failure values their position
+  from ledger prices). The link reveals nothing beyond that choice (see the privacy model's "Pass
+  or fail"). The operator's remedy is a manual link; removing the limit would need a per-holder
+  listing preference, which the shared link cannot hold.
+- **The fetch audit's keys name no user's figures.** OpenFIGI's audit row has the fixed key
+  `openfigi mapping`, not a count of the identifiers asked about (its stored request body still
+  lists them, which is what was sent).
 - The provider publishes a session's daily close some hours late (it arrives as null). Once
   the session has ended and settled, the parser takes that close from the quote's
   regular-market price, which is what the provider later publishes. A later refresh

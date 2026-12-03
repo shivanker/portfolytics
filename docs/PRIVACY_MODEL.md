@@ -110,8 +110,9 @@ Sign-in verifies the password, unwraps the data key, and starts a session:
 ## Three classes of data
 
 **Shared reference data** has no user id and is plaintext: institutions, the instrument
-catalogue and its aliases, listings, daily closes, splits, FX rates, market links,
-benchmarks, and the audit of market-data fetches.
+catalogue and its aliases, listings, daily closes, splits, FX rates, market links, the shared
+needs (`InstrumentMarketNeed`, `FxCurrencyNeed`), benchmarks, and the audit of market-data
+fetches.
 
 - An instrument's symbol, ISIN, and name come from the first importer's file, and other users
   whose files resolve to that instrument see them. Every format checks them at its boundary and
@@ -138,6 +139,9 @@ benchmarks, and the audit of market-data fetches.
   request's response only. Every other user's valuation runs the same cross-check against their
   own trades in their own request; a failure values that user's position from ledger prices
   (an estimate, with an issue), never from the link.
+- A listing's quote currency is the provider's answer or an admin's statement, never one inferred
+  from a user's trades: a listing whose provider states no currency is not linked automatically,
+  so no user's trade currency reaches a shared row.
 - Every free-text and JSON field of a shared model records its source in the vault manifest
   (provider, operator, statement, system, or a shared need); none may be derived from one user's
   private data.
@@ -246,18 +250,20 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   listing rows (`MarketSymbol` times) stay exact, so a listing's first fetch can still be matched
   to the import that caused it.
 - **History depth.** Each market link records how far back prices are needed, rounded down
-  to 1 January, which reveals the year someone first traded an instrument. The shared list of
-  currencies that need exchange rates (`FxCurrencyNeed`) does the same for currencies. Price
+  to 1 January, which reveals the year someone first traded an instrument; so does
+  `InstrumentMarketNeed`, the same need recorded by an import before any link exists. The shared
+  list of currencies that need exchange rates (`FxCurrencyNeed`) does the same for currencies. Price
   and exchange-rate requests, and their audit, start at that need less a fixed 30-day lead,
   never at a trade's own date.
 - **The catalogue across users.** The leaks above are what someone reading the database learns.
   Another signed-in user learns from the catalogue too: a file naming an identifier that is
   already there resolves to the existing row and shows its name (the identifier provider's once
-  resolved, else the first importer's); a bare ticker already held by another instrument no
-  longer refuses anything (a new identifier gets a new instrument), but a catalogue broker's own
-  alias for another instrument (a Trading 212 ticker, an Interactive Brokers contract id) still
-  refuses the commit as a conflict to review, which tells the user someone imported that alias
-  with another identifier. An `ADMIN` sees the whole catalogue through the market-link route,
+  resolved, else the first importer's); a bare ticker already held by another instrument refuses
+  nothing (a new identifier gets a new instrument). A catalogue broker's own ticker that another
+  instrument holds under a different identifier is left off and reported back as a note
+  (`UnattachedTicker`), and one whose holder has no identifier to compare, or a contract id that
+  contradicts the ISIN, refuses the commit as a conflict to review; either answer tells the user
+  someone imported that alias for another instrument. An `ADMIN` sees the whole catalogue through the market-link route,
   which with few users approaches "what the others hold": "no admin view of another user's
   portfolio" holds per user, not for the union.
 - **Pass or fail.** A market link's `priceCheckPassed` and candidate outcomes say whether the
@@ -266,6 +272,16 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   agreed with most closely, so the choice also says which of them was closer. No figure is
   kept. The order candidates are tried in, which the link stores, comes from the catalogue row
   and the providers' answers only, never from the user's trades.
+- **One listing per instrument.** An instrument has one shared market link, so the first user
+  whose resolution publishes chooses the listing among those that pass, for every holder. The
+  choice reveals nothing beyond itself (above): no figure, date, or currency of that user's is
+  stored. It can price another holder from a venue they did not trade on; their own cross-check
+  still runs, and a failure values their position from ledger prices. The operator's remedy is a
+  manual link. Removing the limit would need a per-holder listing preference, which a shared row
+  cannot hold without saying which listing each holder chose.
+- **Fetch audit keys.** An audit row's key names the request, never a count from a user's
+  ledger: OpenFIGI's has the fixed key `openfigi mapping`. Its stored request body still lists
+  the identifiers sent, as every audit body does.
 - **Sizes and counts.** Ciphertext lengths, numbers of accounts, imports, transactions, and
   sessions, and session creation and expiry times.
 - **Transfer decisions.** How many links and dismissals a user has recorded, and when. A link's
