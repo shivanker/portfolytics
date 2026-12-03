@@ -146,10 +146,14 @@ class FakeFx implements FxProvider {
     ["USD", "1.0625"],
     ["CHF", "0.95"]
   ]);
+  /** The first day the provider publishes a currency (none earlier); every day when absent. */
+  readonly startsOn = new Map<string, LocalDate>();
   async fetchRange(range: { from: LocalDate; to: LocalDate }, quotes: string[]): Promise<FxResult> {
     this.calls.push({ ...range, quotes });
     const rates = weekdays(range.from, range.to).flatMap((date) =>
-      quotes.filter((quote) => this.rates.has(quote)).map((quote) => ({ date, quote, rate: this.rates.get(quote)! }))
+      quotes
+        .filter((quote) => this.rates.has(quote) && date >= (this.startsOn.get(quote) ?? date))
+        .map((quote) => ({ date, quote, rate: this.rates.get(quote)! }))
     );
     return { kind: "ok", base: "EUR", rates, raw: raw(200, JSON.stringify({ range, quotes })), missingQuotes: quotes.filter((quote) => !this.rates.has(quote)) };
   }
@@ -1019,6 +1023,37 @@ describe("shared resolution decisions", () => {
     expect(link.nextAttemptAt?.toISOString()).toBe("2024-01-12T00:00:00.000Z");
   });
 
+  it("chooses the fund's own listing in its trades' currency whether or not FX rates are stored", async () => {
+    const { prices, ids, providers, fx } = fakeProviders();
+    const context = await createContext();
+    // A fund bought in London in pounds; OpenFIGI names its London line and a line in euros.
+    const instrument = await createInstrument({ symbol: "FNDQ", exchange: "LSE", currency: "GBP", figi: "BBG00TESTFND" });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "10", "GBP");
+    ids.listings.set("BBG00TESTFND", [
+      { ticker: "FNDQ", exchCode: "LN", name: null, securityType: null, marketSector: null },
+      { ticker: "FNDE", exchCode: "GY", name: null, securityType: null, marketSector: null }
+    ]);
+    // The London close sits a point off the trade; the euro line converts to the trade's price exactly.
+    prices.set("FNDQ.L", flat("10.10"), { currency: "GBP", timeZone: "Europe/London" });
+    prices.set("FNDE.DE", flat("11.764705882353"), { currency: "EUR", timeZone: "Europe/Berlin" });
+    const outcomes = (report: { results: Array<{ symbol: string | null; candidates: Array<{ symbol: string; outcome: string }> }> }) => ({
+      symbol: report.results[0].symbol,
+      candidates: report.results[0].candidates.map((c) => `${c.symbol}:${c.outcome}`)
+    });
+
+    // No FX for the conversion: the euro line is only unverified.
+    const rates = fx.rates;
+    fx.rates = new Map();
+    const withoutFx = outcomes(await resolveInstrumentLinks({ prisma, providers, now: NOW_1, dryRun: true, facts: await factsOf(context) }));
+    expect(withoutFx).toEqual({ symbol: "FNDQ.L", candidates: ["FNDQ.L:passed", "FNDE.DE:unverified"] });
+
+    // With FX the euro line passes, nearer the trade; the choice is the same.
+    fx.rates = rates;
+    const withFx = outcomes(await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) }));
+    expect(withFx).toEqual({ symbol: "FNDQ.L", candidates: ["FNDQ.L:passed", "FNDE.DE:passed"] });
+    expect((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } })).marketSymbol?.symbol).toBe("FNDQ.L");
+  });
+
   it("resolves again by an ISIN the catalogue learned after the link was resolved", async () => {
     const { prices, ids, providers } = fakeProviders();
     const context = await createContext();
@@ -1138,6 +1173,52 @@ describe("FX", () => {
     expect(withNew).toMatchObject({ full: true, missing: ["ARS"], currencies: ["ARS", "GBP", "USD"] });
     const afterMissing = await refreshFx(prisma, fx, new Date("2024-01-16T14:00:00Z"));
     expect(afterMissing.full).toBe(false);
+  });
+
+  it("backfills a currency whose stored rates begin after the needed range, once", async () => {
+    const { fx } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "FXB", exchange: "NASDAQ" });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "1", "10");
+    await refreshFx(prisma, fx, NOW_1);
+    const firstRate = async (quote: string) =>
+      fromDbDate((await prisma.fxRate.aggregate({ where: { quote }, _min: { date: true } }))._min.date!);
+    expect(await firstRate("USD")).toBe("2023-12-04");
+
+    // An import then records a need two years earlier (or resolution stored only a late range).
+    await recordNeeds({ instrumentId: instrument.id, tradeDate: new Date("2022-03-01T15:00:00Z"), currency: "USD" });
+    const backfill = await refreshFx(prisma, fx, new Date("2024-01-11T12:00:00Z"));
+    expect(backfill).toMatchObject({ full: true, range: { from: "2021-12-02", to: "2024-01-11" } });
+    expect(await firstRate("USD")).toBe("2021-12-02");
+    expect(await firstRate("GBP")).toBe("2021-12-02");
+
+    const next = await refreshFx(prisma, fx, new Date("2024-01-12T12:00:00Z"));
+    expect(next).toMatchObject({ full: false, range: { from: "2024-01-06", to: "2024-01-12" } });
+  });
+
+  it("does not ask again on every run for a currency the provider began publishing after the needed range", async () => {
+    const { fx } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "FXL", exchange: "SIX", currency: "CHF" });
+    await trade(context, instrument.id, "2022-03-01", "BUY", "1", "10", "CHF");
+    // The provider has no franc rates before mid-2023.
+    fx.startsOn.set("CHF", "2023-06-01");
+
+    const first = await refreshFx(prisma, fx, NOW_1);
+    expect(first).toMatchObject({ full: true, currencies: ["CHF", "GBP"], range: { from: "2021-12-02", to: "2024-01-10" } });
+    const chf = await prisma.fxRate.aggregate({ where: { quote: "CHF" }, _min: { date: true } });
+    expect(fromDbDate(chf._min.date!)).toBe("2023-06-01");
+
+    // The full fetch already asked for everything from the needed start: later runs are incremental.
+    for (const now of ["2024-01-11T12:00:00Z", "2024-01-12T12:00:00Z"]) {
+      expect((await refreshFx(prisma, fx, new Date(now))).full).toBe(false);
+    }
+    expect(fx.calls.filter((call) => call.from === "2021-12-02")).toHaveLength(1);
+
+    // A need earlier than that fetch asked for is a new gap, filled once.
+    await recordNeeds({ instrumentId: instrument.id, tradeDate: new Date("2020-05-01T15:00:00Z"), currency: "CHF" });
+    expect(await refreshFx(prisma, fx, new Date("2024-01-13T12:00:00Z"))).toMatchObject({ full: true, range: { from: "2019-12-02" } });
+    expect((await refreshFx(prisma, fx, new Date("2024-01-14T12:00:00Z"))).full).toBe(false);
   });
 });
 

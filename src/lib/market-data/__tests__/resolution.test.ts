@@ -4,6 +4,7 @@ import {
   exchangeSuffixCandidates,
   figiCandidates,
   listingsMatchingInstrument,
+  ownListingOnExchangeTest,
   ownListingTest,
   yahooSuffixForExchange,
   yahooSuffixForFigiExchCode,
@@ -356,6 +357,33 @@ describe("choosing among candidates", () => {
     expect(pickAny([evaluation("XYZU.L", "openfigi_isin", check("0", "0")), evaluation("XYZ.MI", "openfigi_isin", check("0", "0.004")), evaluation("XYZ.L", "openfigi_isin", check("0", "0.002"))])).toBe("XYZ.L");
     expect(nearlyAgree(check("0", "0.005"), check("0.005", "0"))).toBe(true);
     expect(nearlyAgree(check("0", "0.0051"), check("0", "0"))).toBe(false);
+  });
+
+  it("lets the own listing on a known exchange, in the trades' currency, win outright over a listing that needed a conversion", () => {
+    const converted = (symbol: string, method: "openfigi_isin" | "yahoo_isin", priceCheck: PriceCheck, needsConversion: boolean) =>
+      ({ ...evaluation(symbol, method, priceCheck), needsConversion }) as CandidateEvaluation;
+    const instrument = { symbol: "XYZ", exchange: "LSEETF" };
+    const pick = (list: CandidateEvaluation[], on: { symbol: string; exchange: string | null } = instrument) =>
+      chooseCandidate(list, ownListingTest(on), ownListingOnExchangeTest(on))?.record.symbol ?? null;
+    const own = converted("XYZ.L", "openfigi_isin", check("0", "0.012"), false);
+    const euroLine = converted("XYZ.DE", "openfigi_isin", check("0", "0.001"), true);
+    // A line in another currency sat a point nearer the trade's close: the own listing still wins.
+    expect(pick([own, euroLine])).toBe("XYZ.L");
+    expect(pick([euroLine, own])).toBe("XYZ.L");
+    // The same choice when no FX was stored and that line could only be unverified.
+    expect(pick([own, converted("XYZ.DE", "openfigi_isin", check(null, null, null), true)])).toBe("XYZ.L");
+    // A listing in the trades' currency still competes under the near-tie margin.
+    expect(pick([own, converted("XYZU.L", "openfigi_isin", check("0", "0.001"), false), euroLine])).toBe("XYZU.L");
+    expect(pick([converted("XYZ.L", "openfigi_isin", check("0", "0.004"), false), converted("XYZU.L", "openfigi_isin", check("0", "0.001"), false), euroLine])).toBe("XYZ.L");
+    // Not when the exchange is unknown, the own listing came only from the search, or it needed a conversion itself.
+    expect(ownListingOnExchangeTest({ symbol: "XYZ", exchange: null })).toBeUndefined();
+    expect(pick([own, euroLine], { symbol: "XYZ", exchange: null })).toBe("XYZ.DE");
+    expect(pick([converted("XYZ.L", "yahoo_isin", check("0", "0.012"), false), euroLine])).toBe("XYZ.DE");
+    expect(pick([converted("XYZ.L", "openfigi_isin", check("0", "0.012"), true), euroLine])).toBe("XYZ.DE");
+    // Another share class is never the own listing.
+    const classB = { symbol: "QRS.B", exchange: "NYSE" };
+    expect(pick([converted("QRS", "openfigi_isin", check("0", "0.012"), false), converted("QRS-B.DE", "openfigi_isin", check("0", "0.001"), true)], classB)).toBe("QRS-B.DE");
+    expect(pick([converted("QRS-B", "openfigi_isin", check("0", "0.012"), false), converted("QRS.DE", "openfigi_isin", check("0", "0.001"), true)], classB)).toBe("QRS-B");
   });
 
   it("makes a link due by its status and retry day", () => {
