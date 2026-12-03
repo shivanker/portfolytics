@@ -9,8 +9,7 @@ import type { CanonicalTransaction } from "@/lib/ledger/types";
  * Row import identities must not move when a format learns a new instrument identifier (WP22:
  * Interactive Brokers stocks gain their ISIN, a Schwab profile may give one). A file imported
  * before that change and imported again must add nothing, so every row's `computeDedupKey` stays
- * exactly what it was. The digests below were computed on the code before WP22; a change that moves
- * any one row's identity changes them.
+ * exactly what it was. A change that moves any one row's identity changes the digests below.
  *
  * Both formats give every row its own id (`externalId`), so a row's identity never hashes its
  * instrument. `identityFacts` (which does, ISIN first) numbers only rows without an id; these
@@ -113,6 +112,15 @@ describe("row import identities do not move (WP22)", () => {
     expect(Object.fromEntries(isins)).toEqual({ ABC: "US00000ABC09", DEF: undefined, NEWT: "US00000QRS05", FNDX: "IE00000FND04" });
   });
 
+  it("gives every Interactive Brokers row the same identity when its stocks state no ISIN", () => {
+    // Financial Instrument Information without a stock's Security ID: the statement as it read before stocks carried one.
+    const lines = IBKR_LINES.map((line) => (line.startsWith("Financial Instrument Information,Data,Stocks,") ? line.replace(/,(US00000ABC09|00000D107|US00000QRS05),/, ",,") : line));
+    const result = parseIbkrStatement(lines.join("\n"), { account: IBKR_ACCOUNT });
+    expect(result.heldOut).toEqual([]);
+    expect(result.transactions.filter((tx) => tx.instrument?.assetType !== "fund").every((tx) => tx.instrument?.isin === undefined)).toBe(true);
+    expect(digest(result.transactions, computeDedupKey)).toBe(PINS.ibkr.dedupKeys);
+  });
+
   it("keeps every Schwab row's identity", () => {
     const result = parseSchwabExports({ brokerage: SCHWAB_BROKERAGE, awards: SCHWAB_AWARDS }, SCHWAB_OPTIONS);
     expect(result.problems).toEqual([]);
@@ -133,8 +141,12 @@ describe("row import identities do not move (WP22)", () => {
   });
 });
 
-/** Computed on the code before WP22. */
+/**
+ * Schwab: computed on the code before WP22. Interactive Brokers: computed when a trade's identity
+ * became its contract id, time, quantity, and price (statement summary version 3); the test below
+ * that removes the ISINs shows the identity still does not hash one.
+ */
 const PINS = {
-  ibkr: { rows: 7, dedupKeys: "3304cd36d1d3164fac16afd752689d73574a050ccf385f2935c355b112e6c067" },
+  ibkr: { rows: 7, dedupKeys: "cd335eb0a47018f7c00e489dfc1219c0539cde8c9a4a377d0945ef41bf55c099" },
   schwab: { rows: 8, dedupKeys: "54eca45b013f5a853178494d5f28952fc3f6d2a11fbb142d251f716fc9137c1c" }
 };
