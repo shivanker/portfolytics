@@ -1045,6 +1045,31 @@ describe("Interactive Brokers instruments without a contract id", () => {
     expect(other.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Dividends 1", "Withholding Tax 1"]);
   });
 
+  it("finds a dividend's payer by a Security ID written in lower case, never by a ticker another contract shares (review finding 4)", () => {
+    const income = (result: ReturnType<typeof parse>) => result.transactions.filter((tx) => tx.description?.includes("Cash Dividend"));
+    const conidsOf = (tx: { instrument?: { aliases?: Array<{ aliasValue: string }> } }) => tx.instrument?.aliases?.map((alias) => alias.aliasValue);
+    // The statement with a payer ISIN whose check digit agrees (US00000QRS05).
+    const valid = LINES.map((line) => line.replaceAll("US0000000001", "US00000QRS05"));
+    const VALID_INFO = ABC_INFO.replace(",US0000000001,", ",US00000QRS05,");
+    // The payer's Security ID in lower case, and another contract under the same ticker with none.
+    const OTHER = "Financial Instrument Information,Data,Stocks,ABC,ABC OTHER LISTING,112,,,LSE,1,COMMON,";
+    const withInfo = (info: string) => [...valid.map((line) => (line === VALID_INFO ? info : line)), OTHER];
+    const lower = parse(withInfo(ABC_INFO.replace(",US0000000001,", ",us00000qrs05,")));
+    expect(income(lower).map((tx) => [tx.type, conidsOf(tx)])).toEqual([
+      [TransactionType.DIVIDEND, ["111"]],
+      [TransactionType.TAX, ["111"]]
+    ]);
+    expect(income(lower).map((tx) => tx.externalId)).toEqual(income(parse(valid)).map((tx) => tx.externalId));
+
+    // A ticker two contracts carry, neither stating the dividend's ISIN: which paid cannot be told.
+    const shared = parse(withInfo(ABC_INFO.replace(",US0000000001,", ",US00000ABC09,")));
+    expect(income(shared)).toEqual([]);
+    expect(shared.heldOut.filter((row) => row.section === "Dividends" || row.section === "Withholding Tax").map((row) => row.reason)).toEqual([
+      "Financial Instrument Information lists more than one instrument as ABC and none with ISIN US00000QRS05, so which one paid cannot be told; the row is not imported.",
+      "Financial Instrument Information lists more than one instrument as ABC and none with ISIN US00000QRS05, so which one paid cannot be told; the row is not imported."
+    ]);
+  });
+
   it("holds out a dividend whose description names no instrument", () => {
     const result = parse(
       replace(
