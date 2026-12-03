@@ -3,7 +3,7 @@
  * ledger, then store each exact file, stage it, commit it, and compare the ledger with the
  * profile's expected closing state. Everything private goes through the vault: the raw files
  * are stored sealed before any ledger row is written (`storeRawPayload`), and rows reach the
- * ledger only through the import engine (`createImportPreview`, `commitImportBatch`).
+ * ledger only through the import engine (`stageAndCommit` in `./loader-commit.ts`).
  *
  * No logging and no console output here: the outcome is returned for the script to print.
  */
@@ -21,13 +21,14 @@ import {
 } from "@/lib/import/schwab";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
-import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
-import { storeRawPayload } from "@/lib/raw-payloads";
+import { planLoaderBatches, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
+import type { Db } from "@/lib/vault/rows";
 
 export type SchwabExportFile = { filename: string; content: string };
 export type SchwabExportFiles = Partial<Record<SchwabFile, SchwabExportFile>>;
@@ -90,7 +91,7 @@ function identitiesOf(transactions: CanonicalTransaction[]): Map<string, Instrum
  * ledger row of its identity. Read-only.
  */
 export async function checkSchwabAgainstLedger(
-  prisma: PrismaClient,
+  prisma: Db,
   vault: VaultContext,
   files: SchwabExportFiles,
   profile: SchwabProfile
@@ -120,8 +121,9 @@ export async function checkSchwabAgainstLedger(
   const byFile: Partial<Record<SchwabFile, string[]>> = {};
   const fileOf = new Map<CanonicalTransaction, SchwabFile>();
   for (const file of FILE_ORDER) for (const tx of offline.parsed[file]?.transactions ?? []) fileOf.set(tx, file);
-  for (const tx of offline.parsed.transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
+  const classifiedRows = await classifyTransactions(prisma, vault, offline.parsed.transactions);
+  for (const [index, tx] of offline.parsed.transactions.entries()) {
+    const classified = classifiedRows[index];
     const file = fileOf.get(tx);
     if (file) (byFile[file] ??= []).push(classified.disposition);
     if (classified.disposition === "CONFLICT") {
@@ -138,9 +140,13 @@ export async function checkSchwabAgainstLedger(
 
 /**
  * Checks, and when nothing stops it commits one batch per file with rows the ledger lacks, then
- * compares the ledger's holdings and cash for the account with `expected`. A file with nothing
- * new stores nothing and stages nothing, so re-running on the same exports adds nothing; a newer
- * export adds only its new rows. Undo a batch with `scripts/rollback-import-batch.ts`.
+ * compares the ledger's holdings and cash for the account with `expected`. A file is "nothing
+ * new", and stores and stages nothing, only when every one of its rows is an exact duplicate of a
+ * stored row, so re-running on the same exports adds nothing; a newer export adds only its new
+ * rows. Every file's batch commits in one transaction, after the check runs again inside it and
+ * with every row new or an exact duplicate at commit (`stageAndCommit`): either all of them are
+ * committed or nothing is, and a refusal throws `LoaderCommitRefused`. Undo a batch with
+ * `scripts/rollback-import-batch.ts`.
  *
  * `rebuild: false` skips the valuation rebuild (tests that do not need it).
  */
@@ -154,13 +160,35 @@ export async function importSchwabExports(
   const check = await checkSchwabAgainstLedger(prisma, vault, files, profile);
   if (check.problems.length) return { status: "REFUSED", check };
 
-  const batches: SchwabBatchOutcome[] = [];
+  const planned: Array<LoaderBatch & { file: SchwabFile }> = [];
   for (const file of FILE_ORDER) {
     const exportFile = files[file];
     const result = check.parsed[file];
     if (!exportFile || !result) continue;
-    batches.push(await commitFile(prisma, vault, file, exportFile, result, profile));
+    planned.push({
+      file,
+      filename: exportFile.filename,
+      provider: SCHWAB_PROVIDER,
+      kind: RawPayloadKind.CSV_TEXT,
+      source: TransactionSource.CSV,
+      content: exportFile.content,
+      metadata: { export: file, period: { from: result.from, to: result.to }, profile, heldOut: result.heldOut },
+      transactions: result.transactions,
+      heldOutCount: result.heldOut.length
+    });
   }
+  const plan = await planLoaderBatches(prisma, vault, planned);
+  const committed = await stageAndCommit(prisma, vault, {
+    batches: plan.toStage,
+    expect: "NEW_OR_DUPLICATE",
+    alreadyStored: plan.alreadyStored,
+    recheck: async (tx) => (await checkSchwabAgainstLedger(tx, vault, files, profile)).problems
+  });
+  const outcomeOf = new Map(plan.toStage.map((batch, index) => [batch, committed[index]]));
+  const batches: SchwabBatchOutcome[] = planned.map((batch) => {
+    const done = outcomeOf.get(batch);
+    return done ? { file: batch.file, status: "COMMITTED", ...done } : { file: batch.file, filename: batch.filename, status: "NOTHING_NEW" };
+  });
 
   const ledgerDifferences = profile.expected ? await ledgerDifferencesFromExpected(prisma, vault, check, profile) : [];
   let valuation: string | null = null;
@@ -168,62 +196,6 @@ export async function importSchwabExports(
     valuation = (await rebuildAfterLedgerChange(prisma, vault, { backfill: false })).valuation.status;
   }
   return { status: ledgerDifferences.length ? "LEDGER_DIFFERS" : "COMMITTED", check, batches, ledgerDifferences, valuation };
-}
-
-/** Stores the exact file, then stages and commits its rows; nothing at all when the ledger has every row. */
-async function commitFile(
-  prisma: PrismaClient,
-  vault: VaultContext,
-  file: SchwabFile,
-  exportFile: SchwabExportFile,
-  result: SchwabFileResult,
-  profile: SchwabProfile
-): Promise<SchwabBatchOutcome> {
-  const { filename, content } = exportFile;
-  let fresh = 0;
-  for (const tx of result.transactions) {
-    if ((await classifyCanonicalTransaction(prisma, vault, tx)).disposition === "NEW") fresh += 1;
-  }
-  if (fresh === 0) return { file, filename, status: "NOTHING_NEW" };
-
-  // The exact file first: no ledger row is written before the raw occurrence it came from.
-  const raw = await storeRawPayload({
-    prisma,
-    vault,
-    kind: RawPayloadKind.CSV_TEXT,
-    provider: SCHWAB_PROVIDER,
-    sourceRef: filename,
-    content,
-    metadata: { filename, export: file, period: { from: result.from, to: result.to }, profile, heldOut: result.heldOut }
-  });
-  const preview = await createImportPreview({
-    prisma,
-    vault,
-    filename,
-    rawPayloadId: raw.id,
-    provider: SCHWAB_PROVIDER,
-    source: TransactionSource.CSV,
-    transactions: result.transactions,
-    heldOutCount: result.heldOut.length
-  });
-  if (preview.rows.some((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID")) {
-    throw new Error(`Batch ${preview.id} staged but not committed: some rows conflict or are invalid`);
-  }
-  const committed = await commitImportBatch(prisma, vault, preview.id);
-  if (committed.insertedCount !== fresh) {
-    throw new Error(`Batch ${committed.id} inserted ${committed.insertedCount} rows where the check found ${fresh} new; inspect the batch`);
-  }
-  return {
-    file,
-    filename,
-    status: "COMMITTED",
-    batchId: committed.id,
-    rawPayloadId: raw.id,
-    inserted: committed.insertedCount,
-    duplicate: committed.duplicateCount,
-    conflict: committed.conflictCount,
-    error: committed.errorCount
-  };
 }
 
 /** The ledger's holdings and cash for the account against `expected`, instruments named by the profile's symbols. */

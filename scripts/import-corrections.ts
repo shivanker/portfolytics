@@ -19,12 +19,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { RawPayloadKind, TransactionSource } from "@prisma/client";
 import { CORRECTION_PROVIDER, mayAddInstrument, parseCorrectionFile } from "@/lib/import/corrections";
-import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { stageAndCommit } from "@/lib/import/loader-commit";
+import { classifyCanonicalTransaction } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { prisma } from "@/lib/prisma";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
-import { storeRawPayload } from "@/lib/raw-payloads";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
@@ -106,36 +106,27 @@ async function main() {
     return;
   }
 
+  // Every row must be new at commit, and the account must still be there, or nothing is written.
   const filename = path.basename(filePath);
-  const raw = await storeRawPayload({
-    prisma,
-    vault,
-    kind: RawPayloadKind.MANUAL_JSON,
-    provider: CORRECTION_PROVIDER,
-    sourceRef: filename,
-    content,
-    metadata: { filename, title: file.title, reason: file.reason }
+  const [committed] = await stageAndCommit(prisma, vault, {
+    batches: [
+      {
+        filename,
+        provider: CORRECTION_PROVIDER,
+        kind: RawPayloadKind.MANUAL_JSON,
+        source: TransactionSource.MANUAL,
+        content,
+        metadata: { title: file.title, reason: file.reason },
+        transactions
+      }
+    ],
+    expect: "ALL_NEW",
+    recheck: async (tx) => ((await findAccountByKey(tx, vault, durableKey)) ? [] : [`account ${durableKey} no longer exists`])
   });
-  const preview = await createImportPreview({
-    prisma,
-    vault,
-    filename,
-    rawPayloadId: raw.id,
-    provider: CORRECTION_PROVIDER,
-    source: TransactionSource.MANUAL,
-    transactions
-  });
-  if (preview.rows.some((row) => row.disposition !== "NEW")) {
-    throw new Error(`Batch ${preview.id} staged but not committed: some rows are no longer new`);
-  }
-  const committed = await commitImportBatch(prisma, vault, preview.id);
   console.log(
-    `Committed batch ${committed.id}: inserted=${committed.insertedCount} ` +
-      `duplicate=${committed.duplicateCount} conflict=${committed.conflictCount} error=${committed.errorCount}`
+    `Committed batch ${committed.batchId}: inserted=${committed.inserted} ` +
+      `duplicate=${committed.duplicate} conflict=${committed.conflict} error=${committed.error}`
   );
-  if (committed.insertedCount !== transactions.length) {
-    throw new Error("Committed row count differs from the file; inspect the batch");
-  }
   const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }

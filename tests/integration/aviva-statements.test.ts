@@ -6,7 +6,9 @@ import { ImportBatchStatus, PrismaClient, RawPayloadKind, TransactionSource, Tra
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { avivaProfileSchema, checkAvivaStatements, type AvivaStatementFile } from "@/lib/import/aviva-statement";
 import { AvivaImportRefused, checkAvivaStatementsAgainstLedger, commitAvivaStatements } from "@/lib/import/aviva-statement-load";
-import { rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { LoaderCommitRefused } from "@/lib/import/loader-commit";
+import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey, listAccounts } from "@/lib/vault/repos/accounts";
 import { getImportBatch, listImportBatches } from "@/lib/vault/repos/import-batches";
@@ -14,6 +16,7 @@ import { getRawPayloadWithContent, listRawPayloadIds } from "@/lib/vault/repos/r
 import { listLedger } from "@/lib/vault/repos/transactions";
 import { FIRST, funds, ONE, SECOND, THIRD, THREE, TWO } from "../fixtures/aviva-statements";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { racingClient } from "./helpers/race";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -60,6 +63,28 @@ afterAll(async () => {
 });
 
 describe.sequential("Aviva pension statements loaded through the vault", () => {
+  it("commits every statement in one transaction: a row that conflicts by the time of the commit leaves the ledger as it was", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-race@example.com" });
+    const checked = checkAvivaStatements([first, second], profile);
+    // Another import writes the second statement's first row with another amount after the check.
+    const row = checked.statements[1].parsed.transactions[0];
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "elsewhere", sourceRef: "elsewhere.csv", content: "synthetic", metadata: {} });
+      const batch = await createImportPreview({ prisma, vault, filename: "elsewhere.csv", rawPayloadId: raw.id, provider: "elsewhere", source: TransactionSource.CSV, transactions: [{ ...row, amount: "1.23" }] });
+      await commitImportBatch(prisma, vault, batch.id);
+    });
+
+    const refusal = await commitAvivaStatements(racing.client, vault, checked).catch((error: unknown) => error);
+    expect(racing.fired).toBe(1);
+    expect(refusal).toBeInstanceOf(LoaderCommitRefused);
+    expect((refusal as Error).message).toMatch(/^Nothing was committed: .*The ledger is as it was; the staged batches and their stored files were discarded\.$/);
+    // Only the other import's row: none of the first statement's rows were committed.
+    expect((await accountRows(vault)).map((tx) => tx.amount.toFixed())).toEqual(["1.23"]);
+    expect((await listImportBatches(prisma, vault)).map((batch) => batch.filename)).toEqual(["elsewhere.csv"]);
+    expect(await listRawPayloadIds(prisma, vault)).toHaveLength(1);
+  });
+
   it("checks against an empty ledger without writing anything", async () => {
     const { vault } = await createVaultUser(prisma, { email: "aviva-check@example.com" });
     const check = await checkAvivaStatementsAgainstLedger(prisma, vault, checkAvivaStatements([first, second], profile));

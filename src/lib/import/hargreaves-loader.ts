@@ -8,9 +8,9 @@
  *   disposition (NEW, DUPLICATE, CONFLICT, INVALID).
  * - `commitHargreavesImport` refuses while the plan or that check has a problem. Otherwise,
  *   for the opening (from the profile) and for each file, oldest first, that has a row the
- *   ledger lacks, it stores the exact text as a raw payload, stages a batch, and commits it;
- *   then it compares the ledger's units and cash for the account up to the closing date with
- *   the closing.
+ *   ledger lacks, it stores the exact text as a raw payload and stages a batch; it commits them
+ *   all in one transaction (all or none); then it compares the ledger's units and cash for the
+ *   account up to the closing date with the closing.
  *
  * Private rows are read through the ledger loader and the vault repositories only. Nothing
  * here logs; the script prints what these return.
@@ -18,13 +18,14 @@
 import { RawPayloadKind, TransactionSource, TransactionType, type PrismaClient } from "@prisma/client";
 import { D, Decimal } from "@/lib/decimal";
 import { HARGREAVES_PROVIDER, hargreavesIdPrefix, type HargreavesPlan } from "@/lib/import/hargreaves";
-import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
+import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
-import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
+import type { Db } from "@/lib/vault/rows";
 
 export type HargreavesBatchPlan = {
   /** The batch's filename: a history file's name, or the profile's name with the opening date. */
@@ -93,7 +94,7 @@ function tally(values: string[]): Record<string, number> {
 }
 
 /** Checks a plan against the user's ledger. Reads only. */
-export async function checkHargreavesAgainstLedger(prisma: PrismaClient, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesLedgerCheck> {
+export async function checkHargreavesAgainstLedger(prisma: Db, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesLedgerCheck> {
   const problems: string[] = [];
   const { account } = plan;
   const existing = await findAccountByKey(prisma, vault, plan.accountKey);
@@ -127,10 +128,13 @@ export async function checkHargreavesAgainstLedger(prisma: PrismaClient, vault: 
 
   const dispositions: string[] = [];
   const fresh: HargreavesLedgerCheck["fresh"] = [];
-  for (const batch of hargreavesBatches(plan)) {
+  const batches = hargreavesBatches(plan);
+  const classifiedRows = await classifyTransactions(prisma, vault, batches.flatMap((batch) => batch.transactions));
+  let offset = 0;
+  for (const batch of batches) {
     let count = 0;
     for (const tx of batch.transactions) {
-      const classified = await classifyCanonicalTransaction(prisma, vault, tx);
+      const classified = classifiedRows[offset++];
       dispositions.push(classified.disposition);
       if (classified.disposition === "NEW") count += 1;
       if (classified.disposition === "CONFLICT") problems.push(`${tx.externalId}: conflicts with the ledger (${classified.conflicts.join(", ")})`);
@@ -178,57 +182,40 @@ export async function compareHargreavesClosing(prisma: PrismaClient, vault: Vaul
 
 /**
  * Commits a plan: refuses while it or the ledger check has a problem; then one batch for the
- * opening and one per file that has new rows, each backed by its exact text stored first.
+ * opening and one per file that has a row the ledger lacks, each backed by its exact text stored
+ * first. A batch every row of which is an exact duplicate of a stored row is "nothing new" and
+ * stores nothing. All the batches commit in one transaction, after the ledger check runs again
+ * inside it and with every row new or an exact duplicate at commit: either all of them are
+ * committed or nothing is (`LoaderCommitRefused`, from `./loader-commit.ts`).
  */
 export async function commitHargreavesImport(prisma: PrismaClient, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesCommitResult> {
   if (plan.problems.length) throw new Error(`Refusing to commit: the files have ${plan.problems.length} problems`);
   const check = await checkHargreavesAgainstLedger(prisma, vault, plan);
   if (check.problems.length) throw new Error(`Refusing to commit: the ledger check has ${check.problems.length} problems`);
 
-  const batches: HargreavesCommitResult["batches"] = [];
-  for (const batch of hargreavesBatches(plan)) {
-    let fresh = 0;
-    for (const tx of batch.transactions) {
-      if ((await classifyCanonicalTransaction(prisma, vault, tx)).disposition === "NEW") fresh += 1;
-    }
-    if (!fresh) {
-      batches.push({ filename: batch.filename, status: "nothing new" });
-      continue;
-    }
-    const raw = await storeRawPayload({
-      prisma,
-      vault,
-      kind: RawPayloadKind.CSV_TEXT,
-      provider: HARGREAVES_PROVIDER,
-      sourceRef: batch.filename,
-      content: batch.content,
-      metadata: { filename: batch.filename, ...batch.metadata }
-    });
-    const preview = await createImportPreview({
-      prisma,
-      vault,
-      filename: batch.filename,
-      rawPayloadId: raw.id,
-      provider: HARGREAVES_PROVIDER,
-      source: TransactionSource.CSV,
-      transactions: batch.transactions
-    });
-    if (preview.rows.some((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID")) {
-      throw new Error(`Batch ${preview.id} staged but not committed: some rows conflict or are invalid`);
-    }
-    const committed = await commitImportBatch(prisma, vault, preview.id);
-    if (committed.insertedCount !== fresh) {
-      throw new Error(`Batch ${committed.id} inserted ${committed.insertedCount} rows, the check expected ${fresh}; inspect the batch`);
-    }
-    batches.push({
-      filename: batch.filename,
-      status: "committed",
-      batchId: committed.id,
-      rawPayloadId: raw.id,
-      inserted: committed.insertedCount,
-      duplicate: committed.duplicateCount
-    });
-  }
+  const planned = hargreavesBatches(plan).map((batch) => ({
+    filename: batch.filename,
+    provider: HARGREAVES_PROVIDER,
+    kind: RawPayloadKind.CSV_TEXT,
+    source: TransactionSource.CSV,
+    content: batch.content,
+    metadata: batch.metadata,
+    transactions: batch.transactions
+  }));
+  const split = await planLoaderBatches(prisma, vault, planned);
+  const committed = await stageAndCommit(prisma, vault, {
+    batches: split.toStage,
+    expect: "NEW_OR_DUPLICATE",
+    alreadyStored: split.alreadyStored,
+    recheck: async (tx) => (await checkHargreavesAgainstLedger(tx, vault, plan)).problems
+  });
+  const outcomeOf = new Map(split.toStage.map((batch, index) => [batch, committed[index]]));
+  const batches: HargreavesCommitResult["batches"] = planned.map((batch) => {
+    const done = outcomeOf.get(batch);
+    return done
+      ? { filename: batch.filename, status: "committed", batchId: done.batchId, rawPayloadId: done.rawPayloadId, inserted: done.inserted, duplicate: done.duplicate }
+      : { filename: batch.filename, status: "nothing new" };
+  });
 
   return { check, batches, closing: await compareHargreavesClosing(prisma, vault, plan) };
 }

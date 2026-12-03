@@ -32,15 +32,16 @@ import {
   type LedgerTradeForMatching
 } from "@/lib/import/aviva-contract-note";
 import { AVIVA_STATEMENT_PROVIDER } from "@/lib/import/aviva-statement";
-import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { stageAndCommit } from "@/lib/import/loader-commit";
+import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
-import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { listImportBatches } from "@/lib/vault/repos/import-batches";
 import { getRawPayload } from "@/lib/vault/repos/raw-payloads";
+import type { Db } from "@/lib/vault/rows";
 
 export type AvivaTradesLedgerCheck = {
   /** The last day a committed yearly statement of the plan covers, or null. */
@@ -91,7 +92,7 @@ function ownPrefix(checked: CheckedAvivaTrades): string {
 }
 
 /** Each shared catalogue instrument's ISIN, from its column or an ISIN alias. */
-async function instrumentIsins(prisma: PrismaClient, ids: string[]): Promise<Map<string, string>> {
+async function instrumentIsins(prisma: Db, ids: string[]): Promise<Map<string, string>> {
   if (!ids.length) return new Map();
   const rows = await prisma.instrument.findMany({
     where: { id: { in: ids } },
@@ -106,7 +107,7 @@ async function instrumentIsins(prisma: PrismaClient, ids: string[]): Promise<Map
 }
 
 /** The last day the plan's committed yearly statements cover, from their raw payloads' sealed metadata. */
-async function statementsThrough(prisma: PrismaClient, vault: VaultContext, planNumber: string): Promise<string | null> {
+async function statementsThrough(prisma: Db, vault: VaultContext, planNumber: string): Promise<string | null> {
   let through: string | null = null;
   for (const batch of await listImportBatches(prisma, vault, { status: ImportBatchStatus.COMMITTED })) {
     const raw = await getRawPayload(prisma, vault, batch.rawPayloadId);
@@ -133,7 +134,7 @@ function rows(checked: CheckedAvivaTrades, trades: CheckedAvivaTrade[]): Canonic
  * and a history trade may not be new when its fund's dates cannot be placed; every fund resolves
  * to one catalogue instrument or none, and no row conflicts with a stored one.
  */
-export async function checkAvivaTradesAgainstLedger(prisma: PrismaClient, vault: VaultContext, checked: CheckedAvivaTrades): Promise<AvivaTradesLedgerCheck> {
+export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultContext, checked: CheckedAvivaTrades): Promise<AvivaTradesLedgerCheck> {
   const problems = [...checked.problems];
   const empty: AvivaTradesLedgerCheck = { statementsThrough: null, matched: [], dateAgreement: {}, loadedEarlier: 0, toLoad: [], dispositions: {}, funds: [], problems };
   const stored = await findAccountByKey(prisma, vault, checked.accountKey);
@@ -180,8 +181,9 @@ export async function checkAvivaTradesAgainstLedger(prisma: PrismaClient, vault:
     problems.push(error instanceof Error ? error.message : "the trades' rows could not be built");
   }
   const dispositions = new Map<string, string>();
-  for (const tx of transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
+  const classifiedRows = await classifyTransactions(prisma, vault, transactions);
+  for (const [index, tx] of transactions.entries()) {
+    const classified = classifiedRows[index];
     dispositions.set(tx.externalId as string, classified.disposition);
     if (classified.disposition === "CONFLICT" || classified.disposition === "INVALID") problems.push(`${tx.externalId}: classified ${classified.disposition}`);
   }
@@ -221,9 +223,11 @@ export async function checkAvivaTradesAgainstLedger(prisma: PrismaClient, vault:
 
 /**
  * Checks, then commits the trades the ledger lacks as one batch, after storing their evidence as
- * its raw payload; nothing is stored when there is nothing new. Throws `AvivaTradesImportRefused`,
- * having written nothing, when the check finds problems. The caller rebuilds the valuation
- * (`rebuildAfterLedgerChange`) after a batch is committed.
+ * its raw payload; nothing is stored when there is nothing new. The commit's transaction runs the
+ * check again and requires the same trades to load and every row to be new at commit; otherwise
+ * nothing is written (`LoaderCommitRefused`, from `./loader-commit.ts`). Throws
+ * `AvivaTradesImportRefused`, having written nothing, when the check finds problems. The caller
+ * rebuilds the valuation (`rebuildAfterLedgerChange`) after a batch is committed.
  */
 export async function commitAvivaTrades(prisma: PrismaClient, vault: VaultContext, checked: CheckedAvivaTrades): Promise<AvivaTradesCommitResult> {
   const check = await checkAvivaTradesAgainstLedger(prisma, vault, checked);
@@ -241,30 +245,35 @@ export async function commitAvivaTrades(prisma: PrismaClient, vault: VaultContex
     const content = checked.fromHistory ? files[0].text : files.map((file) => `==== ${file.filename}\n${file.text}`).join("\n");
     const provider = checked.fromHistory ? AVIVA_HISTORY_PROVIDER : AVIVA_CONTRACT_NOTE_PROVIDER;
     const filename = `${checked.fromHistory ? "aviva-transaction-history" : "aviva-contract-notes"}-${toLoad[0].executedOn}-to-${toLoad[toLoad.length - 1].executedOn}`;
-    const raw = await storeRawPayload({
-      prisma,
-      vault,
-      kind: RawPayloadKind.CSV_TEXT,
-      provider,
-      sourceRef: filename,
-      content,
-      metadata: {
-        filename,
-        format: checked.fromHistory ? "transcribed history JSON, not CSV" : "confirmation text, each file after a line '==== <file name>', not CSV",
-        files: files.map((file) => ({ file: file.filename, ...file.extraction })),
-        planNumber: checked.profile.planNumber,
-        profile: checked.profile,
-        alreadyInLedger: check.matched
+    const loadKey = (trades: CheckedAvivaTrade[]) => trades.map((trade) => legId(checked, trade)).sort().join("\n");
+    const [committed] = await stageAndCommit(prisma, vault, {
+      batches: [
+        {
+          filename,
+          provider,
+          kind: RawPayloadKind.CSV_TEXT,
+          source: TransactionSource.CSV,
+          content,
+          metadata: {
+            format: checked.fromHistory ? "transcribed history JSON, not CSV" : "confirmation text, each file after a line '==== <file name>', not CSV",
+            files: files.map((file) => ({ file: file.filename, ...file.extraction })),
+            planNumber: checked.profile.planNumber,
+            profile: checked.profile,
+            alreadyInLedger: check.matched
+          },
+          transactions: rows(checked, toLoad)
+        }
+      ],
+      expect: "ALL_NEW",
+      recheck: async (tx) => {
+        const again = await checkAvivaTradesAgainstLedger(tx, vault, checked);
+        if (again.problems.length) return again.problems;
+        return loadKey(again.toLoad) === loadKey(toLoad) ? [] : ["the trades the ledger lacks changed since the check"];
       }
     });
-    const loading = rows(checked, toLoad);
-    const preview = await createImportPreview({ prisma, vault, filename, rawPayloadId: raw.id, provider, source: TransactionSource.CSV, transactions: loading });
-    if (preview.rows.some((row) => row.disposition !== "NEW")) throw new Error(`Batch ${preview.id} staged but not committed: some rows are not new`);
-    const committed = await commitImportBatch(prisma, vault, preview.id);
-    if (committed.insertedCount !== loading.length) throw new Error(`Batch ${committed.id}: committed row count differs from the check; inspect the batch`);
-    batchId = committed.id;
-    rawPayloadId = raw.id;
-    inserted = committed.insertedCount;
+    batchId = committed.batchId;
+    rawPayloadId = committed.rawPayloadId;
+    inserted = committed.inserted;
   }
 
   const after = (await loadTransactions(prisma, vault)).filter((tx) => tx.accountId === stored.id);

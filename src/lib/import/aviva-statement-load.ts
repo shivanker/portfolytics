@@ -1,7 +1,8 @@
 /**
  * What `scripts/import-aviva-statements.ts` does once the statements have passed the offline
  * check (`checkAvivaStatements` in `./aviva-statement.ts`): check them against one user's ledger
- * (read-only), and commit them, one batch per statement, oldest first, through the vault.
+ * (read-only), and commit them, one batch per statement, oldest first, all in one transaction,
+ * through the vault.
  *
  * Each statement's extracted text is stored verbatim as the batch's raw payload before any of
  * its rows is written (docs/ARCHITECTURE.md "Ingestion Flow" step 1). The PDF itself is not
@@ -14,12 +15,13 @@
 import { RawPayloadKind, TransactionSource, TransactionType, type PrismaClient } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { AVIVA_STATEMENT_PROVIDER, endOfStatements, type CheckedAvivaStatements } from "@/lib/import/aviva-statement";
-import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
+import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
-import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
+import type { Db } from "@/lib/vault/rows";
 
 export type AvivaLedgerCheck = {
   account: "exists" | "will be created";
@@ -60,7 +62,7 @@ function tally(values: string[]): Record<string, number> {
  * (they would be counted on top of the statements' rows), every fund must resolve to one
  * catalogue instrument or none, and no row may conflict with the ledger or be invalid.
  */
-export async function checkAvivaStatementsAgainstLedger(prisma: PrismaClient, vault: VaultContext, checked: CheckedAvivaStatements): Promise<AvivaLedgerCheck> {
+export async function checkAvivaStatementsAgainstLedger(prisma: Db, vault: VaultContext, checked: CheckedAvivaStatements): Promise<AvivaLedgerCheck> {
   const problems = [...checked.problems];
   const { account, accountKey, profile } = checked;
   const existing = await findAccountByKey(prisma, vault, accountKey);
@@ -89,8 +91,9 @@ export async function checkAvivaStatementsAgainstLedger(prisma: PrismaClient, va
   }
 
   const dispositions: string[] = [];
-  for (const tx of checked.transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
+  const classifiedRows = await classifyTransactions(prisma, vault, checked.transactions);
+  for (const [index, tx] of checked.transactions.entries()) {
+    const classified = classifiedRows[index];
     dispositions.push(classified.disposition);
     if (classified.disposition === "CONFLICT" || classified.disposition === "INVALID") problems.push(`${tx.externalId}: classified ${classified.disposition}`);
   }
@@ -100,58 +103,41 @@ export async function checkAvivaStatementsAgainstLedger(prisma: PrismaClient, va
 
 /**
  * Checks, then commits: per statement, oldest first, the statement's text is stored as a raw
- * payload and one batch is staged and committed with the statement's rows, unless the ledger
- * already has every one of them (then nothing is stored for it). Afterwards the ledger's units
- * and cash for the account up to the last statement's end are compared with that statement.
- * Throws `AvivaImportRefused`, having written nothing, when the check finds problems.
+ * payload and one batch is staged with the statement's rows, unless every one of them is an exact
+ * duplicate of a stored row (then nothing is stored for it). All the batches commit in one
+ * transaction, after the check runs again inside it and with every row new or an exact duplicate
+ * at commit: either every statement is committed or none is (`LoaderCommitRefused`, from
+ * `./loader-commit.ts`). Afterwards the ledger's units and cash for the account up to the last
+ * statement's end are compared with that statement. Throws `AvivaImportRefused`, having written
+ * nothing, when the check finds problems.
  */
 export async function commitAvivaStatements(prisma: PrismaClient, vault: VaultContext, checked: CheckedAvivaStatements): Promise<AvivaCommitResult> {
   const check = await checkAvivaStatementsAgainstLedger(prisma, vault, checked);
   if (check.problems.length) throw new AvivaImportRefused(check.problems);
 
-  const batches: AvivaCommitResult["batches"] = [];
-  for (const { filename, text, extraction, parsed } of checked.statements) {
-    let fresh = 0;
-    for (const tx of parsed.transactions) {
-      if ((await classifyCanonicalTransaction(prisma, vault, tx)).disposition === "NEW") fresh += 1;
-    }
-    if (!fresh) {
-      batches.push({ filename, batchId: null, rawPayloadId: null, inserted: 0, duplicate: parsed.transactions.length, conflict: 0, error: 0 });
-      continue;
-    }
-    const raw = await storeRawPayload({
-      prisma,
-      vault,
-      kind: RawPayloadKind.CSV_TEXT,
-      provider: AVIVA_STATEMENT_PROVIDER,
-      sourceRef: filename,
-      content: text,
-      metadata: { filename, format: "statement text, not CSV", extraction, period: parsed.statement, profile: checked.profile, ignored: parsed.ignored }
-    });
-    const preview = await createImportPreview({
-      prisma,
-      vault,
-      filename,
-      rawPayloadId: raw.id,
-      provider: AVIVA_STATEMENT_PROVIDER,
-      source: TransactionSource.CSV,
-      transactions: parsed.transactions
-    });
-    if (preview.rows.some((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID")) {
-      throw new Error(`Batch ${preview.id} staged but not committed: some rows conflict or are invalid`);
-    }
-    const committed = await commitImportBatch(prisma, vault, preview.id);
-    batches.push({
-      filename,
-      batchId: committed.id,
-      rawPayloadId: raw.id,
-      inserted: committed.insertedCount,
-      duplicate: committed.duplicateCount,
-      conflict: committed.conflictCount,
-      error: committed.errorCount
-    });
-    if (committed.insertedCount !== fresh) throw new Error(`Batch ${committed.id}: committed row count differs from the check; inspect the batch`);
-  }
+  const planned = checked.statements.map(({ filename, text, extraction, parsed }) => ({
+    filename,
+    provider: AVIVA_STATEMENT_PROVIDER,
+    kind: RawPayloadKind.CSV_TEXT,
+    source: TransactionSource.CSV,
+    content: text,
+    metadata: { format: "statement text, not CSV", extraction, period: parsed.statement, profile: checked.profile, ignored: parsed.ignored },
+    transactions: parsed.transactions
+  }));
+  const split = await planLoaderBatches(prisma, vault, planned);
+  const committed = await stageAndCommit(prisma, vault, {
+    batches: split.toStage,
+    expect: "NEW_OR_DUPLICATE",
+    alreadyStored: split.alreadyStored,
+    recheck: async (tx) => (await checkAvivaStatementsAgainstLedger(tx, vault, checked)).problems
+  });
+  const outcomeOf = new Map(split.toStage.map((batch, index) => [batch, committed[index]]));
+  const batches: AvivaCommitResult["batches"] = planned.map((batch) => {
+    const done = outcomeOf.get(batch);
+    return done
+      ? { filename: batch.filename, batchId: done.batchId, rawPayloadId: done.rawPayloadId, inserted: done.inserted, duplicate: done.duplicate, conflict: done.conflict, error: done.error }
+      : { filename: batch.filename, batchId: null, rawPayloadId: null, inserted: 0, duplicate: batch.transactions.length, conflict: 0, error: 0 };
+  });
 
   // The ledger must now say what the last statement says, as of that statement's end.
   const last = checked.statements[checked.statements.length - 1].parsed;

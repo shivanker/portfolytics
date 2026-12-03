@@ -13,12 +13,13 @@
  */
 import { RawPayloadKind, TransactionSource, type PrismaClient } from "@prisma/client";
 import { SNOWBALL_PROVIDER, type CheckedSnowballExport } from "@/lib/import/snowball";
-import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
+import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
-import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
+import type { Db } from "@/lib/vault/rows";
 
 export type SnowballLedgerCheck = {
   account: "exists" | "will be created";
@@ -70,7 +71,7 @@ function listedHeldOut(checked: CheckedSnowballExport) {
  * every instrument must resolve to one catalogue instrument or none, and no row may conflict
  * with the ledger or be invalid.
  */
-export async function checkSnowballAgainstLedger(prisma: PrismaClient, vault: VaultContext, checked: CheckedSnowballExport): Promise<SnowballLedgerCheck> {
+export async function checkSnowballAgainstLedger(prisma: Db, vault: VaultContext, checked: CheckedSnowballExport): Promise<SnowballLedgerCheck> {
   const problems = [...checked.problems];
   const { account, accountKey } = checked;
   const transactions = checked.parsed?.transactions ?? [];
@@ -94,8 +95,9 @@ export async function checkSnowballAgainstLedger(prisma: PrismaClient, vault: Va
   }
 
   const dispositions: string[] = [];
-  for (const tx of transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
+  const classifiedRows = await classifyTransactions(prisma, vault, transactions);
+  for (const [index, tx] of transactions.entries()) {
+    const classified = classifiedRows[index];
     dispositions.push(classified.disposition);
     if (classified.disposition === "CONFLICT" || classified.disposition === "INVALID") problems.push(`${tx.externalId}: classified ${classified.disposition}`);
   }
@@ -111,55 +113,50 @@ export async function checkSnowballAgainstLedger(prisma: PrismaClient, vault: Va
 
 /**
  * Checks, then commits: the export is stored as a raw payload and one batch is staged and
- * committed with its rows, unless the ledger already has every one of them (then nothing is
- * stored). Throws `SnowballImportRefused`, having written nothing, when the check finds problems.
- * The caller rebuilds the valuation (`rebuildAfterLedgerChange`) after a batch is committed.
+ * committed with its rows, unless every one of them is an exact duplicate of a stored row (then
+ * nothing is stored). The commit's transaction runs the check again and requires every row to be
+ * new or an exact duplicate; otherwise nothing is written (`LoaderCommitRefused`, from
+ * `./loader-commit.ts`). Throws `SnowballImportRefused`, having written nothing, when the check
+ * finds problems. The caller rebuilds the valuation (`rebuildAfterLedgerChange`) after a batch is
+ * committed.
  */
 export async function commitSnowballExport(prisma: PrismaClient, vault: VaultContext, checked: CheckedSnowballExport): Promise<SnowballCommitResult> {
   const check = await checkSnowballAgainstLedger(prisma, vault, checked);
   if (check.problems.length || !checked.parsed) throw new SnowballImportRefused(check.problems);
   const { transactions, heldOut } = checked.parsed;
-  if (check.newCount === 0) {
+
+  const split = await planLoaderBatches(prisma, vault, [
+    {
+      filename: checked.filename,
+      provider: SNOWBALL_PROVIDER,
+      kind: RawPayloadKind.CSV_TEXT,
+      source: TransactionSource.CSV,
+      content: checked.content,
+      metadata: {
+        profile: checked.profile,
+        heldOut: listedHeldOut(checked),
+        heldOutCounts: Object.entries(tally(heldOut.map((row) => row.reason)))
+          .map(([reason, count]) => `${reason}=${count}`)
+          .join(" ") || "none"
+      },
+      transactions
+    }
+  ]);
+  if (!split.toStage.length) {
     return { check, batchId: null, rawPayloadId: null, inserted: 0, duplicate: transactions.length, conflict: 0, error: 0 };
   }
-
-  const raw = await storeRawPayload({
-    prisma,
-    vault,
-    kind: RawPayloadKind.CSV_TEXT,
-    provider: SNOWBALL_PROVIDER,
-    sourceRef: checked.filename,
-    content: checked.content,
-    metadata: {
-      filename: checked.filename,
-      profile: checked.profile,
-      heldOut: listedHeldOut(checked),
-      heldOutCounts: Object.entries(tally(heldOut.map((row) => row.reason)))
-        .map(([reason, count]) => `${reason}=${count}`)
-        .join(" ") || "none"
-    }
+  const [committed] = await stageAndCommit(prisma, vault, {
+    batches: split.toStage,
+    expect: "NEW_OR_DUPLICATE",
+    recheck: async (tx) => (await checkSnowballAgainstLedger(tx, vault, checked)).problems
   });
-  const preview = await createImportPreview({
-    prisma,
-    vault,
-    filename: checked.filename,
-    rawPayloadId: raw.id,
-    provider: SNOWBALL_PROVIDER,
-    source: TransactionSource.CSV,
-    transactions
-  });
-  if (preview.rows.some((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID")) {
-    throw new Error(`Batch ${preview.id} staged but not committed: some rows conflict or are invalid`);
-  }
-  const committed = await commitImportBatch(prisma, vault, preview.id);
-  if (committed.insertedCount !== check.newCount) throw new Error(`Batch ${committed.id}: committed row count differs from the check; inspect the batch`);
   return {
     check,
-    batchId: committed.id,
-    rawPayloadId: raw.id,
-    inserted: committed.insertedCount,
-    duplicate: committed.duplicateCount,
-    conflict: committed.conflictCount,
-    error: committed.errorCount
+    batchId: committed.batchId,
+    rawPayloadId: committed.rawPayloadId,
+    inserted: committed.inserted,
+    duplicate: committed.duplicate,
+    conflict: committed.conflict,
+    error: committed.error
   };
 }

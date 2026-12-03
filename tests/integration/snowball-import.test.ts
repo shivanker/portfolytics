@@ -4,17 +4,20 @@
  * a sale too large to be a charge that stops the import, a profile outside the institution
  * catalogue, and an identical re-run that adds nothing. Every export is synthetic.
  */
-import { PrismaClient, TransactionType } from "@prisma/client";
+import { PrismaClient, RawPayloadKind, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Decimal } from "@/lib/decimal";
 import { checkSnowballExport, snowballProfileSchema, type SnowballProfile } from "@/lib/import/snowball";
 import { checkSnowballAgainstLedger, commitSnowballExport, SnowballImportRefused } from "@/lib/import/snowball-load";
-import { rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { LoaderCommitRefused } from "@/lib/import/loader-commit";
+import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { listImportBatches } from "@/lib/vault/repos/import-batches";
 import { getRawPayloadWithContent, listRawPayloadIds } from "@/lib/vault/repos/raw-payloads";
 import { listLedger } from "@/lib/vault/repos/transactions";
+import { racingClient } from "./helpers/race";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -140,6 +143,23 @@ describe.sequential("Snowball exports loaded through the vault", () => {
     expect(await accountRows(vault, "schwab:brokerage")).toHaveLength(4);
     expect(await listRawPayloadIds(prisma, vault)).toHaveLength(1);
     expect(await listImportBatches(prisma, vault)).toHaveLength(1);
+  });
+
+  it("writes nothing when a row conflicts by the time of the commit, though the check found every row new", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "snowball-race@example.com" });
+    const checked = checkSnowballExport({ filename: "brokerage.csv", content: BROKERAGE }, brokerageProfile);
+    const row = checked.parsed!.transactions[2];
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "snowball", sourceRef: "other.csv", content: "synthetic", metadata: {} });
+      const batch = await createImportPreview({ prisma, vault, filename: "other.csv", rawPayloadId: raw.id, provider: "snowball", source: TransactionSource.CSV, transactions: [{ ...row, amount: "9.99" }] });
+      await commitImportBatch(prisma, vault, batch.id);
+    });
+
+    await expect(commitSnowballExport(racing.client, vault, checked)).rejects.toBeInstanceOf(LoaderCommitRefused);
+    expect((await accountRows(vault, "schwab:brokerage")).map((tx) => tx.amount.toFixed())).toEqual(["9.99"]);
+    expect((await listImportBatches(prisma, vault)).map((batch) => batch.filename)).toEqual(["other.csv"]);
+    expect(await listRawPayloadIds(prisma, vault)).toHaveLength(1);
   });
 
   it("gives a pension's named switch no cash rows and follows a charge sale with a fee", async () => {

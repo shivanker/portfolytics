@@ -1,0 +1,218 @@
+/**
+ * Strict commits against Postgres: a caller that decided from its own reading of the ledger states
+ * what every row must be at commit (`expect`), and a ledger changed in between refuses the commit
+ * with nothing written; several batches commit in one transaction or not at all; and the loaders'
+ * `stageAndCommit` discards what it staged when the commit is refused. Every row is synthetic.
+ */
+import { AccountType, ImportBatchStatus, PrismaClient, RawPayloadKind, TransactionSource, TransactionType } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { LoaderCommitRefused, planLoaderBatches, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
+import { commitImportBatch, commitImportBatches, CommitRefused, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import type { CanonicalTransaction } from "@/lib/ledger/types";
+import { storeRawPayload } from "@/lib/raw-payloads";
+import type { VaultContext } from "@/lib/vault/context";
+import { getImportBatch, listImportBatches } from "@/lib/vault/repos/import-batches";
+import { listRawPayloadIds } from "@/lib/vault/repos/raw-payloads";
+import { listLedger } from "@/lib/vault/repos/transactions";
+import { racingClient } from "./helpers/race";
+import { createVaultUser } from "./helpers/vault-user";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
+if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+  throw new Error("Refusing to run integration tests against a database not named portfolytics_test");
+}
+
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+
+const ACCOUNT = { institutionSlug: "trading212", name: "Strict commit test", accountType: AccountType.ISA, currency: "GBP", durableKey: "strict-test" };
+
+function deposit(externalId: string, amount: string, day = 1): CanonicalTransaction {
+  return { source: TransactionSource.CSV, account: ACCOUNT, type: TransactionType.DEPOSIT, tradeDate: new Date(Date.UTC(2024, 0, day, 12)), currency: "GBP", amount, externalId };
+}
+
+async function stage(vault: VaultContext, rows: CanonicalTransaction[], filename = "strict.csv") {
+  const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "trading212", sourceRef: filename, content: `synthetic ${filename} ${Math.random()}`, metadata: { filename } });
+  return createImportPreview({ prisma, vault, filename, rawPayloadId: raw.id, provider: "trading212", source: TransactionSource.CSV, transactions: rows });
+}
+
+/** Another import committed meanwhile. */
+async function commitElsewhere(vault: VaultContext, rows: CanonicalTransaction[]) {
+  const batch = await stage(vault, rows, "elsewhere.csv");
+  return commitImportBatch(prisma, vault, batch.id);
+}
+
+async function ledgerFigures(vault: VaultContext) {
+  return (await listLedger(prisma, vault)).map((tx) => [tx.externalId, tx.amount.toFixed()]).sort();
+}
+
+function loaderBatch(filename: string, rows: CanonicalTransaction[]): LoaderBatch {
+  return { filename, provider: "trading212", kind: RawPayloadKind.CSV_TEXT, source: TransactionSource.CSV, content: `synthetic ${filename}`, metadata: {}, transactions: rows };
+}
+
+async function resetDatabase() {
+  await prisma.user.deleteMany();
+  await prisma.instrument.deleteMany();
+}
+
+beforeAll(async () => {
+  await prisma.$connect();
+  const [database] = await prisma.$queryRaw<Array<{ name: string }>>`SELECT current_database() AS name`;
+  if (database?.name !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
+});
+
+beforeEach(resetDatabase);
+
+afterAll(async () => {
+  await resetDatabase();
+  await prisma.$disconnect();
+});
+
+describe.sequential("strict commits", () => {
+  it("without an expectation, commits a row the ledger gained since staging as a conflict beside the rest", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "strict-plain@example.com" });
+    const staged = await stage(vault, [deposit("a", "100"), deposit("b", "200")]);
+    await commitElsewhere(vault, [deposit("a", "150")]);
+
+    const committed = await commitImportBatch(prisma, vault, staged.id);
+    expect(committed).toMatchObject({ status: ImportBatchStatus.COMMITTED, insertedCount: 1, conflictCount: 1 });
+    expect(await ledgerFigures(vault)).toEqual([["a", "150"], ["b", "200"]]);
+  });
+
+  it("refuses with NEW_OR_DUPLICATE when a row conflicts at commit, writing nothing and leaving the batch staged", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "strict-conflict@example.com" });
+    const staged = await stage(vault, [deposit("a", "100"), deposit("b", "200")]);
+    expect(staged.rows.map((row) => row.disposition)).toEqual(["NEW", "NEW"]);
+    await commitElsewhere(vault, [deposit("a", "150")]);
+
+    const refusal = await commitImportBatch(prisma, vault, staged.id, { expect: "NEW_OR_DUPLICATE" }).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(CommitRefused);
+    expect((refusal as CommitRefused).problems).toEqual(["row 1 is CONFLICT (amount) at commit, where every row must be new or an exact duplicate"]);
+    expect((refusal as CommitRefused).message).not.toMatch(/150|100/);
+    expect(await ledgerFigures(vault)).toEqual([["a", "150"]]);
+    expect((await getImportBatch(prisma, vault, staged.id))?.status).toBe(ImportBatchStatus.STAGED);
+  });
+
+  it("accepts with NEW_OR_DUPLICATE a row that became an exact duplicate, and refuses it with ALL_NEW", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "strict-duplicate@example.com" });
+    const strict = await stage(vault, [deposit("a", "100"), deposit("b", "200")]);
+    const lenient = await stage(vault, [deposit("a", "100"), deposit("c", "300")], "lenient.csv");
+    await commitElsewhere(vault, [deposit("a", "100")]);
+
+    await expect(commitImportBatch(prisma, vault, strict.id, { expect: "ALL_NEW" })).rejects.toMatchObject({
+      problems: ["row 1 is DUPLICATE at commit, where every row must be new"]
+    });
+    expect(await ledgerFigures(vault)).toEqual([["a", "100"]]);
+
+    const committed = await commitImportBatch(prisma, vault, lenient.id, { expect: "NEW_OR_DUPLICATE" });
+    expect(committed).toMatchObject({ insertedCount: 1, duplicateCount: 1, conflictCount: 0 });
+    expect(await ledgerFigures(vault)).toEqual([["a", "100"], ["c", "300"]]);
+  });
+
+  it("refuses a staged invalid row under an expectation", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "strict-invalid@example.com" });
+    const staged = await stage(vault, [deposit("a", "100"), { ...deposit("b", "1"), amount: null }]);
+    expect(staged.rows.map((row) => row.disposition)).toEqual(["NEW", "INVALID"]);
+    await expect(commitImportBatch(prisma, vault, staged.id, { expect: "NEW_OR_DUPLICATE" })).rejects.toMatchObject({
+      problems: ["row 2 is INVALID at commit, where every row must be new or an exact duplicate"]
+    });
+    expect(await ledgerFigures(vault)).toEqual([]);
+  });
+
+  it("commits several batches all or none, and refuses on the caller's checks before or after the rows", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "strict-many@example.com" });
+    const first = await stage(vault, [deposit("a", "100")], "first.csv");
+    const second = await stage(vault, [deposit("b", "200")], "second.csv");
+    await commitElsewhere(vault, [deposit("b", "999")]);
+
+    await expect(commitImportBatches(prisma, vault, [first.id, second.id], { expect: "NEW_OR_DUPLICATE" })).rejects.toBeInstanceOf(CommitRefused);
+    expect(await ledgerFigures(vault)).toEqual([["b", "999"]]);
+    for (const id of [first.id, second.id]) expect((await getImportBatch(prisma, vault, id))?.status).toBe(ImportBatchStatus.STAGED);
+
+    await expect(commitImportBatches(prisma, vault, [first.id], { expect: "ALL_NEW", before: async () => ["the account changed"] })).rejects.toMatchObject({
+      problems: ["the account changed"]
+    });
+    let afterSaw: string[] = [];
+    await expect(
+      commitImportBatches(prisma, vault, [first.id], {
+        expect: "ALL_NEW",
+        after: async (tx) => {
+          afterSaw = (await listLedger(tx, vault)).map((row) => row.externalId ?? "");
+          return ["a later check failed"];
+        }
+      })
+    ).rejects.toMatchObject({ problems: ["a later check failed"] });
+    // The check after the rows saw them; the refusal rolled them back.
+    expect(afterSaw.sort()).toEqual(["a", "b"]);
+    expect(await ledgerFigures(vault)).toEqual([["b", "999"]]);
+
+    const [done] = await commitImportBatches(prisma, vault, [first.id], { expect: "ALL_NEW" });
+    expect(done).toMatchObject({ status: ImportBatchStatus.COMMITTED, insertedCount: 1 });
+  });
+});
+
+describe.sequential("the loaders' stageAndCommit", () => {
+  it("commits every file in one transaction, and on a conflict raced in at the second file writes nothing and discards what it staged", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-race@example.com" });
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      await commitElsewhere(vault, [deposit("b", "999")]);
+    });
+
+    const refusal = await stageAndCommit(racing.client, vault, {
+      batches: [loaderBatch("first.csv", [deposit("a", "100")]), loaderBatch("second.csv", [deposit("b", "200")])],
+      expect: "NEW_OR_DUPLICATE"
+    }).catch((error: unknown) => error);
+    expect(racing.fired).toBe(1);
+    expect(refusal).toBeInstanceOf(LoaderCommitRefused);
+    expect((refusal as Error).message).toBe(
+      "Nothing was committed: row 1 is CONFLICT (amount) at commit, where every row must be new or an exact duplicate. The ledger is as it was; the staged batches and their stored files were discarded."
+    );
+    // Only the other import is there: the first file's row was not committed either.
+    expect(await ledgerFigures(vault)).toEqual([["b", "999"]]);
+    const batches = await listImportBatches(prisma, vault);
+    expect(batches.map((batch) => [batch.filename, batch.status])).toEqual([["elsewhere.csv", ImportBatchStatus.COMMITTED]]);
+    expect(await listRawPayloadIds(prisma, vault)).toEqual([batches[0].rawPayloadId]);
+
+    // With the ledger as it is now, the same files commit together.
+    const committed = await stageAndCommit(prisma, vault, {
+      batches: [loaderBatch("first.csv", [deposit("a", "100")]), loaderBatch("second.csv", [deposit("c", "300")])],
+      expect: "NEW_OR_DUPLICATE"
+    });
+    expect(committed.map((batch) => [batch.filename, batch.inserted])).toEqual([["first.csv", 1], ["second.csv", 1]]);
+  });
+
+  it("refuses when a row it found already stored is gone at commit, so nothing new means every row is in the ledger", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-stored@example.com" });
+    const earlier = await commitElsewhere(vault, [deposit("a", "100")]);
+    const plan = await planLoaderBatches(prisma, vault, [loaderBatch("old.csv", [deposit("a", "100")]), loaderBatch("new.csv", [deposit("b", "200")])]);
+    expect(plan.nothingNew).toEqual(["old.csv"]);
+    expect(plan.toStage.map((batch) => batch.filename)).toEqual(["new.csv"]);
+
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      await rollbackImportBatch(prisma, vault, earlier.id);
+    });
+    await expect(stageAndCommit(racing.client, vault, { batches: plan.toStage, expect: "NEW_OR_DUPLICATE", alreadyStored: plan.alreadyStored })).rejects.toMatchObject({
+      problems: ["a row found already in the ledger (a) is NEW at commit"]
+    });
+    expect(await ledgerFigures(vault)).toEqual([]);
+  });
+
+  it("calls a file nothing new only when every row is an exact duplicate, and refuses a conflicting row before storing anything", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-plan@example.com" });
+    await commitElsewhere(vault, [deposit("a", "100"), deposit("b", "200")]);
+    const before = await listRawPayloadIds(prisma, vault);
+
+    await expect(planLoaderBatches(prisma, vault, [loaderBatch("mixed.csv", [deposit("a", "100"), deposit("b", "250")])])).rejects.toMatchObject({
+      problems: ["b: CONFLICT"],
+      message: "Nothing was committed: b: CONFLICT. The ledger is as it was; nothing was stored."
+    });
+    expect(await listRawPayloadIds(prisma, vault)).toEqual(before);
+
+    // A row that repeats an earlier file's row is that row's duplicate.
+    const plan = await planLoaderBatches(prisma, vault, [loaderBatch("one.csv", [deposit("c", "300")]), loaderBatch("two.csv", [deposit("a", "100"), deposit("c", "300")])]);
+    expect(plan.toStage.map((batch) => batch.filename)).toEqual(["one.csv"]);
+    expect(plan.nothingNew).toEqual(["two.csv"]);
+  });
+});
