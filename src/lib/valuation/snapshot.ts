@@ -151,7 +151,10 @@ const zTransfer = z
     inAccountId: z.string(),
     inDate: zLocalDate,
     inValue: z.string(),
-    // Engine version 7: foreign money's value on each day between the legs (absent otherwise).
+    // Engine version 7: the money's currency and amount, and foreign money's value on each day
+    // between the legs (absent otherwise).
+    currency: z.string().optional(),
+    amount: z.string().optional(),
     transit: z.array(z.string()).optional()
   })
   .strict();
@@ -397,6 +400,8 @@ function transferOf(t: ValuationTransferRow): z.infer<typeof zTransfer> {
     inAccountId: t.inAccountId,
     inDate: t.inDate,
     inValue: decimalText(t.inValue, SNAPSHOT_MONEY_DECIMALS),
+    currency: t.currency,
+    amount: decimalText(t.amount, SNAPSHOT_MONEY_DECIMALS),
     ...(t.transit ? { transit: t.transit.map((v) => decimalText(v, SNAPSHOT_MONEY_DECIMALS)) } : {})
   };
 }
@@ -795,7 +800,8 @@ function binarySearch(dates: LocalDate[], date: LocalDate): number {
 export type DecodedIssue = ValuationIssueRow & { detail: JsonValue };
 
 /** An applied transfer between two of the user's accounts as a build stored it. */
-export type SnapshotTransfer = ValuationTransferRow;
+/** Builds of engine version 6 have no currency or amount (they are stale and rebuilt). */
+export type SnapshotTransfer = Omit<ValuationTransferRow, "currency" | "amount"> & { currency?: string; amount?: Decimal };
 
 export function decodeSummary(bytes: Uint8Array): {
   fromDate: LocalDate | null;
@@ -812,7 +818,13 @@ export function decodeSummary(bytes: Uint8Array): {
     throw new SnapshotFormatError("A snapshot summary lacks its transfers");
   }
   return {
-    transfers: (summary.transfers ?? []).map(({ transit, ...t }) => ({ ...t, outValue: D(t.outValue), inValue: D(t.inValue), ...(transit ? { transit: transit.map((v) => D(v)) } : {}) })),
+    transfers: (summary.transfers ?? []).map(({ transit, amount, ...t }): SnapshotTransfer => ({
+      ...t,
+      outValue: D(t.outValue),
+      inValue: D(t.inValue),
+      ...(amount !== undefined ? { amount: D(amount) } : {}),
+      ...(transit ? { transit: transit.map((v) => D(v)) } : {})
+    })),
     transferSummary: summary.transferSummary ?? null,
     fromDate: summary.fromDate,
     toDate: summary.toDate,

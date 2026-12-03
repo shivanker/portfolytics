@@ -17,7 +17,7 @@ function result() {
 }
 
 describe("transfers in the snapshot", () => {
-  const transfer = { linkId: "link-1", outAccountId: "acc-a", outDate: "2024-01-01", outValue: D("560.5"), inAccountId: "acc-b", inDate: "2024-01-03", inValue: D("500") };
+  const transfer = { linkId: "link-1", outAccountId: "acc-a", outDate: "2024-01-01", outValue: D("560.5"), inAccountId: "acc-b", inDate: "2024-01-03", inValue: D("500"), currency: "USD", amount: D("700") };
   const summary = {
     recorded: 2,
     applied: 1,
@@ -30,8 +30,8 @@ describe("transfers in the snapshot", () => {
 
   it("round-trips the applied legs and the transfer summary", () => {
     const decoded = decodeSummary(encodeValuationSnapshot({ ...result(), transfers: [transfer] }, summary).summary);
-    expect(decoded.transfers.map((t) => ({ ...t, outValue: t.outValue.toFixed(), inValue: t.inValue.toFixed() }))).toEqual([
-      { ...transfer, outValue: "560.5", inValue: "500" }
+    expect(decoded.transfers.map((t) => ({ ...t, outValue: t.outValue.toFixed(), inValue: t.inValue.toFixed(), amount: t.amount?.toFixed() }))).toEqual([
+      { ...transfer, outValue: "560.5", inValue: "500", amount: "700" }
     ]);
     expect(decoded.transferSummary).toEqual(summary);
     // Foreign money's daily value in transit round-trips exactly; a transfer without it reads without it.

@@ -15,7 +15,7 @@ import { statRatio, weightToDecimal } from "@/lib/analytics/math/boundary";
 import { countsAsEstimate } from "@/lib/analytics/math/estimates";
 import { moneyString } from "@/lib/analytics/math/boundary";
 import type { InstrumentInfo } from "@/lib/analytics/services/instruments";
-import { cashBalancesAt, combineAccountSeries, loadAccountCashAt, type AccountDaily, type PositionTrack, type ScopeSeries, type SnapshotRow } from "@/lib/analytics/services/load";
+import { cashBalancesAt, combineAccountSeries, loadAccountCashAt, loadScopeTransfers, transitCashAt, type AccountDaily, type PositionTrack, type ScopeSeries, type SnapshotRow } from "@/lib/analytics/services/load";
 import { loadFxRows, majorUnit, SimpleFx } from "@/lib/analytics/services/fx";
 import { summarizeTracks, type HoldingPeriodData } from "@/lib/analytics/services/positions";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
@@ -36,15 +36,36 @@ const ZERO = new Decimal(0);
 export const ACCOUNT_LIKE = new Set<Dimension>(["account", "wrapper", "broker"]);
 const CLASSIFYING = new Set<Dimension>(["assetClass", "vehicle", "instrumentType", "sector", "region"]);
 
-export type CashRow = { accountId: string; accountName: string; currency: string; balance: Decimal; value: Decimal | null; fxMissing: boolean };
+export type CashRow = {
+  accountId: string;
+  accountName: string;
+  currency: string;
+  balance: Decimal;
+  value: Decimal | null;
+  fxMissing: boolean;
+  /** Money moving between two of the scope's accounts (`IN_TRANSIT_ACCOUNT`); its accounts. */
+  inTransit?: { accountIds: string[] };
+};
+
+/**
+ * The account id of the cash line for money moving between two of the scope's accounts: no
+ * account holds it (or, when a broker dates the arrival first, both do and the line is
+ * negative), but the combined value does (`applyOwnTransfers`).
+ */
+export const IN_TRANSIT_ACCOUNT = "in-transit";
+/** The bucket of that line in the account, wrapper, and broker breakdowns. */
+export const IN_TRANSIT_BUCKET = "IN_TRANSIT";
+export const IN_TRANSIT_LABEL = "Moving between your accounts";
 
 /**
  * Cash by account and currency at each date. An account holding one currency takes the
  * valuation's own cash value (so totals tie exactly); several currencies are converted with
- * the ECB rows, and a missing rate leaves the value unknown.
+ * the ECB rows, and a missing rate leaves the value unknown. Money moving between two of the
+ * scope's accounts on a date is one more line per currency (`IN_TRANSIT_ACCOUNT`), so the
+ * lines add up to the scope's cash as the combined value holds it.
  */
 export async function loadCashRows(ctx: AnalyticsContext, dates: LocalDate[]): Promise<Map<LocalDate, CashRow[]>> {
-  const [balances, valuationCash] = await Promise.all([cashBalancesAt(ctx, dates), loadAccountCashAt(ctx, dates)]);
+  const [balances, valuationCash, transfers] = await Promise.all([cashBalancesAt(ctx, dates), loadAccountCashAt(ctx, dates), loadScopeTransfers(ctx)]);
   const currencies = new Set<string>([ctx.baseCurrency]);
   for (const list of balances.values()) for (const b of list) if (!b.balance.isZero()) currencies.add(b.currency);
   const needsFx = [...currencies].some((c) => majorUnit(c).major !== majorUnit(ctx.baseCurrency).major);
@@ -66,7 +87,11 @@ export async function loadCashRows(ctx: AnalyticsContext, dates: LocalDate[]): P
         rows.push({ accountId, accountName: account?.name ?? accountId, currency: b.currency, balance: b.balance, value, fxMissing: value === null });
       }
     }
-    out.set(date, rows.sort((a, b) => a.accountName.localeCompare(b.accountName) || a.currency.localeCompare(b.currency)));
+    rows.sort((a, b) => a.accountName.localeCompare(b.accountName) || a.currency.localeCompare(b.currency));
+    for (const t of transitCashAt(transfers, date, ctx.baseCurrency)) {
+      rows.push({ accountId: IN_TRANSIT_ACCOUNT, accountName: IN_TRANSIT_LABEL, currency: t.currency, balance: t.balance, value: t.value, fxMissing: false, inTransit: { accountIds: t.accountIds } });
+    }
+    out.set(date, rows);
   }
   return out;
 }
@@ -110,6 +135,7 @@ export function securityBucket(dimension: Dimension, instrument: InstrumentInfo 
 }
 
 export function cashBucket(dimension: Dimension, accountId: string, currency: string, ctx: AnalyticsContext): string {
+  if (accountId === IN_TRANSIT_ACCOUNT && ACCOUNT_LIKE.has(dimension)) return IN_TRANSIT_BUCKET;
   switch (dimension) {
     case "currency":
       return majorUnit(currency).major;
@@ -128,6 +154,7 @@ export function cashBucket(dimension: Dimension, accountId: string, currency: st
 
 export function bucketLabel(dimension: Dimension, bucket: string, ctx: AnalyticsContext, instruments: Map<string, InstrumentInfo>): string {
   if (bucket.startsWith("CASH:")) return `Cash (${bucket.slice(5)})`;
+  if (bucket === IN_TRANSIT_BUCKET && ACCOUNT_LIKE.has(dimension)) return IN_TRANSIT_LABEL;
   if (dimension === "account") return ctx.accountById.get(bucket)?.name ?? bucket;
   if (dimension === "broker") return ctx.accounts.find((a) => a.broker.slug === bucket)?.broker.name ?? bucket;
   if (dimension === "holding") return instruments.get(bucket)?.name ?? bucket;
@@ -207,14 +234,14 @@ export function buildBreakdown(a: AllocationContext, dimension: Dimension, cash:
   }
   for (const c of cash) {
     const bucket = cashBucket(dimension, c.accountId, c.currency, a.ctx);
-    const isCashBucket = bucket === CASH_BUCKET || bucket.startsWith("CASH:");
+    const isCashBucket = bucket === CASH_BUCKET || bucket.startsWith("CASH:") || bucket === IN_TRANSIT_BUCKET;
     const d = slot(bucket, isCashBucket);
     const value = c.value ?? ZERO;
     d.value = d.value.plus(value);
     if (c.fxMissing) d.estimated = true;
     const key = `cash:${c.accountId}:${c.currency}`;
     d.members.set(key, {
-      member: { key, instrumentId: null, instrumentToken: null, accountIds: [c.accountId], name: `Cash (${c.currency}) · ${c.accountName}`, symbol: null, currency: c.currency },
+      member: { key, instrumentId: null, instrumentToken: null, accountIds: c.inTransit?.accountIds ?? [c.accountId], name: `Cash (${c.currency}) · ${c.accountName}`, symbol: null, currency: c.currency },
       value
     });
   }
@@ -270,7 +297,7 @@ export class SliceReturns {
   }
 
   private compute(dimension: Dimension, bucket: string): ReturnFigure | null {
-    if (bucket === CASH_BUCKET || bucket.startsWith("CASH:")) return null;
+    if (bucket === CASH_BUCKET || bucket.startsWith("CASH:") || bucket === IN_TRANSIT_BUCKET) return null;
     if (ACCOUNT_LIKE.has(dimension)) {
       const ids = this.a.ctx.scopeAccounts.filter((acc) => securityBucket(dimension, undefined, acc.id, this.a.ctx) === bucket).map((acc) => acc.id);
       return this.forAccounts(ids);

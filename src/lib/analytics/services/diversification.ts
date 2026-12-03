@@ -14,6 +14,7 @@ import {
   bucketLabel,
   buildBreakdown,
   cashBucket,
+  IN_TRANSIT_ACCOUNT,
   loadCashRows,
   openPositions,
   securityBucket,
@@ -23,7 +24,7 @@ import {
   type CashRow
 } from "@/lib/analytics/services/allocation";
 import { loadInstruments, type InstrumentInfo } from "@/lib/analytics/services/instruments";
-import { loadAccountCashAt, loadAccountSeries, loadLedger, loadScopeSeries, loadSnapshots, type AccountDaily } from "@/lib/analytics/services/load";
+import { loadAccountCashAt, loadAccountSeries, loadLedger, loadScopeSeries, loadScopeTransfers, loadSnapshots, transitCashAt, type AccountDaily } from "@/lib/analytics/services/load";
 import { loadHoldingPeriodData } from "@/lib/analytics/services/positions";
 import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { prefetch, section, ZERO_MONEY } from "@/lib/analytics/services/shared";
@@ -115,6 +116,7 @@ async function overTimeSection(
   const dates = monthEndsAndEnd(start, end);
   const snapshots = await loadSnapshots(ctx, dates);
   const cashByCurrency = dimension === "currency" || dimension === "holding" ? await loadCashRows(ctx, dates) : null;
+  const transfers = cashByCurrency ? [] : await loadScopeTransfers(ctx);
   const points = dates.map((date) => {
     const values = new Map<string, Decimal>();
     const add = (bucket: string, v: Decimal) => values.set(bucket, (values.get(bucket) ?? ZERO).plus(v));
@@ -129,6 +131,8 @@ async function overTimeSection(
       unpriced += daily.unpriced[i];
       if (!cashByCurrency && !daily.cash[i].isZero()) add(cashBucket(dimension, accountId, ctx.baseCurrency, ctx), daily.cash[i]);
     }
+    // Money moving between two of the scope's accounts, held once (the cash rows carry it otherwise).
+    for (const t of transitCashAt(transfers, date, ctx.baseCurrency)) add(cashBucket(dimension, IN_TRANSIT_ACCOUNT, t.currency, ctx), t.value);
     let cashMissing = false;
     for (const c of cashByCurrency?.get(date) ?? []) {
       if (c.value === null) cashMissing = true;

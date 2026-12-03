@@ -285,6 +285,9 @@ export type ScopeTransfer = {
   inAccountId: string;
   inDate: LocalDate;
   inValue: Decimal;
+  /** The money's currency and amount (positive); absent from builds before engine version 7. */
+  currency?: string;
+  amount?: Decimal;
   /**
    * Foreign money only: its base-currency value on each day from the earlier leg's day to the
    * day before the later leg's, at that day's rate (`ValuationTransferRow.transit`). Absent, the
@@ -305,6 +308,32 @@ export function transferInTransit(t: ScopeTransfer, date: LocalDate): Decimal {
   if (date < from || date >= to) return ZERO;
   const value = t.transit?.[daysBetween(from, date)] ?? (forward ? t.outValue : t.inValue);
   return forward ? value : value.negated();
+}
+
+/** Money in transit between the scope's accounts on one day, by currency (`transitCashAt`). */
+export type TransitCash = { currency: string; balance: Decimal; value: Decimal; accountIds: string[] };
+
+/**
+ * What the scope's own accounts miss (positive) or hold twice (negative) on `date` because
+ * money is moving between two of them, by currency: the line a combined breakdown adds so its
+ * rows add up to the combined value (`applyOwnTransfers` holds the same amount in `cash`).
+ * `baseCurrency` stands in for the currency of a build that did not record it.
+ */
+export function transitCashAt(transfers: readonly ScopeTransfer[], date: LocalDate, baseCurrency: string): TransitCash[] {
+  const out = new Map<string, TransitCash>();
+  for (const t of transfers) {
+    const value = transferInTransit(t, date);
+    if (value.isZero()) continue;
+    const currency = t.currency ?? baseCurrency;
+    const sign = value.isNegative() ? -1 : 1;
+    const amount = (t.amount ?? (sign > 0 ? t.outValue : t.inValue)).times(sign);
+    const entry = out.get(currency) ?? { currency, balance: ZERO, value: ZERO, accountIds: [] };
+    entry.balance = entry.balance.plus(amount);
+    entry.value = entry.value.plus(value);
+    entry.accountIds = [...new Set([...entry.accountIds, t.outAccountId, t.inAccountId])].sort();
+    out.set(currency, entry);
+  }
+  return [...out.values()].filter((c) => !c.value.isZero()).sort((a, b) => a.currency.localeCompare(b.currency));
 }
 
 /**
@@ -375,7 +404,17 @@ export function loadScopeTransfers(ctx: AnalyticsContext): Promise<ScopeTransfer
       .summary()
       .transfers.filter((t) => scope.has(t.outAccountId) && scope.has(t.inAccountId))
       .sort((a, b) => (a.outDate < b.outDate ? -1 : a.outDate > b.outDate ? 1 : a.linkId < b.linkId ? -1 : a.linkId > b.linkId ? 1 : 0))
-      .map(({ outAccountId, outDate, outValue, inAccountId, inDate, inValue, transit }) => ({ outAccountId, outDate, outValue, inAccountId, inDate, inValue, ...(transit ? { transit } : {}) }));
+      .map(({ outAccountId, outDate, outValue, inAccountId, inDate, inValue, currency, amount, transit }) => ({
+        outAccountId,
+        outDate,
+        outValue,
+        inAccountId,
+        inDate,
+        inValue,
+        ...(currency !== undefined ? { currency } : {}),
+        ...(amount !== undefined ? { amount } : {}),
+        ...(transit ? { transit } : {})
+      }));
   });
 }
 

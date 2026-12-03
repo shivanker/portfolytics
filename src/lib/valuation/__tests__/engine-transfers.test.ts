@@ -41,7 +41,7 @@ describe("computeValuation: transfers between the user's own accounts", () => {
     expect(transferRows(linked)).toEqual([
       // USD 700 at 1.25 when it left, at 1.40 when it landed.
       // In transit on the 4th and 5th, valued at those days' rate.
-      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-04", outValue: "560", inAccountId: "acct-to", inDate: "2025-03-06", inValue: "500", transit: ["560", "560"] }
+      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-04", outValue: "560", inAccountId: "acct-to", inDate: "2025-03-06", inValue: "500", currency: "USD", amount: "700", transit: ["560", "560"] }
     ]);
     expect(linked.stats.transferLinks).toEqual({ recorded: 1, applied: 1 });
     expect(stripped(linked)).toEqual(stripped(without));
@@ -61,7 +61,7 @@ describe("computeValuation: transfers between the user's own accounts", () => {
       buildInputs({ transactions, valuationDate: "2025-03-06", fxRows: FX, transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }] })
     );
     expect(transferRows(linked)).toEqual([
-      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-06", outValue: "500", inAccountId: "acct-to", inDate: "2025-03-04", inValue: "560", transit: ["560", "560"] }
+      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-06", outValue: "500", inAccountId: "acct-to", inDate: "2025-03-04", inValue: "560", currency: "USD", amount: "700", transit: ["560", "560"] }
     ]);
   });
 

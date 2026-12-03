@@ -23,7 +23,7 @@ vi.mock("@/lib/prisma", async () => {
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { getOverview, getPerformance, getTrustSummary } from "@/lib/analytics/services";
+import { getDiversification, getHoldings, getOverview, getPerformance, getTrustSummary } from "@/lib/analytics/services";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { streamUserExport } from "@/lib/export/user-export";
 import { parseTransactionsCsv } from "@/lib/import/csv";
@@ -246,6 +246,50 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     const linked = await getOverview(vault, {});
     expect(linked.growth.points.filter((p) => p.date >= "2024-01-02").map((p) => p.value)).toEqual(Array(9).fill(1000));
     expect(linked.headline).toMatchObject({ grossDeposits: "1000.00", grossWithdrawals: "0.00", ownTransfers: "400.00" });
+  });
+
+  it("every combined breakdown holds money in transit once, as its own line, when the period ends while it travels", async () => {
+    const sum = (values: string[]) => values.reduce((acc, v) => acc + Number(v), 0);
+    const check = async (vault: VaultContext, expected: { value: string; transit: string }) => {
+      const q = { period: "CUSTOM" as const, from: "2024-01-02", to: "2024-01-04" };
+      const overview = await getOverview(vault, q);
+      expect(overview.headline.value).toBe(expected.value);
+      // Overview's allocations add up to the headline, the money in transit within cash.
+      expect(sum(overview.allocation.map((slice) => slice.value))).toBeCloseTo(Number(expected.value), 2);
+      expect(sum(overview.instrumentTypes.map((slice) => slice.value))).toBeCloseTo(Number(expected.value), 2);
+      // Diversification's total, and its account breakdown with the money in transit as a line.
+      const diversification = await getDiversification(vault, { ...q, dimension: "account" });
+      expect(diversification.total).toBe(expected.value);
+      expect(diversification.cashValue).toBe(expected.value);
+      const accounts = diversification.breakdowns.account;
+      expect(sum(accounts.map((slice) => slice.value))).toBeCloseTo(Number(expected.value), 2);
+      expect(accounts.find((slice) => slice.bucket === "IN_TRANSIT")).toMatchObject({ label: "Moving between your accounts", value: expected.transit, isCash: true });
+      expect(diversification.overTime.points.at(-1)?.total).toBe(expected.value);
+      // Holdings: the cash lines add up to the cash headline, with one line for the money in transit.
+      const holdings = await getHoldings(vault, q);
+      expect(holdings.summary.cashValue).toBe(expected.value);
+      expect(sum(holdings.summary.cash.map((c) => c.value ?? "0"))).toBeCloseTo(Number(expected.value), 2);
+      expect(holdings.summary.cash.find((c) => c.accountId === "in-transit")).toMatchObject({ accountName: "Moving between your accounts", currency: "GBP", balance: expected.transit, value: expected.transit });
+    };
+
+    // Left on the 3rd, lands on the 5th: on the 4th neither account holds the 400.
+    const s = await seed();
+    await approveSuggested(s.vault);
+    await rebuild(s.vault);
+    await check(s.vault, { value: "1000.00", transit: "400.00" });
+
+    // Dated as arriving on the 3rd and leaving on the 5th: on the 4th both accounts hold it.
+    const { vault } = await createVaultUser(prisma, { email: "transfers-early-breakdowns@example.test" });
+    await importCsv(vault, { name: "From", key: "early-b:from" }, [HEADER, row("Deposit", "2024-01-02", "1000", "tb-paid-in"), row("Withdrawal", "2024-01-05", "400", "tb-sent")].join("\n"));
+    await importCsv(vault, { name: "To", key: "early-b:to" }, [HEADER, row("Deposit", "2024-01-03", "400", "tb-arrived")].join("\n"));
+    const ledger = await loadTransactions(prisma, vault);
+    await recordTransferDecisions(prisma, vault, {
+      approve: [{ outTransactionId: ledger.find((t) => t.type === "WITHDRAWAL")!.id, inTransactionId: ledger.find((t) => t.type === "DEPOSIT" && t.amount.eq(400))!.id }],
+      dismiss: [],
+      unlink: []
+    });
+    await rebuild(vault);
+    await check(vault, { value: "1000.00", transit: "-400.00" });
   });
 
   it("a link survives a rollback and re-import of its row, and is ignored, with the reason, while the row is gone", async () => {

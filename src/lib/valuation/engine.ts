@@ -125,6 +125,9 @@ export type ValuationTransferRow = {
   inAccountId: string;
   inDate: LocalDate;
   inValue: Decimal;
+  /** The money's currency as the rows settle it, and its amount there (positive). */
+  currency: string;
+  amount: Decimal;
   /**
    * Only for money not in base currency whose legs fall on different days: the money's value in
    * base currency on each day from the earlier leg's day to the day before the later leg's, at
@@ -990,6 +993,8 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
       inAccountId: found.in.accountId,
       inDate: found.in.date,
       inValue: found.in.value,
+      currency: found.out.currency,
+      amount: found.out.amount,
       ...(transit ? { transit } : {})
     });
   }
