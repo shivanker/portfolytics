@@ -202,8 +202,10 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
   name, and an exchange an exchange code (upper-case letters and digits in parts joined by `.`,
   `-`, or `_`, at most 24 characters). An exchange with a space, such as `NYSE ARCA`, is refused
   here, offline, rather than when the commit would create the instrument: write it as the
-  catalogue does (`NYSEARCA`) in the export. The exchange is part of a row's identity, so keep the
-  spelling once rows are loaded. The values checked are
+  catalogue does (`NYSEARCA`) in the export. A Snowball export is a file the account holder keeps
+  by hand already, so editing that cell is part of keeping it; the importer never rewrites it.
+  The exchange as written is part of a row's identity, so once rows are loaded keep the spelling:
+  a row whose exchange is respelled is a new row, and the run refuses while the old one stands. The values checked are
   the values passed on, trimmed as checked. Line numbers in messages are the file's physical
   lines, counting blank lines and notes that span lines. Nothing is repaired.
 - **Every figure can be stored exactly.** Each amount, quantity, price, fee, and tax the rows
@@ -236,6 +238,10 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
   the row's own facts, so two exports with an identical trade on the same day would give it one
   identity and load it once. Splitting the exports into two accounts (two `durableKey`s) works
   today; loading two into one account needs export-scoped identities.
+
+- **An exchange written with a space is refused** (see "What is checked"). The importer does not
+  close the space up itself, because the exchange as written is part of the row's identity and
+  the export is the account holder's own record: they edit the cell once, before the first load.
 
 ## What is stored
 

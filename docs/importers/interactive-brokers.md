@@ -234,6 +234,19 @@ every statement's ending cash and positions equal to the next one's opening
 be compared, never compared as zero. It exits non-zero when anything does not line up or a row
 is held out.
 
+## Known limits
+
+- **An import keyed by ticker before contract ids were required is not recognised later.** An
+  earlier build imported the trades of an instrument whose contract id was blank under an identity
+  that named its ticker. A later statement that states the contract id gives those trades their
+  contract-id identity, which does not match the stored rows, and nothing detects that the two
+  are the same trades. Roll such an import back before loading the later statement.
+- **Holding out an unreadable conversion commission can renumber an identical conversion.** A
+  currency conversion whose header has no single `Comm in XXX` column is held out. In a statement
+  that repeats the Trades header, an identical conversion under another header is then numbered
+  among fewer rows, so its `#2` can become its first. Roll back such a statement loaded by an
+  earlier build and load it again.
+
 ## Notes for maintainers
 
 - A row's import identity is `ibkr:<account>:<kind>:...`. A trade's is

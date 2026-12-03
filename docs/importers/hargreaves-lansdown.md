@@ -141,7 +141,10 @@ npx tsx scripts/import-hargreaves.ts --profile profile.json --file first.csv --f
   file lists every movement of its period, and a cash row's identity includes its value, so a
   corrected export (or a changed opening) writes its corrected row as a new one, and the earlier
   row would stay beside it. The script names the batch to roll back; roll it back, then load the
-  corrected file;
+  corrected file. A known limit: a file's period starts at its first trade date, so a history
+  whose first row's date is corrected to a later date starts its period later, and rows of the
+  earlier file dated before the new start are not checked; roll back the earlier batch first,
+  then load the corrected file;
 - a fund's identity contradicts the instrument catalogue;
 - a row conflicts with the ledger (the same identity with different economic fields).
 

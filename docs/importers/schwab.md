@@ -132,7 +132,13 @@ The import goes no further while any of these is a problem:
   its period, and a row's identity includes facts such as its amount, so a corrected export
   writes its corrected row as a new one; the earlier row would stay beside it and the event would
   count twice. The run is refused and names the batch to roll back
-  (`scripts/rollback-import-batch.ts`); roll it back, then load the corrected export.
+  (`scripts/rollback-import-batch.ts`); roll it back, then load the corrected export. The period
+  also takes in the date of every row the export writes: a vest's deposit and purchase are dated
+  on the vest date, which can be before the export's first row (the day Schwab posted the shares),
+  so a corrected vest finds the rows written for it before. A known limit: the period starts at
+  the export's first row, so an export whose first row's date is corrected to a later date starts
+  its period later, and rows of the earlier export dated before the new start are not checked.
+  Roll back the earlier batch first, then load the corrected export.
 - **After a commit.** The ledger's holdings and cash for the account at the end of
   `expected.asOf` are compared with `expected`; a difference fails the run (the batches stand; inspect, then roll back if needed).
 
