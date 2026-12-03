@@ -190,9 +190,17 @@ check against the production database:
 SELECT id, symbol, "quoteCurrency" FROM "MarketSymbol" WHERE "currencyInferred" = true;
 ```
 
-No rows: deploy. For each row, deploy and let the scheduled refresh (or `scripts/market-data.ts
-refresh`) clear it; if the provider still states no currency, an admin links the instrument again
-stating its currency (`link --currency`), else its holders are valued from ledger prices.
+No rows: deploy. For each row, run `scripts/market-data.ts refresh` with the new code straight
+after the deployment and before users sign in, because until a refresh clears it a valuation
+build still reads that currency. If the provider still states no currency, an admin links the
+instrument again stating its currency (`link --currency`), else its holders are valued from
+ledger prices.
+
+One build (the one that first let an admin state a currency, 2026-12-03) stored an admin's
+stated currency the same way, so a row found here can also be an admin's decision on a manual
+link. The refresh clears it like the others and resolution does not touch a manual link: note
+each such row's instrument and currency before deploying, and state the currency again
+afterwards. The project's own deployment had no such row when it moved past that build.
 
 ### Function durations
 

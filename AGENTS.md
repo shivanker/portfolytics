@@ -118,6 +118,8 @@ Ledger:
   (`readValuationFingerprint`) and stores those as its metadata. A build and a reconciliation
   run read everything they compare or fingerprint inside one `readLedgerSnapshot` call (a
   read-only `REPEATABLE READ` transaction, `src/lib/ledger/loader.ts`) and compute outside it.
+- A confirmation loader's commit re-check compares each matched ledger row by id as well as by
+  order and `dedupKey`, so a match whose row was rolled back and re-imported is staged again.
 - An import's serializable commit retries a lost transaction whether a typed query reports it
   (P2034) or a raw statement does (P2010 with the database's 40001): `isSerializationFailure`
   in `ingestion.ts`.
@@ -277,7 +279,13 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   instrument. When a catalogue broker's own ticker belongs to another instrument than the one
   an ISIN or contract id found, and that holder has a different identifier, the ISIN or
   contract id decides and the ticker is left off with an `UnattachedTicker` note
-  (`resolveInstrumentWithNotes`); with nothing to compare it stays a contradiction. Attaching
+  (`resolveInstrumentWithNotes`); with nothing to compare it stays a contradiction. A ticker
+  left off this way gets a `symbol-shared` marker alias (`SHARED_TICKER_ALIAS_TYPE`), and an
+  identity with no ISIN, CUSIP, FIGI, or contract id that names an instrument by a marked
+  ticker is `AMBIGUOUS`: its commit is refused, naming the ticker and asking for the ISIN. A
+  commit in which a row writes a marker looks every identity it resolved up again before it
+  ends (`assertIdentityStillResolves`), because a remembered resolution never does.
+  Attaching
   an ISIN or FIGI to an instrument that had none makes its market link due again (manual
   decisions are left alone).
   An instrument with no identifier it can be found by is refused. `identifiers.ts`:
@@ -460,13 +468,19 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   own listing (`ownListingTest` in `exchanges.ts`: the ledger's ticker, on its exchange when
   known) is kept over one closer by less than `NEAR_TIE_MARGIN`; an unverified candidate is
   the last resort and never one only the search found. The own listing
-  (`ownListingOnExchangeTest`; with no exchange known, the ledger's ticker on any venue), given
+  (`ownListingInTradeCurrencyTest`: with its venue when the exchange maps to one, on any venue only when the file states no exchange), given
   by OpenFIGI, in the trades' currency, and passing, beats every listing whose check needed a
   currency conversion, whatever the margin; the margin applies only among listings in the
   trades' currency.
   A listing's quote currency is the provider's answer or an admin's stated one
-  (`link --currency`), never inferred from trades; a chart without a currency leaves the stored
-  currency fields alone. Every writer of a market link increments
+  (`link --currency`, a three-letter code checked before any request), never inferred from
+  trades; a chart without a currency leaves the stored currency fields alone. Its origin is
+  read with `listingCurrencyOrigin` (`store.ts`): provider text means the provider, none with
+  `currencyInferred` false means an admin, and `currencyInferred` true is an earlier build's
+  trade inference, which every refresh run clears (`clearTradeInferredCurrency`) and nothing
+  writes. A manual link publishes only over the link revision read before its provider request
+  and, when the chart stated no currency, only while the listing's currency fields are those
+  its check read; otherwise it answers 409. Every writer of a market link increments
   `InstrumentMarketLink.revision` and locks in one order: instrument row, link, listing
   (`lockInstrumentForLink`, `lockLink`). Resolution publishes only over the revision and the
   catalogue identifiers its facts were read with (`publication`: published, kept, skipped); a
@@ -475,8 +489,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   recorded at import in `InstrumentMarketNeed` even with no link; planning takes the earlier of
   it and the link's need. `refreshFx` (`fx.ts`) backfills the whole needed range when a
   currency's stored rates begin more than a week after it; FX coverage is per currency, from
-  what each complete full response contained (a malformed entry makes a response incomplete,
-  and an omitted currency is asked for again after `FX_OMITTED_RECHECK_DAYS`). `linkIsDue` is
+  what each complete full response contained (a currency with any malformed entry stores none
+  of that answer's rates, `wellFormedFxRates`, and keeps its range pending; in resolution it
+  makes the comparison incomplete, so a working link is kept; an omitted currency is asked for
+  again after `FX_OMITTED_RECHECK_DAYS`). `linkIsDue` is
   the rule for which links resolution and `pendingInstruments` pick up, and
   `dueForResolution` adds the one re-check of a link an earlier build wrote from an alias; an
   incomplete comparison schedules a retry. The ISIN search follows no redirect, reads at most 256 KiB, and considers six entries;

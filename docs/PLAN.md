@@ -879,6 +879,36 @@ in any test changed.
   the `Origin` check behind the platform's proxy, and Neon's branch per preview. Section 13
   ends with the list of facts to confirm.
 
+**First deployment, 2026-12-03** (Hobby plan, the database through the Marketplace, the
+platform's default domain; made by the lead at the owner's request). Results of the runbook's
+section 5 checks on production, with the owner's own account:
+
+- **Confirmed.** The build log shows the migration gate's decision and applies the pending
+  migrations (check 1); health (2); the session cookie is `Secure`, `HttpOnly`, `SameSite=Lax`,
+  path `/`, host-only, and sign-out clears it and a private page then redirects to sign-in (3);
+  a signed-in page arrives `private, no-store` and uncached, with the security headers and a
+  nonce that differs per request (4, 5); API answers are `private, no-store` (6); a mutating
+  request from the production domain is allowed and one from another origin is refused (7,
+  production only); the cron route answers 401 without its secret (8, in part). Every page was
+  opened in a real browser, signed in through the form, with no console error and no CSP
+  violation; the browser warns once that it does not know the `bluetooth` feature in
+  `Permissions-Policy`, which is harmless.
+- **Confirmed, and it was the open question:** the price and identifier providers answer from
+  the platform's addresses. The app's own preparation step resolved listings there with no
+  failure and no rate limit, and rebuilt the valuation there in well under its time limit.
+  Prisma works through the pooler for every route used.
+- **Not done yet:** the cron run by hand and its first scheduled run (8; the production cron
+  secret is held only by the platform); the streamed export above 4.5 MB and the commit time at
+  the row cap (9, 10; they need a canary user and a synthetic file); the platform logging
+  canary and a preview with its own database branch (11; section 12); the rate-limit rule
+  (12; it is staged and its publication needs a person); a second user to confirm no page is
+  shared (4). Statements were loaded by the script loaders, so the upload form has not been
+  used on the platform.
+- **Git integration** is not connected: the hosting account has no access to the repository's
+  owner on GitHub yet, so deployments are made from the command line.
+- Each migration since has been additive and applied in the build of the deployment that
+  carried it.
+
 ## WP8: security review and hardening
 
 An independent review of WP2, WP4, and WP5 before the first deploy: key handling, the
@@ -1418,8 +1448,8 @@ packages, each in its own worktree, each fix with a test that fails on the old c
 
 Three reviews read WP23: the importers, transfers with valuation and reconciliation, and the
 catalogue with market data. Their findings were fixed in three packages, again each with a test
-that fails on the old code. A last review then read only this package's changes; what it left
-is under "Open after the last review".
+that fails on the old code. A last review then read only this package's changes; see "After
+the last review" below.
 
 - **Importers.** A file's covered period includes the ledger date of every row it writes (a
   Schwab vest is dated before its export's first event). An Interactive Brokers dividend or
@@ -1443,6 +1473,37 @@ is under "Open after the last review".
   the ticker is left off. The import's retry also takes a raw statement's serialization
   failure.
 
+**After the last review.** That review reported ten findings in this package's own changes, and
+all ten were fixed (two more worktrees), then read once more by the reviewer. That reading
+confirmed six, and found three fixes incomplete and five smaller faults in the new code. All
+were then fixed by the lead with tests, except the upgrade notes on listing currencies, which
+are recorded under the known limits; these last fixes have not been read by the reviewer.
+
+- A ticker two instruments claim no longer resolves a row that names it alone: the ticker
+  left off an instrument is marked, and a row with no ISIN, CUSIP, FIGI, or contract id that
+  names a marked ticker is refused, asking for the ISIN.
+- An Interactive Brokers dividend's payer is found by its ISIN in any letter case, and by
+  ticker only when one contract carries that ticker; otherwise the row is held out.
+- An Aviva confirmation match is compared by the ledger row's id at commit, so a match whose
+  row was rolled back and imported again is staged again.
+- A listing currency an earlier build inferred from trades is cleared by the next refresh;
+  an admin's stated currency is stored apart from it and must be a currency code. A manual
+  link refuses when another decision or a provider's currency arrived during its check.
+- A currency with a malformed entry in a reference-rate answer stores nothing from that
+  answer and is asked for again; in resolution it leaves the comparison incomplete, so a
+  working link is kept. The resolution report names the listing that was kept.
+- With no exchange stated by the file, a passing listing under the ledger's ticker in the
+  trades' own currency is kept over a line that needs conversion (found by re-resolving the
+  acceptance data: one listing had turned on which close fell nearer once rates were stored).
+  A line the rule puts out of the running does not return as a near tie, and a file that
+  states an exchange the suffix map does not know keeps the earlier behaviour.
+- From the verification: a commit in which one row marks a ticker as shared looks every
+  identity it resolved up again, so a row naming that ticker alone in the same file refuses
+  the file; a failed price check that could compare only some trades, the rest skipped for a
+  reason a retry can change, does not count against a working link; a day of a reference-rate
+  answer given as an array is malformed; a manual link locks its listing before writing
+  whatever the chart stated; and the command line calls a link kept only when it was.
+
 **Known limits, recorded and not fixed**
 
 - Snowball: one export per account is the whole account, and rows of one day share a time
@@ -1462,4 +1523,15 @@ is under "Open after the last review".
 - Market data: an instrument has one shared listing, chosen with the first resolving user's
   trades (`docs/PRIVACY_MODEL.md` "One listing per instrument"). Aliases stored with padding
   by a build before normalisation are found by the read-only check in `docs/DEPLOYMENT.md`.
+- Shared tickers: one user importing a new ISIN under a ticker the catalogue knows makes other
+  users' rows that name that ticker alone refuse until they carry an ISIN (before, such rows
+  went silently to the first holder). Tickers left off an instrument before the marker
+  existed have none until an import names the ticker with its identifier again, and a re-run
+  of an older ticker-only file whose ticker has since become shared shows conflicts, not
+  duplicates.
+- Listing currencies written by earlier builds: a currency inferred from trades, and an
+  admin's stated currency recorded by the one build that first allowed it, are stored alike.
+  The first refresh after an upgrade clears both, and until that refresh a valuation still
+  reads them. `docs/DEPLOYMENT.md` has the read-only check to run before upgrading and what to
+  do with a hit; this project's database had none.
 - The time-weighted return keeps its convention for a day with money both in and out.
