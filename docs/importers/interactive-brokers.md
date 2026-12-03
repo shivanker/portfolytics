@@ -73,7 +73,24 @@ user chooses another on the upload form.
   two contracts are one instrument to the ledger (both contract ids become its aliases), so no
   row is written, and positions are compared on the newest contract. A change with one side
   missing, or with different quantities on the two sides, is held out.
-- **Stocks and ETFs** are identified by ticker, listing exchange, and contract id.
+- **Stocks and ETFs** are identified by ticker, listing exchange, and contract id, and by their
+  ISIN when the statement's Security ID is one whose check digit agrees (read upper-cased). The
+  ISIN is what lets the same share from another broker (a Trading 212 export, a Schwab profile
+  that gives it) resolve to the same catalogue instrument, in either order. A Security ID that is
+  a CUSIP, is empty, or fails the check leaves the instrument known by its contract id as before;
+  it holds nothing out. After an identifier change the instrument carries the newest contract's
+  ISIN and every contract id it has had.
+- **The contract id decides within Interactive Brokers.** An instrument a statement created
+  before statements gave stocks their ISIN is found by its contract id and gains the ISIN. When
+  the instrument already holds a different ISIN (an identifier change, and every later statement
+  that knows only the new contract), the contract id still finds it and the catalogue keeps the
+  first ISIN. When the ISIN names one catalogue instrument and the contract id another (the share
+  was catalogued twice before this rule), the commit is refused; an import cannot merge the two.
+  A ticker that another stock used earlier, with a different contract id and no ISIN, is a new
+  instrument. `docs/ARCHITECTURE.md` "Identity" has the rules.
+- **Row identities do not move.** Every row's identity is built from the row's own text, never
+  from Financial Instrument Information, so a statement imported before stocks carried their ISIN
+  and imported again adds nothing.
 - **Mutual funds** are identified by their ISIN (the statement's Security ID) and contract id,
   with asset type `fund`. A Security ID that is not a valid ISIN holds the fund's rows out.
 - **Options** are identified by their contract id and named as the statement names them (for

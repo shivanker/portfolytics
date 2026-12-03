@@ -298,9 +298,44 @@ catalogue broker (aliases are shared rows), and a generic CSV claims none. A str
 the catalogue does not know creates a new instrument even when its bare symbol belongs to
 another (two instruments may share a ticker, and one user's file must not decide what another
 can import); the new instrument takes only aliases no other instrument holds, so a symbol-only
-file still resolves to one row. A catalogue broker's own alias for another instrument (a Trading
-212 ticker, an Interactive Brokers contract id) still contradicts the identifier: the row is a
-conflict to review, and a commit of a new row with it is refused.
+file still resolves to one row. A catalogue broker's own ticker (Trading 212's) that belongs to
+another instrument still contradicts a new identifier: the row is a conflict to review, and a
+commit of a new row with it is refused.
+
+One security is one instrument across brokers (WP22). The ISIN is what lets files from different
+brokers meet: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,
+ETFs, and mutual funds (from the statement's Security ID when its check digit agrees), and Schwab
+instruments whose profile gives one all carry it. The second broker's file resolves to the first's
+instrument by the ISIN, whichever was imported first, and attaches its own aliases (a contract id,
+a FIGI, its spelling of the ticker with or without an exchange: `ABC.B`, `ABC B:NYSE`); the name
+is never compared. `findInstrumentByIdentity` in `src/lib/ledger/instruments.ts` lists the rules in
+order. A broker's contract id (an Interactive Brokers conid, never reused for another security)
+is authoritative within that broker:
+
+- It finds its instrument when the identity's ISIN is new to the catalogue. The ISIN is attached
+  when the instrument has none (an instrument a statement created before statements gave stocks
+  their ISIN gains it), and left off when it has another: an identifier change the contract
+  lineage spans keeps one instrument, and the catalogue keeps the first ISIN.
+- An ISIN (or FIGI) that names one instrument and a contract id that names another are a
+  contradiction: the commit is refused. This is what a catalogue that already holds one share
+  twice (one copy known by contract id, one by ISIN) gives; an import cannot merge such twins, and
+  there is no merge tool yet.
+- An instrument found only by a symbol that already holds a different contract id of the same
+  broker is another security reusing the ticker: a new instrument is made, and the first keeps
+  its contract id.
+
+Two strong identifiers (ISIN, CUSIP, FIGI) that name two instruments are ambiguous and refused, as
+is one that disagrees with what its instrument already holds. An instrument with no identifier
+it could be found by again (no ISIN, CUSIP, or FIGI and no alias) is refused rather than created.
+Everything written to the shared catalogue passes `checkInstrumentIdentity`
+(`src/lib/ledger/identifiers.ts`) first: symbol, ISIN, and name as before, CUSIP and FIGI with
+their check digits, exchange, currency, and asset type by their code shapes, and each alias by its
+source (canonical or a catalogue broker), its type (the ones the importers write: canonical
+`isin`, `cusip`, `figi`, `symbol`; a broker's `symbol`; Interactive Brokers' `conid`), and the
+shape of its value. Correction files are checked whole when parsed, before any row is classified.
+
+Two listings of one ISIN at one broker (two contract ids, two exchanges) resolve to one instrument,
+as two brokers' rows do: the ISIN names the security, not the listing.
 
 Pages and routes name an instrument by the user's **instrument token**, their instrument blind
 index (`src/lib/ledger/instrument-token.ts`), never by its catalogue id, which would name a

@@ -41,7 +41,7 @@ keeps working). Everything here is synthetic:
   "brokerageRef": "...111",
   "awardsRef": "...222",
   "instruments": {
-    "ACME": { "exchange": "NASDAQ", "figi": "BBG00TEST001" },
+    "ACME": { "exchange": "NASDAQ", "figi": "BBG000TST004", "isin": "US00000ABD08" },
     "WIDG": { "exchange": "NYSE", "name": "Widget Co" }
   },
   "vestFairMarketValues": { "2013-06-25": "100.00" },
@@ -62,7 +62,7 @@ keeps working). Everything here is synthetic:
 | `account` | The ledger account both exports load into. `institutionSlug` must be `schwab` (the catalogue's Charles Schwab); `institutionName` is accepted and not used. `durableKey` must stay the same on every run: it is part of every row's identity. `accountType` is one of `ISA`, `GIA`, `PENSION`, `EQUITY_COMP`, `OTHER`. |
 | `brokerageRef` | How the award export names the brokerage account in a journal (`Journal To Account ...111`). |
 | `awardsRef` | How the brokerage export names the award account in a journal (`JOURNAL FRM ...222`, `JOURNAL TO ...222`). |
-| `instruments` | An identity for every symbol the exports trade or pay income on: `exchange` (letters and digits), optionally `figi` (twelve upper-case letters and digits) and `name`. These become shared catalogue rows and market-data requests, so they must have the shapes `src/lib/ledger/identifiers.ts` requires; a symbol with no identity is a problem. |
+| `instruments` | An identity for every symbol the exports trade or pay income on: `exchange` (upper-case letters and digits, parts joined by `.`, `-`, or `_`), optionally `figi` (twelve upper-case letters and digits ending in a check digit that agrees), `isin` (twelve upper-case characters ending in a check digit that agrees), and `name`. These become shared catalogue rows and market-data requests, so they must have the shapes `src/lib/ledger/identifiers.ts` requires (the offline check applies the catalogue's own rules); a symbol with no identity is a problem. Give the `isin` when the same share is held at another broker: the ISIN is what resolves this account's instrument and the other broker's to one catalogue instrument, in either order. Adding or changing it never changes a row's identity, so re-running on the same exports still adds nothing. Give it from the first run when you can. Added later to an instrument that also has a `figi`, the FIGI finds the instrument and the ISIN is attached to it; added later to one with no `figi`, nothing but the symbol names the instrument, so the ISIN would make a new one, and the run is refused instead (the rows already in the ledger then name a different instrument). When the ISIN already belongs to another catalogue instrument than the FIGI, the two name different instruments and the run is refused. |
 | `vestFairMarketValues` | The fair market value per share for vest dates the award export does not list: vests delivered straight to the brokerage account. A value that disagrees with the award export is a problem. |
 | `externalJournals` | Brokerage journals that left or entered the portfolio (to or from an account this ledger does not track), by their exact `Description`. Each becomes a `WITHDRAWAL` or `DEPOSIT`. Any other journal is a problem. |
 | `openingCash` | Cash the account held before its export begins, and how that is known. One `DEPOSIT` (or `WITHDRAWAL`) on that date. |
