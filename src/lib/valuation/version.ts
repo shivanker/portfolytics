@@ -9,4 +9,6 @@
 //    trade of the user's could check raises PRICE_NOT_CHECKED (review 2, remaining gap of finding 4).
 // 6: transfers between the user's own accounts: the build records each applied link's legs, the
 //    links it could not apply, and the suggested pairs (WP14); the snapshot summary is format 2.
-export const VALUATION_ENGINE_VERSION = 6;
+// 7: a purchase that closes a short position is a realised result, not cost, and a closed or
+//    short position carries no cost into a later holding.
+export const VALUATION_ENGINE_VERSION = 7;
