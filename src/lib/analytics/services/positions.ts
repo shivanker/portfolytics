@@ -18,6 +18,8 @@ export type HoldingPeriodData = {
   opening: Map<string, SnapshotRow>;
   closing: Map<string, SnapshotRow>;
   estimates: Map<string, { estimated: boolean; fx: Decimal; fees: Decimal }>;
+  /** `summarizeTracks` results by track keys, kept on this request's loaded data. */
+  figures?: Map<string, HoldingFigures>;
 };
 
 export function loadHoldingPeriodData(ctx: AnalyticsContext, start: LocalDate, end: LocalDate): Promise<HoldingPeriodData> {
@@ -63,16 +65,13 @@ function lastPricedRow(track: PositionTrack, end: LocalDate): PricedActivityRow 
   return null;
 }
 
-const figuresCache = new WeakMap<HoldingPeriodData, Map<string, HoldingFigures>>();
-
-/** Figures for a set of positions over the data's period, memoised on the loaded data. */
+/**
+ * Figures for a set of positions over the data's period, memoised on the loaded data (which is
+ * per request: `loadHoldingPeriodData` memoises on the request's context), never in the module.
+ */
 export function summarizeTracks(tracks: PositionTrack[], data: HoldingPeriodData): HoldingFigures {
   const key = tracks.map((t) => t.key).sort().join("|");
-  let cache = figuresCache.get(data);
-  if (!cache) {
-    cache = new Map();
-    figuresCache.set(data, cache);
-  }
+  const cache = (data.figures ??= new Map());
   const hit = cache.get(key);
   if (hit) return hit;
   const figures = computeFigures(tracks, data);

@@ -670,7 +670,16 @@ export type AccountDaily = {
   /** Estimate-priced securities for the flag (zero on most days). */
   flagEstimated: Decimal[];
   byDate: Map<LocalDate, number>;
+  /**
+   * The series `combineAccountSeries` made from this account first and the others after it,
+   * kept on these rows: they are loaded per request (`loadAccountSeries` memoises on the
+   * request's context), so the cache goes with the request and no module holds a figure.
+   */
+  combined?: CombinedCache;
 };
+
+/** One node per account added to a combination: its series, and the combinations that extend it. */
+type CombinedCache = { series?: ScopeSeries; next?: Map<AccountDaily, CombinedCache> };
 
 export function loadAccountSeries(ctx: AnalyticsContext): Promise<Map<string, AccountDaily>> {
   return memo(ctx, scopeKey(ctx, "accounts"), async () => {
@@ -712,46 +721,24 @@ export function loadAccountSeries(ctx: AnalyticsContext): Promise<Map<string, Ac
   });
 }
 
-const singleAccountSeries = new WeakMap<AccountDaily, ScopeSeries>();
-
 /**
  * One account's (or several accounts' summed) daily rows as a scope series, for account-scope
  * returns. Holdings are value minus cash and treated as market-priced unless a position was
- * unpriced; a single account's series is cached with its loaded rows. A transfer between two
- * of the accounts combined is not a flow of the combination (`applyOwnTransfers`); one account
- * alone keeps every withdrawal and deposit.
+ * unpriced. A transfer between two of the accounts combined is not a flow of the combination
+ * (`applyOwnTransfers`); one account alone keeps every withdrawal and deposit. The series is
+ * cached on the first account's loaded rows, keyed by the identity of each other account's rows
+ * in order (`AccountDaily.combined`).
  */
-const combinedSeries = new WeakMap<AccountDaily, Map<string, ScopeSeries>>();
-
 export function combineAccountSeries(accounts: AccountDaily[]): ScopeSeries {
-  if (accounts.length === 1) {
-    const cached = singleAccountSeries.get(accounts[0]);
-    if (cached) return cached;
-  } else if (accounts.length > 1) {
-    // Combinations are cached on the first account's loaded rows, keyed by the others' identity.
-    const key = accounts.map((a) => accountIdentity(a)).join(",");
-    const hit = combinedSeries.get(accounts[0])?.get(key);
-    if (hit) return hit;
-    const series = combine(accounts);
-    const map = combinedSeries.get(accounts[0]) ?? new Map<string, ScopeSeries>();
-    map.set(key, series);
-    combinedSeries.set(accounts[0], map);
-    return series;
+  if (accounts.length === 0) return combine(accounts);
+  let node = (accounts[0].combined ??= {});
+  for (const account of accounts.slice(1)) {
+    const next = (node.next ??= new Map());
+    let child = next.get(account);
+    if (!child) next.set(account, (child = {}));
+    node = child;
   }
-  const series = combine(accounts);
-  if (accounts.length === 1) singleAccountSeries.set(accounts[0], series);
-  return series;
-}
-
-const identities = new WeakMap<AccountDaily, number>();
-let nextIdentity = 1;
-function accountIdentity(a: AccountDaily): number {
-  let id = identities.get(a);
-  if (id === undefined) {
-    id = nextIdentity++;
-    identities.set(a, id);
-  }
-  return id;
+  return (node.series ??= combine(accounts));
 }
 
 function combine(accounts: AccountDaily[]): ScopeSeries {
