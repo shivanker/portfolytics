@@ -100,7 +100,7 @@ describe("parseAvivaStatement", () => {
     const parsed = parseAvivaStatement(SECOND.join("\n"), { account });
     expect(parsed.problems).toEqual([
       'holding "Av MyM Fund Two Global Equity" has no ISIN: add its statement name to the profile',
-      "the holdings add up to 1951.95, the closing value is 2185.95"
+      "the holdings add up to 1951.95 and the statement states no cash, yet the closing value is 2185.95"
     ]);
   });
 
@@ -119,12 +119,12 @@ describe("parseAvivaStatement", () => {
   it("reports a trade whose cash row is missing or whose price does not give its value", () => {
     const missing = SECOND.filter((line) => !line.startsWith("20/08/2012")).join("\n");
     expect(parseAvivaStatement(missing, { account, funds }).problems).toEqual([
-      `2012-08-20 BUY ${THREE} 500.00: no cash row of that amount within 3 days before or 7 after`
+      `2012-08-20 BUY ${THREE} 500.00: no cash row of that amount and fund within 3 days before or 7 after`
     ]);
     const mispriced = SECOND.join("\n").replace("100.0000   300.00    0.00    300.00", "100.0000   300.00    0.00    310.00");
     expect(parseAvivaStatement(mispriced, { account, funds }).problems).toEqual([
       `2012-02-10 BUY ${THREE}: 100 units at 3 is not 310.00`,
-      `2012-02-10 BUY ${THREE} 310.00: no cash row of that amount within 3 days before or 7 after`,
+      `2012-02-10 BUY ${THREE} 310.00: no cash row of that amount and fund within 3 days before or 7 after`,
       "2012-02-10 Buying GBP 300.00 Av MyM Fund Three World ex UK Index Tracker -300.00: no trade of that amount within days of it"
     ]);
   });
@@ -149,7 +149,7 @@ describe("checkAvivaStatementChain", () => {
       "the first statement opens with 1735.70 already in the plan, so its opening holdings are unknown; an earlier statement is needed",
       `2013-01-31: ${ONE} comes to -201 units from the trades, the statement holds 378.5`,
       `2013-01-31: ${TWO} comes to 0 units from the trades, the statement holds 90`,
-      "2013-01-31: cash comes to 0.50 from the rows, the statement holds 0.00"
+      "2013-01-31: cash comes to 0.50 from the rows; the statement states no cash and its holdings make up its closing value"
     ]);
   });
 
@@ -188,7 +188,7 @@ describe("the ledger's boundary rules", () => {
     // The cash row states one unit, so the trade's own cash row no longer agrees with it either.
     expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([
       `2012-02-06 SELL ${ONE}: the units 1.0000000000001 has more than 12 decimal places`,
-      `2012-02-06 SELL ${ONE} 2.40: no cash row of that amount within 3 days before or 7 after`,
+      `2012-02-06 SELL ${ONE} 2.40: no cash row of that amount and fund within 3 days before or 7 after`,
       "2012-02-07 Sell 1.0000 @ GBP2.40 Av MyM Fund One Managed 2.40: no trade of that amount within days of it"
     ]);
   });
@@ -307,7 +307,7 @@ describe("each trade against its own cash row and the running balance", () => {
   it("refuses a trade moved to another month while its cash row stays put", () => {
     const text = SECOND.join("\n").replace(`BUY        Best    10/02/2012    Av MyM Fund Three World`, `BUY        Best    10/12/2012    Av MyM Fund Three World`);
     expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([
-      `2012-12-10 BUY ${THREE} 300.00: no cash row of that amount within 3 days before or 7 after`,
+      `2012-12-10 BUY ${THREE} 300.00: no cash row of that amount and fund within 3 days before or 7 after`,
       "2012-02-10 Buying GBP 300.00 Av MyM Fund Three World ex UK Index Tracker -300.00: no trade of that amount within days of it"
     ]);
   });
@@ -333,6 +333,71 @@ describe("each trade against its own cash row and the running balance", () => {
     expect(parseAvivaStatement(text, { account, funds }).problems).toContain(`2012-02-10 BUY ${THREE}: 100 units at 3 is not 300.02`);
     const holding = SECOND.join("\n").replace("Av MyM Fund Three World ex UK Index Tracker        300.0000      310.0000p      £930.00", "Av MyM Fund Three World ex UK Index Tracker        300.0000      310.0000p      £930.02");
     expect(parseAvivaStatement(holding, { account, funds }).problems).toContain('holding "Av MyM Fund Three World ex UK Index Tracker": 300 units at 3.1 is not 930.02');
+  });
+});
+
+describe("pairing trades with their cash rows", () => {
+  /** SECOND with more cash rows (before its August rows) and more trades (at the end of its trade table). */
+  const withRows = (cash: string[], trades: string[]) => {
+    const at = SECOND.findIndex((line) => line.startsWith("19/08/2012"));
+    return [...SECOND.slice(0, at), ...cash, ...SECOND.slice(at), ...trades].join("\n");
+  };
+  const buyOne = (date: string, units: string, value: string) => `BUY        Best    ${date}    Av MyM Fund One Managed      ${ONE}    ${units}   200.00    0.00     ${value}`;
+  const buyThree = (date: string, units: string, value: string) => `BUY        Best    ${date}    Av MyM Fund Three World      ${THREE}    ${units}   250.00    0.00     ${value}`;
+  const cashOne = (date: string, value: string) => `${date}        Buying GBP ${value} Av MyM Fund One Managed                    -£${value}`;
+  const cashThree = (date: string, value: string) => `${date}        Buying GBP ${value} Av MyM Fund Three World ex UK Index Tracker -£${value}`;
+
+  it("pairs a purchase only with a cash row of its own fund, so two funds bought for one amount cannot swap dates", () => {
+    const cash = [cashOne("02/03/2012", "50.00"), cashThree("09/03/2012", "50.00")];
+    // As printed: Fund One priced on 1 March, its cash on the 2nd; Fund Three on the 8th and 9th.
+    expect(parseAvivaStatement(withRows(cash, [buyOne("01/03/2012", "25.0000", "50.00"), buyThree("08/03/2012", "20.0000", "50.00")]), { account, funds }).problems).toEqual([]);
+    // The trades' dates exchanged: each would sit beside the other fund's cash row.
+    expect(parseAvivaStatement(withRows(cash, [buyOne("08/03/2012", "25.0000", "50.00"), buyThree("01/03/2012", "20.0000", "50.00")]), { account, funds }).problems).toEqual([
+      `2012-03-01 BUY ${THREE} 50.00: no cash row of that amount and fund within 3 days before or 7 after`,
+      `2012-03-08 BUY ${ONE} 50.00: no cash row of that amount and fund within 3 days before or 7 after`,
+      "2012-03-02 Buying GBP 50.00 Av MyM Fund One Managed -50.00: no trade of that amount within days of it",
+      "2012-03-09 Buying GBP 50.00 Av MyM Fund Three World ex UK Index Tracker -50.00: no trade of that amount within days of it"
+    ]);
+  });
+
+  it("finds a pairing of every trade where taking the nearest row first would leave one without", () => {
+    // Trades on the 4th and 8th, cash on the 1st and 5th: the 4th's nearest row is the 5th, which
+    // the 8th needs; the 4th with the 1st and the 8th with the 5th pairs both.
+    const text = withRows([cashOne("01/03/2012", "20.00"), cashOne("05/03/2012", "20.00")], [buyOne("04/03/2012", "10.0000", "20.00"), buyOne("08/03/2012", "10.0000", "20.00")]);
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([]);
+  });
+
+  it("rules no fund out on a cash row whose name is none it knows", () => {
+    const text = withRows([`02/03/2012        Buying GBP 50.00 Some Renamed Fund                          -£50.00`], [buyOne("01/03/2012", "25.0000", "50.00")]);
+    expect(parseAvivaStatement(text, { account, funds }).problems).toEqual([]);
+  });
+});
+
+describe("the closing cash", () => {
+  const cashLine = "Cash                                                                                       -£0.50";
+
+  it("says whether the statement prints a cash line: the older layout does, the newer one prints none when the plan holds no cash", () => {
+    expect(first().cash).toMatchObject({ stated: true });
+    expect(first().cash.reported.toFixed(2)).toBe("-0.50");
+    expect(second().cash).toMatchObject({ stated: false });
+    expect(second().cash.reported.toFixed(2)).toBe("0.00");
+    expect(second().problems).toEqual([]);
+  });
+
+  it("refuses two cash lines that disagree, and accepts a repeated copy", () => {
+    const at = FIRST.indexOf(cashLine);
+    const twice = (copy: string) => [...FIRST.slice(0, at + 1), copy, ...FIRST.slice(at + 1)].join("\n");
+    expect(parseAvivaStatement(twice(cashLine.replace("-£0.50", "-£0.40")), { account, funds }).problems).toEqual([
+      "the holdings table states the cash 2 times, as -0.50, -0.40; which one holds is unknown"
+    ]);
+    expect(parseAvivaStatement(twice(cashLine), { account, funds }).problems).toEqual([]);
+  });
+
+  it("does not read a missing cash line as cash the holdings leave unexplained", () => {
+    const text = FIRST.filter((line) => line !== cashLine).join("\n");
+    const parsed = parseAvivaStatement(text, { account, funds });
+    expect(parsed.cash.stated).toBe(false);
+    expect(parsed.problems).toEqual(["the holdings add up to 1736.20 and the statement states no cash, yet the closing value is 1735.70"]);
   });
 });
 
