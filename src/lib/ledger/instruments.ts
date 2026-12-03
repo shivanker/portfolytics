@@ -29,7 +29,8 @@ export type InstrumentLookup =
   /** No instrument has this identity. `aliasesToAttach`: the identity's aliases no other instrument holds, for a new instrument. */
   | { status: "UNRESOLVED"; aliasesToAttach: InstrumentAliasInput[]; unattached?: UnattachedTicker[] }
   | ResolvedInstrumentLookup
-  | { status: "AMBIGUOUS"; instrumentIds: string[] }
+  /** `sharedTicker`: the identity named the instrument only by a ticker more than one instrument claims (`SHARED_TICKER_ALIAS_TYPE`). */
+  | { status: "AMBIGUOUS"; instrumentIds: string[]; sharedTicker?: string }
   | { status: "CONTRADICTORY"; fields: string[] };
 
 const strongIdentifierFields = ["isin", "cusip", "figi"] as const;
@@ -43,6 +44,21 @@ type StrongIdentifierField = (typeof strongIdentifierFields)[number];
  * symbol that already holds a different one of these is a different security.
  */
 const CONTRACT_ID_ALIAS_TYPES: ReadonlySet<string> = new Set(["conid"]);
+
+/**
+ * The alias type of a marker that a ticker (a canonical symbol or a catalogue broker's ticker,
+ * kept under the same source and value) names more than one instrument: written when resolution
+ * leaves the ticker off an instrument because another already holds it
+ * (`markSharedTickers`). An identity that names an instrument by that ticker alone, with no ISIN,
+ * CUSIP, FIGI, or contract id, is then AMBIGUOUS rather than resolved to the ticker's first
+ * holder. No identity carries this type (`aliasProblem` refuses it), so it is never looked up or
+ * attached as an alias.
+ */
+export const SHARED_TICKER_ALIAS_TYPE = "symbol-shared";
+
+function isSymbolAlias(alias: InstrumentAliasInput) {
+  return alias.aliasType === "symbol";
+}
 
 function isContractIdAlias(alias: InstrumentAliasInput) {
   return alias.source !== "canonical" && CONTRACT_ID_ALIAS_TYPES.has(alias.aliasType);
@@ -148,6 +164,9 @@ function knownStrongValues(
  *   the identity carries a contract id and that instrument already holds a different contract id of
  *   the same broker: then it is another security that reuses the ticker, and a new instrument
  *   (WP22, review finding 2).
+ * - Without strong identifiers or contract ids, a ticker of the identity that more than one
+ *   instrument claims (a `SHARED_TICKER_ALIAS_TYPE` marker) is AMBIGUOUS with `sharedTicker`: the
+ *   ticker alone cannot say which security the row is, and the row needs its ISIN.
  * - Strong identifiers that disagree with what the instrument already holds are CONTRADICTORY,
  *   except on an instrument found by a contract id alone, where they are left off (above).
  * - A catalogue broker's own ticker (a broker-scoped alias that is not a contract id) that belongs
@@ -252,6 +271,26 @@ export async function findInstrumentByIdentity(
   } else if (contractMatch) {
     instrumentId = contractMatch;
   } else {
+    if (!contractAliases.length) {
+      const symbolAliases = aliases.filter(isSymbolAlias);
+      const shared = symbolAliases.length
+        ? await prisma.instrumentAlias.findMany({
+            where: {
+              aliasType: SHARED_TICKER_ALIAS_TYPE,
+              OR: symbolAliases.map((alias) => ({ source: alias.source, aliasValue: alias.aliasValue })),
+            },
+            select: { aliasValue: true, instrumentId: true },
+            orderBy: [{ source: "asc" }, { aliasValue: "asc" }],
+          })
+        : [];
+      if (shared.length) {
+        return {
+          status: "AMBIGUOUS",
+          instrumentIds: [...new Set([...weakMatchedIds, ...shared.map((marker) => marker.instrumentId)])],
+          sharedTicker: shared[0].aliasValue.split(":")[0],
+        };
+      }
+    }
     if (weakMatchedIds.size > 1) {
       return { status: "AMBIGUOUS", instrumentIds: [...weakMatchedIds] };
     }
@@ -381,11 +420,39 @@ async function brokerTickersHeldElsewhere(
   return { unattached: [...unattached.values()], contradictory: [...contradictory] };
 }
 
-function ambiguousInstrumentError() {
+function ambiguousInstrumentError(sharedTicker?: string) {
   return Object.assign(
-    new Error("Instrument aliases resolve to multiple instruments"),
+    new Error(
+      sharedTicker
+        ? `The ticker ${sharedTicker} names more than one instrument in the catalogue, so a row naming it without an ISIN cannot say which; the row needs its ISIN.`
+        : "Instrument aliases resolve to multiple instruments",
+    ),
     { status: 409 },
   );
+}
+
+/**
+ * Records that each ticker of the identity (a canonical symbol or a catalogue broker's ticker)
+ * which an instrument other than `instrumentId` holds names more than one instrument: one
+ * `SHARED_TICKER_ALIAS_TYPE` marker per source and value, on the instrument the ticker was left
+ * off. Later identities that name an instrument by that ticker alone are AMBIGUOUS
+ * (`findInstrumentByIdentity`) instead of silently taking the ticker's first holder.
+ */
+async function markSharedTickers(prisma: Prisma.TransactionClient, instrumentId: string, identity: InstrumentIdentity) {
+  const symbols = instrumentAliases(identity).filter(isSymbolAlias);
+  if (!symbols.length) return;
+  const heldElsewhere = await prisma.instrumentAlias.findMany({
+    where: {
+      instrumentId: { not: instrumentId },
+      OR: symbols.map((alias) => ({ source: alias.source, aliasType: alias.aliasType, aliasValue: alias.aliasValue })),
+    },
+    select: { source: true, aliasValue: true },
+  });
+  if (!heldElsewhere.length) return;
+  await prisma.instrumentAlias.createMany({
+    data: heldElsewhere.map((alias) => ({ instrumentId, source: alias.source, aliasType: SHARED_TICKER_ALIAS_TYPE, aliasValue: alias.aliasValue })),
+    skipDuplicates: true,
+  });
 }
 
 function contradictoryInstrumentError(fields: string[]) {
@@ -512,7 +579,7 @@ export async function resolveInstrumentWithNotes(
   const identity = assertCatalogueIdentity(given);
 
   const initial = await findInstrumentByIdentity(prisma, identity);
-  if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError();
+  if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError(initial.sharedTicker);
   if (initial.status === "CONTRADICTORY") {
     throw contradictoryInstrumentError(initial.fields);
   }
@@ -527,6 +594,7 @@ export async function resolveInstrumentWithNotes(
       throw retryInstrumentResolution();
     }
     if (improved.length) await markMarketLinkDue(prisma, initial.instrumentId);
+    await markSharedTickers(prisma, initial.instrumentId, identity);
     const instrument = await prisma.instrument.findUniqueOrThrow({
       where: { id: initial.instrumentId },
     });
@@ -555,6 +623,7 @@ export async function resolveInstrumentWithNotes(
       assetType: identity.assetType,
     },
   });
+  await markSharedTickers(prisma, candidate.id, identity);
   if (!fresh.length) return { instrument: candidate, unattached: initial.unattached ?? [] };
 
   const inserted = await attachAliases(prisma, candidate.id, fresh);
