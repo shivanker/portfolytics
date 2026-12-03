@@ -487,7 +487,7 @@ model InstrumentMarketLink {
   instrumentId     String           @id
   marketSymbolId   String?
   status           MarketLinkStatus
-  method           String? // "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "manual"
+  method           String? // "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "yahoo_isin" | "manual"
   /// [{symbol, method, outcome, detail}] in the order tried. `detail` is fixed text or what the
   /// provider said, never the resolving user's trade dates, prices, currencies, or ratios.
   candidates       Json

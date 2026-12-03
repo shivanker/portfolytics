@@ -1,8 +1,10 @@
 /**
  * Symbol resolution (TECH_PLAN 2.4): finds the Yahoo listing that prices each instrument.
- * Candidates are tried in order (OpenFIGI by FIGI or by ISIN, then the ledger symbol, then its
- * exchange suffixes) and the first that fetches, has a quote currency, and agrees with the
- * resolving user's trade prices wins. Each instrument's link records every attempt and whether
+ * Candidates are tried in order (`candidateSymbols`: the fund listings Yahoo's search files
+ * under the instrument's ISIN, OpenFIGI's listings by FIGI or by ISIN, the other listings the
+ * search found, and only when none of those exist the ledger symbol and its exchange suffixes)
+ * and the first that fetches, has a quote currency, and agrees with the resolving user's trade
+ * prices wins. Each instrument's link records every attempt and whether
  * the cross-check passed; the figures go back to the request only.
  */
 import { MarketDataFetchOutcome, MarketLinkStatus, Prisma, type PrismaClient } from "@prisma/client";
@@ -15,7 +17,7 @@ import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts, PricedTrade } from "@/lib/market-data/facts";
-import type { DailyBarsResult, FigiJob, FigiListing, MarketDataProviders } from "@/lib/market-data/providers/types";
+import type { DailyBarsResult, FigiJob, FigiListing, IsinMatch, MarketDataProviders } from "@/lib/market-data/providers/types";
 import { crossCheckTrades, describePriceCheck, type PriceCheck } from "@/lib/market-data/cross-check";
 import { isFigi, isInstrumentName, isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 
@@ -41,7 +43,7 @@ import {
   type ProcessedBars
 } from "@/lib/market-data/store";
 
-export type CandidateMethod = "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "manual";
+export type CandidateMethod = "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "yahoo_isin" | "manual";
 export type CandidateOutcome =
   | "passed"
   | "unverified"
@@ -88,20 +90,41 @@ export function sharedCandidateRecord(record: CandidateRecord, providerDetail: s
 }
 
 /**
- * Ordered candidates for an instrument, skipping duplicates. Listings OpenFIGI gives for the
- * instrument's strong identifier (its FIGI, else its ISIN) come first; the symbol the first
- * importer's file gave, and the exchange suffixes built from it, only after (review finding 4:
- * a file pairing a real ISIN with another listing's ticker must not decide the listing).
+ * Ordered candidates for an instrument, skipping duplicates. Every candidate derived from the
+ * instrument's strong identifier comes before the symbol the first importer's file gave (review
+ * finding 4: a file pairing a real ISIN with another listing's ticker must not decide the
+ * listing), in this order:
+ *
+ * 1. `yahoo_isin` fund matches: the unlisted (mutual) fund listings the price provider's search
+ *    files under the ISIN. Such a fund has no ticker a price provider knows, so these go first.
+ * 2. `openfigi_figi` / `openfigi_isin`: listings OpenFIGI gives for the FIGI, else the ISIN.
+ * 3. `yahoo_isin` listed matches: the search's other listings, a last resort after OpenFIGI's.
+ * 4. Only when 1 to 3 gave nothing, and neither provider failed: the file's symbol
+ *    (`ledger_symbol`) and its exchange suffixes (`exchange_suffix`).
+ *
+ * `isinMatches` is the search's answer: undefined when no search was made (no well-formed ISIN,
+ * or a provider without a search), null when the search failed. `figiListings` is null when
+ * OpenFIGI failed. A failed provider leaves out what would follow its answer: after an OpenFIGI
+ * failure only the search's fund matches are tried (they precede OpenFIGI's listings, so the
+ * outcome is the one a complete answer would give); after a search failure the listed matches
+ * are unknown and the file's symbol is not tried. Either way the resolution is retried the
+ * next day (`resolveInstrumentLinks`). Every candidate still has to pass the trade-price
+ * cross-check.
  */
 export function candidateSymbols(
   instrument: InstrumentFacts["instrument"],
-  figiListings: FigiListing[] | null | undefined
+  figiListings: FigiListing[] | null | undefined,
+  isinMatches?: IsinMatch[] | null
 ): Array<{ symbol: string; method: CandidateMethod }> {
   const out: Array<{ symbol: string; method: CandidateMethod }> = [];
   const push = (symbol: string | null | undefined, method: CandidateMethod) => {
     const trimmed = symbol?.trim();
     if (trimmed && !out.some((entry) => entry.symbol === trimmed)) out.push({ symbol: trimmed, method });
   };
+  for (const match of isinMatches ?? []) if (match.fund) push(match.symbol, "yahoo_isin");
+  // An identifier OpenFIGI could not answer for (an error, not "unknown"): its listings, and
+  // everything ordered after them, wait for the retry.
+  if (figiJobFor(instrument) && figiListings === null) return out;
   if (figiListings && figiListings.length > 0) {
     if (instrument.figi) {
       for (const symbol of figiCandidates(figiListings, instrument)) push(symbol, "openfigi_figi");
@@ -109,19 +132,54 @@ export function candidateSymbols(
       for (const symbol of figiCandidates(listingsMatchingInstrument(figiListings, instrument), instrument)) push(symbol, "openfigi_isin");
     }
   }
-  // For an instrument with a strong identifier, the listing comes from the identifier provider's
-  // answer alone when it gave any candidate: the file's symbol is not tried, so no user's prices
-  // can make an identifier's listing lose to it (review 2, remaining gap of earlier finding 4).
+  // A failed search: its listed matches are unknown, and the file's symbol is not tried in
+  // their place.
+  if (isinMatches === null) return out;
+  for (const match of isinMatches ?? []) if (!match.fund) push(match.symbol, "yahoo_isin");
+  // For an instrument with a strong identifier, the listing comes from the identifier-derived
+  // candidates alone when there is any: the file's symbol is not tried, so no user's prices can
+  // make an identifier's listing lose to it (review 2, remaining gap of earlier finding 4).
   if (out.length > 0) return out;
-  // An identifier the provider could not answer for (an error, not "unknown"): nothing is tried,
-  // and the resolution is retried as after any transient failure.
-  if (figiJobFor(instrument) && figiListings === null) return out;
   // A file's symbol is requested only when it has a ticker's shape (review 2, finding 3).
   if (instrument.symbol && isTickerSymbol(instrument.symbol.trim())) {
     push(instrument.symbol, "ledger_symbol");
     for (const symbol of exchangeSuffixCandidates(instrument)) push(symbol, "exchange_suffix");
   }
   return out;
+}
+
+/** The ISIN the price provider's search is asked about: only one of an ISIN's shape, check digit included. */
+export function isinSearchFor(instrument: InstrumentFacts["instrument"]): string | null {
+  const isin = instrument.isin?.trim();
+  return isin && isIsin(isin) ? isin : null;
+}
+
+/**
+ * The price provider's symbols for an instrument's ISIN: undefined when no search is made, null
+ * when it failed (any error: the resolution is retried the next day). The request carries the
+ * ISIN only; it is paced by the provider's limiter and counted with its requests. The fetch is
+ * recorded as shared data: the key holds the ISIN, the report only the provider's symbols.
+ * Throws `RateLimitedAbort` on a 429, as a listing fetch does.
+ */
+export async function searchIsinMatches(ctx: ResolutionContext, instrument: InstrumentFacts["instrument"]): Promise<IsinMatch[] | null | undefined> {
+  const isin = isinSearchFor(instrument);
+  const prices = ctx.providers.prices;
+  if (!isin || !prices.searchIsin) return undefined;
+  const result = await prices.searchIsin(isin);
+  if (!result.raw) return result.kind === "ok" ? result.matches : null;
+  ctx.requests.yahoo += 1;
+  if (!ctx.dryRun) {
+    await recordFetch(ctx.prisma, {
+      provider: "yahoo",
+      requestKey: `search ${isin}`,
+      raw: result.raw,
+      outcome: fetchOutcome(result, result.raw),
+      report: { purpose: "isin-search", matches: result.kind === "ok" ? result.matches.map((match) => match.symbol) : [] },
+      errorMessage: result.kind === "error" ? result.message.slice(0, 500) : null
+    });
+  }
+  if (result.kind === "error" && result.rateLimited) throw new RateLimitedAbort("yahoo");
+  return result.kind === "ok" ? result.matches : null;
 }
 
 /**
@@ -603,15 +661,24 @@ export async function resolveInstrumentLinks(p: {
     const instrument = entry.instrument;
     const link = links.get(instrument.id) ?? null;
     const figiListings = figiByInstrument.get(instrument.id);
-    const candidates = candidateSymbols(instrument, figiListings);
     const records: CandidateRecord[] = [];
     const sharedRecords: CandidateRecord[] = [];
     let accepted: Extract<CandidateEvaluation, { accepted: true }> | null = null;
     let firstFailedCheck: PriceCheck | null = null;
     // The identifier provider gave no usable answer for an instrument with a strong identifier.
-    let sawTransient = candidates.length === 0 && figiJobFor(instrument) !== null && figiListings === null;
+    const figiFailed = figiJobFor(instrument) !== null && figiListings === null;
+    let sawTransient = figiFailed;
+    let searchFailed = false;
     let yahooInstrumentType: string | null = null;
     try {
+      // The search is this instrument's first provider request, inside the unit the budget
+      // check above admitted.
+      const isinMatches = await searchIsinMatches(ctx, instrument);
+      if (isinMatches === null) {
+        searchFailed = true;
+        sawTransient = true;
+      }
+      const candidates = candidateSymbols(instrument, figiListings, isinMatches);
       for (const candidate of candidates) {
         const evaluation = await evaluateCandidate(ctx, entry, candidate.symbol, candidate.method);
         records.push(evaluation.record);
@@ -669,7 +736,9 @@ export async function resolveInstrumentLinks(p: {
     else report.unresolved += 1;
 
     if (!ctx.dryRun && !keepExisting) {
-      const retryDays = sawTransient && !firstFailedCheck ? RETRY_AFTER_TRANSIENT_DAYS : RETRY_UNRESOLVED_DAYS;
+      // A failed identifier request (OpenFIGI's or the search) is retried the next day even after
+      // a failed check: the candidates it would have given were never tried.
+      const retryDays = figiFailed || searchFailed || (sawTransient && !firstFailedCheck) ? RETRY_AFTER_TRANSIENT_DAYS : RETRY_UNRESOLVED_DAYS;
       let marketSymbolId: string | null = null;
       await prisma.$transaction(async (tx) => {
         if (accepted) {

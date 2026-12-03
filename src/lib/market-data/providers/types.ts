@@ -56,9 +56,25 @@ export type DailyBarsResult =
   | { kind: "not_found"; raw: RawExchange }
   | { kind: "error"; retryable: boolean; rateLimited: boolean; message: string; raw: RawExchange | null };
 
+/** A listing the provider files under an ISIN. `fund` is true for an unlisted (mutual) fund. */
+export type IsinMatch = { symbol: string; fund: boolean };
+
+/** `raw` is null when nothing was sent (the text was not a well-formed ISIN). */
+export type IsinSearchResult =
+  | { kind: "ok"; matches: IsinMatch[]; raw: RawExchange | null }
+  | { kind: "error"; retryable: boolean; rateLimited: boolean; message: string; raw: RawExchange | null };
+
 export interface DailyPriceProvider {
   readonly id: "yahoo";
   fetchDaily(symbol: string, range: { from: LocalDate; to: LocalDate }): Promise<DailyBarsResult>;
+  /**
+   * The provider's own symbols for an ISIN, best match first. An unlisted fund has no ticker a
+   * price provider knows; Yahoo files such funds under its own codes (of the form
+   * "0P0000XXXX"), which only this search finds. The request carries the ISIN and fixed flags
+   * only, and is sent only for a well-formed ISIN (`isIsin`). Optional: a provider without it
+   * resolves by identifier listings and tickers alone.
+   */
+  searchIsin?(isin: string): Promise<IsinSearchResult>;
 }
 
 export type FxResult =

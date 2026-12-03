@@ -14,6 +14,7 @@ export const METHOD_LABELS: Record<string, string> = {
   exchange_suffix: "Ledger symbol with exchange suffix",
   openfigi_figi: "OpenFIGI (FIGI)",
   openfigi_isin: "OpenFIGI (ISIN)",
+  yahoo_isin: "Yahoo search (ISIN)",
   manual: "Manual override"
 };
 

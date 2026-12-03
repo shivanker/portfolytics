@@ -2,13 +2,27 @@
  * Yahoo Finance chart adapter (TECH_PLAN 2.2). Daily split-adjusted closes and split events
  * for one listing. No cookies, crumb, or auth; the request carries the ticker, two unix
  * timestamps, fixed flags, and a desktop browser User-Agent (Yahoo answers 429 otherwise).
+ *
+ * `searchIsin` asks Yahoo's search for the listings it files under an ISIN (an unlisted fund's
+ * only route to a price). That request carries the ISIN, fixed flags, and the same headers;
+ * nothing that is not a well-formed ISIN is sent.
  */
 import { parse as parseLossless } from "lossless-json";
 import { addDays, isLocalDate, toDbDate, toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { httpExchange, type Clock, type HttpPolicy, type RateLimiter, DEFAULT_HTTP_POLICY } from "@/lib/market-data/http";
-import type { DailyBar, DailyBarsMeta, DailyBarsResult, DailyPriceProvider, ProviderSplit, RawExchange } from "@/lib/market-data/providers/types";
+import { isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
+import type {
+  DailyBar,
+  DailyBarsMeta,
+  DailyBarsResult,
+  DailyPriceProvider,
+  IsinMatch,
+  IsinSearchResult,
+  ProviderSplit,
+  RawExchange
+} from "@/lib/market-data/providers/types";
 
 /** A bar for the exchange's current session is kept only this long after the session ends. */
 export const SESSION_SETTLE_MS = 20 * 60 * 1_000;
@@ -239,11 +253,61 @@ export function yahooChartUrl(baseUrl: string, symbol: string, range: { from: Lo
   return `${base}/v8/finance/chart/${encodeURIComponent(symbol)}?period1=${period1}&period2=${period2}&interval=1d&events=split&includeAdjustedClose=false`;
 }
 
+/** Quote types whose listings carry daily prices; everything else in a search answer is dropped. */
+const SEARCHABLE_QUOTE_TYPES = new Set(["MUTUALFUND", "ETF", "EQUITY"]);
+
+export function yahooSearchUrl(baseUrl: string, isin: string): string {
+  return `${baseUrl.replace(/\/+$/, "")}/v1/finance/search?q=${encodeURIComponent(isin)}&quotesCount=6&newsCount=0`;
+}
+
+/**
+ * The symbols in a Yahoo search answer that can carry daily prices, in Yahoo's order, once each.
+ * A symbol not of a ticker's shape is dropped. Null when the body is not a search answer.
+ */
+export function parseYahooSearch(body: string): IsinMatch[] | null {
+  let parsed: Json | null;
+  try {
+    parsed = asObject(JSON.parse(body));
+  } catch {
+    return null;
+  }
+  if (!parsed || !Array.isArray(parsed.quotes)) return null;
+  const matches: IsinMatch[] = [];
+  for (const entry of parsed.quotes) {
+    const quote = asObject(entry);
+    const symbol = asString(quote?.symbol)?.trim();
+    const quoteType = asString(quote?.quoteType);
+    if (!symbol || !isTickerSymbol(symbol) || !quoteType || !SEARCHABLE_QUOTE_TYPES.has(quoteType)) continue;
+    if (!matches.some((match) => match.symbol === symbol)) matches.push({ symbol, fund: quoteType === "MUTUALFUND" });
+  }
+  return matches;
+}
+
 export function createYahooProvider(options: YahooProviderOptions): DailyPriceProvider {
   const policy = options.policy ?? DEFAULT_HTTP_POLICY;
   const now = options.now ?? (() => new Date(options.clock?.now() ?? Date.now()));
   return {
     id: "yahoo",
+    async searchIsin(isin): Promise<IsinSearchResult> {
+      const text = isin.trim().toUpperCase();
+      // Only a well-formed ISIN is sent: the search box would take any text.
+      if (!isIsin(text)) return { kind: "ok", matches: [], raw: null };
+      const raw = await httpExchange(
+        { fetchImpl: options.fetchImpl, limiter: options.limiter, policy, clock: options.clock },
+        yahooSearchUrl(options.baseUrl, text),
+        { method: "GET", headers: { "User-Agent": options.userAgent, Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" } }
+      );
+      if (raw.status === null) {
+        return { kind: "error", retryable: true, rateLimited: false, message: `Network error: ${raw.networkError ?? "unknown"}`, raw };
+      }
+      if (raw.status === 429) return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429 Too Many Requests", raw };
+      if (raw.status < 200 || raw.status >= 300) {
+        return { kind: "error", retryable: raw.status >= 500, rateLimited: false, message: `HTTP ${raw.status}`, raw };
+      }
+      const matches = parseYahooSearch(raw.body ?? "");
+      if (!matches) return { kind: "error", retryable: false, rateLimited: false, message: "Unexpected search body", raw };
+      return { kind: "ok", matches, raw };
+    },
     async fetchDaily(symbol, range) {
       const url = yahooChartUrl(options.baseUrl, symbol, range);
       const raw = await httpExchange(
