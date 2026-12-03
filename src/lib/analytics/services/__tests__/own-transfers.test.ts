@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { addDays } from "@/lib/analytics/dates";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
-import { buildScopeSeries, combineAccountSeries, windowOwnTransfers, windowSum, type AccountDaily, type ScopeTransfer } from "@/lib/analytics/services/load";
+import { buildScopeSeries, combineAccountSeries, transferInTransit, windowOwnTransfers, windowSum, type AccountDaily, type ScopeTransfer } from "@/lib/analytics/services/load";
 import { scopeMwr, scopeTwr } from "@/lib/analytics/services/series-returns";
 import { D, Decimal } from "@/lib/decimal";
 
@@ -206,5 +206,92 @@ describe("transfers between the scope's own accounts", () => {
     const both = combineAccountSeries([account("a", A, [early]), account("b", bEarly, [])]);
     expect(numbers(both.flow)).toEqual([2000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     expect(numbers(both.total)).toEqual([2000, 2000, 2000, 2020, 2020, 2020, 2020, 2020, 2020, 2020]);
+  });
+
+  describe("foreign money whose rate changes between the legs", () => {
+    // $1,000 paid into A on day 0, in a pounds portfolio. The pound per dollar is 0.80 to day 3,
+    // 0.85 on day 4, 0.90 on day 5, and 0.88 from day 6. The money leaves one account on day 3 and
+    // lands in the other on day 6, or (a broker dating the arrival first) lands on day 3 and leaves
+    // on day 6. Either way the portfolio is someone holding the $1,000 once.
+    const RATE = [0.8, 0.8, 0.8, 0.8, 0.85, 0.9, 0.88, 0.88, 0.88, 0.88].map((r) => D(r));
+    const USD = D(1000);
+    const value = (i: number) => USD.times(RATE[i]);
+    const [early, late] = [3, 6];
+
+    /** The engine's account-day rows for an account holding the dollars on the days `holds` says. */
+    function accountRows(holds: (i: number) => boolean, flowOn: Map<number, Decimal>) {
+      let previous = D(0);
+      return RATE.map((_, i) => {
+        const total = holds(i) ? value(i) : D(0);
+        const flow = flowOn.get(i) ?? D(0);
+        // c(D−1) × (X_D − X_{D−1}): the day's change in value less its flow.
+        const fx = total.minus(previous).minus(flow);
+        previous = total;
+        return { total, flow, fx };
+      });
+    }
+
+    function rowsOf(accounts: Array<ReturnType<typeof accountRows>>) {
+      return RATE.map((_, i) => {
+        const flows = accounts.map((a) => a[i].flow);
+        const sum = (pick: (d: ReturnType<typeof accountRows>[number]) => Decimal) => accounts.reduce((acc, a) => acc.plus(pick(a[i])), D(0)).toFixed();
+        return {
+          date: day(i),
+          holdings: "0",
+          cash: sum((d) => d.total),
+          total: sum((d) => d.total),
+          flow: sum((d) => d.flow),
+          gross_in: flows.filter((f) => f.gt(0)).reduce((acc, f) => acc.plus(f), D(0)).toFixed(),
+          gross_out: flows.filter((f) => f.lt(0)).reduce((acc, f) => acc.minus(f), D(0)).toFixed(),
+          dividends: "0",
+          interest: "0",
+          fees: "0",
+          fx: sum((d) => d.fx),
+          market_priced: "0",
+          unpriced: 0
+        };
+      });
+    }
+
+    // The reference: one account that holds the dollars from day 0.
+    const once = buildScopeSeries(rowsOf([accountRows(() => true, new Map([[0, value(0)]]))]));
+    const transit = [value(3), value(4), value(5)];
+
+    function linked(outDay: number, inDay: number) {
+      const sender = accountRows((i) => i < outDay, new Map([[0, value(0)], [outDay, value(outDay).negated()]]));
+      const receiver = accountRows((i) => i >= inDay, new Map([[inDay, value(inDay)]]));
+      const t: ScopeTransfer = { outAccountId: "a", outDate: day(outDay), outValue: value(outDay), inAccountId: "b", inDate: day(inDay), inValue: value(inDay), transit };
+      return buildScopeSeries(rowsOf([sender, receiver]), new Map(), [t]);
+    }
+
+    for (const [label, outDay, inDay] of [["leaving first", early, late], ["arriving first", late, early]] as const) {
+      it(`${label}: value, cash, flows, FX, gain, and both returns are those of holding the money once`, () => {
+        const s = linked(outDay, inDay);
+        expect(numbers(s.total)).toEqual(numbers(once.total));
+        expect(numbers(s.cash)).toEqual(numbers(once.cash));
+        expect(numbers(s.flow)).toEqual(numbers(once.flow));
+        expect(numbers(s.fx)).toEqual(numbers(once.fx));
+        expect(numbers(s.grossIn)).toEqual(numbers(once.grossIn));
+        expect(numbers(s.grossOut)).toEqual(numbers(once.grossOut));
+        // Windows that end while the money travels, the day the rate moves, and after.
+        for (const end of [day(4), day(5), day(6), END]) {
+          const gain = (x: typeof s) => x.total[RATE.findIndex((_, i) => day(i) === end)].minus(windowSum(x, "flow", START, end));
+          expect(gain(s).eq(gain(once))).toBe(true);
+          expect(windowSum(s, "fx", START, end).eq(windowSum(once, "fx", START, end))).toBe(true);
+          expect(scopeTwr(s, START, end).value).toBeCloseTo(scopeTwr(once, START, end).value!, 12);
+          expect(scopeMwr(s, START, end).value).toBeCloseTo(scopeMwr(once, START, end).value!, 9);
+        }
+        expect(num(s.total[4])).toBe(850);
+      });
+    }
+
+    it("the build's transit values are what the money is worth on each day, signed by the direction", () => {
+      const forward: ScopeTransfer = { outAccountId: "a", outDate: day(3), outValue: value(3), inAccountId: "b", inDate: day(6), inValue: value(6), transit };
+      const backward: ScopeTransfer = { ...forward, outDate: day(6), outValue: value(6), inDate: day(3), inValue: value(3) };
+      expect([2, 3, 4, 5, 6].map((i) => num(transferInTransit(forward, day(i))))).toEqual([0, 800, 850, 900, 0]);
+      expect([2, 3, 4, 5, 6].map((i) => num(transferInTransit(backward, day(i))))).toEqual([0, -800, -850, -900, 0]);
+      // Without transit values (base currency) the earlier leg's value holds throughout.
+      expect([3, 5].map((i) => num(transferInTransit({ ...TRANSFER }, day(i))))).toEqual([700, 0]);
+    });
   });
 });

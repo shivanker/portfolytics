@@ -11,4 +11,6 @@
 //    links it could not apply, and the suggested pairs (WP14); the snapshot summary is format 2.
 // 7: a purchase that closes a short position is a realised result, not cost, and a closed or
 //    short position carries no cost into a later holding.
-export const VALUATION_ENGINE_VERSION = 7;
+// 8: an applied transfer of foreign money whose legs fall on different days stores the money's
+//    daily value between them (`transit`), so the analytics hold it once at each day's rate.
+export const VALUATION_ENGINE_VERSION = 8;

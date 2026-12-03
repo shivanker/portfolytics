@@ -18,6 +18,7 @@ const ledger = () => [
   tx({ id: "arrived", date: "2025-03-06", type: "DEPOSIT", currency: "USD", amount: "700", account: IBKR_ACCOUNT, accountId: "acct-to" })
 ];
 
+const transferRows = (result: ValuationResult) => result.transfers.map((t) => ({ ...plain(t), ...(t.transit ? { transit: t.transit.map((v) => v.toFixed()) } : {}) }));
 const stripped = (result: ValuationResult) => ({ portfolioDays: result.portfolioDays.map(plain), positionDays: result.positionDays.map(plain) });
 
 function accountDay(result: ValuationResult, accountId: string, date: string) {
@@ -37,9 +38,10 @@ describe("computeValuation: transfers between the user's own accounts", () => {
         transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }]
       })
     );
-    expect(linked.transfers.map(plain)).toEqual([
+    expect(transferRows(linked)).toEqual([
       // USD 700 at 1.25 when it left, at 1.40 when it landed.
-      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-04", outValue: "560", inAccountId: "acct-to", inDate: "2025-03-06", inValue: "500" }
+      // In transit on the 4th and 5th, valued at those days' rate.
+      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-04", outValue: "560", inAccountId: "acct-to", inDate: "2025-03-06", inValue: "500", transit: ["560", "560"] }
     ]);
     expect(linked.stats.transferLinks).toEqual({ recorded: 1, applied: 1 });
     expect(stripped(linked)).toEqual(stripped(without));
@@ -58,9 +60,55 @@ describe("computeValuation: transfers between the user's own accounts", () => {
     const linked = computeValuation(
       buildInputs({ transactions, valuationDate: "2025-03-06", fxRows: FX, transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }] })
     );
-    expect(linked.transfers.map(plain)).toEqual([
-      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-06", outValue: "500", inAccountId: "acct-to", inDate: "2025-03-04", inValue: "560" }
+    expect(transferRows(linked)).toEqual([
+      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-06", outValue: "500", inAccountId: "acct-to", inDate: "2025-03-04", inValue: "560", transit: ["560", "560"] }
     ]);
+  });
+
+  it("values the money in transit at each day's rate, as an account holding it is valued, in both directions", () => {
+    // The dollar moves on the 5th, a day between the two legs.
+    const moving = fxRows({
+      "2025-03-03": { GBP: "1", USD: "1.25" },
+      "2025-03-04": { GBP: "1", USD: "1.25" },
+      "2025-03-05": { GBP: "1", USD: "1.30" },
+      "2025-03-06": { GBP: "1", USD: "1.40" }
+    });
+    const run = (sentOn: string, arrivedOn: string) =>
+      computeValuation(
+        buildInputs({
+          transactions: [
+            tx({ id: "paid-in", date: "2025-03-03", type: "DEPOSIT", currency: "USD", amount: "1500", account: IBKR_ACCOUNT, accountId: "acct-from" }),
+            tx({ id: "sent", date: sentOn, type: "WITHDRAWAL", currency: "USD", amount: "-700", account: IBKR_ACCOUNT, accountId: "acct-from" }),
+            tx({ id: "arrived", date: arrivedOn, type: "DEPOSIT", currency: "USD", amount: "700", account: IBKR_ACCOUNT, accountId: "acct-to" })
+          ].sort((a, b) => (a.tradeDate < b.tradeDate ? -1 : 1)),
+          valuationDate: "2025-03-06",
+          fxRows: moving,
+          transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }]
+        })
+      );
+    const forward = run("2025-03-04", "2025-03-06");
+    const backward = run("2025-03-06", "2025-03-04");
+    const transit = (result: ValuationResult) => result.transfers[0].transit!.map((v) => v.toFixed(6));
+    expect(transit(forward)).toEqual(["560.000000", "538.461538"]);
+    expect(transit(backward)).toEqual(transit(forward));
+    // The receiving account holds exactly the money from the 4th when the arrival is dated first:
+    // its cash on each day in transit is the transit value.
+    expect(["2025-03-04", "2025-03-05"].map((date) => accountDay(backward, "acct-to", date).cashValue)).toEqual(backward.transfers[0].transit!.map((v) => v.toFixed()));
+    expect(checkDailyIdentity(forward)).toEqual([]);
+    // Base-currency money needs none: its value does not move.
+    const pounds = computeValuation(
+      buildInputs({
+        transactions: [
+          tx({ id: "paid-in", date: "2025-03-03", type: "DEPOSIT", currency: "GBP", amount: "1500", accountId: "acct-from" }),
+          tx({ id: "sent", date: "2025-03-04", type: "WITHDRAWAL", currency: "GBP", amount: "-700", accountId: "acct-from" }),
+          tx({ id: "arrived", date: "2025-03-06", type: "DEPOSIT", currency: "GBP", amount: "700", accountId: "acct-to" })
+        ],
+        valuationDate: "2025-03-06",
+        fxRows: moving,
+        transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }]
+      })
+    );
+    expect(pounds.transfers[0].transit).toBeUndefined();
   });
 
   it("ignores a link whose rows are the wrong way round, in one account, or named twice", () => {

@@ -1,7 +1,7 @@
 import { TransactionType } from "@prisma/client";
 import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
 import { PRICE_SOURCES } from "@/lib/analytics/types";
-import { daysBetween, eachDay } from "@/lib/analytics/dates";
+import { addDays, daysBetween, eachDay } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
 import { settledCash, type SettledCash } from "@/lib/ledger/settlement";
 import { LedgerStepper, positionKey, type LedgerEffect } from "@/lib/ledger/stepper";
@@ -125,6 +125,14 @@ export type ValuationTransferRow = {
   inAccountId: string;
   inDate: LocalDate;
   inValue: Decimal;
+  /**
+   * Only for money not in base currency whose legs fall on different days: the money's value in
+   * base currency on each day from the earlier leg's day to the day before the later leg's, at
+   * that day's rate, as the account cash is valued (zero on a day with no rate). The first entry
+   * equals the earlier leg's value. Without it the money is worth the earlier leg's value on
+   * every one of those days.
+   */
+  transit?: Decimal[];
 };
 
 export type ValuationResult = {
@@ -252,7 +260,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
   };
 
   // Transfers between the user's own accounts: each linked row, with what the day loop finds.
-  type TransferLegFound = { accountId: string; date: LocalDate; value: Decimal };
+  type TransferLegFound = { accountId: string; date: LocalDate; value: Decimal; currency: string; amount: Decimal };
   type TransferFound = { out?: TransferLegFound; in?: TransferLegFound };
   const transferLegs = new Map<string, { side: "out" | "in"; found: TransferFound }>();
   const transferLinks: Array<{ linkId: string; found: TransferFound }> = [];
@@ -434,7 +442,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
             const leg = transferLegs.get(tx.id);
             // A leg counts only as money leaving on the out side and arriving on the in side.
             if (leg && (leg.side === "out" ? amount.lt(0) : amount.gt(0))) {
-              leg.found[leg.side] = { accountId: tx.accountId, date, value: amount.abs() };
+              leg.found[leg.side] = { accountId: tx.accountId, date, value: amount.abs(), currency: effect.settled.currency, amount: effect.settled.amount.abs() };
             }
             break;
           }
@@ -962,6 +970,18 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
   const transfers: ValuationTransferRow[] = [];
   for (const { linkId, found } of transferLinks) {
     if (!found.out || !found.in || found.out.accountId === found.in.accountId) continue;
+    // While the money is between the two legs it is held once, in its own currency: valued at
+    // each day's rate, exactly as account cash is, so its FX effect falls on the day it happens.
+    const currency = majorCurrency(found.out.currency);
+    const [first, last] = found.out.date <= found.in.date ? [found.out.date, found.in.date] : [found.in.date, found.out.date];
+    let transit: Decimal[] | undefined;
+    if (currency !== base && first < last) {
+      transit = [];
+      for (let date = first; date < last; date = addDays(date, 1)) {
+        const rate = fx.rate(currency, base, date);
+        transit.push(rate ? money(found.out.amount.times(rate.rate)) : ZERO);
+      }
+    }
     transfers.push({
       linkId,
       outAccountId: found.out.accountId,
@@ -969,7 +989,8 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
       outValue: found.out.value,
       inAccountId: found.in.accountId,
       inDate: found.in.date,
-      inValue: found.in.value
+      inValue: found.in.value,
+      ...(transit ? { transit } : {})
     });
   }
   transfers.sort((a, b) => (a.linkId < b.linkId ? -1 : a.linkId > b.linkId ? 1 : 0));

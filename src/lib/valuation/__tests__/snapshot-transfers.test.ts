@@ -34,6 +34,11 @@ describe("transfers in the snapshot", () => {
       { ...transfer, outValue: "560.5", inValue: "500" }
     ]);
     expect(decoded.transferSummary).toEqual(summary);
+    // Foreign money's daily value in transit round-trips exactly; a transfer without it reads without it.
+    const foreign = { ...transfer, transit: [D("560.5"), D("538.461538461538")] };
+    const [read] = decodeSummary(encodeValuationSnapshot({ ...result(), transfers: [foreign] }, summary).summary).transfers;
+    expect(read.transit!.map((v) => v.toFixed())).toEqual(["560.5", "538.461538461538"]);
+    expect(decoded.transfers[0].transit).toBeUndefined();
     const empty = decodeSummary(encodeValuationSnapshot(result()).summary);
     expect(empty.transfers).toEqual([]);
     expect(empty.transferSummary).toBeNull();

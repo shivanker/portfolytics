@@ -285,7 +285,27 @@ export type ScopeTransfer = {
   inAccountId: string;
   inDate: LocalDate;
   inValue: Decimal;
+  /**
+   * Foreign money only: its base-currency value on each day from the earlier leg's day to the
+   * day before the later leg's, at that day's rate (`ValuationTransferRow.transit`). Absent, the
+   * money is worth the earlier leg's value on each of those days.
+   */
+  transit?: Decimal[];
 };
+
+/**
+ * The money of a transfer that the two accounts' own rows miss or hold twice on `date`, signed:
+ * positive while it has left and not arrived (the accounts miss it), negative when the broker
+ * dated the arrival first (both accounts hold it), zero outside those days. Value at that day's
+ * rate for foreign money.
+ */
+export function transferInTransit(t: ScopeTransfer, date: LocalDate): Decimal {
+  const forward = t.outDate < t.inDate;
+  const [from, to] = forward ? [t.outDate, t.inDate] : [t.inDate, t.outDate];
+  if (date < from || date >= to) return ZERO;
+  const value = t.transit?.[daysBetween(from, date)] ?? (forward ? t.outValue : t.inValue);
+  return forward ? value : value.negated();
+}
 
 /**
  * Removes transfers between accounts that are both in a combined series from its money in and
@@ -294,15 +314,16 @@ export type ScopeTransfer = {
  *
  * - the out leg comes off `grossOut` and the in leg off `grossIn`, and `flow` loses both, so
  *   gross deposits less gross withdrawals still equals net flow;
- * - while the money is between the accounts it stays in `total` and `cash`: the out value is
- *   added from the out day to the day before the in day (or, if a broker dates the arrival
- *   first, the in value is taken off from the in day to the day before the out day, when the
- *   money would be counted twice);
+ * - while the money is between the accounts it is held once in `total` and `cash`
+ *   (`transferInTransit`): added from the out day to the day before the in day, or, if a broker
+ *   dates the arrival first, taken off from the in day to the day before the out day, when both
+ *   accounts hold it. Foreign money is valued at each day's rate (`transit`), as account cash is;
  * - what the money gained or lost in base currency on the way (`inValue − outValue`, non-zero
- *   only for foreign currency on different days) is an FX effect on the later of the two days.
+ *   only for foreign currency on different days) is an FX effect, on each day by that day's
+ *   change in its value, exactly as if one account had held it throughout.
  *
- * So value(d) − value(d − 1) − flow(d) is unchanged in total and no day shows a fall and a
- * rise for money that was only moving. `rows` must hold every day the transfers touch, as the
+ * So value(d) − value(d − 1) − flow(d) − fx(d) is unchanged on every day and no day shows a fall
+ * and a rise for money that was only moving. `rows` must hold every day the transfers touch, as the
  * account-day series do; they are changed in place. With no transfers nothing changes.
  *
  * `flowOnly` is for rows that carry no gross legs or FX effect (the combined account rows):
@@ -322,16 +343,22 @@ export function applyOwnTransfers(rows: SeriesInput[], transfers: readonly Scope
       out.ownTransfers = (out.ownTransfers ?? ZERO).plus(t.outValue);
       arrived.grossIn = arrived.grossIn.minus(t.inValue);
       arrived.ownTransfersIn = (arrived.ownTransfersIn ?? ZERO).plus(t.inValue);
-      const later = t.outDate <= t.inDate ? arrived : out;
-      later.fx = later.fx.plus(t.inValue).minus(t.outValue);
+      // The flows taken off move into FX on their days; with the change in the held-once value
+      // below, the day's FX is the money's own revaluation (zero in base currency).
+      out.fx = out.fx.minus(t.outValue);
+      arrived.fx = arrived.fx.plus(t.inValue);
     }
-    const inTransit = t.outDate < t.inDate ? t.outValue : t.inValue.negated();
     const [from, to] = t.outDate < t.inDate ? [t.outDate, t.inDate] : [t.inDate, t.outDate];
-    for (let date = from; date < to; date = addDays(date, 1)) {
+    let previous = ZERO;
+    for (let date = from; date <= to; date = addDays(date, 1)) {
+      const inTransit = transferInTransit(t, date);
       const row = byDate.get(date);
-      if (!row) continue;
-      row.total = row.total.plus(inTransit);
-      row.cash = row.cash.plus(inTransit);
+      if (row) {
+        row.total = row.total.plus(inTransit);
+        row.cash = row.cash.plus(inTransit);
+        if (!opts.flowOnly) row.fx = row.fx.plus(inTransit).minus(previous);
+      }
+      previous = inTransit;
     }
   }
   return rows;
@@ -348,7 +375,7 @@ export function loadScopeTransfers(ctx: AnalyticsContext): Promise<ScopeTransfer
       .summary()
       .transfers.filter((t) => scope.has(t.outAccountId) && scope.has(t.inAccountId))
       .sort((a, b) => (a.outDate < b.outDate ? -1 : a.outDate > b.outDate ? 1 : a.linkId < b.linkId ? -1 : a.linkId > b.linkId ? 1 : 0))
-      .map(({ outAccountId, outDate, outValue, inAccountId, inDate, inValue }) => ({ outAccountId, outDate, outValue, inAccountId, inDate, inValue }));
+      .map(({ outAccountId, outDate, outValue, inAccountId, inDate, inValue, transit }) => ({ outAccountId, outDate, outValue, inAccountId, inDate, inValue, ...(transit ? { transit } : {}) }));
   });
 }
 

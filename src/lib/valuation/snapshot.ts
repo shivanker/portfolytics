@@ -143,7 +143,17 @@ const zIssue = z
 export type SnapshotIssue = z.infer<typeof zIssue>;
 
 const zTransfer = z
-  .object({ linkId: z.string(), outAccountId: z.string(), outDate: zLocalDate, outValue: z.string(), inAccountId: z.string(), inDate: zLocalDate, inValue: z.string() })
+  .object({
+    linkId: z.string(),
+    outAccountId: z.string(),
+    outDate: zLocalDate,
+    outValue: z.string(),
+    inAccountId: z.string(),
+    inDate: zLocalDate,
+    inValue: z.string(),
+    // Engine version 7: foreign money's value on each day between the legs (absent otherwise).
+    transit: z.array(z.string()).optional()
+  })
   .strict();
 
 const zSuggestion = z
@@ -386,7 +396,8 @@ function transferOf(t: ValuationTransferRow): z.infer<typeof zTransfer> {
     outValue: decimalText(t.outValue, SNAPSHOT_MONEY_DECIMALS),
     inAccountId: t.inAccountId,
     inDate: t.inDate,
-    inValue: decimalText(t.inValue, SNAPSHOT_MONEY_DECIMALS)
+    inValue: decimalText(t.inValue, SNAPSHOT_MONEY_DECIMALS),
+    ...(t.transit ? { transit: t.transit.map((v) => decimalText(v, SNAPSHOT_MONEY_DECIMALS)) } : {})
   };
 }
 
@@ -784,7 +795,7 @@ function binarySearch(dates: LocalDate[], date: LocalDate): number {
 export type DecodedIssue = ValuationIssueRow & { detail: JsonValue };
 
 /** An applied transfer between two of the user's accounts as a build stored it. */
-export type SnapshotTransfer = Omit<ValuationTransferRow, "outValue" | "inValue"> & { outValue: Decimal; inValue: Decimal };
+export type SnapshotTransfer = ValuationTransferRow;
 
 export function decodeSummary(bytes: Uint8Array): {
   fromDate: LocalDate | null;
@@ -801,7 +812,7 @@ export function decodeSummary(bytes: Uint8Array): {
     throw new SnapshotFormatError("A snapshot summary lacks its transfers");
   }
   return {
-    transfers: (summary.transfers ?? []).map((t) => ({ ...t, outValue: D(t.outValue), inValue: D(t.inValue) })),
+    transfers: (summary.transfers ?? []).map(({ transit, ...t }) => ({ ...t, outValue: D(t.outValue), inValue: D(t.inValue), ...(transit ? { transit: transit.map((v) => D(v)) } : {}) })),
     transferSummary: summary.transferSummary ?? null,
     fromDate: summary.fromDate,
     toDate: summary.toDate,
