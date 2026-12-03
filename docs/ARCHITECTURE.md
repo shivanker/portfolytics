@@ -853,7 +853,14 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   symbol gave, never one the search alone found; the ticker is compared whole, share class
   included, and a ledger ticker written with its venue's suffix, `VUSA.L`, names that listing): the trades cannot tell two venues of one
   security apart, so the holding is priced where the ledger says it is listed and not by
-  whichever close happened to fall nearer. A candidate no trade price
+  whichever close happened to fall nearer. The own listing wins outright, whatever the margin,
+  over every listing whose check needed a currency conversion when it is known with its venue
+  (the instrument's exchange maps to a Yahoo suffix: `ownListingOnExchangeTest`), OpenFIGI gave
+  it, every priced trade is in its quote currency, and it passed: a trade's price against a
+  day's close is noisier than the margin, and without this the choice would turn on whether FX
+  rates happened to be stored (with none, a listing in another currency is only unverified). It
+  still competes with listings in the trades' currency under the margin, and with an unknown
+  exchange the margin rule alone applies. A candidate no trade price
   could be compared with (none on a day it has a close, or no FX) is unverified, and is the last
   resort: it is taken, as `RESOLVED_UNVERIFIED`, only when no candidate passed, and never when
   the search alone found it, because a search answer names no ISIN, exchange, or share class.
@@ -922,6 +929,14 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   earliest `neededFrom`, and benchmarks and FX from 30 days before the earliest need of any
   link or currency. Listings go benchmarks first, then stalest first. Resolution fetches a
   candidate over the same range, so an accepted listing's history already covers its plan.
+  FX (`refreshFx`) fetches that whole range when a needed currency has no stored rates, or its
+  stored rates begin more than a week after the range starts (resolution's cross-check stores
+  only the range it compares, and an import can lower a need after rates exist); otherwise it
+  fetches from the oldest of the currencies' newest stored days less five. A full fetch's report
+  records its range and the quotes it asked for, and a currency a full fetch from that start (or
+  earlier) already asked for is not asked again: the provider began publishing it later, and
+  re-asking on every run would refetch the whole history each time. A need earlier than any
+  full fetch asked for is a new gap and is filled once.
 - **Closes are stored un-adjusted.** Yahoo's closes are split-adjusted; each fetch converts
   them back with the split events in the same response
   (`raw = adjusted × Π ratio of splits after that date`), so a stored close is the price that
