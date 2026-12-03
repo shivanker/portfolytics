@@ -12,7 +12,7 @@ import { computeDedupKey } from "@/lib/ledger/dedup";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
-import { claimRawPayload, deleteRawPayloadIfUnreferenced, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
+import { claimRawPayload, deleteRawPayloadIfUnreferenced, getRawPayload, getRawPayloadForClaim } from "@/lib/vault/repos/raw-payloads";
 import {
   countConfirmingDuplicates,
   createImportBatch,
@@ -570,7 +570,43 @@ function expectationProblem(expect: CommitExpectation | undefined, rowNumber: nu
 }
 
 export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string, options: CommitOptions = {}) {
-  return withSerializableRetry(prisma, (tx) => commitStagedBatch(tx, vault, importBatchId, options));
+  return withSerializableRetry(prisma, async (tx) => {
+    await requireLoaderGroup(tx, vault, importBatchId, undefined);
+    return commitStagedBatch(tx, vault, importBatchId, options);
+  });
+}
+
+/**
+ * The key, in a staged batch's raw payload metadata (sealed), that names the command-line loader
+ * run which staged it (`stageAndCommit` in src/lib/import/loader-commit.ts). A loader stages each
+ * of its files as a batch and then commits them all together after its own check runs again in
+ * the transaction; one of those batches committed on its own would skip both. So a batch that
+ * names a run commits only through `commitImportBatches` given that run, and that call commits
+ * only that run's batches. Discarding one is unaffected.
+ */
+export const LOADER_GROUP_KEY = "loaderGroup";
+
+/** The loader run a batch was staged by, or null for an upload's or any other batch. */
+async function loaderGroupOf(tx: Prisma.TransactionClient, vault: VaultContext, importBatchId: string): Promise<string | null> {
+  const batch = await getImportBatch(tx, vault, importBatchId);
+  if (!batch) return null;
+  const metadata = (await getRawPayload(tx, vault, batch.rawPayloadId))?.metadata;
+  const group = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata[LOADER_GROUP_KEY] : undefined;
+  return typeof group === "string" ? group : null;
+}
+
+/** Refuses (409) a batch that does not belong to `group` (undefined: to no loader run). */
+async function requireLoaderGroup(tx: Prisma.TransactionClient, vault: VaultContext, importBatchId: string, group: string | undefined): Promise<void> {
+  const owner = await loaderGroupOf(tx, vault, importBatchId);
+  if ((owner ?? undefined) === group) return;
+  throw Object.assign(
+    new Error(
+      owner === null
+        ? "This import is not one of the batches this loader run staged."
+        : "This import was staged by a command-line loader run and commits only together with the rest of that run. Discard it, or run the loader again."
+    ),
+    { status: 409, code: "LOADER_GROUP" }
+  );
 }
 
 export type StrictCommitOptions = Omit<CommitOptions, "expect"> & {
@@ -579,6 +615,8 @@ export type StrictCommitOptions = Omit<CommitOptions, "expect"> & {
   before?: (tx: Prisma.TransactionClient) => Promise<string[]>;
   /** Run inside the transaction after every batch's rows are written; a problem it returns refuses the commit (rolls it back). */
   after?: (tx: Prisma.TransactionClient) => Promise<string[]>;
+  /** The loader run whose batches these are (`LOADER_GROUP_KEY`); every batch must belong to it, or to none when absent. */
+  loaderGroup?: string;
 };
 
 /**
@@ -587,8 +625,9 @@ export type StrictCommitOptions = Omit<CommitOptions, "expect"> & {
  * batch still staged).
  */
 export async function commitImportBatches(prisma: PrismaClient, vault: VaultContext, importBatchIds: string[], options: StrictCommitOptions): Promise<CommittedBatch[]> {
-  const { before, after, ...commitOptions } = options;
+  const { before, after, loaderGroup, ...commitOptions } = options;
   return withSerializableRetry(prisma, async (tx) => {
+    for (const id of importBatchIds) await requireLoaderGroup(tx, vault, id, loaderGroup);
     const problems = before ? await before(tx) : [];
     if (problems.length) throw new CommitRefused(problems);
     const committed: CommittedBatch[] = [];

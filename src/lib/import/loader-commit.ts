@@ -15,8 +15,15 @@
  * Either every batch commits or none does. On any failure the staged batches and their stored
  * inputs are discarded again, and `LoaderCommitRefused` says that nothing was written.
  *
+ * Each batch's stored input names the run in its sealed metadata (`LOADER_GROUP_KEY`), so a
+ * batch the run staged commits only in this run's group commit: the Imports page's single-batch
+ * commit refuses it (it can still be discarded there). A run stopped between staging and commit
+ * therefore leaves batches that can only be discarded, never one file committed without the rest
+ * or without the loader's check.
+ *
  * Nothing here logs. Problems name rows by number and disposition only.
  */
+import { randomUUID } from "node:crypto";
 import type { PrismaClient, Prisma, RawPayloadKind, TransactionSource } from "@prisma/client";
 import {
   classifyTransactions,
@@ -24,6 +31,7 @@ import {
   CommitRefused,
   createImportPreview,
   discardStagedImportBatch,
+  LOADER_GROUP_KEY,
   withSerializableRetry,
   type CommitExpectation,
   type CommittedBatch
@@ -144,6 +152,7 @@ export async function stageAndCommit(
   if (!batches.length) return [];
   const staged: Array<{ filename: string; batchId: string; rawPayloadId: string }> = [];
   const unattached: string[] = [];
+  const loaderGroup = randomUUID();
   try {
     for (const batch of batches) {
       // The exact input first: no ledger row is written before the raw occurrence it came from.
@@ -154,7 +163,7 @@ export async function stageAndCommit(
         provider: batch.provider,
         sourceRef: batch.filename,
         content: batch.content,
-        metadata: { filename: batch.filename, ...batch.metadata }
+        metadata: { filename: batch.filename, ...batch.metadata, [LOADER_GROUP_KEY]: loaderGroup }
       });
       unattached.push(raw.id);
       const preview = await createImportPreview({
@@ -176,6 +185,7 @@ export async function stageAndCommit(
     }
     const committed = await commitImportBatches(prisma, vault, staged.map((entry) => entry.batchId), {
       expect,
+      loaderGroup,
       before: recheck,
       after: (tx) => stillStored(tx, vault, alreadyStored)
     });
