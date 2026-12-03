@@ -3,6 +3,10 @@
  * docs/PLAN.md WP3). The scheduled refresh runs through a Prisma client that records every
  * model operation and every raw SQL statement, inside transactions too, after a user's own
  * request has resolved and backfilled an instrument, so there is real work for the cron to do.
+ *
+ * The price provider's ISIN search (WP12) goes through the real Yahoo adapter with a recording
+ * `fetch`: the outbound request carries the ISIN and fixed flags only, its stored audit row holds
+ * nothing user-derived, and the cron makes no search. All values are synthetic.
  */
 import { PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -10,8 +14,11 @@ import { eachDay } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { backfillNewInstruments, runScheduledMarketData } from "@/lib/market-data/jobs";
+import { gunzipSync } from "node:zlib";
+import { RateLimiter } from "@/lib/market-data/http";
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import type { DailyBarsResult, MarketDataProviders, RawExchange } from "@/lib/market-data/providers/types";
+import { createYahooProvider } from "@/lib/market-data/providers/yahoo";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
@@ -37,8 +44,8 @@ function weekdays(from: LocalDate, to: LocalDate): LocalDate[] {
   return [...eachDay(from, to)].filter((day) => ![0, 6].includes(new Date(`${day}T00:00:00Z`).getUTCDay()));
 }
 
-function fakeProviders(): MarketDataProviders {
-  const series = new Map<string, { currency: string; close: string }>([["SYNQ", { currency: "USD", close: "40" }], ...SEEDED_BENCHMARKS.map((b) => [b.symbol, { currency: "GBp", close: "1000" }] as const)]);
+function fakeProviders(extra: Array<[string, { currency: string; close: string }]> = []): MarketDataProviders {
+  const series = new Map<string, { currency: string; close: string }>([["SYNQ", { currency: "USD", close: "40" }], ...SEEDED_BENCHMARKS.map((b) => [b.symbol, { currency: "GBp", close: "1000" }] as const), ...extra]);
   return {
     prices: {
       id: "yahoo",
@@ -158,5 +165,77 @@ describe("the market-data cron", () => {
     await client.$queryRaw`SELECT count(*) FROM "Account"`;
     expect(models.has("Transaction")).toBe(true);
     expect(statements.some((statement) => statement.includes('"Account"'))).toBe(true);
+  });
+});
+
+describe("the price provider's ISIN search", () => {
+  // Invented: the ISIN's check digit agrees; the fund code, prices, and dates are made up.
+  const ISIN = "GB00ZZ998879";
+  const FUND_CODE = "0P0000ZZZ9";
+  const SEARCH_BASE = "https://prices.example.invalid";
+  const TRADE_DAY = "2024-01-04";
+  const TRADE_PRICE = "37.31";
+  const QUANTITY = "13.7";
+
+  it("sends the ISIN only, stores nothing user-derived, and is never made by the cron", async () => {
+    const email = "isin-search-privacy@example.test";
+    const { user, vault } = await createVaultUser(prisma, { email });
+    const institution = await prisma.institution.create({ data: { slug: "isin-search-privacy", name: "ISIN Search Broker" } });
+    const account = await seedAccount(prisma, vault, { institutionSlug: institution.slug, name: "Synthetic fund account", currency: "GBP", durableKey: "isin-search-privacy" });
+    const instrument = await prisma.instrument.create({ data: { name: "Synthetic Fund Nine Acc", symbol: "SYNFN", currency: "USD", isin: ISIN } });
+    const tradeDate = new Date(`${TRADE_DAY}T15:00:00Z`);
+    await seedTransaction(prisma, vault, { accountId: account.id, instrumentId: instrument.id, source: TransactionSource.MANUAL, type: TransactionType.BUY, tradeDate, currency: "USD", quantity: QUANTITY, price: TRADE_PRICE, amount: "-511.147", dedupKey: "isin-search-privacy-1" });
+    const needs = emptyNeeds();
+    addNeeds(needs, { instrumentId: instrument.id, tradeDate, currencies: ["USD", "GBP"] });
+    await recordMarketDataNeeds(prisma, needs);
+
+    // The real adapter's search, over a recording fetch; daily bars come from the fake.
+    const sent: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      sent.push({ url, init });
+      if (!url.startsWith(`${SEARCH_BASE}/v1/finance/search?`)) throw new Error(`unexpected request ${url}`);
+      return new Response(JSON.stringify({ quotes: [{ symbol: FUND_CODE, quoteType: "MUTUALFUND", longname: "Synthetic Fund Nine Acc" }] }), { status: 200 });
+    }) as typeof fetch;
+    const yahoo = createYahooProvider({
+      baseUrl: SEARCH_BASE,
+      userAgent: "synthetic-agent/1.0",
+      fetchImpl,
+      limiter: new RateLimiter(0),
+      policy: { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 }
+    });
+    const base = fakeProviders([[FUND_CODE, { currency: "USD", close: "37.25" }]]);
+    const providers: MarketDataProviders = { ...base, prices: { id: "yahoo", fetchDaily: (symbol, range) => base.prices.fetchDaily(symbol, range), searchIsin: (isin) => yahoo.searchIsin!(isin) } };
+
+    const resolved = await backfillNewInstruments({ prisma, providers, now: () => new Date("2024-02-01T23:00:00Z"), clock: () => 0 }, await loadUserInstrumentFacts(prisma, vault));
+    expect(resolved.status).toBe("COMPLETE");
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(link).toMatchObject({ method: "yahoo_isin", priceCheckPassed: true });
+    expect(link.marketSymbol?.symbol).toBe(FUND_CODE);
+
+    // The outbound request: the ISIN and fixed flags, fixed headers, no body.
+    expect(sent).toHaveLength(1);
+    const url = new URL(sent[0].url);
+    expect(`${url.origin}${url.pathname}`).toBe(`${SEARCH_BASE}/v1/finance/search`);
+    expect([...url.searchParams.entries()]).toEqual([["q", ISIN], ["quotesCount", "6"], ["newsCount", "0"]]);
+    expect(sent[0].init?.method).toBe("GET");
+    expect(sent[0].init?.body).toBeUndefined();
+    expect(sent[0].init?.headers).toEqual({ "User-Agent": "synthetic-agent/1.0", Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" });
+
+    // The stored audit row: the ISIN in its key and URL, the provider's symbols in its report.
+    const rows = await prisma.marketDataFetch.findMany({ where: { requestKey: { startsWith: "search " } } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ provider: "yahoo", requestKey: `search ${ISIN}`, url: sent[0].url, marketSymbolId: null, errorMessage: null, report: { purpose: "isin-search", matches: [FUND_CODE] } });
+    const { responseGzip, ...columns } = rows[0];
+    const stored = `${JSON.stringify(columns)} ${responseGzip ? gunzipSync(responseGzip).toString("utf8") : ""}`;
+    const userDerived = [user.id, email, account.id, "Synthetic fund account", institution.slug, TRADE_DAY, TRADE_PRICE, QUANTITY, "511.147", "SYNFN"];
+    for (const value of userDerived) expect(stored.includes(value), value).toBe(false);
+
+    // The cron refreshes the listing but searches nothing: it resolves nothing.
+    const { client } = recordingClient(prisma);
+    const cron = await runScheduledMarketData({ prisma: client, providers, now: () => new Date("2024-03-02T23:00:00Z"), clock: () => 0 });
+    expect(cron.refresh.status).toBe("COMPLETE");
+    expect(sent).toHaveLength(1);
+    expect(await prisma.marketDataFetch.count({ where: { requestKey: { startsWith: "search " } } })).toBe(1);
   });
 });

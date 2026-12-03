@@ -12,7 +12,7 @@ import { createEcbLookup } from "@/lib/market-data/fx";
 import { parseOpenFigiMapping } from "@/lib/market-data/providers/openfigi";
 import type { DailyBarsResult, FigiListing } from "@/lib/market-data/providers/types";
 import { parseYahooChart } from "@/lib/market-data/providers/yahoo";
-import { candidateSymbols, convertTradePrice, crossCheckTrades, figiJobFor } from "@/lib/market-data/resolution";
+import { candidateSymbols, convertTradePrice, crossCheckTrades, figiJobFor, isinSearchFor } from "@/lib/market-data/resolution";
 import { processDailyBars } from "@/lib/market-data/store";
 import { unadjustCloses } from "@/lib/market-data/unadjust";
 import { fixture, rawExchange } from "./fixture-helpers";
@@ -151,6 +151,50 @@ describe("candidate order", () => {
     expect(figiJobFor(instrument({ isin: "IE00BK5BQT81" }))).toBeNull();
     expect(candidateSymbols(instrument({ symbol: "Some free text here", currency: "GBP" }), null)).toEqual([]);
     expect(candidateSymbols(instrument({ symbol: "VWRP", currency: "GBP" }), null).map((c) => c.symbol)).toEqual(["VWRP", "VWRP.L"]);
+  });
+
+  // Synthetic identifiers: LU9999000011 and GB00ZZ998879 are invented ISINs whose check digits agree.
+  describe("with the price provider's ISIN search", () => {
+    const fund = { symbol: "0P0000ZZZ1", fund: true };
+    const listed = { symbol: "ROG.VX", fund: false };
+
+    it("tries a fund match before any ticker, and the file's symbol not at all", () => {
+      expect(candidateSymbols(instrument({ symbol: "SYNFZ", currency: "USD", isin: "LU9999000011" }), [], [fund])).toEqual([{ symbol: "0P0000ZZZ1", method: "yahoo_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [listed, fund])).toEqual([
+        { symbol: "0P0000ZZZ1", method: "yahoo_isin" },
+        { symbol: "ROG.SW", method: "openfigi_isin" },
+        { symbol: "ROG.VX", method: "yahoo_isin" }
+      ]);
+    });
+
+    it("tries a listed match after OpenFIGI's listings, and in place of the file's symbol when OpenFIGI has none", () => {
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [listed, { symbol: "ROG.SW", fund: false }])).toEqual([
+        { symbol: "ROG.SW", method: "openfigi_isin" },
+        { symbol: "ROG.VX", method: "yahoo_isin" }
+      ]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], [listed])).toEqual([{ symbol: "ROG.VX", method: "yahoo_isin" }]);
+    });
+
+    it("falls back to the file's symbol only when the search and OpenFIGI both answered with nothing", () => {
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], []).map((c) => c.method)).toEqual(["ledger_symbol", "exchange_suffix"]);
+    });
+
+    it("after an OpenFIGI failure tries only the fund matches, which precede its listings", () => {
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), null, [listed, fund])).toEqual([{ symbol: "0P0000ZZZ1", method: "yahoo_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), null, [listed])).toEqual([]);
+    });
+
+    it("after a failed search tries OpenFIGI's listings but never the file's symbol in place of what it would have found", () => {
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, null)).toEqual([{ symbol: "ROG.SW", method: "openfigi_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], null)).toEqual([]);
+    });
+
+    it("searches only a well-formed ISIN", () => {
+      expect(isinSearchFor(instrument({ isin: " LU9999000011 " }))).toBe("LU9999000011");
+      expect(isinSearchFor(instrument({ isin: "LU9999000012" }))).toBeNull();
+      expect(isinSearchFor(instrument({ isin: "Free text, not an ISIN" }))).toBeNull();
+      expect(isinSearchFor(instrument({ symbol: "SYNFZ" }))).toBeNull();
+    });
   });
 
   it("skips duplicate candidates (the identifier's method wins)", () => {

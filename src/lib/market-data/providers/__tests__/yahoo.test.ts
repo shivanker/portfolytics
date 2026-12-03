@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
-import { createYahooProvider, yahooChartUrl } from "@/lib/market-data/providers/yahoo";
+import { createYahooProvider, parseYahooSearch, yahooChartUrl } from "@/lib/market-data/providers/yahoo";
 import { fakeFetch, fixture, virtualClock } from "../../__tests__/fixture-helpers";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
@@ -171,6 +171,60 @@ describe("Yahoo chart adapter", () => {
     const network = await yahoo.fetchDaily("X", { from: "2026-11-02", to: "2026-11-21" });
     expect(network).toMatchObject({ kind: "error", retryable: true });
     if (network.kind === "error") expect(network.raw?.status).toBeNull();
+  });
+
+  // Synthetic identifiers throughout: LU9999000011 is an invented ISIN whose check digit agrees.
+  it("searches by ISIN and keeps the symbols that can carry prices, once each, in the provider's order", async () => {
+    const body = JSON.stringify({
+      quotes: [
+        { symbol: "0P0000ZZZ1", quoteType: "MUTUALFUND", longname: "Synthetic Fund Z Acc" },
+        { symbol: "SYNF.L", quoteType: "ETF" },
+        { symbol: "SYNF.L", quoteType: "ETF" },
+        { symbol: "SYNF=F", quoteType: "FUTURE" },
+        { symbol: "Not a ticker at all", quoteType: "EQUITY" },
+        { quoteType: "EQUITY" }
+      ]
+    });
+    const { yahoo, calls } = provider([{ status: 200, body }]);
+    const result = await yahoo.searchIsin!(" lu9999000011 ");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://query1.finance.yahoo.com/v1/finance/search?q=LU9999000011&quotesCount=6&newsCount=0");
+    expect(calls[0].init?.method).toBe("GET");
+    expect(calls[0].init?.body).toBeUndefined();
+    const headers = calls[0].init?.headers as Record<string, string>;
+    expect(Object.keys(headers).sort()).toEqual(["Accept", "Accept-Language", "User-Agent"]);
+    expect(result).toMatchObject({
+      kind: "ok",
+      matches: [
+        { symbol: "0P0000ZZZ1", fund: true },
+        { symbol: "SYNF.L", fund: false }
+      ]
+    });
+    expect(parseYahooSearch('{"quotes": []}')).toEqual([]);
+    expect(parseYahooSearch('{"news": []}')).toBeNull();
+    expect(parseYahooSearch("<html>")).toBeNull();
+  });
+
+  it("sends nothing that is not a well-formed ISIN, check digit included", async () => {
+    const { yahoo, calls } = provider([]);
+    expect(await yahoo.searchIsin!("Synthetic Growth Fund")).toEqual({ kind: "ok", matches: [], raw: null });
+    expect(await yahoo.searchIsin!("SYNFZACC")).toEqual({ kind: "ok", matches: [], raw: null });
+    // The right shape with a check digit that disagrees.
+    expect(await yahoo.searchIsin!("LU9999000012")).toEqual({ kind: "ok", matches: [], raw: null });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("reports a failed ISIN search so the instrument is retried soon", async () => {
+    const { yahoo } = provider([
+      { status: 429, body: fixture("yahoo/429.txt") },
+      { status: 200, body: "<html>" },
+      { status: 503, body: "unavailable" },
+      { status: 404, body: "{}" }
+    ]);
+    expect(await yahoo.searchIsin!("LU9999000011")).toMatchObject({ kind: "error", rateLimited: true, retryable: true });
+    expect(await yahoo.searchIsin!("LU9999000011")).toMatchObject({ kind: "error", retryable: false, message: "Unexpected search body" });
+    expect(await yahoo.searchIsin!("LU9999000011")).toMatchObject({ kind: "error", retryable: true, rateLimited: false, message: "HTTP 503" });
+    expect(await yahoo.searchIsin!("LU9999000011")).toMatchObject({ kind: "error", retryable: false, message: "HTTP 404" });
   });
 
   it("maps malformed JSON to a non-retryable error", async () => {
