@@ -14,6 +14,7 @@
  */
 import { D, Decimal } from "@/lib/decimal";
 import { addDays, addMonths, daysBetween, endOfMonth, startOfMonth } from "@/lib/analytics/dates";
+import { dayFactor } from "@/lib/analytics/math/twr";
 import type {
   AccountType,
   AllocationMember,
@@ -902,7 +903,7 @@ function periodMwr(start: LocalDate, end: LocalDate, accountIds?: string[]): Ret
   return returnFigure(xirr(flows, days >= 365 ? 365 : days), "MWR", { start: effectiveStart, end }, sums.estimated);
 }
 
-/** Chain-linked TWR with flows at the start of the day; returns the cumulative and index. */
+/** Chain-linked TWR with the flow timing of `math/twr.ts`; returns the cumulative and index. */
 function twrIndex(start: LocalDate, end: LocalDate, accountIds?: string[]): { cumulative: number; index: Map<LocalDate, number> } {
   let level = 1;
   let previous = Number(valueAt(addDays(start, -1), accountIds).toFixed(2));
@@ -910,8 +911,8 @@ function twrIndex(start: LocalDate, end: LocalDate, accountIds?: string[]): { cu
   for (const d of gridBetween(start, end)) {
     const agg = accountIds ? portfolioDay(d, accountIds) : PORTFOLIO.get(d)!;
     const v = Number(agg.holdings.plus(agg.cash).toFixed(2));
-    const denominator = previous + Number(netFlow(agg).toFixed(2));
-    if (denominator > 0) level *= v / denominator;
+    const factor = dayFactor(previous, v, Number(netFlow(agg).toFixed(2)));
+    if (factor !== null) level *= factor;
     index.set(d, level);
     previous = v;
   }

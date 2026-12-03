@@ -98,7 +98,7 @@ export function annualise(cumulative: number, days: number): number {
   return days >= 365 ? Math.pow(1 + cumulative, 365 / days) - 1 : cumulative;
 }
 
-/** The period's chain-linked time-weighted return, flows at the start of the day. */
+/** The period's chain-linked time-weighted return (flow timing as in `twr.ts`). */
 export function periodTimeWeightedReturn(points: DailyPoint[], period: Pick<ResolvedPeriod, "start" | "end" | "days">, opts: { estimated?: boolean } = {}): ReturnFigure {
   const window = { start: period.start, end: period.end, days: period.days };
   const estimated = opts.estimated ?? false;
