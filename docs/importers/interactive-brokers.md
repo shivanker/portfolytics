@@ -57,19 +57,26 @@ and a sale receive, the proceeds must be the quantity (in the ledger's units) ti
 within half a unit of the price's last printed place per unit plus a cent, and a commission must
 not pay the account. A currency conversion is checked the same way on its two currencies,
 except the broker's rounding residue: a conversion of no quantity whose proceeds are under a
-cent is imported as written.
+cent is imported as written. A conversion's commission must be stated in one "Comm in" column
+that names its currency (`Comm in GBP`); a conversion under a header without one, or with only a
+`Comm/Fee` column, which names no currency, is held out rather than read as free.
 
 The statement then checks itself: opening cash plus the rows must equal the Cash Report's ending
 cash in every currency, and the opening quantities plus the trades and splits must equal Open
 Positions. The preview shows every figure that disagrees, and such a file is committed only when
-the user confirms. The ending positions (stocks, funds, and options) and the ending cash are
+the user confirms. A statement that states no cash balance and no position has nothing to check
+its rows against: the self-check reports that it could not be made, which needs the same
+confirmation as a failure, never a pass. The ending positions (stocks, funds, and options) and the ending cash are
 stored as broker evidence for Reconciliation.
 
 Nothing the statement does not state is read as zero:
 
 - A currency whose Cash Report block has no `Starting Cash` or no `Ending Cash` line fails the
   self-check ("does not state its Ending Cash"), and so does a Cash Report, Mark-to-Market, or
-  Open Positions row that could not be read.
+  Open Positions row that could not be read. A Cash Report row whose currency is neither a
+  currency code nor the `Base Currency Summary` (which restates the blocks) is such a row, and so
+  is an Open Positions row of a kind other than `Summary` or `Lot` (a `Lot` row is detail of its
+  summary and is noted).
 - The ending positions are stored as complete evidence only when the statement has an Open
   Positions section and every row of it was read (a position in an asset category the importer
   does not read also makes the list incomplete). The ending cash is stored only when every
@@ -99,6 +106,12 @@ user chooses another on the upload form.
   digits (at most twelve), a listing exchange of capital letters and digits in parts joined by
   `.` or `-` (`NASDAQ`, `LSEETF`, `BVME.ETF`; at most sixteen characters). An instrument that
   fails holds out every row naming it, and the reason never quotes the rejected text.
+- **No contract id, no rows.** A row's identity names its instrument by contract id, so a stock
+  or fund whose Financial Instrument Information row leaves the contract id blank, or that the
+  section does not describe at all, has every row held out (trades, dividends, withholding tax,
+  splits, and its open position, which then makes the position list incomplete). Without this,
+  the same trade would take a second identity in a later statement that states the id. The
+  instrument missing from the section is also reported as a problem of the self-check.
 - **Stocks and ETFs** are identified by ticker, listing exchange, and contract id, and by their
   ISIN when the statement's Security ID is one whose check digit agrees (read upper-cased). The
   ISIN is what lets the same share from another broker (a Trading 212 export, a Schwab profile
@@ -163,6 +176,9 @@ The limits that follow from this:
 | A trade with an empty quantity, price, proceeds, or commission; a zero quantity or price; proceeds of the wrong sign for a purchase or sale, or not the quantity times the price; a commission that pays the account | Its cash or quantity would be a guess (see "What is read"). This includes a currency conversion whose quantity is printed as zero |
 | A transaction fee with a refund among a trade's fees | The tax split out of the commission could exceed the fee it sits in |
 | Every row of an instrument whose contract id or exchange is not of its shape, or of an option without a contract id or whose underlying, expiry, strike, or right cannot be read | That text would reach the shared catalogue (see "Instruments") |
+| Every row of a stock or fund with no contract id, or that Financial Instrument Information does not describe | Its rows would take another identity once a statement states the contract id, and be added twice (see "Instruments") |
+| A currency conversion whose commission is not in one "Comm in" column naming its currency | The commission's currency cannot be told, and it is never read as zero |
+| A Cash Report row whose currency cannot be read, and an Open Positions row of a kind not known | They could carry cash or a position, so the cash or the position list is not stored as complete evidence |
 | A number whose thousands separators are not between groups of three digits (`1,2`), a date the calendar does not have (`2024-02-30`), a time the clock does not show, or a wall-clock time the statement's zone skipped or showed twice at a daylight-saving change | The value cannot be read as written |
 | A row whose cells do not line up with its header, a number with more than twelve decimal places, a symbol that is not a ticker, an ISIN that fails its check digit, a name that is too long | The common rules every format follows (`AGENTS.md`, "Important Invariants") |
 
@@ -171,6 +187,14 @@ The limits that follow from this:
 Each statement must start the day after the previous one ends. A gap leaves rows out; an
 overlap is harmless for dated rows (rows the account already has are duplicates), but the
 period's sales tax total is held out for an overlapping period because a total cannot be split.
+
+The preview decides that against the statements already committed, so the commit decides it
+again: when a statement for an overlapping period was committed after the preview (two previews
+staged before either commits), or the statement that overlapped was rolled back, the commit is
+refused and writes nothing. Discard the preview and upload the file again. The same holds for
+the identity rules: a preview staged before the importer changed how it identifies rows is
+refused at commit, and so is a preview whose account has since gained an import staged under
+the earlier rules.
 
 When a new statement's account already has a committed statement of this format that ends before
 the new one starts, the preview compares them and warns:
@@ -184,6 +208,14 @@ Only evidence the ledger accepted is compared: of the committed statements endin
 day, the one whose evidence was stored or matched a stored set; evidence that conflicted with a
 stored set was never stored and is ignored. Cash is compared only when the new statement states
 every opening balance, and positions only when both lists are complete (see "What is read").
+
+From the command line, `scripts/import-statement.ts` runs files through the same preview,
+self-check, and commit as the Imports page. With `--commit` each file is committed on its own,
+in the order given: it is not all or nothing. A file that stops the run (rows that conflict, a
+failed self-check, a stale preview) leaves the files before it committed, and the output names
+their batches; the files after it are not read. Without `--show-figures` it prints no figure
+from the statements: held-out reasons and self-check problems have their figures masked, and
+warnings are printed by kind.
 
 The offline check compares a whole run of statements before anything is uploaded. It touches
 neither the database nor the network:
@@ -208,7 +240,8 @@ is held out.
   and price as exact decimals (`1,000` and `1000.0` are both `1000`). Executions alike in all of
   those are numbered `#2`, `#3` in the order of their proceeds and commission, never of the
   file. A currency conversion's legs are `fx:<pair>:<date>T<time>:<quantity>:<price>:<leg>` and a
-  split's `split:<contract id>:<date>T<time>:<quantity>`, numbered the same way. The identity
+  split's `split:<contract id>:<date>T<time>:<quantity>`, numbered the same way
+  (`numberRepeated`, linear in the number of rows before each group's sort). The identity
   never depends on the printed ticker or the chosen zone, and a corrected commission or proceeds
   keeps it, so the difference shows as a conflict rather than a second row. Statement summary
   version 3 dates from this rule (version 2 identified trades by the ticker the row printed, its

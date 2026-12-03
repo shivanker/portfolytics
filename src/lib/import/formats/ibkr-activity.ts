@@ -8,7 +8,8 @@
  *   ledger account key is `ibkr:num:<account>`; the account currency is the statement's base
  *   currency.
  * - Self-check: opening cash plus the staged rows against the Cash Report's ending cash in every
- *   currency, and opening quantities plus the staged trades against Open Positions.
+ *   currency, and opening quantities plus the staged trades against Open Positions. A statement
+ *   with neither figure could not be checked, which is reported as a problem, never a pass.
  * - Evidence: the Open Positions summary rows (stocks, funds, and options, an option in contracts
  *   times its multiplier) and the Cash Report's ending cash, as of the end of the statement's last
  *   day in the statement's zone; each only when the statement states it whole (every row read).
