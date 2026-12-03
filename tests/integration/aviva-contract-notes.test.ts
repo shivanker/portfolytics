@@ -12,6 +12,7 @@ import { avivaContractNoteProfileSchema, checkAvivaContractNotes, checkAvivaTran
 import { AvivaTradesImportRefused, checkAvivaTradesAgainstLedger, commitAvivaTrades } from "@/lib/import/aviva-contract-note-load";
 import { avivaProfileSchema, checkAvivaStatements } from "@/lib/import/aviva-statement";
 import { commitAvivaStatements } from "@/lib/import/aviva-statement-load";
+import { LoaderCommitRefused } from "@/lib/import/loader-commit";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
@@ -19,6 +20,7 @@ import { listImportBatches } from "@/lib/vault/repos/import-batches";
 import { getRawPayloadWithContent, listRawPayloadIds } from "@/lib/vault/repos/raw-payloads";
 import { listLedger } from "@/lib/vault/repos/transactions";
 import { FIRST, funds, ONE, TWO } from "../fixtures/aviva-statements";
+import { racingClient } from "./helpers/race";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -179,6 +181,23 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
     const afterRollback = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([KNOWN, LATER, SWITCH], profile()));
     expect(afterRollback.toLoad).toHaveLength(4);
     expect(afterRollback.loadedEarlier).toBe(0);
+  });
+
+  it("writes nothing when the same trades were loaded between its check and its commit", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-race@example.com" });
+    await loadFirstStatement(vault);
+    const checked = checkAvivaContractNotes([KNOWN, LATER, SWITCH], profile());
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      await commitAvivaTrades(prisma, vault, checked);
+    });
+
+    await expect(commitAvivaTrades(racing.client, vault, checked)).rejects.toBeInstanceOf(LoaderCommitRefused);
+    expect(racing.fired).toBe(1);
+    // The other run's six rows, once; no second batch, committed or staged.
+    expect((await accountRows(vault)).filter((tx) => tx.externalId?.startsWith("aviva-note:"))).toHaveLength(6);
+    const noteBatches = (await listImportBatches(prisma, vault)).filter((batch) => batch.filename?.startsWith("aviva-contract-notes"));
+    expect(noteBatches.map((batch) => batch.status)).toEqual(["COMMITTED"]);
   });
 
   it("refuses a trade in a statement's period that the statement does not have, having written nothing", async () => {
