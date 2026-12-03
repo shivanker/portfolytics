@@ -122,6 +122,12 @@ benchmarks, and the audit of market-data fetches.
   catalogue row takes the provider's name instead of the file's. Only a symbol and an identifier
   of those shapes are sent to a provider and stored in the fetch audit. An ISIN search's audit
   row keys on the ISIN and reports only the symbols the provider returned.
+- Provider answers are checked before a shared row stores them, because those rows are
+  plaintext and another user may later read them: a candidate symbol must have a ticker's shape
+  whichever provider named it, and a chart's currency, exchange code, and instrument type and
+  OpenFIGI's exchange code, security type, and market sector are dropped when they do not look
+  like one. The ISIN search follows no redirect (so its answer comes only from the configured
+  host) and reads at most 256 KiB of the answer.
 - Institutions come only from the seeded catalogue. An import never creates one: a broker the
   user names that is not in the catalogue exists only as the slug sealed in the account's
   payload, and broker-scoped instrument aliases are kept only for catalogue brokers.
@@ -255,7 +261,10 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   portfolio" holds per user, not for the union.
 - **Pass or fail.** A market link's `priceCheckPassed` and candidate outcomes say whether the
   resolving user's (or admin's) trades agreed with a listing, and whether that user's ledger had
-  priced trades at all. No figure is kept.
+  priced trades at all. When several listings pass, the one stored is the one those trades
+  agreed with most closely, so the choice also says which of them was closer. No figure is
+  kept. The order candidates are tried in, which the link stores, comes from the catalogue row
+  and the providers' answers only, never from the user's trades.
 - **Sizes and counts.** Ciphertext lengths, numbers of accounts, imports, transactions, and
   sessions, and session creation and expiry times.
 - **Transfer decisions.** How many links and dismissals a user has recorded, and when. A link's
@@ -289,9 +298,10 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
    ranges only, and a ticker or identifier only of its shape (`src/lib/ledger/identifiers.ts`):
    a format holds out a row whose symbol, ISIN, or name is not, and resolution requests nothing
    else. The requests are Yahoo's chart (a ticker and a date range), Yahoo's search (an ISIN
-   whose check digit agrees, and fixed flags; made only by resolution, in the resolving user's
-   request), OpenFIGI's mapping (a FIGI or an ISIN), and Frankfurter's rates (currency codes and
-   a date range).
+   whose check digit agrees, fixed flags, and fixed headers, following no redirect; made only by
+   resolution, in the resolving user's request), OpenFIGI's mapping (a FIGI or an ISIN), and
+   Frankfurter's rates (currency codes and a date range). Unit tests pin each request's URL,
+   and the search's headers and redirect mode too.
 5. Logging goes through `src/lib/log.ts`. `console.*` is forbidden elsewhere in `src/`.
    A production log line carries only an event name, ids, counts, durations, statuses, and
    an error's class, code, and stack location. Never a raw error object or message from an

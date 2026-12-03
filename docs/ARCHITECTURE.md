@@ -570,15 +570,17 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   cross-checks candidates against a user's trades, so it runs only in that user's request.
   `backfillNewInstruments(deps, facts)` takes the signed-in user's instrument facts (loaded
   through the ledger loader by the caller): when one of the user's instruments has no market
-  link, or an unresolved one whose weekly retry is due, it resolves those links against the
-  user's trades and backfills listings that still need their history; otherwise it makes no
+  link, or a link that is due (`linkIsDue` in `resolution.ts`: an unresolved, failed, or
+  unverified link whose retry day has come, or a resolved one carrying a retry day), it resolves
+  those links against the user's trades and backfills listings that still need their history; otherwise it makes no
   request. Both run under a time budget (`src/lib/market-data/budget.ts`, 210 s and 10 s, each
   with a 4 s reserve; the cron's 210 s lets one daily run refresh about 135 listings at the
   providers' 1.5 s pace, inside the route's 300 s platform limit) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
   run checks before each instrument resolution, the FX pass, and each listing fetch, stops
   cleanly when the budget is spent, and reports `budgetExhausted` with the deferred counts; what
   did not start stays due. A unit already started is never interrupted, so a slow provider can
-  overrun by one unit. Listings go benchmarks first, then stalest first.
+  overrun by one unit; one instrument's resolution is at most the search and five listing
+  fetches. Listings go benchmarks first, then stalest first.
 - **Cron route.** `GET /api/cron/market-data` with `Authorization: Bearer $CRON_SECRET`
   (refused with 503 while `CRON_SECRET` is unset, 401 on a wrong secret; constant-time
   comparison) runs `runScheduledMarketData` and answers counts and statuses only: no symbols,
@@ -698,31 +700,59 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   (`searchIsin` in `providers/yahoo.ts`). Only tickers, FIGI or ISIN identifiers, and date
   ranges leave the host; nothing about users, accounts, quantities, or amounts does.
   `MARKET_DATA_ENABLED=false` stops all outbound requests.
-- Symbol resolution (`candidateSymbols` in `resolution.ts`) tries, in order: the unlisted
-  (mutual) fund listings Yahoo's search files under the instrument's ISIN (`yahoo_isin`; such a
-  fund has no ticker any price provider knows, and Yahoo's own codes of the form `0P0000XXXX`
-  are found only this way); OpenFIGI's listings for the instrument's FIGI (else its ISIN); then
-  the search's other, listed matches (`yahoo_isin`). When these identifier-derived candidates
-  give any, they are the only candidates: the file's symbol is not tried, so no user's prices can
-  make an identifier's listing lose to it (WP10). Only when both providers answered with nothing
-  (or the instrument has no identifier) are the ledger symbol and its exchange-suffix rewrites
-  tried. While OpenFIGI cannot answer (an error), only the search's fund matches are tried
-  (they come before its listings either way); after a failed search the file's symbol is not
-  tried. Either failure is retried the next day, even when a tried candidate failed its check.
+- Symbol resolution (`candidateSymbols` in `resolution.ts`) fetches at most five candidates
+  (`MAX_CANDIDATES`), in this order: up to two unlisted (mutual) fund listings Yahoo's search
+  files under the instrument's ISIN (`yahoo_isin`; such a fund has no ticker any price provider
+  knows, and Yahoo's own codes of the form `0P0000XXXX` are found only this way); up to three of
+  OpenFIGI's listings for the instrument's FIGI (else its ISIN), ranked by the ledger's ticker,
+  then the ledger's exchange, then a market that trades in the instrument's catalogue currency
+  (`figiCandidates`; ties keep OpenFIGI's order); then the search's other, listed matches
+  (`yahoo_isin`) while there is room. OpenFIGI's ISIN listings are narrowed to the instrument's
+  exchange and its currency's markets, but one under the ledger's own ticker is always kept (an
+  ETF traded in London in dollars is found under its London ticker). The order uses the
+  catalogue row and the providers' answers only, never the user's trades, because the link
+  stores the candidates in the order tried. When these identifier-derived candidates give any,
+  they are the only candidates: the file's symbol is not tried, so no user's prices can make an
+  identifier's listing lose to it (WP10). Only when both providers answered with nothing (or the
+  instrument has no identifier) are the ledger symbol and its exchange-suffix rewrites tried.
+  While OpenFIGI cannot answer (an error), only the search's fund matches are tried (they come
+  before its listings either way); after a failed search the file's symbol is not tried.
   Only a symbol of a ticker's shape and an identifier of its shape are requested
-  (`src/lib/ledger/identifiers.ts`); the search is sent only for an ISIN whose check digit
-  agrees, with fixed flags, and keeps only the answer's fund, ETF, and equity symbols of a
-  ticker's shape. It is the instrument's first request inside the resolution unit the time
-  budget admits, goes through the Yahoo rate limiter, counts as a Yahoo request, and a 429
-  stops the run as a listing fetch's does. Its `MarketDataFetch` row has the key
-  `search <ISIN>` and a report of the provider's symbols only (`{purpose: "isin-search",
-  matches}`). The cron resolves nothing, so it never searches. Once OpenFIGI names the listings, the catalogue
-  row takes that name over the first importer's. A candidate listing is accepted only when the
-  resolving user's trade prices fall inside that day's low-high range from the provider (median
-  deviation at most 5%, 70% within 15%; `src/lib/market-data/cross-check.ts`). The
-  check catches a wrong listing, a pence/pound mix-up, and a split error. A link is
-  `RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL` (set by an admin), `PRICE_CHECK_FAILED`,
-  `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying).
+  (`src/lib/ledger/identifiers.ts`), whichever provider named the symbol; the search is sent
+  only for an ISIN whose check digit agrees, with fixed flags, follows no redirect (a 3xx is a
+  failed search), reads at most 256 KiB of the answer, and keeps only the fund, ETF, and equity
+  symbols of a ticker's shape among the answer's first six entries. Provider text a shared row
+  stores is checked for its shape first: a chart's symbol, currency, exchange code, and
+  instrument type, and OpenFIGI's exchange code, security type, and market sector are dropped
+  when they do not look like one. The search is the instrument's first request inside the
+  resolution unit the time budget admits, goes through the Yahoo rate limiter, counts as a Yahoo
+  request, and a 429 stops the run as a listing fetch's does. Its `MarketDataFetch` row has the
+  key `search <ISIN>` and a report of the provider's symbols only (`{purpose: "isin-search",
+  matches}`). The cron resolves nothing, so it never searches. Once OpenFIGI names the listings,
+  the catalogue row takes that name over the first importer's.
+- **Every candidate is tried, and the closest passing one wins** (`chooseCandidate`). A
+  candidate passes when the resolving user's trade prices fall inside that day's low-high range
+  from the provider (median deviation at most 5%, 70% within 15%;
+  `src/lib/market-data/cross-check.ts`). The check catches a wrong listing, a pence/pound
+  mix-up, and a split error. Two listings of one security on two venues both pass, so among
+  passing candidates the one with the smallest median deviation wins, then the smallest median
+  distance from the close (`agreesBetter`); a tie keeps the order. A candidate no trade price
+  could be compared with (none on a day it has a close, or no FX) is unverified, and is the last
+  resort: it is taken, as `RESOLVED_UNVERIFIED`, only when no candidate passed, and never when
+  the search alone found it, because a search answer names no ISIN, exchange, or share class.
+  Such a link stays `UNRESOLVED`, retried weekly, until a trade price confirms the match. With no
+  priced trade at all, the first unverified candidate an identifier provider gave is taken
+  without fetching the rest. A link is `RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL` (set by an
+  admin), `PRICE_CHECK_FAILED`, `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying).
+- **Retry days** (`nextAttemptAt`). An incomplete comparison is retried the next day, even when a
+  listing was taken: OpenFIGI or the search failed, or a candidate's fetch failed transiently, so
+  a closer listing may not have been compared. Otherwise a `RESOLVED_UNVERIFIED` link is
+  re-checked after seven days (a later trade may now check it), `UNRESOLVED` and
+  `PRICE_CHECK_FAILED` links are retried after seven days, and a `RESOLVED` link has no retry day.
+  An unverified link with no retry day (stored before unverified links had one) is due at once.
+  When the re-check of a usable link cannot finish, the link is kept and only its retry day moves
+  to the next day. `resolve --all` in `scripts/market-data.ts` re-checks every link of the named
+  user's instruments regardless of its retry day.
 - **Resolution runs in a user's request with that user's trades.** `resolveInstrumentLinks`
   takes the requesting user's instrument facts as an argument (`src/lib/market-data/facts.ts`,
   built through the ledger loader); no market-data code reads `Transaction` or any other
