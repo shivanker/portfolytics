@@ -626,6 +626,26 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   that, and never edit an applied migration.
 - If a deploy damaged data (it should not: ledger corrections are import batches, and imports
   roll back from the Imports page), restore from Neon's instant restore or a dump (section 7).
+- **Sealed payloads the older code cannot read.** A sealed payload is checked against a strict
+  schema when it is opened, so a field added by a newer release makes the older release refuse
+  that row. Two such fields exist; after rolling the application back past the change that added
+  one, the pages that read it fail for each user until the older code stores a new row of its own:
+  - **Reconciliation runs.** The change "Reconcile each evidence set with the ledger as of its own
+    day" (commit `e1561ee`) stores `ledgerThrough` on every evidence item. After rolling back
+    past it, the Reconciliation page and `GET /api/reconciliation` fail for a user whose newest
+    run was stored by the newer code, until the older code stores a new run. Running
+    reconciliation again does that: the page's button where the page still renders, or a
+    signed-in `POST /api/reconciliation`. The user's export (`GET /api/export`) reads every kept
+    run, so it fails until the runs stored by the newer code have aged out of the newest 20 (or
+    the application is rolled forward again).
+  - **Valuation snapshots.** The change that stores each applied transfer's leg digest writes the
+    snapshot's summary in format 3 (engine version 10); earlier code reads formats 1 and 2 only.
+    After rolling back past it, whatever reads the summary (the trust strip, the issues, the
+    transfers) fails to read a user's build until the older code rebuilds it. The older
+    engine version does not match the stored build, so it is stale and any rebuild replaces it:
+    `npx tsx scripts/valuation.ts rebuild --user <email>` from the host, any import or rollback,
+    or Update now where it still renders. The account and position series stay at format 2, so
+    what reads only them keeps working.
 
 ## 11. When a migration fails
 

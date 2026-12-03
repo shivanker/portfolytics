@@ -116,7 +116,10 @@ which ledger it was compared with (`ledgerThrough`: the UTC day, or null for the
 ledger), and the page shows it. Keys omitted from a selected complete set compare against
 broker zero; a ledger domain with no complete broker set is `STALE` (against the present
 ledger), not implicitly empty or matched. Each reconciliation item stores the exact set that
-supplied its evidence.
+supplied its evidence. The ledger and both evidence domains are read from one state of the
+database (a read-only `REPEATABLE READ` transaction, `readLedgerSnapshot`), and the comparison is
+made outside it: a statement that commits its rows and its evidence together is either wholly in
+a run or wholly out of it, so its evidence is never compared with a ledger that lacks its rows.
 
 ## Ingestion Flow
 
@@ -1046,16 +1049,21 @@ compares stored and fresh builds byte for byte. The request's view opens each bl
 use.
 
 **Building.** The fingerprint is checked first (`SKIPPED_UNCHANGED` when it matches, unless
-forced). Its read also gives the settings (base currency and time zone) and so the valuation
-date: the engine computes under exactly those settings and the build stores them as its
-metadata (`readValuationFingerprint`), so a settings change while a build runs, even one changed
-back before it ends, never leaves one currency's figures under another's metadata with a
-matching fingerprint; at worst the stored build is stale and is rebuilt. The build then takes the user's lease in one statement (an insert or a conditional
+forced). The build then takes the user's lease in one statement (an insert or a conditional
 update of the row); a concurrent build answers `BUSY`, and a lease older than 15 minutes is
-taken over. Inputs are loaded, computed, and encoded outside any transaction, and the new build
-is stored and the lease released in one statement that checks the lease is still held, so
-readers see the old build or the new one, never a mixture. A failure releases the lease,
-records the time, keeps the previous build, and rethrows.
+taken over. It reads the fingerprint again and every input (the user's ledger, accounts,
+evidence, and transfer decisions through the ledger loader, and the shared reference data) from
+one state of the database: a read-only `REPEATABLE READ` transaction (`readLedgerSnapshot` in
+`src/lib/ledger/loader.ts`). So the fingerprint it stores names exactly the rows, settings, and
+decisions its figures come from: an import committed and rolled back while it runs (its empty
+account deleted too, so every count and newest timestamp is as it was) is in neither, and a
+settings change, even one changed back, never leaves one currency's figures under another's
+metadata. The fingerprint's read gives the settings (base currency and time zone) and so the
+valuation date; the engine computes under exactly those and the build stores them as its
+metadata. Computing and encoding happen outside any transaction, and the new build is stored
+and the lease released in one statement that checks the lease is still held, so readers see
+the old build or the new one, never a mixture. A failure releases the lease, records the time,
+keeps the previous build, and rethrows.
 
 **The fingerprint** (`src/lib/valuation/fingerprint.ts`) is a SHA-256 over cheap aggregates
 that stay plaintext under encryption: the engine version, the valuation date, the user's base
@@ -1148,7 +1156,9 @@ deposits that skips taken ones and those in the withdrawal's own account togethe
 an account's deposits per withdrawal. Unit tests hold 3,000 withdrawals and 3,000 deposits of one
 amount (nine million candidates) to under five seconds, and 30,000 withdrawals from an account
 beside 30,000 deposits into it to under ten (a walk of the window took about a minute); a randomised test compares every result with the
-quadratic definition.
+quadratic definition, and a fixed case does so (and is worked by hand) where several withdrawals
+compete for the same deposits, one pair is dismissed, and deposits fall on both edges of the
+window and just outside them.
 
 **Decisions** (`TransferDecision`, `src/lib/vault/repos/transfer-decisions.ts`). A `LINK` says the
 two rows are one movement; a `DISMISSAL` says a suggested pair is not one. A row is named by its
@@ -1167,9 +1177,9 @@ re-imports. The database enforces:
 The end rows are not trusted to be whole: the migration that added them backfilled them once,
 but it ran before the code that writes them went live, so the release it replaced could still
 record a link without them, and where two existing links shared a row only one could hold it.
-So every writer first brings them up to date inside its transaction, after the account lock and
-its unlinks and before its inserts (`ensureTransferLinkEnds`, one statement over plaintext
-indexes): every row a link names is reserved for the oldest link naming it, in either role. A
+So every writer first brings them up to date inside its transaction, after its locks and its
+unlinks and before its inserts (`ensureTransferLinkEnds`, one statement over plaintext indexes):
+every row a link names is reserved for the oldest link naming it, in either role. A
 link stored without end rows gets them; where two stored links share a row the older holds it,
 exactly as the review treats them (the newer is not applied, `ROW_IN_ANOTHER_LINK`, until one is
 unlinked); and when the link holding a row is unlinked the next oldest link naming it takes it.
@@ -1177,12 +1187,29 @@ A pair that holds both a link and a dismissal (stored before one decision per pa
 reported on the link and not applied (`LINK_AND_DISMISSAL`); unlinking it leaves the dismissal,
 and unlinking and approving it in one request leaves the link.
 
-`recordTransferDecisions` takes row ids only. It reads each row for the user, locks the rows'
-accounts (`lockTransferAccounts`: `FOR NO KEY UPDATE`, in id order), reads the rows again, checks
-each pair (`transferPairProblem`, on the settled legs), and records the request's unlinks, links, and dismissals in one
-transaction, all or none. A refused pair is 409; another user's row, or an account deleted while
-the request ran, is 404. The lock conflicts with deleting the account, so a decision is never
-recorded for an account being deleted, and it serialises two requests about the same pair. There
+**Upgrading a self-hosted copy across the end rows.** A copy that ran a build which recorded links
+without end rows (the release before the end rows existed, or one that was still serving while
+the migration that added them ran) can hold links that share a row, or links whose rows are not
+reserved. Nothing has to be done by hand, and no database trigger guards it: the first decision
+recorded after upgrading (any approval, dismissal, or unlink, on the page or with
+`scripts/transfer-links.ts`) reserves every link's rows, the oldest link naming a row holding it,
+and the valuation already ignores the newer of two links that share a row (`ROW_IN_ANOTHER_LINK`).
+So after upgrading, record any decision once, then review the links the Reconciliation page shows
+as not applied and unlink the ones that are wrong. This project's own deployment never ran a
+release that recorded links without end rows.
+
+`recordTransferDecisions` takes row ids only. It reads each row for the user, takes the user's
+decision lock (`lockUserTransferDecisions`: a transaction-scoped advisory lock keyed by the user),
+locks the rows' accounts (`lockTransferAccounts`: `FOR NO KEY UPDATE`, in id order), reads the
+rows again, checks each pair (`transferPairProblem`, on the settled legs), and records the
+request's unlinks, links, and dismissals in one transaction, all or none. A refused pair is 409;
+another user's row, or an account deleted while the request ran, is 404. The user's lock is taken
+on every request, an unlink-only one included, and by `deleteAccountIfEmpty` before its account
+lock: the unlinks, the end-row repair, and an account's cleanup each rewrite end rows across all
+the user's links, so without it two unlinks could each wait on the end rows the other had just
+deleted. One user's decision writers therefore run one after another, never in a deadlock. The
+account lock conflicts with deleting the account, so a decision is never recorded for an account
+being deleted. There
 is one decision per pair: approving a dismissed pair replaces the dismissal (counted as
 `undismissed`), which is how a dismissal is undone; dismissing a linked pair is refused (unlink
 it first). Deleting an account deletes the decisions that name it (its id is sealed, so they are
@@ -1194,18 +1221,24 @@ otherwise it is ignored and its reason kept (a row rolled back, a row corrected 
 or amount, a row in another link, a pair also dismissed, or rows that state the same money but
 settled different cash, `SETTLEMENT_DIFFERS`: a conversion the transfer model cannot represent,
 since the engine removes each leg's own settled cash and carries the out leg's in transit). The decisions are a fingerprint input (their count and a
-digest of their ids, `transferDecisionDigest`). The build stores the fingerprint with the digest
-of the decisions it actually loaded, not of those it saw when it began, so a decision recorded or
-deleted while the build ran leaves the stored build stale and the next rebuild picks it up.
+digest of their ids, `transferDecisionDigest`), read in the same database snapshot as the
+decisions the build applies (see "Building" under Valuation Snapshot), so the stored fingerprint
+names exactly the decisions applied, whatever was recorded or deleted while the build ran.
 
 The engine changes no account's figures. For each applied link it records each leg's day and its
 value in base currency, the link's currency and amount, and, for money not in base currency whose
 legs fall on different days, the money's value in base currency on each day it travels, at that
-day's rate (`transit`). A leg the engine could not value leaves the link not applied
-(`NOT_VALUED`). The snapshot summary stores the applied legs and the transfer summary: the links
-not applied and why, the suggested pairs (at most 500), and the count to review. Format 2 of the
-snapshot carries them; a format 1 summary reads as having none, and the engine version (9) makes
-an older build stale so it is rebuilt rather than misread.
+day's rate (`transit`). It also records, for comparison only, a digest of the two rows it applied
+the link to (`legs`, `transferLegsDigest` in `src/lib/valuation/transfer-legs.ts`): each leg's
+account, its own ledger day, and the exact currency and signed amount it settled. The figures are
+rounded as the snapshot stores money (twelve places) and the leg days are the days the legs were
+applied on (a row dated after the valuation day is applied on that day), so neither can be
+compared with the ledger; the digest can. A leg the engine could not value leaves the link not
+applied (`NOT_VALUED`). The snapshot summary stores the applied legs and the transfer summary: the
+links not applied and why, the suggested pairs (at most 500), and the count to review. Format 2
+of the snapshot carries them, and format 3 adds the digest to each applied transfer; a format 1
+summary reads as having none, a format 2 transfer reads without its digest, and the engine
+version (10) makes an older build stale so it is rebuilt rather than misread.
 
 **In the analytics** (`applyOwnTransfers` in `src/lib/analytics/services/load.ts`), a link
 applies when both of its accounts are in the scope, or both are in a group a breakdown combines
@@ -1238,17 +1271,24 @@ is computed fresh from the ledger and the decisions in the request
 (`src/lib/ledger/transfer-section.ts`), and the stored build says which links its figures apply
 (`readStoredTransfers`):
 
-- **Applied**: its rows are still one movement and the stored build applied it to these very legs
-  (the same accounts, days, and settled currency and amount). A build that applied the link to
-  other money (a rollback and re-import that kept the rows' names and changed both amounts) does
-  not make it applied: it shows as pending until a build includes the legs as they are.
+- **Applied**: its rows are still one movement and the stored build applied it to these very legs:
+  the digest the build stored of both legs equals the digest of the rows now (the same accounts,
+  ledger days, and exact settled cash of each leg). A build that applied the link to other money
+  (a rollback and re-import that kept the rows' names and changed an amount, of either leg) does
+  not make it applied, and neither does a build without the digest (engine version 9 or earlier,
+  which may have checked only the outgoing leg): it shows as pending until a build includes the
+  legs as they are.
 - **Not applied**, with the reason: its rows are no longer one movement, or the build could not
   value it.
 - **Recorded, valuation pending**: its rows match, but the stored build was made without it, or
   applied it to other legs.
 - **Recorded; the valuation is unavailable**: there is no stored build, or it could not be read.
 
-A link whose rows now disagree shows each row's own amount and currency. Links and suggestions
+A link whose rows now settle different cash shows each leg's settled amount and currency, and,
+where it differs, the amount the row states (both rows stating USD 640 while one settled GBP 512
+reads "US$640.00 out" and "£512.00 in, stated as US$640.00", which is what `SETTLEMENT_DIFFERS`
+explains); a row that is gone shows what it stated when the link was recorded. The host script's
+listing shows the same. Links and suggestions
 have separate limits (`linkLimit`, `suggestionLimit`), each 500 on the page
 (`TRANSFER_SECTION_MAX_ROWS`); the counts stay exact.
 
