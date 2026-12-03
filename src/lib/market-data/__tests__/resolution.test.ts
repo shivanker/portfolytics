@@ -19,6 +19,7 @@ import {
   chooseCandidate,
   convertTradePrice,
   crossCheckTrades,
+  figiHints,
   figiJobFor,
   isinSearchFor,
   linkIsDue,
@@ -247,6 +248,17 @@ describe("candidate order", () => {
       expect(isinSearchFor(instrument({ isin: "Free text, not an ISIN" }))).toBeNull();
       expect(isinSearchFor(instrument({ symbol: "SYNFZ" }))).toBeNull();
     });
+  });
+
+  it("keeps only provider text of its shape: candidate symbols are tickers, stored hints are labels and codes", () => {
+    const odd: FigiListing[] = [
+      { ticker: "Note:12345678", exchCode: "US", name: "SYNTHETIC Q\u0007 INC", securityType: "Common Stock", marketSector: "Equity" },
+      { ticker: "SYNQ", exchCode: "US", name: "SYNTHETIC Q INC", securityType: "x".repeat(80), marketSector: "Equity <script>" }
+    ];
+    const subject = instrument({ symbol: "SYNQ", currency: "USD", figi: "BBG00TESTSYQ" });
+    expect(candidateSymbols(subject, odd)).toEqual([{ symbol: "SYNQ", method: "openfigi_figi" }]);
+    expect(figiHints(odd, subject)).toEqual({ figiSecurityType: null, figiMarketSector: null, figiExchCode: "US", figiName: "SYNTHETIC Q INC" });
+    expect(figiHints([{ ...odd[0], ticker: "SYNQ" }], subject)).toMatchObject({ figiSecurityType: "Common Stock", figiMarketSector: "Equity", figiName: null });
   });
 
   it("skips duplicate candidates (the identifier's method wins)", () => {

@@ -136,9 +136,11 @@ export function candidateSymbols(
   isinMatches?: IsinMatch[] | null
 ): Array<{ symbol: string; method: CandidateMethod }> {
   const out: Array<{ symbol: string; method: CandidateMethod }> = [];
+  // Every candidate is requested and stored as a symbol, so each must have a ticker's shape,
+  // whichever provider named it.
   const push = (symbol: string | null | undefined, method: CandidateMethod) => {
     const trimmed = symbol?.trim();
-    if (trimmed && !out.some((entry) => entry.symbol === trimmed)) out.push({ symbol: trimmed, method });
+    if (trimmed && isTickerSymbol(trimmed) && !out.some((entry) => entry.symbol === trimmed)) out.push({ symbol: trimmed, method });
   };
   for (const match of (isinMatches ?? []).filter((entry) => entry.fund).slice(0, MAX_FUND_MATCHES)) push(match.symbol, "yahoo_isin");
   // An identifier OpenFIGI could not answer for (an error, not "unknown"): its listings, and
@@ -269,19 +271,32 @@ export function figiJobFor(instrument: InstrumentFacts["instrument"]): FigiJob |
  * importer's file gave (review 2, finding 3).
  */
 export function providerName(listings: FigiListing[] | null | undefined, instrument: InstrumentFacts["instrument"]): string | null {
-  const name = figiHints(listings, instrument)?.figiName?.trim();
-  return name && isInstrumentName(name) ? name : null;
+  return figiHints(listings, instrument)?.figiName ?? null;
 }
 
+/** OpenFIGI's exchange code ("LN", "US") and its type and sector labels ("Common Stock", "ETP", "Equity"). */
+const FIGI_EXCH_CODE_SHAPE = /^[A-Z0-9]{1,4}$/;
+const FIGI_LABEL_SHAPE = /^[A-Za-z][A-Za-z0-9 .,&()/-]{0,47}$/;
+
+function shapedHint(value: string | null, shape: RegExp): string | null {
+  const trimmed = value?.trim();
+  return trimmed && shape.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * The hints a shared link stores from OpenFIGI's preferred listing. Each is kept only when it
+ * has the shape of what it claims to be (a name only when it is an instrument name's shape).
+ */
 export function figiHints(listings: FigiListing[] | null | undefined, instrument: InstrumentFacts["instrument"]): ProviderHints | null {
   if (!listings || listings.length === 0) return null;
   const preferredSymbol = figiCandidates(listings, instrument, 1)[0];
   const primary = listings.find((listing) => preferredSymbol !== undefined && yahooSymbolForFigiListing(listing) === preferredSymbol) ?? listings[0];
+  const name = primary.name?.trim();
   return {
-    figiSecurityType: primary.securityType,
-    figiMarketSector: primary.marketSector,
-    figiExchCode: primary.exchCode,
-    figiName: primary.name
+    figiSecurityType: shapedHint(primary.securityType, FIGI_LABEL_SHAPE),
+    figiMarketSector: shapedHint(primary.marketSector, FIGI_LABEL_SHAPE),
+    figiExchCode: shapedHint(primary.exchCode, FIGI_EXCH_CODE_SHAPE),
+    figiName: name && isInstrumentName(name) ? name : null
   };
 }
 
