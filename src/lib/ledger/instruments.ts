@@ -151,13 +151,17 @@ function knownStrongValues(
  * - Strong identifiers that disagree with what the instrument already holds are CONTRADICTORY,
  *   except on an instrument found by a contract id alone, where they are left off (above).
  * - A catalogue broker's own ticker (a broker-scoped alias that is not a contract id) that belongs
- *   to another instrument than the one the strong identifier or contract id found is left
- *   unattached and reported (`unattached`): the identifier decides the instrument, and one user's
- *   file never refuses another's honest file for a ticker the broker reused or a file paired with
- *   another security. A canonical symbol another instrument holds is no conflict either (two
- *   listings may share a bare ticker); it is only left unattached, silently. A contract id is
- *   covered by the rules above. An identity that made a new instrument on its first pass finds it
- *   again on the next, by the identifier the new instrument holds.
+ *   to another instrument than the one found is left unattached and reported (`unattached`) when
+ *   that instrument is another security by an identifier: it holds an ISIN, CUSIP, or FIGI that
+ *   differs from the identity's, or a contract id of the same broker that differs from the
+ *   identity's. The identifier decides the instrument, and one user's file never refuses another's
+ *   honest file for a ticker the broker reused or a file paired with another security. When the
+ *   holder has no such identifier it may be the same security known so far by its ticker alone,
+ *   and the ticker stays CONTRADICTORY (an identifier is attached only through a strong anchor). A
+ *   canonical symbol another instrument holds is no conflict (two listings may share a bare
+ *   ticker); it is only left unattached, silently. A contract id is covered by the rules above. An
+ *   identity that made a new instrument on its first pass finds it again on the next, by the
+ *   identifier the new instrument holds.
  *
  * The identity is looked up in its normalised form (`normalizeInstrumentIdentity`), the form
  * `resolveInstrument` stores.
@@ -240,7 +244,9 @@ export async function findInstrumentByIdentity(
       // reused its ticker), and one user's file must not decide what another user can import. The
       // new instrument is created without the aliases another instrument holds, so a symbol-only
       // file still resolves to one row; a broker's ticker left off is reported.
-      const unattached = brokerTickersHeldElsewhere(aliasMatches, strongKeys, contractKeys, undefined);
+      const tickers = await brokerTickersHeldElsewhere(prisma, aliasMatches, { strongAliases, strongKeys, contractAliases, contractKeys }, undefined);
+      if (tickers.contradictory.length) return { status: "CONTRADICTORY", fields: tickers.contradictory };
+      const { unattached } = tickers;
       return { status: "UNRESOLVED", aliasesToAttach: unowned(), ...(unattached.length ? { unattached } : {}) };
     }
   } else if (contractMatch) {
@@ -267,9 +273,12 @@ export async function findInstrumentByIdentity(
     }
   }
 
-  // A catalogue broker's ticker another instrument holds: the identifier that found this one
-  // decides, and the ticker is left off and reported.
-  const unattached = brokerTickersHeldElsewhere(aliasMatches, strongKeys, contractKeys, instrumentId);
+  // A catalogue broker's ticker another instrument holds: when that instrument is another
+  // security by an identifier, the identifier that found this one decides, and the ticker is left
+  // off and reported; otherwise it stays a conflict to review.
+  const tickers = await brokerTickersHeldElsewhere(prisma, aliasMatches, { strongAliases, strongKeys, contractAliases, contractKeys }, instrumentId);
+  if (tickers.contradictory.length) return { status: "CONTRADICTORY", fields: tickers.contradictory };
+  const { unattached } = tickers;
 
   const instrument = await prisma.instrument.findUniqueOrThrow({
     where: { id: instrumentId },
@@ -305,20 +314,71 @@ export async function findInstrumentByIdentity(
   return { status: "RESOLVED", instrumentId, aliasesToAttach, ...(unattached.length ? { unattached } : {}) };
 }
 
-/** The identity's broker tickers (not strong identifiers, not contract ids) that an instrument other than `instrumentId` holds. */
-function brokerTickersHeldElsewhere(
+/**
+ * The identity's broker tickers (broker-scoped aliases that are neither strong identifiers nor
+ * contract ids) that an instrument other than `instrumentId` holds. A ticker whose holder is
+ * another security by an identifier (it holds an ISIN, CUSIP, or FIGI that differs from the
+ * identity's, or a contract id of the same broker that differs from the identity's) is
+ * `unattached`: the broker reused it, or the file pairs it with another security, and the
+ * identifier decides. A holder with nothing to tell the two apart may be the same security known
+ * so far by its ticker alone: that stays `contradictory` (a conflict to review), since an
+ * identifier is attached to an instrument only through a strong anchor.
+ */
+async function brokerTickersHeldElsewhere(
+  prisma: DbClient,
   aliasMatches: Array<InstrumentAliasInput & { instrumentId: string }>,
-  strongKeys: Set<string>,
-  contractKeys: Set<string>,
+  identity: { strongAliases: InstrumentAliasInput[]; strongKeys: Set<string>; contractAliases: InstrumentAliasInput[]; contractKeys: Set<string> },
   instrumentId: string | undefined,
-): UnattachedTicker[] {
-  const out = new Map<string, UnattachedTicker>();
-  for (const match of aliasMatches) {
+): Promise<{ unattached: UnattachedTicker[]; contradictory: string[] }> {
+  const held = aliasMatches.filter((match) => {
     const key = aliasKey(match);
-    if (match.source === "canonical" || strongKeys.has(key) || contractKeys.has(key) || match.instrumentId === instrumentId) continue;
-    out.set(key, { source: match.source, aliasType: match.aliasType, aliasValue: match.aliasValue, reason: "HELD_BY_ANOTHER_INSTRUMENT" });
+    return match.source !== "canonical" && !identity.strongKeys.has(key) && !identity.contractKeys.has(key) && match.instrumentId !== instrumentId;
+  });
+  if (!held.length) return { unattached: [], contradictory: [] };
+  const contractTypes = [...new Map(identity.contractAliases.map((alias) => [`${alias.source}\u0000${alias.aliasType}`, alias])).values()];
+  const holders = await prisma.instrument.findMany({
+    where: { id: { in: [...new Set(held.map((match) => match.instrumentId))] } },
+    select: {
+      id: true,
+      isin: true,
+      cusip: true,
+      figi: true,
+      aliases: {
+        where: {
+          OR: [
+            { source: "canonical", aliasType: { in: [...strongIdentifierFields] } },
+            ...contractTypes.map((alias) => ({ source: alias.source, aliasType: alias.aliasType })),
+          ],
+        },
+        select: { source: true, aliasType: true, aliasValue: true },
+      },
+    },
+  });
+  const anotherSecurity = new Set(
+    holders
+      .filter((holder) => {
+        const strong = { ...holder, aliases: holder.aliases.filter((alias) => alias.source === "canonical") };
+        const differentStrong = identity.strongAliases.some((alias) => {
+          const known = knownStrongValues(strong, alias.aliasType as StrongIdentifierField);
+          return known.size > 0 && !known.has(normalizeStrongIdentifier(alias.aliasValue));
+        });
+        const differentContract = identity.contractAliases.some((alias) =>
+          holder.aliases.some((own) => own.source === alias.source && own.aliasType === alias.aliasType && own.aliasValue !== alias.aliasValue),
+        );
+        return differentStrong || differentContract;
+      })
+      .map((holder) => holder.id),
+  );
+  const unattached = new Map<string, UnattachedTicker>();
+  const contradictory = new Set<string>();
+  for (const match of held) {
+    if (anotherSecurity.has(match.instrumentId)) {
+      unattached.set(aliasKey(match), { source: match.source, aliasType: match.aliasType, aliasValue: match.aliasValue, reason: "HELD_BY_ANOTHER_INSTRUMENT" });
+    } else {
+      contradictory.add(match.aliasType);
+    }
   }
-  return [...out.values()];
+  return { unattached: [...unattached.values()], contradictory: [...contradictory] };
 }
 
 function ambiguousInstrumentError() {
