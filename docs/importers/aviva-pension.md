@@ -74,11 +74,12 @@ catalogue's Aviva institution (`src/lib/ledger/institutions.ts`). A synthetic ex
 }
 ```
 
-- `planNumber` names the plan as the statements print it. The older layout prints a suffix
-  after it (`AB1234567-001`) and the newer one does not; the profile may give it with or without
-  the suffix. Rows are named by the number without it, so the same plan's statements in either
-  layout are one plan, and statements that print two different suffixes are refused as two
-  plans.
+- `planNumber` names the plan without a suffix (`AB1234567`). The older layout prints a suffix
+  after it (`AB1234567-001`); the newer layout and the trade confirmations do not, so the profile
+  gives the number without one and a profile that names the suffix is refused. The suffix is kept
+  in each row's evidence, rows are named by the number without it (so the same plan's statements
+  in either layout are one plan), and statements that print two different suffixes are refused
+  as two plans.
 - `durableKey` is the account's lasting identity in the ledger (stored as
   `aviva_mymoney:<durableKey>`); never change it once rows are loaded.
 - `institutionName` is accepted and not used; the catalogue's name is shown.
