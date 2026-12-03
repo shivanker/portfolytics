@@ -63,6 +63,16 @@ instrument the file never recorded buying, a split while nothing is held, custom
 points) and recorded in the raw payload's metadata. Row ids are derived from the row's own
 facts, so importing a newer export of the same account adds only its new rows.
 
+Aviva workplace pension yearly statements (PDF) are read by `src/lib/import/aviva-statement.ts`
+from the text `pdftotext -layout` makes of them (`src/lib/import/pdf-text.ts`, on the host
+only). A statement is the plan's complete record with a real cash account, so contributions are
+`DEPOSIT`s and trades are paid from the plan's cash; the deposit-plus-purchase rule does not
+apply. It is script-only (`scripts/import-aviva-statements.ts`; the work after parsing is
+`src/lib/import/aviva-statement-load.ts`): each statement must add up to its own summary and the
+statements must chain from the plan's opening before anything is written, each statement's text
+is the raw payload of its own batch, and the ledger's units and cash are then compared with the
+last statement. See `docs/importers/aviva-pension.md`.
+
 Broker evidence follows the same provenance rule as transaction imports. A validated manual
 snapshot write consumes one raw occurrence and stores a normalized complete-set record plus
 all positions and cash balances in a single transaction; an uploaded statement's evidence is
@@ -589,7 +599,8 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   commit (backfill first, with the user's facts, so the build can use new closes, then the
   rebuild) and after a rollback (rebuild only). It never throws: the ledger change already
   stands, and the route answers the follow-up's statuses as `afterCommit` / `afterRollback`. The
-  ledger-changing scripts (corrections, Snowball import, rollback, empty-account deletion)
+  ledger-changing scripts (corrections, Snowball import, Aviva statements, rollback,
+  empty-account deletion)
   rebuild the same way after `--commit`, without the market-data backfill.
 - **Update now.** `POST /api/analytics/recompute` forces a rebuild inline and answers
   `{ result: { status: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY", runId? }, valuation }`, where
