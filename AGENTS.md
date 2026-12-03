@@ -76,7 +76,10 @@ Ledger:
   and only the part that opens a long becomes cost (`LedgerEffect.covered`), so no cost carries
   into a later holding.
 - A script-only reader's row time is its date, a block of minutes for its type, and its count
-  among identical rows, never its position in the file.
+  among identical rows, never its position in the file. Each leg of a trade has a fixed time
+  slot that depends only on its own source event, so a trade keeps its instant under any cash
+  rule. A re-run that would write a source event differently from an earlier run is refused
+  until the earlier batch is rolled back.
 - A price quoted in another currency than the row's cash (`priceCurrency`, Trading 212) is read
   only by price anchors and the cross-check; the ledger loader gives every other reader no price
   for such a row, so cash and cost never depend on it.
@@ -92,7 +95,11 @@ Ledger:
   changes a ledger row, and it is ignored, with a reason the user can read, while its rows are
   not a withdrawal and a deposit of the same amount and currency in different accounts.
   Analytics leave a linked pair out of money in and out only when both of its accounts are in
-  scope; either account alone keeps its row.
+  scope; either account alone keeps its row. A row is an end of at most one link, in either
+  role (`TransferLinkEnd`), and a pair holds one decision. A valuation build stores the
+  fingerprint of the decisions it loaded, not of those it saw when it started.
+- Analytics services cache only on the request's loaded rows, never in module-level state
+  (`no-module-cache.test.ts`).
 - Avoid adding Python unless a specific future connector or analytics job clearly needs it.
 
 Privacy (details and rationale in `docs/PRIVACY_MODEL.md`):
@@ -305,11 +312,20 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   - `src/lib/import/snowball.ts` and `snowball-load.ts`: Snowball Analytics exports for an
     account without a cash record, with per-profile cutoffs (`supersededFrom`,
     `supersededThrough`), kept dividends without a holding, and a pension's internal cash
-    (`scripts/import-snowball.ts`; offline without `--user`).
+    (`scripts/import-snowball.ts`; offline without `--user`). The loader checks the whole
+    account: Snowball rows of an earlier run that this run would not write, another source's
+    rows inside the file's period, and the file's holdings at `supersededThrough` against the
+    ledger's each refuse the run.
   - `src/lib/import/aviva-contract-note.ts` and `aviva-contract-note-load.ts`: Aviva trade
     confirmations (`pdftotext` text) or a transcribed transaction history, for months no yearly
     statement covers; each trade is matched against the plan's ledger rows through the vault
-    and only the rest are loaded (`scripts/import-aviva-contract-notes.ts`).
+    and only the rest are loaded (`scripts/import-aviva-contract-notes.ts`). The loader needs
+    a committed statement tying the plan to the account, matches by order reference first and
+    then by fund, side, units, and value, records which row answered for which order so one
+    row never answers for two, refuses an ambiguous match, and requires a named switch to be
+    whole across the files and the ledger.
+  - `src/lib/import/storable.ts`: `unstorableFields` checks every derived figure against
+    `numeric(36,12)` before a script-only loader stores anything.
   - `src/lib/import/internal-cash.ts`: a pension's cash legs for a source without a cash
     record. Named switches write no cash rows, other sales up to `chargeSalesUpTo` are charges
     (a `FEE`), and a larger sale outside a switch stops the import.
@@ -339,11 +355,22 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   dismissals, and unlinks in one transaction. `transfer-section.ts` builds the Reconciliation
   page's section. Decisions are the sealed `TransferDecision` model
   (`src/lib/vault/repos/transfer-decisions.ts`): a row can be an end of only one link, enforced
-  by per-user blind indexes. `POST /api/transfers` records decisions and rebuilds the
+  by per-user blind indexes and by `TransferLinkEnd` (one row per link end, keyed by user and
+  end index, so a row is an end of one link in either role). `recordTransferDecisions` locks
+  the rows' accounts (`lockTransferAccounts`) before reading the rows again and writing.
+  Suggestions are indexed by currency, amount, and day, never built pair by pair. Foreign money
+  in transit is held at each day's rate from the engine's `transit` values, and combined
+  breakdowns show it as the `IN_TRANSIT_BUCKET` cash line. `transfer-section.ts` gives each link
+  a status from the stored build (`readStoredTransfers`: applied, not applied, or recorded and
+  pending); routes answer the count to review with its run id (`transfersToReviewAfter`).
+  `POST /api/transfers` records decisions and rebuilds the
   valuation; `src/components/TransferReview.tsx` is the review UI and
   `analytics/shared/TransferNotice.tsx` the "to review" notice;
   `scripts/transfer-links.ts` does the same from the host (`list`, `suggest`, `link`,
-  `unlink`, `dismiss`; a check unless `--commit`). `applyOwnTransfers` in
+  `unlink`, `dismiss`; a check unless `--commit`; `suggest --commit` links every preferred pair
+  in chunks). Scripts print a caught error through `operatorErrorText`
+  (`src/lib/script-errors.ts`): a fixed message for a usage mistake, a failed unlock, or a
+  refusal, and `safeError` for anything else. `applyOwnTransfers` in
   `src/lib/analytics/services/load.ts` is the one place a linked pair comes off money in and
   out.
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price

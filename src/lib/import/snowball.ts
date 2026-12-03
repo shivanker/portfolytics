@@ -5,7 +5,7 @@ import { D, Decimal } from "@/lib/decimal";
 import { currencyCell, STORED_DECIMAL_PLACES } from "@/lib/import/formats/values";
 import { createInternalCash, internalCashSchema, isRealDay, zDay, type InternalCashOptions } from "@/lib/import/internal-cash";
 import { unstorableFields, unstorableReason } from "@/lib/import/storable";
-import { checkInstrumentText, isFigi } from "@/lib/ledger/identifiers";
+import { checkInstrumentText, isValidFigi } from "@/lib/ledger/identifiers";
 import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
@@ -264,7 +264,7 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
    */
   function instrumentFor(row: Row): InstrumentIdentity {
     const hint = options.instruments?.[row.symbol];
-    if (hint?.figi !== undefined && !isFigi(hint.figi)) throw new Error(`The profile's FIGI for ${row.symbol} is not twelve upper-case letters and digits`);
+    if (hint?.figi !== undefined && !isValidFigi(hint.figi)) throw new Error(`The profile's FIGI for ${row.symbol} is not a FIGI (twelve upper-case letters and digits whose check digit agrees)`);
     const name = hint?.name ?? (ISIN.test(row.symbol) ? (fundNames.get(row.symbol) ?? row.symbol) : undefined);
     const checked = checkInstrumentText(ISIN.test(row.symbol) ? { isin: row.symbol, name } : { symbol: row.symbol, name });
     if (!checked.ok) throw new Error(`Line ${row.line}: ${checked.reason}`);

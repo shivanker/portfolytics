@@ -65,7 +65,7 @@ whose own statements are loaded up to the end of January 2024:
   },
   "instruments": {
     "GB00B0000018": { "name": "Example Old Fund" },
-    "GB00B0000026": { "name": "Example Global Fund", "figi": "BBG000TEST01" }
+    "GB00B0000026": { "name": "Example Global Fund", "figi": "BBG000TST004" }
   },
   "supersededThrough": "2024-01-31",
   "internalCash": {
@@ -86,7 +86,7 @@ whose own statements are loaded up to the end of January 2024:
 | Field | What it is |
 |---|---|
 | `account` | The ledger account. `institutionSlug` must be in the institution catalogue (`src/lib/ledger/institutions.ts`: `schwab`, `hargreaves_lansdown`, `aviva_mymoney`, `ibkr`, `trading212`, `fidelity_netbenefits`, `legal_and_general`, `manual`); an import never adds to the catalogue. `institutionName` is accepted and not used; the catalogue's name is shown. `durableKey` is part of every row's identity: never change it once rows are loaded. `accountType` is one of `ISA`, `GIA`, `PENSION`, `EQUITY_COMP`, `OTHER`. |
-| `instruments` | By the export's `Symbol` value: an optional `figi` (twelve upper-case letters and digits) and `name`. These become shared catalogue rows, so they must have the shapes `src/lib/ledger/identifiers.ts` requires. |
+| `instruments` | By the export's `Symbol` value: an optional `figi` (twelve upper-case letters and digits whose check digit agrees) and `name`. These become shared catalogue rows, so they must have the shapes `src/lib/ledger/identifiers.ts` requires. |
 | `supersededFrom` | Holds out every row dated on or after this day (`SUPERSEDED`): the broker's own statement covers the account from then on and is loaded by its own importer. |
 | `supersededThrough` | Holds out every row dated on or before this day (`SUPERSEDED`): the broker's own statements cover the account up to then, and this file supplies only what came after. |
 | `keepDividendsWithoutHolding` | `true` imports dividends on shares the file never recorded buying, for an account whose holder says the income was real although the export has no record of the shares that paid it. |

@@ -222,7 +222,7 @@ describe("Snowball exports for accounts without a cash record", () => {
     ).toThrow(/Line 2: The instrument name is longer than 120 characters/);
     expect(() =>
       parseSnowballExport(csv('"BUY","2024-01-01 00:00:00","MSFT","1","1","USD","0","NASDAQ","","False",""'), { account, instruments: { MSFT: { figi: "bbg-lower" } } })
-    ).toThrow(/FIGI for MSFT is not twelve/);
+    ).toThrow(/FIGI for MSFT is not a FIGI/);
   });
 
   it("leaves no cash in the account and the file's own positions in the ledger", () => {

@@ -88,7 +88,7 @@ an unlocked script, never by an operator alone.
 | WP17 | Aviva pension statements importer | done |
 | WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | done |
 | WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | in progress |
-| WP20 | Security review of WP12 to WP18, and fixes | in progress |
+| WP20 | Review of WP12 to WP18, and fixes | fixes done; re-check in progress |
 | WP21 | Publication: contributing guide, security contact, continuous integration | in progress |
 | WP22 | One security, one instrument across brokers | done |
 
@@ -1268,6 +1268,67 @@ money out. The app now suggests such pairs and the user approves them
   a switch whose legs come from two sources is not balanced across them; a history trade in a
   fund whose profile entry gives no settlement lag is refused.
 - Tests: 40 new unit tests and two Postgres suites (nine cases) with a vault user.
+
+## WP20: review of WP12 to WP18, and fixes (fixes done 2026-12-03)
+
+Four correctness reviews by a separate model read the packages added since the second review:
+the statement readers and script importers, the commit path they share, market-data
+resolution, transfers between own accounts, and the Snowball and Aviva confirmation importers.
+Every finding was fixed with a test that fails on the old code, or recorded below with a
+reason. The fixes ran as six packages, each in its own worktree.
+
+- **Interactive Brokers reader** (`docs/importers/interactive-brokers.md`). Statement text
+  reaches the shared catalogue only in its shape: a contract id of digits, an exchange code, and
+  an option named from its parts and never from its description. A trade is read only when its
+  figures agree with each other (stated, the right sign, proceeds equal to quantity times
+  price). A figure the statement does not state is never read as zero, so evidence and openings
+  are complete only when stated. A position that goes below zero carries no cost into a later
+  holding (stepper and valuation engine). A trade's identity is its contract id, time,
+  quantity, and price; the statement summary is version 3, and an import staged under an
+  earlier version must be rolled back before the account takes another file.
+  One rule was added after the real statements were checked: the broker prints its rounding
+  residue as a currency conversion of no quantity with proceeds of a billionth of a unit, and
+  such a row with proceeds under a cent is imported as written.
+- **Schwab, Hargreaves Lansdown, and Aviva statement readers.** A Schwab vest is valued from a
+  vest of its own security, vest tax is paired by the delivery's value, every action has a
+  required sign, and `expected` is compared as of its own date. Two Hargreaves Lansdown files'
+  copies of one row must agree. An Aviva statement is checked trade by trade against its cash
+  rows and against the rows as written. A row's time never depends on its position in the
+  file. `pdf-text.ts` reads the file once, bounded in time and size, and passes it on standard
+  input.
+- **The loaders' commit path** (`src/lib/import/loader-commit.ts`). Every file of a loader run
+  is staged, then all commit in one serializable transaction after the loader's check runs
+  again inside it; a row that no longer classifies as the check saw refuses the whole run.
+- **Market-data resolution.** Every candidate listing is tried, at most five per instrument,
+  and the passing one closest to the trades wins; an unverified one is the last resort and
+  never one only the search found. Provider text is shape-checked before a shared row stores
+  it. After the acceptance run one rule was added: the instrument's own listing is kept over
+  one that is closer by less than half a percentage point, because which of two venues' closes
+  fell nearer is noise.
+- **Transfers between own accounts.** A row is an end of at most one link in either role
+  (`TransferLinkEnd`, a new additive migration), a pair holds one decision, and a decision is
+  recorded under a lock on its rows' accounts. A build stores the fingerprint of the decisions
+  it loaded. Foreign money in transit is valued at each day's rate and shown once, as its own
+  cash line in combined breakdowns. Detection is indexed, not pair by pair. A link is shown as
+  applied only once a build includes it.
+- **Snowball and Aviva confirmations.** A confirmation is matched by its order reference
+  first, then by fund, side, units, and value; an ambiguous match is refused, and a row never
+  answers for two orders across runs. A named switch must be whole across the files and the
+  ledger. A re-run under a changed profile is refused until the earlier batch is rolled back.
+  The Snowball loader checks the whole account: stale rows, another source's rows in the
+  file's period, and the holdings at the handoff.
+- **Identities moved once, deliberately.** Interactive Brokers trade identities and Snowball
+  row identities changed in these fixes, and several script importers' row times did. A
+  database loaded before them must roll those imports back and load them again; nothing had
+  been deployed with data.
+- **Not changed:** the time-weighted return keeps its documented convention for a day with
+  money both in and out (money in counts from the start of the day, money out at the end); a
+  review preferred another convention, and neither is wrong. Reconciliation still compares
+  evidence with present holdings unless the evidence comes from a snapshot file with a date.
+- **Known limits.** An ISIN that OpenFIGI cannot map and whose only search match is a listing
+  in a currency without a reference rate stays unresolved until an admin links it
+  (`scripts/market-data.ts link`); the file's own ticker is not tried in its place. With a
+  single trade to compare, the closest of two venues can still be the less liquid one.
 
 ## WP22: one security, one instrument across brokers (done 2026-12-03)
 

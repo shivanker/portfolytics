@@ -5,7 +5,7 @@ import { AVIVA_INSTITUTION_SLUG, avivaProfileSchema } from "@/lib/import/aviva-s
 import { STORED_DECIMAL_PLACES } from "@/lib/import/formats/values";
 import { createInternalCash, internalCashSchema, isRealDay, zDay, type InternalCashOptions, type SwitchTrade } from "@/lib/import/internal-cash";
 import { unstorableReason } from "@/lib/import/storable";
-import { isFigi, isInstrumentName, isIsin, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
+import { isInstrumentName, isIsin, isValidFigi, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -821,7 +821,7 @@ function checkProfile(profile: AvivaContractNoteProfile): { account: CanonicalAc
     if (!isInstrumentName(fund.name) || fund.name !== fund.name.trim()) {
       problems.push(`the profile's name for fund ${isin} is longer than ${MAX_INSTRUMENT_NAME_LENGTH} characters, contains control characters, or starts or ends with a space`);
     }
-    if (fund.figi !== undefined && !isFigi(fund.figi)) problems.push(`the profile's FIGI for fund ${isin} is not twelve upper-case letters and digits`);
+    if (fund.figi !== undefined && !isValidFigi(fund.figi)) problems.push(`the profile's FIGI for fund ${isin} is not a FIGI (twelve upper-case letters and digits whose check digit agrees)`);
   }
   if (profile.internalCash) {
     if (account.accountType !== AccountType.PENSION) problems.push(`the profile has internalCash, which says the plan pays nothing out, but its accountType is ${account.accountType}, not PENSION`);
