@@ -52,7 +52,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const options = await commitOptions(request);
     const batch = await commitImportBatch(prisma, vault, id, options);
     const afterCommit = await rebuildAfterLedgerChange(prisma, vault, { backfill: true });
-    return noStoreJson({ ...importBatchOutcome(batch), afterCommit, transfersToReview: await transfersToReview(prisma, vault) });
+    // Present only when there are possible transfers to review (the import form's notice).
+    const toReview = await transfersToReview(prisma, vault);
+    return noStoreJson({ ...importBatchOutcome(batch), afterCommit, ...(toReview ? { transfersToReview: toReview } : {}) });
   } catch (error) {
     const code = errorCode(error);
     if (code) return noStoreJson({ error: (error as Error).message, code }, { status: 409 });
