@@ -7,12 +7,16 @@
  * leaves the earlier files committed; the output names them, and the valuation is rebuilt for
  * them however the run ends.
  *
+ * A commit the preview no longer describes (`StalePreview`: an overlapping statement committed or
+ * rolled back since, or an import made under earlier identity rules) stops the run the same way.
+ *
  * Output goes through `print` (the script's terminal). Without `showFigures` it gives counts,
  * reasons, and kinds only: a warning is printed as its kind, a conflicting row by the fields that
- * differ, and a self-check problem with its figures masked, since all three can carry the
- * account's own balances.
+ * differ, and a self-check problem and a held-out row's reason with their figures masked, since
+ * all of them can carry the account's own balances or amounts.
  */
 import type { AccountType, PrismaClient } from "@prisma/client";
+import { StalePreview } from "@/lib/import/statement-commit";
 import { previewStatementUpload, type AccountRequest, type StatementPreview } from "@/lib/import/statements";
 import { UploadError } from "@/lib/import/upload";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
@@ -84,7 +88,8 @@ export function printPreview(preview: StatementPreview, showFigures: boolean, pr
   if (preview.timeZone) print(`  times in: ${preview.timeZone}`);
   for (const account of preview.accounts) print(`  account:  ${account.status}, ${account.institution}${account.accountType ? `, ${account.accountType}` : ""}`);
   print(`  rows:     ${counts.rows} (new ${counts.new}, already imported ${counts.duplicate}, conflict ${counts.conflict}, invalid ${counts.invalid}), held out ${counts.heldOut}`);
-  for (const [reason, count] of tally(preview.heldOut.map((row) => row.reason))) print(`    held out x${count}: ${reason}`);
+  // A reason can quote the row's figures (a trade's proceeds against its quantity times price).
+  for (const [reason, count] of tally(preview.heldOut.map((row) => (showFigures ? row.reason : maskFigures(row.reason))))) print(`    held out x${count}: ${reason}`);
   if (preview.heldOut.length < counts.heldOut) print(`    (${counts.heldOut - preview.heldOut.length} more held-out rows are not listed in a preview)`);
   const problemRows = preview.rows.filter((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID");
   const messages = problemRows.flatMap((row) => row.messages).map((message) => (showFigures ? message : problemWithoutFigures(message)));
@@ -191,6 +196,12 @@ export async function importStatementFiles(
       try {
         batch = await commitImportBatch(prisma, vault, preview.id, { acceptSelfCheckFailure: options.acceptSelfCheckFailure, expect: "NEW_OR_DUPLICATE" });
       } catch (error) {
+        if (error instanceof StalePreview) {
+          // Another import committed or rolled back since the preview changed what it decided.
+          await discardStagedImportBatch(prisma, vault, preview.id);
+          stop(`the ledger changed since the preview: ${error.message}`);
+          break;
+        }
         if (!(error instanceof CommitRefused)) throw error;
         await discardStagedImportBatch(prisma, vault, preview.id);
         stop(`the ledger changed since the preview, and ${error.problems.length === 1 ? "a row" : `${error.problems.length} rows`} would not go in as previewed (${error.problems.slice(0, 3).join("; ")})`);

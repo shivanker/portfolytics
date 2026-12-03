@@ -20,6 +20,7 @@ import path from "node:path";
 import { Decimal } from "@/lib/decimal";
 import { getFormat } from "@/lib/import/formats";
 import { checkIbkrStatementChain, parseIbkrStatement, type IbkrStatementResult } from "@/lib/import/ibkr-statement";
+import { operatorErrorText, UsageError } from "@/lib/script-errors";
 
 const USAGE = "Usage: check-ibkr-statement.ts --file <statement.csv> [--file <next.csv> ...] [--time-zone <IANA zone>] [--rows]";
 
@@ -40,9 +41,14 @@ function tally(values: string[]): string {
 
 /** Checks one file and prints what it found; returns its parse for the chain, and whether it is a complete record. */
 function checkFile(filePath: string, zoneArg: string | undefined): { result: IbkrStatementResult; ok: boolean } {
-  const content = fs.readFileSync(filePath, "utf8");
+  let content: string;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    throw new UsageError(`Cannot read the file ${filePath}`);
+  }
   const format = getFormat("ibkr-activity-statement")!;
-  if (!format.detect(content, path.basename(filePath))) throw new Error(`${path.basename(filePath)}: not an Interactive Brokers activity statement`);
+  if (!format.detect(content, path.basename(filePath))) throw new UsageError(`${path.basename(filePath)}: not an Interactive Brokers activity statement`);
   const timeZone = zoneArg ?? format.defaultTimeZone ?? undefined;
   const parsed = format.parse(content, timeZone ? { timeZone } : {});
   const { transactions } = parsed;
@@ -103,7 +109,7 @@ function checkFile(filePath: string, zoneArg: string | undefined): { result: Ibk
 
 function main() {
   const files = args("file");
-  if (!files.length) throw new Error(USAGE);
+  if (!files.length) throw new UsageError(USAGE);
   const zoneArg = arg("time-zone");
   const checked = files.map((file, index) => {
     if (index > 0) console.log("");
@@ -137,6 +143,7 @@ function main() {
 try {
   main();
 } catch (error) {
-  console.error(error instanceof Error ? error.message : error);
+  // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+  console.error(operatorErrorText(error));
   process.exitCode = 1;
 }
