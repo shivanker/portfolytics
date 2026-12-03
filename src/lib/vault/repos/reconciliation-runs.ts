@@ -6,7 +6,8 @@
  * Stored layout. Plaintext: `id`, `userId`, `status`, `asOf`, and `createdAt`. Sealed in
  * `payload`: the tolerance and every item (account, the broker snapshot set that supplied the
  * evidence or null when there was none, instrument or currency, kind, ledger and broker
- * quantities or amounts, their deltas, and the item's status), plus authenticated copies of
+ * quantities or amounts, their deltas, the item's status, and the day the ledger was taken as
+ * of), plus authenticated copies of
  * `status` and `asOf`. The items used to be a child table; folding them into the payload hides
  * which instruments and accounts a run compared. Each item still names the exact snapshot set
  * it used, so a result can be traced to its evidence (docs/PLAN.md "Transparency").
@@ -40,7 +41,18 @@ const itemPayload = z
     brokerAmount: zFiniteDecimal.nullable(),
     deltaQuantity: zFiniteDecimal.nullable(),
     deltaAmount: zFiniteDecimal.nullable(),
-    status: z.nativeEnum(ReconciliationStatus)
+    status: z.nativeEnum(ReconciliationStatus),
+    /**
+     * Which ledger the evidence was compared with: the account's rows dated up to the end of this
+     * UTC day (`YYYY-MM-DD`, the evidence's own day), or null for the present ledger when the
+     * evidence had no usable date. Absent on an item without evidence, and on runs stored before
+     * the comparison was dated.
+     */
+    ledgerThrough: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullable()
+      .optional()
   })
   .strict();
 
@@ -82,6 +94,7 @@ export type NewReconciliationItem = {
   deltaQuantity?: Decimal.Value | null;
   deltaAmount?: Decimal.Value | null;
   status: ReconciliationStatus;
+  ledgerThrough?: string | null;
 };
 
 const SELECT = { id: true, userId: true, status: true, asOf: true, payload: true, createdAt: true } as const;
@@ -109,7 +122,8 @@ function itemOf(item: NewReconciliationItem): VaultReconciliationItem {
     brokerAmount: storedNumericOrNull(item.brokerAmount, "Broker amount"),
     deltaQuantity: storedNumericOrNull(item.deltaQuantity, "Delta quantity"),
     deltaAmount: storedNumericOrNull(item.deltaAmount, "Delta amount"),
-    status: item.status
+    status: item.status,
+    ...(item.ledgerThrough === undefined ? {} : { ledgerThrough: item.ledgerThrough })
   };
 }
 

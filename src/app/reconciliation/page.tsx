@@ -38,6 +38,12 @@ function formatOptionalMoney(value: unknown, currency?: string | null) {
   return value === null || value === undefined ? "-" : formatMoney(value, currency);
 }
 
+/** Which ledger an item was compared with: its evidence's day, or the present ledger. */
+function ledgerAsOf(through: string | null | undefined) {
+  if (through) return `End of ${through} (UTC)`;
+  return through === null ? "Now (the evidence has no usable date)" : "Now";
+}
+
 export default async function ReconciliationPage() {
   const { user, vault } = await requirePageSession();
   const ledgerRows = loadTransactions(prisma, vault);
@@ -69,7 +75,8 @@ export default async function ReconciliationPage() {
           <div>
             <h1 className="text-3xl font-semibold">Reconciliation</h1>
             <p className="mt-2 text-slate-600">
-              Compare ledger-derived positions and cash against broker snapshots.
+              Compare ledger-derived positions and cash against broker snapshots, each as of the
+              end of its snapshot&apos;s day.
             </p>
           </div>
           <RunReconciliationButton />
@@ -92,6 +99,7 @@ export default async function ReconciliationPage() {
                 <th className="px-5 py-3">Ledger</th>
                 <th className="px-5 py-3">Broker</th>
                 <th className="px-5 py-3">Delta</th>
+                <th className="px-5 py-3">Ledger as of</th>
               </tr>
             </thead>
             <tbody>
@@ -121,12 +129,13 @@ export default async function ReconciliationPage() {
                       ? formatOptionalMoney(item.deltaAmount, item.currency)
                       : formatOptionalDecimal(item.deltaQuantity, 6)}
                   </td>
+                  <td className="px-5 py-3">{ledgerAsOf(item.ledgerThrough)}</td>
                 </tr>
                 );
               })}
               {!latest ? (
                 <tr>
-                  <td className="px-5 py-8 text-center text-slate-500" colSpan={6}>
+                  <td className="px-5 py-8 text-center text-slate-500" colSpan={7}>
                     No reconciliation run yet.
                   </td>
                 </tr>

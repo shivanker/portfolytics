@@ -2,7 +2,8 @@ import type { PrismaClient } from "@prisma/client";
 import { ReconciliationItemKind, ReconciliationStatus } from "@prisma/client";
 import { D, Decimal, isEffectivelyZero } from "@/lib/decimal";
 import { withAccounts } from "@/lib/ledger/accounts";
-import { getLedgerHoldings } from "@/lib/ledger/holdings";
+import { computeLedgerHoldings, loadLedgerInputs, type LedgerCash, type LedgerHolding } from "@/lib/ledger/holdings";
+import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
 import { latestCompleteSets, type VaultSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { createReconciliationRun, latestReconciliationRun, type VaultReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
@@ -25,10 +26,79 @@ type ReconciliationDraft = {
   deltaQuantity?: Decimal;
   deltaAmount?: Decimal;
   status: ReconciliationStatus;
+  ledgerThrough?: string | null;
 };
 
-export async function runReconciliation(prisma: PrismaClient, vault: VaultContext) {
-  const ledger = await getLedgerHoldings(prisma, vault);
+const DAY_MS = 86_400_000;
+
+/**
+ * The instant a piece of evidence's ledger ends: the end of its UTC day, so every row dated that
+ * day counts and none dated later does. The day, not the instant: a row from a source that gives
+ * only a date carries a nominal time of day, and the broker's report already shows it (as
+ * `compareBrokerSnapshotFile` takes a snapshot file). Null when the evidence has no usable date:
+ * not a real instant, or a day after today's (UTC), which the broker cannot have seen; such
+ * evidence is compared with the present ledger, and its items say so.
+ */
+export function evidenceCutoff(asOf: Date, now: Date): number | null {
+  const time = asOf.getTime();
+  if (!Number.isFinite(time)) return null;
+  const dayEnd = Math.floor(time / DAY_MS) * DAY_MS + DAY_MS;
+  return dayEnd > Math.floor(now.getTime() / DAY_MS) * DAY_MS + DAY_MS ? null : dayEnd;
+}
+
+type AccountLedger = { holdings: LedgerHolding[]; cash: LedgerCash[]; through: string | null };
+
+/**
+ * Each account's holdings and cash as of a piece of evidence (`ledgerAt`), and as of now
+ * (`present`). Accounts step independently, so an account's rows alone give its figures on any
+ * day; each account and cutoff is replayed once and kept for this run only.
+ */
+function ledgerViews(rows: ReadonlyArray<{ input: LedgerTransactionInput; tradeDate: Date }>, now: Date) {
+  const present = computeLedgerHoldings(rows.map((row) => row.input));
+  const byAccount = new Map<string, Array<{ input: LedgerTransactionInput; tradeDate: Date }>>();
+  for (const row of rows) {
+    const list = byAccount.get(row.input.accountId);
+    if (list) list.push(row);
+    else byAccount.set(row.input.accountId, [row]);
+  }
+  const replayed = new Map<string, AccountLedger>();
+  return {
+    present,
+    ledgerAt(accountId: string, asOf: Date): AccountLedger {
+      const cutoff = evidenceCutoff(asOf, now);
+      if (cutoff === null) {
+        return { holdings: present.holdings.filter((h) => h.accountId === accountId), cash: present.cash.filter((c) => c.accountId === accountId), through: null };
+      }
+      const key = `${accountId}|${cutoff}`;
+      let view = replayed.get(key);
+      if (!view) {
+        const own = (byAccount.get(accountId) ?? []).filter((row) => row.tradeDate.getTime() < cutoff);
+        const at = computeLedgerHoldings(own.map((row) => row.input));
+        view = { holdings: at.holdings, cash: at.cash, through: new Date(cutoff - DAY_MS).toISOString().slice(0, 10) };
+        replayed.set(key, view);
+      }
+      return view;
+    }
+  };
+}
+
+/**
+ * Compares each account's newest complete broker evidence with the ledger as of that evidence:
+ * the account's rows dated up to the end of the evidence's UTC day, per domain (positions and
+ * cash can come from sets of different dates). A row dated after the evidence is not a
+ * difference, and a difference on the evidence's day is not hidden by a later row. Evidence
+ * without a usable date (`evidenceCutoff`) is compared with the present ledger, and each of its
+ * items records which ledger it was compared with (`ledgerThrough`). Accounts without evidence
+ * show their present figures as STALE.
+ */
+export async function runReconciliation(prisma: PrismaClient, vault: VaultContext, opts: { now?: Date } = {}) {
+  const now = opts.now ?? new Date();
+  const { transactions, inputs } = await loadLedgerInputs(prisma, vault);
+  const views = ledgerViews(
+    inputs.map((input, index) => ({ input, tradeDate: transactions[index].tradeDate })),
+    now
+  );
+  const ledger = views.present;
   // Newest complete set per account, positions and cash chosen independently, on the
   // authenticated as-of time (then creation time, then id). Accounts in id order.
   const byAccount = (sets: Map<string, VaultSnapshotSet>) => [...sets.values()].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
@@ -43,11 +113,8 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
   const cashSetsByAccount = new Map(latestCashSets.map((set) => [set.accountId, set]));
 
   for (const set of latestPositionSets) {
-    const ledgerByInstrument = new Map(
-      ledger.holdings
-        .filter((holding) => holding.accountId === set.accountId)
-        .map((holding) => [holding.instrumentId, holding])
-    );
+    const asOfSet = views.ledgerAt(set.accountId, set.asOf);
+    const ledgerByInstrument = new Map(asOfSet.holdings.map((holding) => [holding.instrumentId, holding]));
 
     // A broker can report one security as several positions (two trading lines of one ISIN, in
     // different currencies); the ledger holds it as one instrument, so their quantities add up.
@@ -65,6 +132,7 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
       items.push({
         accountId: set.accountId,
         brokerSnapshotSetId: set.id,
+        ledgerThrough: asOfSet.through,
         instrumentId: broker.instrumentId,
         kind: ReconciliationItemKind.POSITION,
         ledgerQuantity,
@@ -80,6 +148,7 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
       items.push({
         accountId: set.accountId,
         brokerSnapshotSetId: set.id,
+        ledgerThrough: asOfSet.through,
         instrumentId: missingBroker.instrumentId,
         kind: ReconciliationItemKind.POSITION,
         ledgerQuantity: missingBroker.quantity,
@@ -104,11 +173,8 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
   }
 
   for (const set of latestCashSets) {
-    const ledgerByCurrency = new Map(
-      ledger.cash
-        .filter((cash) => cash.accountId === set.accountId)
-        .map((cash) => [cash.currency, cash])
-    );
+    const asOfSet = views.ledgerAt(set.accountId, set.asOf);
+    const ledgerByCurrency = new Map(asOfSet.cash.map((cash) => [cash.currency, cash]));
 
     for (const broker of set.cashBalances) {
       const ledgerCash = ledgerByCurrency.get(broker.currency);
@@ -119,6 +185,7 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
       items.push({
         accountId: set.accountId,
         brokerSnapshotSetId: set.id,
+        ledgerThrough: asOfSet.through,
         kind: ReconciliationItemKind.CASH,
         currency: broker.currency,
         ledgerAmount,
@@ -134,6 +201,7 @@ export async function runReconciliation(prisma: PrismaClient, vault: VaultContex
       items.push({
         accountId: set.accountId,
         brokerSnapshotSetId: set.id,
+        ledgerThrough: asOfSet.through,
         kind: ReconciliationItemKind.CASH,
         currency: missingBroker.currency,
         ledgerAmount: missingBroker.balance,

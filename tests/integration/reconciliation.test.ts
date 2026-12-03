@@ -146,6 +146,7 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const run = await runReconciliation(prisma, user.vault);
 
     expect(run.status).toBe("STALE");
+    expect(run.items.every((item) => item.ledgerThrough === undefined)).toBe(true);
     expect(run.items).toHaveLength(2);
     expect(run.items).toEqual(
       expect.arrayContaining([
@@ -213,6 +214,63 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     expect(omitted?.ledgerQuantity?.toString()).toBe("5");
     expect(omitted?.brokerQuantity?.toString()).toBe("0");
     expect(omitted?.deltaQuantity?.toString()).toBe("5");
+  });
+
+  it("compares dated evidence with the ledger as of the end of its own day, per domain", async () => {
+    const { user, account } = await createContext("dated@example.com");
+    const fund = await createInstrument("DATED");
+    const row = (day: string, fields: { type: TransactionType; quantity?: string; amount: string; key: string }) =>
+      seedTransaction(prisma, user.vault, {
+        accountId: account.id,
+        instrumentId: fields.quantity ? fund.id : null,
+        source: TransactionSource.MANUAL,
+        type: fields.type,
+        tradeDate: new Date(`${day}T15:00:00.000Z`),
+        currency: "GBP",
+        quantity: fields.quantity ?? null,
+        amount: fields.amount,
+        dedupKey: fields.key,
+      });
+    // Monday: 8 shares and 100 in cash. Tuesday: 2 more shares, and 50 more cash.
+    await row("2026-08-03", { type: TransactionType.ADJUSTMENT, quantity: "8", amount: "0", key: "mon-shares" });
+    await row("2026-08-03", { type: TransactionType.DEPOSIT, amount: "100", key: "mon-cash" });
+    await row("2026-08-04", { type: TransactionType.ADJUSTMENT, quantity: "2", amount: "0", key: "tue-shares" });
+    await row("2026-08-04", { type: TransactionType.DEPOSIT, amount: "50", key: "tue-cash" });
+    // The broker saw 10 shares on Monday (the ledger then held 8: a difference that Tuesday's row
+    // must not hide), and 150 in cash on Tuesday evening (which the ledger agrees with).
+    const positions = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-03T09:00:00.000Z"),
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: fund.id, quantity: "10" }],
+    });
+    const cash = await seedSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-04T20:00:00.000Z"),
+      positionsComplete: false,
+      cashComplete: true,
+      cashBalances: [{ currency: "GBP", balance: "150" }],
+    });
+
+    const run = await runReconciliation(prisma, user.vault, { now: new Date("2026-08-20T12:00:00.000Z") });
+    const position = run.items.find((item) => item.kind === "POSITION")!;
+    expect(position).toMatchObject({ brokerSnapshotSetId: positions.id, status: "MISMATCHED", ledgerThrough: "2026-08-03" });
+    expect(position.ledgerQuantity?.toString()).toBe("8");
+    expect(position.deltaQuantity?.toString()).toBe("-2");
+    const cashItem = run.items.find((item) => item.kind === "CASH")!;
+    expect(cashItem).toMatchObject({ brokerSnapshotSetId: cash.id, status: "MATCHED", ledgerThrough: "2026-08-04" });
+    expect(cashItem.ledgerAmount?.toString()).toBe("150");
+    expect(run.status).toBe("MISMATCHED");
+
+    // Evidence dated after today has no usable date: it is compared with the present ledger,
+    // and says so.
+    const early = await runReconciliation(prisma, user.vault, { now: new Date("2026-08-02T12:00:00.000Z") });
+    expect(early.items.find((item) => item.kind === "POSITION")).toMatchObject({ status: "MATCHED", ledgerThrough: null });
+    // The stored run reads back with the same day.
+    expect((await latestPresentedRun(prisma, user.vault))?.items.map((item) => item.ledgerThrough)).toEqual(early.items.map((item) => item.ledgerThrough));
   });
 
   it("adds up broker positions that are one instrument", async () => {
