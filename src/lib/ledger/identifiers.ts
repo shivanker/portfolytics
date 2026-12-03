@@ -190,19 +190,47 @@ type IdentityText = {
 };
 
 /**
- * Checks every field of an instrument identity that can reach the shared catalogue: symbol, ISIN,
- * and name (`checkInstrumentText`), CUSIP and FIGI by shape and check digit (compared upper-cased,
- * as resolution stores them), exchange, currency, and asset type by their code shapes, and every
- * alias that names the canonical identifiers or a catalogue broker (`aliasProblem`). An alias of
- * a broker outside the catalogue never reaches a shared row (resolution drops it), so it is not
- * checked here; a caller that must refuse it checks `aliasProblem` itself.
+ * An identity with its text fields in the one form the catalogue looks up, attaches, and stores:
+ * the symbol and name trimmed, the ISIN, CUSIP, and FIGI trimmed and upper-cased, and a field
+ * that is empty after that absent. Every other field (exchange, currency, asset type, aliases) has
+ * no normal form and is kept, and checked, exactly as given.
  */
-export function checkInstrumentIdentity(identity: IdentityText): { ok: true } | { ok: false; reason: string } {
+export function normalizeInstrumentIdentity<T extends IdentityText>(identity: T): T {
+  const text = (value: string | undefined) => value?.trim() || undefined;
+  const code = (value: string | undefined) => value?.trim().toUpperCase() || undefined;
+  const normalized: Record<string, unknown> = { ...identity };
+  for (const [field, value] of [
+    ["symbol", text(identity.symbol)],
+    ["name", text(identity.name)],
+    ["isin", code(identity.isin)],
+    ["cusip", code(identity.cusip)],
+    ["figi", code(identity.figi)]
+  ] as const) {
+    if (value === undefined) delete normalized[field];
+    else normalized[field] = value;
+  }
+  return normalized as T;
+}
+
+/**
+ * Checks every field of an instrument identity that can reach the shared catalogue: symbol, ISIN,
+ * and name (`checkInstrumentText`), CUSIP and FIGI by shape and check digit, exchange, currency,
+ * and asset type by their code shapes, and every alias that names the canonical identifiers or a
+ * catalogue broker (`aliasProblem`). An alias of a broker outside the catalogue never reaches a
+ * shared row (resolution drops it), so it is not checked here; a caller that must refuse it checks
+ * `aliasProblem` itself.
+ *
+ * What is checked is the normalised identity (`normalizeInstrumentIdentity`), and that identity is
+ * returned: the catalogue looks up, attaches, and stores exactly the text that passed, never the
+ * text as given (a symbol or name with surrounding white space, a line break at the end of a name).
+ */
+export function checkInstrumentIdentity<T extends IdentityText>(input: T): { ok: true; identity: T } | { ok: false; reason: string } {
+  const identity = normalizeInstrumentIdentity(input);
   const text = checkInstrumentText({ symbol: identity.symbol, isin: identity.isin, name: identity.name });
   if (!text.ok) return text;
-  const cusip = identity.cusip?.trim().toUpperCase() || undefined;
+  const cusip = identity.cusip;
   if (cusip !== undefined && !isCusip(cusip)) return { ok: false, reason: `The CUSIP "${cusip.slice(0, 40)}" is not a valid CUSIP (9 characters ending in a check digit that agrees)` };
-  const figi = identity.figi?.trim().toUpperCase() || undefined;
+  const figi = identity.figi;
   if (figi !== undefined && !isValidFigi(figi)) return { ok: false, reason: `The FIGI "${figi.slice(0, 40)}" is not a valid FIGI (12 characters ending in a check digit that agrees)` };
   if (identity.exchange !== undefined && identity.exchange !== "" && !isExchangeCode(identity.exchange)) {
     return { ok: false, reason: `The exchange "${identity.exchange.slice(0, 40)}" is not an exchange code (upper-case letters and digits)` };
@@ -218,5 +246,5 @@ export function checkInstrumentIdentity(identity: IdentityText): { ok: true } | 
     const problem = aliasProblem(alias);
     if (problem) return { ok: false, reason: problem };
   }
-  return { ok: true };
+  return { ok: true, identity };
 }

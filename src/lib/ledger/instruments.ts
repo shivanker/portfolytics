@@ -1,5 +1,5 @@
 import type { Instrument, Prisma, PrismaClient } from "@prisma/client";
-import { checkInstrumentIdentity } from "@/lib/ledger/identifiers";
+import { checkInstrumentIdentity, normalizeInstrumentIdentity } from "@/lib/ledger/identifiers";
 import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 
@@ -142,14 +142,22 @@ function knownStrongValues(
  *   (WP22, review finding 2).
  * - Strong identifiers that disagree with what the instrument already holds are CONTRADICTORY,
  *   except on an instrument found by a contract id alone, where they are left off (above).
+ * - A catalogue broker's own alias (its ticker) that belongs to another instrument than the one
+ *   found is CONTRADICTORY, however the instrument was found: the broker says it is a different
+ *   security. A canonical symbol another instrument holds is no conflict (two listings may share
+ *   a bare ticker); it is only left unattached. A contract id is covered by the rules above.
+ *
+ * The identity is looked up in its normalised form (`normalizeInstrumentIdentity`), the form
+ * `resolveInstrument` stores.
  *
  * `aliasesToAttach` on RESOLVED is every alias of the identity no instrument holds yet, less those
  * left off.
  */
 export async function findInstrumentByIdentity(
   prisma: DbClient,
-  identity: InstrumentIdentity,
+  given: InstrumentIdentity,
 ): Promise<InstrumentLookup> {
+  const identity = normalizeInstrumentIdentity(given);
   const strongAliases = directStrongAliases(identity);
   const strongKeys = new Set(strongAliases.map(aliasKey));
   const aliases = instrumentAliases(identity);
@@ -253,6 +261,15 @@ export async function findInstrumentByIdentity(
     }
   }
 
+  // A catalogue broker's ticker is that broker's own name for one security: when another
+  // instrument holds it, the identity names two securities, whichever identifier found this one.
+  const brokerConflicts = aliasMatches.filter(
+    (match) => match.source !== "canonical" && !strongKeys.has(aliasKey(match)) && !contractKeys.has(aliasKey(match)) && match.instrumentId !== instrumentId,
+  );
+  if (brokerConflicts.length) {
+    return { status: "CONTRADICTORY", fields: [...new Set(brokerConflicts.map((match) => match.aliasType))] };
+  }
+
   const instrument = await prisma.instrument.findUniqueOrThrow({
     where: { id: instrumentId },
     select: {
@@ -334,9 +351,47 @@ export function isRetryableInstrumentResolutionError(error: unknown) {
  * can be written there, and every alias, must be of its shape (`checkInstrumentIdentity`; formats
  * already hold such rows out; this covers every other caller, and corrections and profiles).
  */
-function assertCatalogueIdentity(identity: InstrumentIdentity) {
+function assertCatalogueIdentity(identity: InstrumentIdentity): InstrumentIdentity {
   const checked = checkInstrumentIdentity(identity);
   if (!checked.ok) throw Object.assign(new Error(`${checked.reason}, so it is not added to the instrument catalogue.`), { status: 400 });
+  return checked.identity;
+}
+
+/** The strong identifiers market-data resolution searches by (`figiJobFor`, `isinSearchFor`). */
+const MARKET_IDENTIFIER_FIELDS = ["isin", "figi"] as const;
+
+/**
+ * The market identifier kinds (ISIN, FIGI) among `attached` that the instrument had no value of
+ * before, neither as a column nor as a canonical alias. Read before the aliases are attached.
+ */
+async function newMarketIdentifiers(prisma: Prisma.TransactionClient, instrumentId: string, attached: InstrumentAliasInput[]) {
+  const kinds = MARKET_IDENTIFIER_FIELDS.filter((field) => attached.some((alias) => alias.source === "canonical" && alias.aliasType === field));
+  if (!kinds.length) return [];
+  const instrument = await prisma.instrument.findUniqueOrThrow({
+    where: { id: instrumentId },
+    select: {
+      isin: true,
+      cusip: true,
+      figi: true,
+      aliases: { where: { source: "canonical", aliasType: { in: [...strongIdentifierFields] } }, select: { aliasType: true, aliasValue: true } },
+    },
+  });
+  return kinds.filter((field) => knownStrongValues(instrument, field).size === 0);
+}
+
+/**
+ * Makes the instrument's market link due for resolution (`linkIsDue`) once its identifiers have
+ * improved: a link resolved before the catalogue knew an ISIN or FIGI was found without it, and a
+ * RESOLVED link is otherwise never looked at again. The retry day becomes the day the link was
+ * last checked, which is already past for any later run and tells no one anything new; a MANUAL
+ * or NO_MARKET_DATA decision is left alone.
+ */
+async function markMarketLinkDue(prisma: Prisma.TransactionClient, instrumentId: string) {
+  await prisma.$executeRaw`
+    UPDATE "InstrumentMarketLink" SET "nextAttemptAt" = "checkedAt"
+    WHERE "instrumentId" = ${instrumentId}
+      AND "status" NOT IN ('MANUAL', 'NO_MARKET_DATA')
+      AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" > "checkedAt")`;
 }
 
 function unfindableInstrumentError() {
@@ -350,10 +405,11 @@ function unfindableInstrumentError() {
 
 export async function resolveInstrument(
   prisma: Prisma.TransactionClient,
-  identity: InstrumentIdentity | undefined,
+  given: InstrumentIdentity | undefined,
 ): Promise<Instrument | null> {
-  if (!identity) return null;
-  assertCatalogueIdentity(identity);
+  if (!given) return null;
+  // Everything below uses the identity that passed the check, in the form it was checked in.
+  const identity = assertCatalogueIdentity(given);
 
   const initial = await findInstrumentByIdentity(prisma, identity);
   if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError();
@@ -361,6 +417,7 @@ export async function resolveInstrument(
     throw contradictoryInstrumentError(initial.fields);
   }
   if (initial.status === "RESOLVED") {
+    const improved = await newMarketIdentifiers(prisma, initial.instrumentId, initial.aliasesToAttach);
     const inserted = await attachAliases(
       prisma,
       initial.instrumentId,
@@ -369,6 +426,7 @@ export async function resolveInstrument(
     if (inserted.length !== initial.aliasesToAttach.length) {
       throw retryInstrumentResolution();
     }
+    if (improved.length) await markMarketLinkDue(prisma, initial.instrumentId);
     return prisma.instrument.findUniqueOrThrow({
       where: { id: initial.instrumentId },
     });
