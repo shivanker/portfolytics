@@ -377,7 +377,8 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     expect(ids).toHaveLength(2);
     const second = ids.find((id) => id !== first)!;
     expect(await aliasesOf(first)).toEqual(["canonical/symbol/WPRU:NYSE", `ibkr/conid/${RU.first}`]);
-    expect(await aliasesOf(second)).toEqual([`ibkr/conid/${RU.second}`]);
+    // The symbol stays with the first; the second carries the marker that the symbol names two instruments (review finding 1).
+    expect(await aliasesOf(second)).toEqual(["canonical/symbol-shared/WPRU:NYSE", `ibkr/conid/${RU.second}`]);
     // Each contract id finds its own instrument again.
     await expect(findInstrumentByIdentity(prisma, reused)).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
     await expect(
@@ -423,6 +424,51 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     await expect(
       findInstrumentByIdentity(prisma, { symbol: "WPXA", isin: XA.isin, aliases: [{ source: "schwab", aliasType: "symbol", aliasValue: "WPXA" }] })
     ).resolves.toMatchObject({ status: "RESOLVED", instrumentId: xa.id });
+  });
+
+  it("refuses a row that names an instrument only by a ticker two instruments claim, and says the row needs its ISIN (review finding 1)", async () => {
+    // Trading 212 names one share WPOT; a later file names another share, by its own ISIN, WPOT too.
+    await importT212(t212(RT.isin, "WPOT", "WP22 Other Corp", "wp22-ot"));
+    await importT212(t212(AB.isin, "WPOT", "WP22 Reused Corp", "wp22-ab"));
+    const [first] = await instrumentsWithIsin(RT.isin);
+    const [second] = await instrumentsWithIsin(AB.isin);
+    expect(second.id).not.toBe(first.id);
+    expect(await aliasesOf(first.id)).toContain("trading212/symbol/WPOT");
+    expect(await aliasesOf(second.id)).not.toContain("trading212/symbol/WPOT");
+
+    // The broker's ticker alone, or the bare symbol alone, cannot say which of the two a row is.
+    const held = { source: "trading212", aliasType: "symbol", aliasValue: "WPOT" };
+    for (const tickerOnly of [{ symbol: "WPOT", aliases: [held] }, { symbol: "WPOT" }, { symbol: "WPOT", aliases: [held], name: "WP22 Reused Corp" }] satisfies InstrumentIdentity[]) {
+      const lookup = await findInstrumentByIdentity(prisma, tickerOnly);
+      expect(lookup).toMatchObject({ status: "AMBIGUOUS", sharedTicker: "WPOT" });
+      expect(lookup.status === "AMBIGUOUS" && [...lookup.instrumentIds].sort()).toEqual([first.id, second.id].sort());
+      await expect(prisma.$transaction((tx) => resolveInstrument(tx, tickerOnly))).rejects.toMatchObject({
+        status: 409,
+        message: expect.stringMatching(/ticker WPOT .*needs its ISIN/)
+      });
+    }
+
+    // A file whose row gives the ticker and a blank ISIN is refused at the commit and writes nothing.
+    const preview = await previewStatementUpload(prisma, vault, {
+      content: t212("", "WPOT", "WP22 Reused Corp", "wp22-blank"),
+      fileName: "t212-blank.csv",
+      account: { mode: "new", name: `Trading 212 blank ${userCounter}`, currency: "USD" }
+    });
+    await expect(commitImportBatch(prisma, vault, preview.id)).rejects.toMatchObject({ status: 409, message: expect.stringContaining("WPOT") });
+    expect((await listLedger(prisma, vault)).filter((tx) => tx.type === "BUY").map((tx) => tx.instrumentId).sort()).toEqual([first.id, second.id].sort());
+
+    // A row that carries the ISIN resolves as before, on a first pass and a replay.
+    for (let pass = 0; pass < 2; pass += 1) {
+      const toSecond = { symbol: "WPOT", isin: AB.isin, aliases: [held] };
+      const toFirst = { symbol: "WPOT", isin: RT.isin, aliases: [held] };
+      await expect(findInstrumentByIdentity(prisma, toSecond)).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second.id });
+      await expect(findInstrumentByIdentity(prisma, toFirst)).resolves.toMatchObject({ status: "RESOLVED", instrumentId: first.id });
+      await expect(prisma.$transaction((tx) => resolveInstrument(tx, toSecond))).resolves.toMatchObject({ id: second.id });
+      await expect(prisma.$transaction((tx) => resolveInstrument(tx, toFirst))).resolves.toMatchObject({ id: first.id });
+    }
+    // A ticker no other instrument claims still resolves alone.
+    await importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-xa"));
+    await expect(findInstrumentByIdentity(prisma, { symbol: XA.symbol, aliases: [{ ...held, aliasValue: XA.symbol }] })).resolves.toMatchObject({ status: "RESOLVED" });
   });
 
   it("makes a new instrument for an unknown ISIN or contract id whose broker ticker another holds, and finds it again on a replay", async () => {
