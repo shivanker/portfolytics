@@ -21,9 +21,12 @@ import { TransferDecisionKind, type PrismaClient } from "@prisma/client";
 import { addDays, daysBetween, toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import type { Decimal } from "@/lib/decimal";
+import { settledCash, type SettledCash } from "@/lib/ledger/settlement";
 import type { VaultContext } from "@/lib/vault/context";
+import { listAccounts } from "@/lib/vault/repos/accounts";
 import {
   deleteTransferDecisions,
+  ensureTransferLinkEnds,
   findPairDecisions,
   insertTransferDismissals,
   insertTransferLinks,
@@ -52,13 +55,28 @@ export type CashRow = {
   currency: string;
   /** As the ledger holds it: positive for a deposit, negative for a withdrawal. */
   amount: Decimal;
+  /**
+   * The cash the row moved, signed, in the currency it settled in (`settledCash` with the row's
+   * account, as the ledger stepper and the valuation count it). This, not `currency` and
+   * `amount`, is what two ends of one transfer must agree on: a row with a broker's rate can
+   * settle in its account's currency.
+   */
+  settled: SettledCash;
   dedupKey: string;
 };
 
-type LedgerRow = { id: string; accountId: string; type: string; tradeDate: Date; currency: string; amount: Decimal; dedupKey: string };
+/** What settling a row needs to know of its account. */
+export type TransferAccount = { currency: string | null; institutionSlug: string };
+
+type LedgerRow = { id: string; accountId: string; type: string; tradeDate: Date; currency: string; amount: Decimal; fxRate: Decimal | null; dedupKey: string };
+
+/** The cash a row moved, as the stepper settles it with the row's account. */
+export function settledLeg(row: Pick<LedgerRow, "currency" | "amount" | "fxRate">, account: TransferAccount | undefined): SettledCash {
+  return settledCash(row, account ? { currency: account.currency, institutionSlug: account.institutionSlug } : {});
+}
 
 /** The ledger's rows as transfer review reads them, in ledger order. */
-export function cashRowsOf(rows: readonly LedgerRow[], timeZone: string): CashRow[] {
+export function cashRowsOf(rows: readonly LedgerRow[], timeZone: string, accounts: ReadonlyMap<string, TransferAccount>): CashRow[] {
   const out: CashRow[] = [];
   for (const row of rows) {
     out.push({
@@ -69,6 +87,7 @@ export function cashRowsOf(rows: readonly LedgerRow[], timeZone: string): CashRo
       tradeDate: row.tradeDate,
       currency: row.currency,
       amount: row.amount,
+      settled: settledLeg(row, accounts.get(row.accountId)),
       dedupKey: row.dedupKey
     });
   }
@@ -91,8 +110,10 @@ export const TRANSFER_PROBLEMS = [
   "SAME_ACCOUNT",
   "CURRENCIES_DIFFER",
   "AMOUNTS_DIFFER",
+  "SETTLEMENT_DIFFERS",
   "ROW_IN_ANOTHER_LINK",
-  "NOT_VALUED"
+  "NOT_VALUED",
+  "LINK_AND_DISMISSAL"
 ] as const;
 export type TransferProblem = (typeof TRANSFER_PROBLEMS)[number];
 
@@ -105,26 +126,35 @@ export const TRANSFER_PROBLEM_TEXT: Record<TransferProblem, string> = {
   SAME_ACCOUNT: "Both rows are in the same account.",
   CURRENCIES_DIFFER: "The two rows are in different currencies.",
   AMOUNTS_DIFFER: "The amounts no longer match.",
+  SETTLEMENT_DIFFERS:
+    "The two rows state the same amount, but one was converted at a broker's rate, so they moved different cash; a transfer cannot represent that.",
   ROW_IN_ANOTHER_LINK: "One of its rows is an end of another recorded transfer.",
-  NOT_VALUED: "The valuation could not value one of its rows in your base currency."
+  NOT_VALUED: "The valuation could not value one of its rows in your base currency.",
+  LINK_AND_DISMISSAL: "This pair was also marked as not a transfer before one decision per pair was enforced; unlink it or record it again."
 };
 
-type PairSide = { type: string; accountId: string; currency: string; amount: Decimal };
+type PairSide = { type: string; accountId: string; currency: string; amount: Decimal; settled: SettledCash };
 
 /**
  * Why two rows are not the two ends of one transfer, or null when they are: a withdrawal and a
- * deposit of the same amount in the same currency in two different accounts. The dates are the
+ * deposit in two different accounts that moved the same cash, compared as each row settled
+ * (`settled`: the currency and amount the ledger stepper and the valuation count), so a link
+ * removes exactly the money that left one account and arrived in the other. Rows that state the
+ * same amount and currency but settled differently (one was converted at a broker's rate) are
+ * a conversion the transfer model cannot represent: `SETTLEMENT_DIFFERS`. The dates are the
  * user's call (a broker may date the arrival first). Checked when a link is recorded and again
  * every time the valuation is built: a row keeps its name when it is rolled back and
  * re-imported, so a link can outlive a correction to its amount.
  */
 export function transferPairProblem(out: PairSide, arrived: PairSide): TransferProblem | null {
-  if (out.type !== "WITHDRAWAL" || !out.amount.lt(0)) return "NOT_A_WITHDRAWAL";
-  if (arrived.type !== "DEPOSIT" || !arrived.amount.gt(0)) return "NOT_A_DEPOSIT";
+  if (out.type !== "WITHDRAWAL" || !out.amount.lt(0) || !out.settled.amount.lt(0)) return "NOT_A_WITHDRAWAL";
+  if (arrived.type !== "DEPOSIT" || !arrived.amount.gt(0) || !arrived.settled.amount.gt(0)) return "NOT_A_DEPOSIT";
   if (out.accountId === arrived.accountId) return "SAME_ACCOUNT";
-  if (out.currency !== arrived.currency) return "CURRENCIES_DIFFER";
-  if (!arrived.amount.eq(out.amount.negated())) return "AMOUNTS_DIFFER";
-  return null;
+  const settledCurrency = out.settled.currency === arrived.settled.currency;
+  if (settledCurrency && arrived.settled.amount.eq(out.settled.amount.negated())) return null;
+  // The rows say the same money but moved different cash: a conversion, not a transfer.
+  if (out.currency === arrived.currency && arrived.amount.eq(out.amount.negated())) return "SETTLEMENT_DIFFERS";
+  return settledCurrency ? "AMOUNTS_DIFFER" : "CURRENCIES_DIFFER";
 }
 
 // ---------------------------------------------------------------------------
@@ -171,25 +201,83 @@ export type SuggestionOptions = {
 
 const byDateThenId = (a: CashRow, b: CashRow) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-/** Same currency and the same magnitude: the rows that can be two ends of one transfer. */
-const amountKey = (row: CashRow) => `${row.currency}|${row.amount.abs().toFixed()}`;
+/** The same settled currency and magnitude: the rows that can be two ends of one transfer. */
+const amountKey = (row: CashRow) => `${row.settled.currency}|${row.settled.amount.abs().toFixed()}`;
 
-/** One side's rows of one currency and magnitude, by date then id, with each account's dates. */
-type Side = { rows: CashRow[]; dates: LocalDate[]; byAccount: Map<string, LocalDate[]> };
+/**
+ * One side's rows of one settled currency and magnitude, by date then id, with each account's
+ * dates, and for each row where the run of rows of its account that it starts ends (`runEnd[i]`:
+ * the first index after `i` in another account), so a scan skips an account's rows together.
+ */
+type Side = { rows: CashRow[]; dates: LocalDate[]; byAccount: Map<string, LocalDate[]>; runEnd: Int32Array };
 
 function sides(rows: CashRow[]): Map<string, Side> {
   const out = new Map<string, Side>();
   for (const row of [...rows].sort(byDateThenId)) {
     const key = amountKey(row);
     let side = out.get(key);
-    if (!side) out.set(key, (side = { rows: [], dates: [], byAccount: new Map() }));
+    if (!side) out.set(key, (side = { rows: [], dates: [], byAccount: new Map(), runEnd: new Int32Array(0) }));
     side.rows.push(row);
     side.dates.push(row.date);
     const own = side.byAccount.get(row.accountId);
     if (own) own.push(row.date);
     else side.byAccount.set(row.accountId, [row.date]);
   }
+  for (const side of out.values()) {
+    const n = side.rows.length;
+    side.runEnd = new Int32Array(n);
+    for (let i = n - 1; i >= 0; i--) side.runEnd[i] = i + 1 < n && side.rows[i + 1].accountId === side.rows[i].accountId ? side.runEnd[i + 1] : i + 1;
+  }
   return out;
+}
+
+/**
+ * The deposits of one side still free for the one-to-one matching, as a segment tree whose
+ * every node holds which account its free rows are in (`NONE` when it has none, `MIXED` when
+ * they are in more than one). `first` finds the oldest free row in a window that is not in the
+ * withdrawal's account by descending only into nodes that hold one, so a run of free rows in
+ * that account, however long and however interleaved with taken rows, costs a logarithm, not a
+ * scan.
+ */
+class FreeDeposits {
+  private static readonly NONE = -1;
+  private static readonly MIXED = -2;
+  private readonly size: number;
+  private readonly tree: Int32Array;
+
+  constructor(accountCodes: Int32Array) {
+    let size = 1;
+    while (size < accountCodes.length) size *= 2;
+    this.size = size;
+    this.tree = new Int32Array(2 * size).fill(FreeDeposits.NONE);
+    this.tree.set(accountCodes, size);
+    for (let node = size - 1; node >= 1; node--) this.tree[node] = FreeDeposits.merge(this.tree[2 * node], this.tree[2 * node + 1]);
+  }
+
+  private static merge(a: number, b: number): number {
+    if (a === FreeDeposits.NONE) return b;
+    if (b === FreeDeposits.NONE || a === b) return a;
+    return FreeDeposits.MIXED;
+  }
+
+  /** The first free index in [from, to) whose account is not `exclude`, or -1. */
+  first(from: number, to: number, exclude: number): number {
+    const search = (node: number, lo: number, hi: number): number => {
+      const value = this.tree[node];
+      if (hi <= from || lo >= to || value === FreeDeposits.NONE || value === exclude) return -1;
+      if (hi - lo === 1) return lo;
+      const mid = (lo + hi) >>> 1;
+      const left = search(2 * node, lo, mid);
+      return left !== -1 ? left : search(2 * node + 1, mid, hi);
+    };
+    return from >= to ? -1 : search(1, 0, this.size);
+  }
+
+  take(index: number): void {
+    let node = this.size + index;
+    this.tree[node] = FreeDeposits.NONE;
+    for (node >>>= 1; node >= 1; node >>>= 1) this.tree[node] = FreeDeposits.merge(this.tree[2 * node], this.tree[2 * node + 1]);
+  }
 }
 
 /** The first index whose date is on or after `date` (`after`: strictly after). */
@@ -207,16 +295,19 @@ function bound(dates: readonly LocalDate[], date: LocalDate, after = false): num
 const countBetween = (dates: readonly LocalDate[] | undefined, from: LocalDate, to: LocalDate) => (dates ? bound(dates, to, true) - bound(dates, from) : 0);
 
 /**
- * Pairs that look like one movement of money: a withdrawal, and a deposit of the same amount in
- * the same currency into a different account, dated from the withdrawal's day to `maxDays`
+ * Pairs that look like one movement of money: a withdrawal, and a deposit that settled the same
+ * amount in the same currency (`CashRow.settled`) into a different account, dated from the withdrawal's day to `maxDays`
  * after it. Rows that are already an end of a recorded link are left out, and so is every pair
  * the user dismissed (each row may still pair with another). Listed in order of the withdrawal
  * (date, then id) and then the deposit, at most `limit` of them.
  *
- * The candidates are never all built: deposits are indexed by currency, amount, and date, each
- * row's number of candidates is counted from the index (less those in its own account and those
- * dismissed), and the one-to-one matching walks each withdrawal's window skipping deposits
- * already taken. Memory is linear in the rows plus the limit, however many rows share an amount.
+ * The candidates are never all built: deposits are indexed by settled currency, amount, and
+ * date, each row's number of candidates is counted from the index (less those in its own
+ * account and those dismissed), the one-to-one matching finds each withdrawal's deposit in a
+ * segment tree of the free deposits that skips taken ones and those in the withdrawal's account
+ * together, and listing skips each run of same-account deposits at once. Memory is linear in
+ * the rows plus the limit, however many rows share an amount, and no step rescans an account's
+ * deposits per withdrawal.
  */
 export function findTransferPairs(rows: readonly CashRow[], opts: SuggestionOptions = {}): TransferSuggestions {
   const maxDays = opts.maxDays ?? TRANSFER_SUGGESTION_MAX_DAYS;
@@ -272,31 +363,29 @@ export function findTransferPairs(rows: readonly CashRow[], opts: SuggestionOpti
     }
   }
 
-  // The default choice: each withdrawal, oldest first, takes the oldest deposit still free.
-  // `next` skips taken deposits (union-find with path halving), per side.
-  const nextFree = new Map<Side, Int32Array>();
-  const find = (next: Int32Array, i: number) => {
-    while (next[i] !== i) {
-      next[i] = next[next[i]];
-      i = next[i];
-    }
-    return i;
+  // The default choice: each withdrawal, oldest first, takes the oldest deposit still free in
+  // another account (`FreeDeposits`, per side).
+  const accountCode = new Map<string, number>();
+  const codeOf = (accountId: string) => {
+    let code = accountCode.get(accountId);
+    if (code === undefined) accountCode.set(accountId, (code = accountCode.size));
+    return code;
   };
-  const preferredOf = new Map<string, string>();
+  const freeOf = new Map<Side, FreeDeposits>();
+  const preferredOf = new Map<string, CashRow>();
   for (const out of withdrawals) {
     const window = windows.get(out.id);
     if (!window) continue;
     const { side, lo, hi } = window;
-    let next = nextFree.get(side);
-    if (!next) {
-      next = Int32Array.from({ length: side.rows.length + 1 }, (_, i) => i);
-      nextFree.set(side, next);
-    }
-    for (let i = find(next, lo); i < hi; i = find(next, i + 1)) {
+    let free = freeOf.get(side);
+    if (!free) freeOf.set(side, (free = new FreeDeposits(Int32Array.from(side.rows, (row) => codeOf(row.accountId)))));
+    const own = codeOf(out.accountId);
+    // Only a dismissed pair is passed over here, at most once per dismissal of this withdrawal.
+    for (let i = free.first(lo, hi, own); i !== -1; i = free.first(i + 1, hi, own)) {
       const arrived = side.rows[i];
-      if (arrived.accountId === out.accountId || isDismissed(out, arrived)) continue;
-      preferredOf.set(out.id, arrived.id);
-      next[i] = i + 1;
+      if (isDismissed(out, arrived)) continue;
+      preferredOf.set(out.id, arrived);
+      free.take(i);
       break;
     }
   }
@@ -306,7 +395,7 @@ export function findTransferPairs(rows: readonly CashRow[], opts: SuggestionOpti
     out,
     in: arrived,
     daysApart: daysBetween(out.date, arrived.date),
-    preferred: preferredOf.get(out.id) === arrived.id,
+    preferred: preferredOf.get(out.id)?.id === arrived.id,
     alternatives: (uses.get(out.id) ?? 1) - 1 + (uses.get(arrived.id) ?? 1) - 1
   });
   for (const out of withdrawals) {
@@ -314,15 +403,20 @@ export function findTransferPairs(rows: readonly CashRow[], opts: SuggestionOpti
     const window = windows.get(out.id);
     if (!window) continue;
     if (opts.preferredOnly) {
-      const id = preferredOf.get(out.id);
-      const arrived = id === undefined ? undefined : window.side.rows.slice(window.lo, window.hi).find((row) => row.id === id);
+      const arrived = preferredOf.get(out.id);
       if (arrived) listed.push(suggestion(out, arrived));
       continue;
     }
-    for (let i = window.lo; i < window.hi && listed.length < limit; i++) {
-      const arrived = window.side.rows[i];
-      if (arrived.accountId === out.accountId || isDismissed(out, arrived)) continue;
-      listed.push(suggestion(out, arrived));
+    const { side, lo, hi } = window;
+    for (let i = lo; i < hi && listed.length < limit; ) {
+      const arrived = side.rows[i];
+      // A run of deposits into the withdrawal's own account is skipped at once.
+      if (arrived.accountId === out.accountId) {
+        i = side.runEnd[i];
+        continue;
+      }
+      if (!isDismissed(out, arrived)) listed.push(suggestion(out, arrived));
+      i += 1;
     }
   }
   return { listed, total, toReview: preferredOf.size };
@@ -384,16 +478,20 @@ export function reviewTransfers(
   const byKey = new Map(rows.map((row) => [rowKey(row), row]));
   const linked = new Set<string>();
   const dismissed = new Map<string, readonly [TransferRowName, TransferRowName]>();
+  for (const decision of decisions) {
+    if (decision.kind === TransferDecisionKind.DISMISSAL) dismissed.set(pairKey(decision.out, decision.in), [decision.out, decision.in]);
+  }
   const links: LinkReview[] = [];
   for (const decision of decisions) {
-    if (decision.kind === TransferDecisionKind.DISMISSAL) {
-      dismissed.set(pairKey(decision.out, decision.in), [decision.out, decision.in]);
-      continue;
-    }
+    if (decision.kind !== TransferDecisionKind.LINK) continue;
     const out = byKey.get(rowKey(decision.out)) ?? null;
     const arrived = byKey.get(rowKey(decision.in)) ?? null;
     let problem: TransferProblem | null = !out ? "OUT_ROW_MISSING" : !arrived ? "IN_ROW_MISSING" : transferPairProblem(out, arrived);
-    // The database refuses a row as an end of two links; checked here too, first link wins.
+    // A pair is one decision. One holding a link and a dismissal (both stored before that rule,
+    // or by code without it) is the user's word both ways: reported and not applied.
+    if (!problem && dismissed.has(pairKey(decision.out, decision.in))) problem = "LINK_AND_DISMISSAL";
+    // A row is an end of one link. Where links stored before that rule share a row, the oldest
+    // holds it (as `ensureTransferLinkEnds` reserves it) and the others are not applied.
     if (!problem && (linked.has(rowKey(decision.out)) || linked.has(rowKey(decision.in)))) problem = "ROW_IN_ANOTHER_LINK";
     linked.add(rowKey(decision.out));
     linked.add(rowKey(decision.in));
@@ -484,12 +582,14 @@ export async function recordTransferDecisions(
     await hooks.afterLock?.();
     const rows = await getTransactions(tx, vault, named);
     if (named.some((id) => rows.get(id)?.accountId !== first.get(id)!.accountId)) throw notFound();
+    const accounts = accountIds.length ? new Map((await listAccounts(tx, vault)).map((account) => [account.id, account])) : new Map<string, TransferAccount>();
+    const side = (row: VaultTransaction) => ({ ...row, settled: settledLeg(row, accounts.get(row.accountId)) });
 
     const checked = (pairs: TransferPairRequest[]) =>
       pairs.map((pair) => {
         const out = rows.get(pair.outTransactionId)!;
         const arrived = rows.get(pair.inTransactionId)!;
-        const problem = transferPairProblem(out, arrived);
+        const problem = transferPairProblem(side(out), side(arrived));
         if (problem) throw statusError(`These rows are not one transfer: ${TRANSFER_PROBLEM_TEXT[problem]}`, 409);
         return { out: endOf(out), in: endOf(arrived) };
       });
@@ -497,6 +597,9 @@ export async function recordTransferDecisions(
     const dismissals = checked(request.dismiss);
     const unlinked = await deleteTransferDecisions(tx, vault, TransferDecisionKind.LINK, request.unlink);
     if (unlinked !== new Set(request.unlink).size) throw statusError("A recorded transfer to unlink was not found", 404);
+    // The end rows the inserts below rely on, brought up to date: every stored link's rows
+    // reserved (also links written without them), and the ends just unlinked passed on.
+    await ensureTransferLinkEnds(tx, vault);
 
     const replaced: string[] = [];
     for (const pair of links) {

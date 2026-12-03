@@ -24,6 +24,7 @@ function row(accountId: string, date: string, amount: string, currency = "USD"):
     tradeDate: new Date(`${date}T12:00:00.000Z`),
     currency,
     amount: value,
+    settled: { currency, amount: value },
     dedupKey: `e:${sequence}`
   };
 }
@@ -121,7 +122,7 @@ describe("findTransferPairs at scale", () => {
       latest.setUTCDate(latest.getUTCDate() + maxDays);
       for (const i of ins) {
         if (i.date < o.date || i.date > latest.toISOString().slice(0, 10)) continue;
-        if (i.accountId === o.accountId || i.currency !== o.currency || !i.amount.eq(o.amount.negated()) || skip.has(`${o.id}>${i.id}`)) continue;
+        if (i.accountId === o.accountId || i.settled.currency !== o.settled.currency || !i.settled.amount.eq(o.settled.amount.negated()) || skip.has(`${o.id}>${i.id}`)) continue;
         pairs.push([o, i]);
       }
     }
@@ -187,6 +188,63 @@ describe("findTransferPairs at scale", () => {
   });
 });
 
+describe("findTransferPairs without rescans", () => {
+  it("skips a withdrawal's own account's deposits together, however many share its window", () => {
+    // 30,000 withdrawals from one account and 30,000 deposits into it, one day, and a single
+    // deposit into another account that every withdrawal may pair with. Walking the window
+    // deposit by deposit would visit the account's own deposits once per withdrawal.
+    const rows: CashRow[] = [];
+    for (let k = 0; k < 30_000; k++) rows.push(row("a", "2025-03-03", "-50.00", "GBP"), row("a", "2025-03-03", "50.00", "GBP"));
+    const other = row("b", "2025-03-04", "50.00", "GBP");
+    rows.push(other);
+    const started = Date.now();
+    const found = findTransferPairs(rows, { limit: 500 });
+    const preferred = findTransferPairs(rows, { preferredOnly: true, limit: Number.POSITIVE_INFINITY });
+    // The old window walk took about a minute here; the index takes well under a second.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(found).toMatchObject({ total: 30_000, toReview: 1 });
+    expect(found.listed).toHaveLength(500);
+    expect(found.listed.every((p) => p.in.id === other.id)).toBe(true);
+    expect(preferred.listed.map((p) => [p.out.id, p.in.id])).toEqual([[found.listed[0].out.id, other.id]]);
+  });
+});
+
+describe("settled legs", () => {
+  const T212 = { currency: "GBP", institutionSlug: "trading212" };
+  const IBKR = { currency: "GBP", institutionSlug: "interactive-brokers" };
+  const ledgerRow = (id: string, accountId: string, amount: string, currency: string, fxRate: string | null = null) => ({
+    id,
+    accountId,
+    type: D(amount).lt(0) ? "WITHDRAWAL" : "DEPOSIT",
+    tradeDate: new Date("2025-03-03T12:00:00.000Z"),
+    currency,
+    amount: D(amount),
+    fxRate: fxRate === null ? null : D(fxRate),
+    dedupKey: `s:${id}`
+  });
+  const accounts = new Map([
+    ["t212", T212],
+    ["ibkr", IBKR],
+    ["other", IBKR]
+  ]);
+
+  it("compares the cash each row moved, as its account settles it, not the amount it states", () => {
+    // A dollar withdrawal that settled in pounds at the broker's rate (640 / 1.25 = 512).
+    const [out, dollars, pounds] = cashRowsOf(
+      [ledgerRow("w", "t212", "-640", "USD", "1.25"), ledgerRow("d1", "ibkr", "640", "USD"), ledgerRow("d2", "other", "512", "GBP")],
+      "UTC",
+      accounts
+    );
+    expect(out.settled).toEqual({ currency: "GBP", amount: D("-512") });
+    // The same stated amount moved different cash: a conversion the model cannot represent.
+    expect(transferPairProblem(out, dollars)).toBe("SETTLEMENT_DIFFERS");
+    expect(transferPairProblem(out, pounds)).toBeNull();
+    expect(suggestTransferPairs([out, dollars, pounds]).map((p) => p.in.id)).toEqual(["d2"]);
+    const link = decision(TransferDecisionKind.LINK, out, dollars);
+    expect(reviewTransfers([out, dollars, pounds], [link]).links.map((l) => l.problem)).toEqual(["SETTLEMENT_DIFFERS"]);
+  });
+});
+
 describe("transferPairProblem", () => {
   const out = row("a", "2025-03-03", "-640.00");
   it("accepts a withdrawal and an equal deposit in another account", () => {
@@ -231,7 +289,7 @@ describe("reviewTransfers", () => {
     expect(gone.links.map((l) => l.problem)).toEqual(["OUT_ROW_MISSING"]);
     expect(reviewTransfers([out], [link]).links.map((l) => l.problem)).toEqual(["IN_ROW_MISSING"]);
     expect(applicableLinks(gone)).toEqual([]);
-    const corrected = { ...arrived, amount: D("604.00") };
+    const corrected = { ...arrived, amount: D("604.00"), settled: { currency: arrived.currency, amount: D("604.00") } };
     const changed = reviewTransfers([out, corrected], [link]);
     expect(changed.links.map((l) => l.problem)).toEqual(["AMOUNTS_DIFFER"]);
     expect(applicableLinks(changed)).toEqual([]);
@@ -244,11 +302,26 @@ describe("reviewTransfers", () => {
     const arrived = row("b", "2025-03-05", "640.00");
     const link = decision(TransferDecisionKind.LINK, out, arrived);
     // As the ledger loader gives them, read through cashRowsOf.
-    const ledger = (rows: CashRow[]) => cashRowsOf(rows.map(({ date: _date, ...rest }) => rest), "UTC");
+    const ledger = (rows: CashRow[]) => cashRowsOf(rows.map(({ date: _date, settled: _settled, ...rest }) => ({ ...rest, fxRate: null })), "UTC", new Map());
     expect(reviewTransfers(ledger([{ ...out, type: "FEE" }, arrived]), [link]).links.map((l) => l.problem)).toEqual(["NOT_A_WITHDRAWAL"]);
     expect(reviewTransfers(ledger([out, { ...arrived, type: "DIVIDEND" }]), [link]).links.map((l) => l.problem)).toEqual(["NOT_A_DEPOSIT"]);
     // Rows of other types are never suggested.
     expect(suggestTransferPairs(ledger([{ ...out, type: "FEE" }, arrived]), { maxDays: 4 })).toEqual([]);
+  });
+
+  it("reports a pair that holds both a link and a dismissal, and does not apply it", () => {
+    const out = row("a", "2025-03-03", "-640.00");
+    const arrived = row("b", "2025-03-05", "640.00");
+    const link = decision(TransferDecisionKind.LINK, out, arrived);
+    const dismissal = decision(TransferDecisionKind.DISMISSAL, out, arrived);
+    for (const decisions of [
+      [link, dismissal],
+      [dismissal, link]
+    ]) {
+      const review = reviewTransfers([out, arrived], decisions);
+      expect(review.links.map((l) => l.problem)).toEqual(["LINK_AND_DISMISSAL"]);
+      expect(applicableLinks(review)).toEqual([]);
+    }
   });
 
   it("applies only the first of two links that share a row", () => {

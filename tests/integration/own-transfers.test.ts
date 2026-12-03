@@ -10,7 +10,7 @@
  * Linked, both accounts: deposits 1000, withdrawals 0, value 1000 throughout.
  * Either account alone is the same linked or not.
  */
-import { AccountType, PrismaClient, RawPayloadKind, TransactionSource, TransferDecisionKind } from "@prisma/client";
+import { AccountType, PrismaClient, RawPayloadKind, TransactionSource, TransactionType, TransferDecisionKind } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -39,8 +39,9 @@ import { decodeSummary } from "@/lib/valuation/snapshot";
 import { readSnapshotBlobs, readSnapshotState, readStoredTransferSummary, transfersToReviewAfter } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
 import { deleteAccountIfEmpty, listAccounts } from "@/lib/vault/repos/accounts";
-import { getTransferLink, listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
+import { getTransferLink, insertTransferDismissals, insertTransferLinks, listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 import { resetReferenceData } from "./helpers/reference-data";
+import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
@@ -83,9 +84,13 @@ async function seed(email = "transfers-a@example.test", toCsv = TO_CSV): Promise
 
 const rebuild = (vault: VaultContext) => rebuildValuation(prisma, vault, { now: NOW });
 
-async function section(vault: VaultContext, opts: { limit?: number } = {}) {
+async function section(vault: VaultContext, opts: { linkLimit?: number; suggestionLimit?: number } = {}) {
+  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), await listAccounts(prisma, vault), opts);
+}
+
+async function cashRows(vault: VaultContext) {
   const accounts = await listAccounts(prisma, vault);
-  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), new Map(accounts.map((a) => [a.id, a.name])), opts);
+  return cashRowsOf(await loadTransactions(prisma, vault), "Europe/London", new Map(accounts.map((a) => [a.id, a])));
 }
 
 /** Approves the section's preferred suggestions, as the page's "Approve selected" does. */
@@ -485,6 +490,99 @@ describe.sequential("transfer decisions under change and concurrency, against Po
     expect((await rebuild(s.vault)).status).toBe("SKIPPED_UNCHANGED");
   });
 
+  /** A user whose "From" withdrawal is linked to the "To" deposit, then rolled back and re-imported as a deposit under the same name. */
+  async function flippedLink(email: string) {
+    const { vault } = await createVaultUser(prisma, { email });
+    await prisma.institution.upsert({ where: { slug: BROKER }, create: { slug: BROKER, name: "Transfer Broker" }, update: {} });
+    const fromBatch = await importCsv(vault, { name: "From", key: `${email}:from` }, FROM_CSV);
+    await importCsv(vault, { name: "To", key: `${email}:to` }, TO_CSV);
+    await importCsv(vault, { name: "Third", key: `${email}:third` }, [HEADER, row("Withdrawal", "2024-01-02", "400", "tr-third-out")].join("\n"));
+    const accounts = new Map((await listAccounts(prisma, vault)).map((a) => [a.name, a.id]));
+    const first = await loadTransactions(prisma, vault);
+    await recordTransferDecisions(prisma, vault, {
+      approve: [{ outTransactionId: first.find((t) => t.accountId === accounts.get("From") && t.type === "WITHDRAWAL")!.id, inTransactionId: first.find((t) => t.accountId === accounts.get("To"))!.id }],
+      dismiss: [],
+      unlink: []
+    });
+    const [link] = await listTransferDecisions(prisma, vault, TransferDecisionKind.LINK);
+    await rollbackImportBatch(prisma, vault, fromBatch.id);
+    await importCsv(vault, { name: "From", key: `${email}:from` }, [HEADER, row("Deposit", "2024-01-02", "1000", "tr-paid-in"), row("Deposit", "2024-01-03", "400", "tr-sent")].join("\n"));
+    const second = await loadTransactions(prisma, vault);
+    return {
+      vault,
+      link,
+      corrected: second.find((t) => t.accountId === accounts.get("From") && t.amount.eq(400))!,
+      thirdOut: second.find((t) => t.accountId === accounts.get("Third"))!
+    };
+  }
+  const endsOf = async (decisionId: string) => prisma.transferLinkEnd.count({ where: { decisionId } });
+
+  it("reserves the rows of a link stored without end rows before relying on them, so another link cannot take one in the other role", async () => {
+    const s = await flippedLink("transfers-legacy-ends@example.test");
+    // As a release that predates the end rows leaves a link it records.
+    await prisma.transferLinkEnd.deleteMany({ where: { userId: s.vault.userId } });
+    await expect(
+      recordTransferDecisions(prisma, s.vault, { approve: [{ outTransactionId: s.thirdOut.id, inTransactionId: s.corrected.id }], dismiss: [], unlink: [] })
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await listTransferDecisions(prisma, s.vault, TransferDecisionKind.LINK)).toHaveLength(1);
+    // Any request that records something brings the end rows up to date and keeps them.
+    await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [] });
+    expect(await endsOf(s.link.id)).toBe(2);
+  });
+
+  it("gives a row two stored links share to the older, and to the other once the older is unlinked", async () => {
+    const s = await flippedLink("transfers-legacy-shared@example.test");
+    // A second link that names the corrected row in the other role, stored as a release without
+    // end rows could store it.
+    await prisma.transferLinkEnd.deleteMany({ where: { userId: s.vault.userId } });
+    const [newer] = await insertTransferLinks(prisma, s.vault, [
+      {
+        out: { accountId: s.thirdOut.accountId, dedupKey: s.thirdOut.dedupKey, tradeDate: s.thirdOut.tradeDate, currency: s.thirdOut.currency, amount: s.thirdOut.amount },
+        in: { accountId: s.corrected.accountId, dedupKey: s.corrected.dedupKey, tradeDate: s.corrected.tradeDate, currency: s.corrected.currency, amount: s.corrected.amount }
+      }
+    ]);
+    await prisma.transferLinkEnd.deleteMany({ where: { userId: s.vault.userId } });
+
+    await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [] });
+    // The older link holds the shared row; the newer only its other row, and is not applied.
+    expect([await endsOf(s.link.id), await endsOf(newer)]).toEqual([2, 1]);
+    const shared = await section(s.vault);
+    expect(shared.links.find((l) => l.id === newer)).toMatchObject({ status: "NOT_APPLIED", problem: expect.stringMatching(/another recorded transfer/) });
+
+    // Unlinking the older passes the row to the newer, which now applies.
+    await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [s.link.id] });
+    expect(await endsOf(newer)).toBe(2);
+    expect((await section(s.vault)).links.map((l) => [l.id, l.problem])).toEqual([[newer, null]]);
+  });
+
+  it("reports a pair stored with both a link and a dismissal, and the valuation does not apply it", async () => {
+    const s = await seed("transfers-link-and-dismissal@example.test");
+    const pair = await pairIds(s.vault, s.to);
+    await recordTransferDecisions(prisma, s.vault, { approve: [pair], dismiss: [], unlink: [] });
+    const [link] = await listTransferDecisions(prisma, s.vault, TransferDecisionKind.LINK);
+    // A dismissal of the same pair, as code without the one-decision rule could store it.
+    await insertTransferDismissals(prisma, s.vault, [{ out: link.out, in: link.in }]);
+    expect((await rebuild(s.vault)).status).toBe("BUILT");
+    expect((await storedTransfers(s.vault)).transfers).toEqual([]);
+    expect((await section(s.vault)).links).toEqual([expect.objectContaining({ id: link.id, status: "NOT_APPLIED", problem: expect.stringMatching(/marked as not a transfer/) })]);
+  });
+
+  it("refuses a pair whose rows state the same money but settled different cash", async () => {
+    const email = "transfers-settled@example.test";
+    const { vault } = await createVaultUser(prisma, { email });
+    await prisma.institution.upsert({ where: { slug: "trading212" }, create: { slug: "trading212", name: "Trading 212" }, update: {} });
+    await prisma.institution.upsert({ where: { slug: BROKER }, create: { slug: BROKER, name: "Transfer Broker" }, update: {} });
+    const converted = await seedAccount(prisma, vault, { institutionSlug: "trading212", name: "Converted", accountType: AccountType.GIA, currency: "GBP", durableKey: "trading212:settled" });
+    const dollars = await seedAccount(prisma, vault, { institutionSlug: BROKER, name: "Dollars", accountType: AccountType.GIA, currency: "USD", durableKey: `${BROKER}:settled` });
+    // 640 dollars out at 1.25 dollars a pound: 512 pounds left the account.
+    const out = await seedTransaction(prisma, vault, { accountId: converted.id, type: TransactionType.WITHDRAWAL, tradeDate: new Date("2024-01-03T12:00:00.000Z"), currency: "USD", amount: "-640", fxRate: "1.25", dedupKey: "settled-out" });
+    const arrived = await seedTransaction(prisma, vault, { accountId: dollars.id, type: TransactionType.DEPOSIT, tradeDate: new Date("2024-01-04T12:00:00.000Z"), currency: "USD", amount: "640", dedupKey: "settled-in" });
+    await expect(
+      recordTransferDecisions(prisma, vault, { approve: [{ outTransactionId: out.id, inTransactionId: arrived.id }], dismiss: [], unlink: [] })
+    ).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/converted at a broker's rate/) });
+    expect((await section(vault)).suggestionCount).toBe(0);
+  });
+
   it("refuses a row as the withdrawal of one link and the deposit of another (an identity re-imported with the other sign)", async () => {
     const email = "transfers-roles@example.test";
     const { vault } = await createVaultUser(prisma, { email });
@@ -622,16 +720,20 @@ describe.sequential("transfer decisions under change and concurrency, against Po
 
     const before = await section(vault);
     expect([before.suggestions.length, before.suggestionCount, before.toReview]).toEqual([TRANSFER_SECTION_MAX_ROWS, count, count]);
+    // list: no suggestion is listed, and the counts stay whole.
+    const listing = await section(vault, { linkLimit: Number.POSITIVE_INFINITY, suggestionLimit: 0 });
+    expect([listing.suggestions.length, listing.suggestionCount, listing.toReview]).toEqual([0, count, count]);
     // suggest --commit: every preferred pair, a request's worth at a time.
     expect(count).toBeGreaterThan(5 * MAX_TRANSFER_DECISIONS_PER_REQUEST);
-    const outcome = await linkPreferredTransfers(prisma, vault, cashRowsOf(await loadTransactions(prisma, vault), "Europe/London"), await loadTransferDecisions(prisma, vault));
+    const outcome = await linkPreferredTransfers(prisma, vault, await cashRows(vault), await loadTransferDecisions(prisma, vault));
     expect(outcome).toEqual({ linked: count, dismissed: 0, unlinked: 0, undismissed: 0 });
 
     // The page lists the first 500 links; list reads every one.
     const page = await section(vault);
     expect([page.links.length, page.linkCount, page.toReview]).toEqual([TRANSFER_SECTION_MAX_ROWS, count, 0]);
-    const all = await section(vault, { limit: Number.POSITIVE_INFINITY });
+    const all = await section(vault, { linkLimit: Number.POSITIVE_INFINITY, suggestionLimit: 0 });
     expect(all.links).toHaveLength(count);
+    expect(all.suggestions).toEqual([]);
     // unlink finds a link by id whether or not a listing shows it.
     const listed = new Set(page.links.map((l) => l.id));
     const unlisted = all.links.find((l) => !listed.has(l.id))!;

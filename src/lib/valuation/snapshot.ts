@@ -384,8 +384,9 @@ export function transferSummaryOf(review: TransferReview | undefined, result: Pi
       inAccountId: s.in.accountId,
       outDate: s.out.date,
       inDate: s.in.date,
-      currency: s.out.currency,
-      amount: decimalText(s.in.amount, SNAPSHOT_MONEY_DECIMALS),
+      // The money moved, as both rows settled it.
+      currency: s.in.settled.currency,
+      amount: decimalText(s.in.settled.amount, SNAPSHOT_MONEY_DECIMALS),
       preferred: s.preferred
     }))
   };

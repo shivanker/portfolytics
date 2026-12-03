@@ -68,8 +68,14 @@ async function accountNames(vault: VaultContext) {
   return new Map((await listAccounts(prisma, vault)).map((a) => [a.id, a.name]));
 }
 
-async function section(vault: VaultContext, limit: number) {
-  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), await accountNames(vault), { limit });
+async function section(vault: VaultContext, limits: { linkLimit: number; suggestionLimit: number }) {
+  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), await listAccounts(prisma, vault), limits);
+}
+
+/** The ledger's rows as transfer review reads them: each settled with its account. */
+async function cashRows(vault: VaultContext) {
+  const [{ timeZone }, ledger, accounts] = await Promise.all([loadValuationSettings(prisma, vault.userId), loadTransactions(prisma, vault), listAccounts(prisma, vault)]);
+  return cashRowsOf(ledger, timeZone, new Map(accounts.map((a) => [a.id, a])));
 }
 
 /** Records one request, then rebuilds the valuation. */
@@ -86,14 +92,14 @@ async function rebuilt(vault: VaultContext, outcome: TransferDecisionOutcome) {
 
 /** Checks a pair against the ledger as recording it would, without writing. */
 async function checkPair(vault: VaultContext, outId: string, inId: string) {
-  const ledger = await loadTransactions(prisma, vault);
-  const out = ledger.find((tx) => tx.id === outId);
-  const arrived = ledger.find((tx) => tx.id === inId);
+  const rows = await cashRows(vault);
+  const out = rows.find((tx) => tx.id === outId);
+  const arrived = rows.find((tx) => tx.id === inId);
   if (!out || !arrived) throw new UsageError("A row of this pair was not found for this user");
   const problem = transferPairProblem(out, arrived);
   if (problem) throw new UsageError(`These rows are not one transfer: ${TRANSFER_PROBLEM_TEXT[problem]}`);
   const accounts = await accountNames(vault);
-  console.log(`Pair: ${out.tradeDate.toISOString().slice(0, 10)} ${accounts.get(out.accountId)} -> ${arrived.tradeDate.toISOString().slice(0, 10)} ${accounts.get(arrived.accountId)}  ${arrived.amount.toFixed()} ${arrived.currency}`);
+  console.log(`Pair: ${out.date} ${accounts.get(out.accountId)} -> ${arrived.date} ${accounts.get(arrived.accountId)}  ${arrived.settled.amount.toFixed()} ${arrived.settled.currency}`);
 }
 
 async function main() {
@@ -104,14 +110,14 @@ async function main() {
 
   switch (command) {
     case "list": {
-      // Every link, however many.
-      const s = await section(vault, Number.POSITIVE_INFINITY);
+      // Every link, however many; no suggestion is listed (their counts are still whole).
+      const s = await section(vault, { linkLimit: Number.POSITIVE_INFINITY, suggestionLimit: 0 });
       console.log(`Recorded transfers: ${s.linkCount} (${s.notApplied} not applied, ${s.pending} not in the figures yet); dismissed pairs: ${s.dismissed}; to review: ${s.toReview}`);
       for (const link of s.links) console.log(`  ${link.id}  ${leg(link)}  ${link.status === "NOT_APPLIED" ? `NOT APPLIED: ${link.problem}` : STATUS_TEXT[link.status]}`);
       return;
     }
     case "suggest": {
-      const s = await section(vault, TRANSFER_SECTION_MAX_ROWS);
+      const s = await section(vault, { linkLimit: 0, suggestionLimit: TRANSFER_SECTION_MAX_ROWS });
       console.log(`Suggested pairs: ${s.suggestionCount} (${s.toReview} preferred, one per row)${s.suggestionCount > s.suggestions.length ? `; the first ${s.suggestions.length} follow` : ""}`);
       for (const x of s.suggestions) console.log(`  ${x.preferred ? "*" : " "} --out ${x.outTransactionId} --in ${x.inTransactionId}  ${leg(x)}  ${x.daysApart}d${x.alternatives ? `  (${x.alternatives} other matches)` : ""}`);
       if (!commit) {
@@ -119,8 +125,7 @@ async function main() {
         return;
       }
       // Every preferred pair, not only those listed.
-      const { timeZone } = await loadValuationSettings(prisma, vault.userId);
-      const outcome = await linkPreferredTransfers(prisma, vault, cashRowsOf(await loadTransactions(prisma, vault), timeZone), await loadTransferDecisions(prisma, vault));
+      const outcome = await linkPreferredTransfers(prisma, vault, await cashRows(vault), await loadTransferDecisions(prisma, vault));
       await rebuilt(vault, outcome);
       return;
     }

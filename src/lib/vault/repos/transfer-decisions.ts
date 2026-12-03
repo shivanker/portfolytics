@@ -27,7 +27,9 @@
  *
  * Writers serialise on the accounts the decision names (`lockTransferAccounts`), as deleting an
  * account does, so a decision is never recorded for an account being deleted and two requests
- * never decide the same pair at once.
+ * never decide the same pair at once. Before relying on the end rows a writer brings them up to
+ * date (`ensureTransferLinkEnds`): links recorded before the end rows existed, or by code that
+ * did not write them, and an end freed by an unlink are reserved again there.
  */
 import { createHash } from "node:crypto";
 import { Prisma, TransferDecisionKind } from "@prisma/client";
@@ -140,6 +142,37 @@ export function insertTransferLinks(db: Db, vault: VaultContext, pairs: Readonly
 /** Records dismissals; a pair already dismissed is skipped. Returns the ids of the new rows. */
 export function insertTransferDismissals(db: Db, vault: VaultContext, pairs: ReadonlyArray<{ out: TransferEnd; in: TransferEnd }>): Promise<string[]> {
   return insert(db, vault, TransferDecisionKind.DISMISSAL, pairs);
+}
+
+/**
+ * Makes the user's `TransferLinkEnd` rows say what their links say, and returns how many it
+ * wrote: every row named by a link is reserved for the oldest link naming it, in either role
+ * (link ids are made in creation order). Writers call it inside their transaction, after taking
+ * the account lock and deleting any links they unlink, and before inserting new links, so the
+ * reservations they rely on are whole:
+ *
+ * - a link recorded without end rows (by code that predates them, while a deployment is under
+ *   way) gets them, so a later link cannot take its rows in the other role;
+ * - where two links stored before the rule share a row, the older holds it, as the review does:
+ *   the newer is ignored with `ROW_IN_ANOTHER_LINK` (`reviewTransfers`) until one is unlinked;
+ * - when the link holding an end is deleted, the next oldest link naming that row takes it.
+ *
+ * Plaintext indexes and ids only: one statement, no decryption. Two writers running it at once
+ * compute the same assignment, so they agree.
+ */
+export async function ensureTransferLinkEnds(db: Db, vault: VaultContext): Promise<number> {
+  return db.$executeRaw(Prisma.sql`
+    INSERT INTO "TransferLinkEnd" ("userId", "endIndex", "decisionId")
+    SELECT DISTINCT ON ("endIndex") ${vault.userId}, "endIndex", "decisionId" FROM (
+      SELECT "outEndIndex" AS "endIndex", id AS "decisionId", 0 AS "role"
+        FROM "TransferDecision" WHERE "userId" = ${vault.userId} AND "kind" = 'LINK' AND "outEndIndex" IS NOT NULL
+      UNION ALL
+      SELECT "inEndIndex", id, 1
+        FROM "TransferDecision" WHERE "userId" = ${vault.userId} AND "kind" = 'LINK' AND "inEndIndex" IS NOT NULL
+    ) AS ends
+    ORDER BY "endIndex", "decisionId" COLLATE "C", "role"
+    ON CONFLICT ("userId", "endIndex") DO UPDATE SET "decisionId" = EXCLUDED."decisionId"
+      WHERE "TransferLinkEnd"."decisionId" IS DISTINCT FROM EXCLUDED."decisionId"`);
 }
 
 /**

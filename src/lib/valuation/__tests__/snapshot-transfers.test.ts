@@ -72,6 +72,7 @@ describe("transfers in the snapshot", () => {
       tradeDate: new Date(`${date}T12:00:00.000Z`),
       currency: "USD",
       amount: D(amount),
+      settled: { currency: "USD", amount: D(amount) },
       dedupKey: `k-${id}`
     });
     const decision = (id: string) => ({ id, kind: "LINK" as const, createdAt: new Date(0), out: { accountId: "", dedupKey: "", tradeDate: new Date(0), currency: "USD", amount: D(0) }, in: { accountId: "", dedupKey: "", tradeDate: new Date(0), currency: "USD", amount: D(0) } });

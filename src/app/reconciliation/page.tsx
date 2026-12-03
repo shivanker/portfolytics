@@ -60,7 +60,7 @@ export default async function ReconciliationPage() {
     ),
     ledgerRows,
   ]);
-  const transfers = await loadTransferSection(prisma, vault, ledger, new Map(allAccounts.map((account) => [account.id, account.name])));
+  const transfers = await loadTransferSection(prisma, vault, ledger, allAccounts);
   const accounts = allAccounts
     .filter((account) => account.isActive)
     .sort((a, b) => compareNames(a.name, b.name))

@@ -148,8 +148,10 @@ export async function loadValuationInputs(
   // re-imported), or whose rows are no longer a withdrawal and a deposit of the same money (a
   // re-import can correct a row and keep its name), is left out, and the pair counts as money
   // out and in again.
-  const transferReview = reviewTransfers(cashRowsOf(rows, timeZone), decisions);
   const accountById = new Map(accountRows.map((account) => [account.id, account]));
+  const transferAccounts = new Map(accountRows.map((account) => [account.id, { currency: account.currency, institutionSlug: account.institution.slug }]));
+  // Each row's settled cash, as the engine's stepper settles it with the same account.
+  const transferReview = reviewTransfers(cashRowsOf(rows, timeZone, transferAccounts), decisions);
   const referenced = [...new Set(rows.map((row) => row.instrumentId).filter((id): id is string => id !== null))];
   // The instrument catalogue is shared reference data.
   const catalogue = new Map(

@@ -13,6 +13,7 @@ import {
   PositionDaysBlob,
   type AccountSeries,
   type EncodedSnapshot,
+  type SnapshotTransfer,
   type SnapshotTransferSummary
 } from "@/lib/valuation/snapshot";
 import { log, safeError } from "@/lib/log";
@@ -97,8 +98,14 @@ export async function snapshotHasInstrument(db: Db, vault: VaultContext, instrum
   return new PositionDaysBlob(openBlob(vault, stored.buildId, "positionDays", stored.sealed)).index.some((entry) => entry.instrumentId === instrumentId);
 }
 
-/** What the stored build says about transfers: its id, the links it applied, and its transfer summary. */
-export type StoredTransfers = { buildId: string; applied: ReadonlySet<string>; summary: SnapshotTransferSummary | null };
+/**
+ * One link as the stored build applied it: its two accounts, the legs' days, and the money's
+ * settled currency and amount (positive; absent in builds older than engine version 7).
+ */
+export type AppliedTransfer = Pick<SnapshotTransfer, "outAccountId" | "inAccountId" | "outDate" | "inDate" | "currency" | "amount">;
+
+/** What the stored build says about transfers: its id, the links it applied (by id, as applied), and its transfer summary. */
+export type StoredTransfers = { buildId: string; applied: ReadonlyMap<string, AppliedTransfer>; summary: SnapshotTransferSummary | null };
 
 /**
  * The stored build's transfers, or null when there is no build. Opens the summary blob only;
@@ -108,7 +115,11 @@ export async function readStoredTransfers(db: Db, vault: VaultContext): Promise<
   const stored = await readSummaryBlob(db, vault);
   if (!stored) return null;
   const summary = decodeSummary(openBlob(vault, stored.buildId, "summary", stored.sealed));
-  return { buildId: stored.buildId, applied: new Set(summary.transfers.map((t) => t.linkId)), summary: summary.transferSummary };
+  const applied = new Map<string, AppliedTransfer>();
+  for (const t of summary.transfers) {
+    applied.set(t.linkId, { outAccountId: t.outAccountId, inAccountId: t.inAccountId, outDate: t.outDate, inDate: t.inDate, currency: t.currency, amount: t.amount });
+  }
+  return { buildId: stored.buildId, applied, summary: summary.transferSummary };
 }
 
 /**
