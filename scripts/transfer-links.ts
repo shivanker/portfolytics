@@ -8,21 +8,38 @@
  *   npx tsx scripts/transfer-links.ts unlink  --user <email> --id <linkId> [--commit]
  *   npx tsx scripts/transfer-links.ts dismiss --user <email> --out <transactionId> --in <transactionId> [--commit]
  *
- * `list` prints the recorded links (applied, or why not) and the number of dismissed pairs.
- * `suggest` prints every suggested pair; with --commit it links the preferred ones (one per row).
- * `link`, `unlink`, and `dismiss` check the decision and print what it would do; with --commit
- * they record it. Every recorded change is followed by a valuation rebuild.
+ * `list` prints every recorded link (applied, waiting for the valuation, or why not) and the
+ * number of dismissed pairs. `suggest` prints the first suggested pairs and the whole counts;
+ * with --commit it links every preferred pair (one per row), however many, a hundred per
+ * request, then rebuilds once. `link`, `unlink`, and `dismiss` check the decision and print what
+ * it would do; with --commit they record it. Every recorded change is followed by a valuation
+ * rebuild.
+ *
+ * An expected failure (a usage mistake, a failed unlock, a decision the library refuses) prints
+ * its fixed message; anything else prints only its class, code, and location
+ * (`operatorErrorText`), never its message, which could carry a value.
  *
  * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
  * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
  */
-import { TRANSFER_PROBLEM_TEXT, recordTransferDecisions, transferPairProblem, type TransferDecisionRequest } from "@/lib/ledger/transfer-links";
-import { loadTransferSection, type TransferLinkView, type TransferSuggestionView } from "@/lib/ledger/transfer-section";
-import { loadTransactions } from "@/lib/ledger/loader";
+import { loadTransactions, loadTransferDecisions } from "@/lib/ledger/loader";
+import {
+  cashRowsOf,
+  linkPreferredTransfers,
+  recordTransferDecisions,
+  TRANSFER_PROBLEM_TEXT,
+  transferPairProblem,
+  type TransferDecisionOutcome,
+  type TransferDecisionRequest
+} from "@/lib/ledger/transfer-links";
+import { loadTransferSection, TRANSFER_SECTION_MAX_ROWS, type TransferLinkView, type TransferSuggestionView } from "@/lib/ledger/transfer-section";
 import { prisma } from "@/lib/prisma";
+import { operatorErrorText, UsageError } from "@/lib/script-errors";
+import { loadValuationSettings } from "@/lib/valuation/inputs";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault, type VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
+import { getTransferLink } from "@/lib/vault/repos/transfer-decisions";
 
 const COMMANDS = ["list", "suggest", "link", "unlink", "dismiss"] as const;
 type Command = (typeof COMMANDS)[number];
@@ -37,20 +54,32 @@ function arg(name: string): string | undefined {
 
 function required(name: string): string {
   const value = arg(name);
-  if (!value) throw new Error(`--${name} is required\n${USAGE}`);
+  if (!value) throw new UsageError(`--${name} is required\n${USAGE}`);
   return value;
 }
 
-const leg = (row: TransferSuggestionView | TransferLinkView) => `${row.out.date} ${row.out.account} -> ${row.in.date} ${row.in.account}  ${row.amount} ${row.currency}`;
+const amountOf = (row: TransferSuggestionView | TransferLinkView) =>
+  row.amount !== null && row.currency !== null ? `${row.amount} ${row.currency}` : `${row.out.amount} ${row.out.currency} out, ${row.in.amount} ${row.in.currency} in`;
+const leg = (row: TransferSuggestionView | TransferLinkView) => `${row.out.date} ${row.out.account} -> ${row.in.date} ${row.in.account}  ${amountOf(row)}`;
 
-async function section(vault: VaultContext) {
-  const accounts = await listAccounts(prisma, vault);
-  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), new Map(accounts.map((a) => [a.id, a.name])));
+const STATUS_TEXT = { APPLIED: "applied", PENDING: "recorded, valuation pending", UNAVAILABLE: "recorded, valuation unavailable" } as const;
+
+async function accountNames(vault: VaultContext) {
+  return new Map((await listAccounts(prisma, vault)).map((a) => [a.id, a.name]));
 }
 
+async function section(vault: VaultContext, limit: number) {
+  return loadTransferSection(prisma, vault, await loadTransactions(prisma, vault), await accountNames(vault), { limit });
+}
+
+/** Records one request, then rebuilds the valuation. */
 async function record(vault: VaultContext, request: TransferDecisionRequest) {
-  const outcome = await recordTransferDecisions(prisma, vault, request);
-  console.log(`Recorded: linked=${outcome.linked} dismissed=${outcome.dismissed} unlinked=${outcome.unlinked}`);
+  await rebuilt(vault, await recordTransferDecisions(prisma, vault, request));
+}
+
+/** Prints what was recorded, then rebuilds the valuation once. */
+async function rebuilt(vault: VaultContext, outcome: TransferDecisionOutcome) {
+  console.log(`Recorded: linked=${outcome.linked} dismissed=${outcome.dismissed} unlinked=${outcome.unlinked} dismissals replaced=${outcome.undismissed}`);
   const { valuation } = await rebuildAfterLedgerChange(prisma, vault, { backfill: false });
   console.log(`Valuation rebuild: ${valuation.status}${"runId" in valuation && valuation.runId ? ` (run ${valuation.runId})` : ""}`);
 }
@@ -60,37 +89,39 @@ async function checkPair(vault: VaultContext, outId: string, inId: string) {
   const ledger = await loadTransactions(prisma, vault);
   const out = ledger.find((tx) => tx.id === outId);
   const arrived = ledger.find((tx) => tx.id === inId);
-  if (!out || !arrived) throw new Error("A row of this pair was not found for this user");
+  if (!out || !arrived) throw new UsageError("A row of this pair was not found for this user");
   const problem = transferPairProblem(out, arrived);
-  if (problem) throw new Error(`These rows are not one transfer: ${TRANSFER_PROBLEM_TEXT[problem]}`);
-  const accounts = new Map((await listAccounts(prisma, vault)).map((a) => [a.id, a.name]));
+  if (problem) throw new UsageError(`These rows are not one transfer: ${TRANSFER_PROBLEM_TEXT[problem]}`);
+  const accounts = await accountNames(vault);
   console.log(`Pair: ${out.tradeDate.toISOString().slice(0, 10)} ${accounts.get(out.accountId)} -> ${arrived.tradeDate.toISOString().slice(0, 10)} ${accounts.get(arrived.accountId)}  ${arrived.amount.toFixed()} ${arrived.currency}`);
 }
 
 async function main() {
   const command = process.argv[2] as Command;
-  if (!COMMANDS.includes(command)) throw new Error(USAGE);
+  if (!COMMANDS.includes(command)) throw new UsageError(USAGE);
   const commit = process.argv.includes("--commit");
   const { context: vault } = await unlockScriptVault({ prisma });
 
   switch (command) {
     case "list": {
-      const s = await section(vault);
-      console.log(`Recorded transfers: ${s.linkCount} (${s.notApplied} not applied); dismissed pairs: ${s.dismissed}; to review: ${s.toReview}`);
-      for (const link of s.links) console.log(`  ${link.id}  ${leg(link)}  ${link.problem ? `NOT APPLIED: ${link.problem}` : "applied"}`);
+      // Every link, however many.
+      const s = await section(vault, Number.POSITIVE_INFINITY);
+      console.log(`Recorded transfers: ${s.linkCount} (${s.notApplied} not applied, ${s.pending} not in the figures yet); dismissed pairs: ${s.dismissed}; to review: ${s.toReview}`);
+      for (const link of s.links) console.log(`  ${link.id}  ${leg(link)}  ${link.status === "NOT_APPLIED" ? `NOT APPLIED: ${link.problem}` : STATUS_TEXT[link.status]}`);
       return;
     }
     case "suggest": {
-      const s = await section(vault);
-      console.log(`Suggested pairs: ${s.suggestionCount} (${s.toReview} preferred, one per row)`);
+      const s = await section(vault, TRANSFER_SECTION_MAX_ROWS);
+      console.log(`Suggested pairs: ${s.suggestionCount} (${s.toReview} preferred, one per row)${s.suggestionCount > s.suggestions.length ? `; the first ${s.suggestions.length} follow` : ""}`);
       for (const x of s.suggestions) console.log(`  ${x.preferred ? "*" : " "} --out ${x.outTransactionId} --in ${x.inTransactionId}  ${leg(x)}  ${x.daysApart}d${x.alternatives ? `  (${x.alternatives} other matches)` : ""}`);
-      const approve = s.suggestions.filter((x) => x.preferred).map((x) => ({ outTransactionId: x.outTransactionId, inTransactionId: x.inTransactionId }));
       if (!commit) {
-        console.log("Check only. Re-run with --commit to link the preferred pairs (*).");
+        console.log(`Check only. Re-run with --commit to link all ${s.toReview} preferred pairs (*).`);
         return;
       }
-      if (approve.length === 0) return;
-      for (let i = 0; i < approve.length; i += 100) await record(vault, { approve: approve.slice(i, i + 100), dismiss: [], unlink: [] });
+      // Every preferred pair, not only those listed.
+      const { timeZone } = await loadValuationSettings(prisma, vault.userId);
+      const outcome = await linkPreferredTransfers(prisma, vault, cashRowsOf(await loadTransactions(prisma, vault), timeZone), await loadTransferDecisions(prisma, vault));
+      await rebuilt(vault, outcome);
       return;
     }
     case "link":
@@ -106,9 +137,14 @@ async function main() {
     }
     case "unlink": {
       const id = required("id");
-      const link = (await section(vault)).links.find((l) => l.id === id);
-      if (!link) throw new Error("No recorded transfer with this id for this user");
-      console.log(`Link: ${leg(link)}`);
+      // Looked up by id for this user, whatever the number of links.
+      const link = await getTransferLink(prisma, vault, id);
+      if (!link) throw new UsageError("No recorded transfer with this id for this user");
+      const accounts = await accountNames(vault);
+      const name = (accountId: string) => accounts.get(accountId) ?? "Unknown account";
+      console.log(
+        `Link: ${link.out.tradeDate.toISOString().slice(0, 10)} ${name(link.out.accountId)} -> ${link.in.tradeDate.toISOString().slice(0, 10)} ${name(link.in.accountId)}  ${link.in.amount.abs().toFixed()} ${link.in.currency}`
+      );
       if (!commit) {
         console.log("Check only. Re-run with --commit to unlink it.");
         return;
@@ -120,8 +156,8 @@ async function main() {
 }
 
 main()
-  .catch((error) => {
-    console.error(error instanceof Error ? error.message : error);
+  .catch((error: unknown) => {
+    console.error(operatorErrorText(error));
     process.exitCode = 1;
   })
   .finally(() => prisma.$disconnect());
