@@ -242,6 +242,10 @@ const SUMMARY_ONLY_LINES: Record<string, TransactionType> = { "Sales Tax": Trans
 
 /** Trades detail rows that restate an Order row. */
 const DETAIL_DISCRIMINATORS = new Set(["Trade", "ClosedLot"]);
+/** Open Positions detail rows that restate a Summary row (the lots it is made of). */
+const POSITION_DETAIL_DISCRIMINATORS = new Set(["Lot"]);
+/** The Cash Report's Currency cell on the rows that restate every currency in the base currency. */
+const BASE_CURRENCY_SUMMARY = "Base Currency Summary";
 
 const CORPORATE_ACTION_REASON =
   "This corporate action is not imported: only identifier changes (a new CUSIP or ISIN for the same holding) and splits whose ratio the statement states are. Record it as a correction; the self-check shows its effect on positions and cash.";
@@ -250,6 +254,9 @@ const MONTHS = ["january", "february", "march", "april", "may", "june", "july", 
 const ZERO = new Decimal(0);
 const ONE = new Decimal(1);
 const CASH_TOLERANCE = "0.000001";
+/** The self-check's outcome when the statement states no cash or position figure to compare its rows with. */
+export const NOTHING_TO_CHECK =
+  "The statement states no cash balances and no positions, so its rows could not be checked against it (the self-check could not be made)";
 
 type Row = Record<string, string>;
 /** A section's data rows, each with its cells and the width of the header it was read under. */
@@ -561,6 +568,9 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     let problem: string | null = null;
     if (conid && !isContractId(conid)) problem = `The contract id of an instrument in Financial Instrument Information is not a number of at most ${MAX_CONTRACT_ID_DIGITS} digits`;
     else if (!conid && category === OPTIONS) problem = "An option in Financial Instrument Information has no contract id, so nothing would identify it to a later statement";
+    // A row's identity names its instrument by contract id; without one it would take another
+    // identity when a later statement supplies the id, and the same event would be added twice.
+    else if (!conid) problem = "An instrument in Financial Instrument Information has no contract id, so its rows would take another identity in a statement that states one";
     else if (exchange && !isExchangeCode(exchange)) problem = "The listing exchange of an instrument in Financial Instrument Information is not an exchange code (capital letters and digits)";
     else if (category === OPTIONS && !optionName) problem = "An option in Financial Instrument Information does not state its underlying ticker, expiry date, strike, and right (P or C) in a form that can be read, so it has no name to record";
     return {
@@ -694,9 +704,13 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     if (info?.description && !isInstrumentName(info.description)) {
       throw new RowError(`The description of ${symbol} in Financial Instrument Information is longer than ${MAX_INSTRUMENT_NAME_LENGTH} characters or contains control characters`);
     }
-    if (!info && !missingInfo.has(symbol)) {
-      missingInfo.add(symbol);
-      problems.push(`symbol ${symbol} is missing from Financial Instrument Information`);
+    if (!info) {
+      if (!missingInfo.has(symbol)) {
+        missingInfo.add(symbol);
+        problems.push(`symbol ${symbol} is missing from Financial Instrument Information`);
+      }
+      // Without a contract id the row's identity would change once a statement describes the instrument.
+      throw new RowError(`${symbol} is not described in Financial Instrument Information, so it has no contract id to identify its rows to a later statement`);
     }
     // A caller's override may be keyed by any ticker the instrument has had; the newest wins.
     const names = ids.flatMap((each) => byId.get(each)?.symbols ?? []).reverse();
@@ -782,7 +796,11 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   }
   function numberIdentities() {
     const byKey = new Map<string, CanonicalTransaction[]>();
-    for (const [row, { key }] of identities) byKey.set(key, [...(byKey.get(key) ?? []), row]);
+    for (const [row, { key }] of identities) {
+      const group = byKey.get(key);
+      if (group) group.push(row);
+      else byKey.set(key, [row]);
+    }
     for (const [key, rows] of byKey) {
       const ordered = rows
         .map((row) => ({ row, ...identities.get(row)! }))
@@ -791,7 +809,17 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     }
   }
 
-  const midnight = (date: string) => zonedInstant(date, "00:00:00", timeZone);
+  // Each day's start is worked out once per statement (a zone conversion is costly and cash rows
+  // repeat their days); every row gets its own Date.
+  const dayStarts = new Map<string, number>();
+  const midnight = (date: string) => {
+    let start = dayStarts.get(date);
+    if (start === undefined) {
+      start = zonedInstant(date, "00:00:00", timeZone).getTime();
+      dayStarts.set(date, start);
+    }
+    return new Date(start);
+  };
   /** The instant a row's wall-clock time names; a time the zone skipped or showed twice holds the row out. */
   function instant(date: string, time: string, what: string): Date {
     const exact = exactZonedInstant(date, time, timeZone);
@@ -838,7 +866,9 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       const id = resolveName(tail.symbol, tail.isin);
       if (change) {
         const group = `${row["Date/Time"]}|${tail.head}`;
-        changes.set(group, [...(changes.get(group) ?? []), { index, id, quantity, at: when.getTime() }]);
+        const entries = changes.get(group) ?? [];
+        entries.push({ index, id, quantity, at: when.getTime() });
+        changes.set(group, entries);
         continue;
       }
       const [, to, from] = split!;
@@ -1045,8 +1075,15 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     // cent; nothing else about it can be checked.
     const residue = quantity.isZero() && price.gt(0) && proceeds.abs().lt("0.01");
     if (!residue) checkProceeds(quantity, price, row["T. Price"], proceeds, what);
-    const commissionColumn = Object.keys(row).find((column) => column.startsWith("Comm in "));
-    const commission = commissionColumn ? decimal(row[commissionColumn], what, commissionColumn) : ZERO;
+    // A conversion's commission is stated in its own column with its currency ("Comm in GBP").
+    // Without exactly one such column the commission is not stated in a currency that can be
+    // told (a "Comm/Fee" cell names none), so the row is held out rather than read as free.
+    const commissionColumns = Object.keys(row).filter((column) => /^Comm in [A-Z]{3}$/.test(column));
+    if (commissionColumns.length !== 1) {
+      throw new RowError(`${what}: the conversion's commission is not stated in one "Comm in" column that names its currency`);
+    }
+    const [commissionColumn] = commissionColumns;
+    const commission = decimal(row[commissionColumn], what, commissionColumn);
     if (commission.gt(0)) throw new RowError(`${what}: the commission ${commission.toFixed()} pays the account, so it cannot be recorded as a fee`);
     const key = [`${base}.${quote}`, wall, quantity.toFixed(), price.toFixed()].join(":");
     const rank = `${proceeds.toFixed()}|${commission.toFixed()}`;
@@ -1138,8 +1175,10 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   const cashLinesRead = new Set(["Starting Cash", "Ending Cash", ...Object.keys(SUMMARY_ONLY_LINES)]);
   const cashUnreadable = unreadableRows("Cash Report", () =>
     eachRow("Cash Report", (row) => {
-      const currency = row.Currency;
-      if (!/^[A-Z]{3}$/.test(currency ?? "")) return;
+      // The base-currency summary restates the per-currency blocks in the base currency. Any other
+      // row whose currency cannot be read is unreadable, so the cash it belongs to is not complete.
+      if (row.Currency === BASE_CURRENCY_SUMMARY) return;
+      const currency = currencyCode(row.Currency, `Cash Report ${row["Currency Summary"] ?? ""}`.trim());
       const lines = report.get(currency) ?? new Map<string, Decimal>();
       report.set(currency, lines);
       const line = row["Currency Summary"];
@@ -1240,7 +1279,12 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   const open = new Map<string, Decimal>();
   const openHeldOut = unreadableRows("Open Positions", () =>
     eachRow("Open Positions", (row, index) => {
-      if (row.DataDiscriminator !== "Summary") return;
+      if (POSITION_DETAIL_DISCRIMINATORS.has(row.DataDiscriminator)) {
+        ignore(`Open Positions ${row.DataDiscriminator} rows (detail of a Summary row)`);
+        return;
+      }
+      // A row of a kind not known could be a position, so the list is not complete without it.
+      if (row.DataDiscriminator !== "Summary") throw new RowError(`Open Positions rows of kind "${(row.DataDiscriminator ?? "").slice(0, 40)}" are not understood by this importer`);
       const category = row["Asset Category"];
       if (!SECURITY_CATEGORIES.has(category)) {
         unreadCategory += 1;
@@ -1316,7 +1360,9 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
         if (!computed.eq(reported)) found.push(`${symbol}: trades give ${computed.toFixed()}, Open Positions has ${reported.toFixed()}`);
         return { symbol, key, prior: before, computed, reported };
       });
-    return { cash, positions, problems: [...found, ...problems], otherProblems: [...problems] };
+    // With no figure compared the check vouches for nothing: it could not be made, which is not a pass.
+    const unchecked = cash.length === 0 && positions.length === 0 ? [NOTHING_TO_CHECK] : [];
+    return { cash, positions, problems: [...found, ...problems, ...unchecked], otherProblems: [...problems, ...unchecked] };
   }
 
   numberIdentities();
