@@ -876,8 +876,14 @@ Returns are computed per request from the snapshot's daily series by pure functi
   on the last day. A window of 365 days or more reports an annual rate; a shorter window
   reports the un-annualised period return and is labelled as such. Undefined cases carry a
   reason. With several roots the one nearest the Modified Dietz estimate is used.
-- **TWR.** Daily chain-linking with external flows at the start of the day:
-  `r = V / (V_prev + flow) − 1`. Annualised only for windows of 365 days or more.
+- **TWR.** Daily chain-linking, with a day's net external flow timed by its sign: money in is
+  there from the start of the day, `r = V / (V_prev + flow) − 1`; money out leaves at the end
+  of the day, `r = (V − flow) / V_prev − 1`, so what was withdrawn was at risk for the day it
+  left (taking it out at the start would read emptying an account a fraction below the
+  previous close as −100%). A day whose base (`V_prev + flow` in, `V_prev` out) is not
+  positive has no return and the chain treats it as 0. `dayFactor` in `math/twr.ts` is the
+  one place a daily return is formed; the scope TWR, its wealth index, drawdown, and the demo
+  fixtures all chain through it. Annualised only for windows of 365 days or more.
 - **Timing effect** is IRR minus TWR on the same window and basis.
 - **Shadow benchmark.** The opening value and then every external flow buy or sell units of
   the benchmark at that day's GBP close. The comparison is the shadow's closing value and its
