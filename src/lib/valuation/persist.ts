@@ -21,7 +21,7 @@ import type { LocalDate } from "@/lib/analytics/types";
 import { todayIn, toDbDate } from "@/lib/analytics/dates";
 import { log, safeError } from "@/lib/log";
 import { computeValuation } from "@/lib/valuation/engine";
-import { computeValuationInputsHash } from "@/lib/valuation/fingerprint";
+import { computeValuationInputsHash, readValuationInputsHash } from "@/lib/valuation/fingerprint";
 import { loadValuationInputs, loadValuationSettings } from "@/lib/valuation/inputs";
 import { encodeValuationSnapshot, transferSummaryOf } from "@/lib/valuation/snapshot";
 import { claimBuildLease, readSnapshotState, releaseFailedBuild, storeBuild, type SnapshotMeta } from "@/lib/valuation/snapshot-store";
@@ -33,8 +33,11 @@ export type RebuildStatus = "SKIPPED_UNCHANGED" | "BUILT" | "BUSY";
 /** `runId` is the stored build's id (the "run" of the route and DTO contracts). */
 export type RebuildResult = { status: RebuildStatus; runId?: string };
 
-/** Test seam: runs after the build is computed and encoded, while it holds the lease. */
-export type RebuildHooks = { beforeStore?: (buildId: string) => Promise<void> | void };
+/**
+ * Test seams: `afterFingerprint` runs once the fingerprint is read, before the inputs are;
+ * `beforeStore` after the build is computed and encoded, while it holds the lease.
+ */
+export type RebuildHooks = { afterFingerprint?: () => Promise<void> | void; beforeStore?: (buildId: string) => Promise<void> | void };
 
 function dbDate(date: LocalDate | null) {
   return date ? toDbDate(date) : null;
@@ -49,7 +52,8 @@ export async function rebuildValuation(
   const { baseCurrency, timeZone } = await loadValuationSettings(prisma, userId);
   const valuationDate = todayIn(timeZone, opts?.now ?? new Date());
   // Stored keyed (docs/ARCHITECTURE.md "Valuation Snapshot"); compared in the same form.
-  const inputsHash = fingerprintIndex(vault, await computeValuationInputsHash(prisma, userId, valuationDate));
+  const fingerprint = await readValuationInputsHash(prisma, userId, valuationDate);
+  const inputsHash = fingerprintIndex(vault, fingerprint.hash);
 
   if (!opts?.force) {
     const { snapshot } = await readSnapshotState(prisma, vault);
@@ -61,7 +65,11 @@ export async function rebuildValuation(
   if (!(await claimBuildLease(prisma, userId, buildId, started))) return { status: "BUSY" };
 
   try {
+    await opts?.hooks?.afterFingerprint?.();
     const inputs = await loadValuationInputs(prisma, vault, { valuationDate });
+    // The fingerprint stored names the transfer decisions this build applied, not those read
+    // before it started: they can change while it runs, and change back.
+    const builtHash = inputs.transferDecisionsDigest === undefined ? inputsHash : fingerprintIndex(vault, fingerprint.withTransferDecisions(inputs.transferDecisionsDigest));
     const computeStarted = Date.now();
     const result = computeValuation(inputs);
     const computeMs = Date.now() - computeStarted;
@@ -70,7 +78,7 @@ export async function rebuildValuation(
     const stored = await storeBuild(prisma, vault, {
       buildId,
       engineVersion: VALUATION_ENGINE_VERSION,
-      inputsHash,
+      inputsHash: builtHash,
       baseCurrency,
       timeZone,
       fromDate: dbDate(result.fromDate),

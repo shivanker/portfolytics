@@ -23,6 +23,7 @@
  * amount it had when the decision was made (so a decision whose row is gone can still be shown).
  * On every read the kind copy is compared and every index is recomputed from the decrypted names.
  */
+import { createHash } from "node:crypto";
 import { Prisma, TransferDecisionKind } from "@prisma/client";
 import { z } from "zod";
 import { Decimal } from "@/lib/decimal";
@@ -150,12 +151,18 @@ export async function deleteTransferDecisionsOfAccount(db: Db, vault: VaultConte
 }
 
 /**
- * For the valuation fingerprint: the number of the user's decisions and a digest of their ids
- * (metadata only). Decisions are never updated, so any insert or delete changes it.
+ * The fingerprint form of a set of decisions: their number and an MD5 digest of their ids in
+ * code-unit order. Decisions are never updated, so any insert or delete changes it. A valuation
+ * build computes it from the very decisions it applied (`loadValuationInputs`), so the
+ * fingerprint it stores describes them, whatever was recorded or deleted while it ran.
  */
+export function transferDecisionDigest(ids: readonly string[]): string {
+  const sorted = [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return `${sorted.length}:${createHash("md5").update(sorted.join(",")).digest("hex")}`;
+}
+
+/** For the valuation fingerprint: `transferDecisionDigest` of the user's decisions (ids only, metadata). */
 export async function transferDecisionAggregates(db: Db, owner: { userId: string }): Promise<string> {
-  const rows = await db.$queryRaw<Array<{ value: string }>>(Prisma.sql`
-    SELECT count(*)::text || ':' || md5(coalesce(string_agg(id, ',' ORDER BY id), '')) AS value
-    FROM "TransferDecision" WHERE "userId" = ${owner.userId}`);
-  return rows[0].value;
+  const rows = await db.transferDecision.findMany({ where: { userId: owner.userId }, select: { id: true } });
+  return transferDecisionDigest(rows.map((row) => row.id));
 }

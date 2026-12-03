@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import type { LocalDate } from "@/lib/analytics/types";
-import { loadLedgerAggregates } from "@/lib/ledger/loader";
+import { loadLedgerAggregates, type LedgerAggregates } from "@/lib/ledger/loader";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 
 type MarketDataVersionRow = { links: string; listings: string; fx: string };
@@ -56,7 +56,27 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
  * rebuilt) without a figure moving.
  */
 export async function computeValuationInputsHash(prisma: PrismaClient, userId: string, valuationDate: LocalDate): Promise<string> {
+  return (await readValuationInputsHash(prisma, userId, valuationDate)).hash;
+}
+
+/**
+ * The fingerprint, and the same fingerprint with the transfer decisions' part replaced
+ * (`withTransferDecisions`). A build reads the fingerprint before its inputs; it then stores the
+ * fingerprint with the digest of the decisions it actually applied (`transferDecisionDigest`),
+ * so a decision recorded and deleted again while it ran cannot leave a build that applied it
+ * looking current. Comparing the first fingerprint again at the end would not see that.
+ */
+export async function readValuationInputsHash(
+  prisma: PrismaClient,
+  userId: string,
+  valuationDate: LocalDate
+): Promise<{ hash: string; withTransferDecisions: (digest: string) => string }> {
   const [ledger, marketData] = await Promise.all([loadLedgerAggregates(prisma, { userId }), marketDataVersion(prisma)]);
+  const hashOf = (transferDecisions: string) => fingerprintOf(valuationDate, ledger, transferDecisions, marketData);
+  return { hash: hashOf(ledger.transferDecisions), withTransferDecisions: hashOf };
+}
+
+function fingerprintOf(valuationDate: LocalDate, ledger: LedgerAggregates, transferDecisions: string, marketData: string): string {
   const payload = JSON.stringify({
     engineVersion: VALUATION_ENGINE_VERSION,
     valuationDate,
@@ -65,7 +85,7 @@ export async function computeValuationInputsHash(prisma: PrismaClient, userId: s
     transactions: ledger.transactions,
     accounts: ledger.accounts,
     evidence: ledger.evidence,
-    transferDecisions: ledger.transferDecisions,
+    transferDecisions,
     marketData
   });
   return createHash("sha256").update(payload).digest("hex");

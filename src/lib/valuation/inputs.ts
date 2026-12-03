@@ -9,6 +9,7 @@ import type { PricedTrade } from "@/lib/market-data/facts";
 import { createEcbLookup } from "@/lib/market-data/fx";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
+import { transferDecisionDigest } from "@/lib/vault/repos/transfer-decisions";
 
 /** The default for users without a `UserAnalyticsSettings` row (TECH_PLAN 1.2). */
 export const DEFAULT_VALUATION_TIME_ZONE = "Europe/London";
@@ -81,6 +82,12 @@ export type ValuationInputs = {
    * (`transferSummaryOf` in `src/lib/valuation/snapshot.ts`).
    */
   transferReview?: TransferReview;
+  /**
+   * `transferDecisionDigest` of the decisions `transferReview` was made from. The build stores
+   * it in its fingerprint in place of the one read before the inputs, so the stored fingerprint
+   * names the decisions the build applied.
+   */
+  transferDecisionsDigest?: string;
 };
 
 /** Link statuses whose listing is used for market prices (TECH_PLAN 3.1). */
@@ -303,7 +310,8 @@ export async function loadValuationInputs(
       .map(({ instrumentId, date, price, currency }) => ({ instrumentId, date, price, currency })),
     transferLinks: applicableLinks(transferReview),
     transferLinksRecorded: transferReview.links.length,
-    transferReview
+    transferReview,
+    transferDecisionsDigest: transferDecisionDigest(decisions.map((decision) => decision.id))
   };
 }
 
