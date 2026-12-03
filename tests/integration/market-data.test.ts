@@ -25,7 +25,7 @@ import type {
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { refreshMarketData } from "@/lib/market-data/refresh";
 import { resolveInstrumentLinks } from "@/lib/market-data/resolution";
-import { backfillNewInstruments, BUDGET_RESERVE_MS, prepareMarketData, runScheduledMarketData } from "@/lib/market-data/jobs";
+import { backfillNewInstruments, BUDGET_RESERVE_MS, pendingInstruments, prepareMarketData, runScheduledMarketData } from "@/lib/market-data/jobs";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
 import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
@@ -70,6 +70,8 @@ class FakeYahoo implements DailyPriceProvider {
   readonly series = new Map<string, FakeSeries>();
   readonly calls: Array<{ symbol: string; from: LocalDate; to: LocalDate }> = [];
   rateLimitSymbols = new Set<string>();
+  /** Symbols whose fetch fails as a provider outage would (retryable). */
+  transientSymbols = new Set<string>();
   /** What the ISIN search answers, by ISIN (nothing found for any other). */
   readonly isinMatches = new Map<string, IsinMatch[]>();
   readonly searchCalls: string[] = [];
@@ -97,6 +99,9 @@ class FakeYahoo implements DailyPriceProvider {
     this.calls.push({ symbol, ...range });
     if (this.rateLimitSymbols.has(symbol)) {
       return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429 Too Many Requests", raw: raw(429, "Too Many Requests") };
+    }
+    if (this.transientSymbols.has(symbol)) {
+      return { kind: "error", retryable: true, rateLimited: false, message: "HTTP 503", raw: raw(503, "unavailable") };
     }
     const series = this.series.get(symbol);
     if (!series) {
@@ -517,13 +522,14 @@ describe("symbol resolution", () => {
     prices.set("SYNFZ", flat("12.5"));
 
     const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
-    expect(report).toMatchObject({ considered: 1, resolved: 1, requests: { yahoo: 2, openfigi: 1 } });
+    // Both pass equally: the fund match, tried first, is kept.
+    expect(report).toMatchObject({ considered: 1, resolved: 1, requests: { yahoo: 3, openfigi: 1 } });
     const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
     expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "yahoo_isin", priceCheckPassed: true });
     expect(link.marketSymbol?.symbol).toBe("0P0000ZZZ1");
-    expect(shared(link)).toEqual(["0P0000ZZZ1:yahoo_isin:passed"]);
+    expect(shared(link)).toEqual(["0P0000ZZZ1:yahoo_isin:passed", "SYNFX:openfigi_isin:passed"]);
     expect(prices.searchCalls).toEqual([FUND_ISIN]);
-    expect(prices.calls.map((call) => call.symbol)).toEqual(["0P0000ZZZ1"]);
+    expect(prices.calls.map((call) => call.symbol)).toEqual(["0P0000ZZZ1", "SYNFX"]);
     // The search is recorded like any provider fetch: the key holds the ISIN, the report the provider's symbols.
     const search = await prisma.marketDataFetch.findFirstOrThrow({ where: { requestKey: `search ${FUND_ISIN}` } });
     expect(search).toMatchObject({ provider: "yahoo", outcome: MarketDataFetchOutcome.OK, marketSymbolId: null, report: { purpose: "isin-search", matches: ["0P0000ZZZ1"] } });
@@ -591,6 +597,261 @@ describe("symbol resolution", () => {
     expect(await prisma.instrumentMarketLink.count()).toBe(0);
     expect(await prisma.marketDataFetch.count({ where: { requestKey: `search ${FUND_ISIN}`, outcome: MarketDataFetchOutcome.RATE_LIMITED } })).toBe(1);
     expect(prices.calls).toEqual([]);
+  });
+
+  // A listing whose closes start after every trade: fetched and in range, but no trade price can
+  // be compared with it (no anchor), so it is unverified.
+  const late = (close: string) => Object.fromEntries(weekdays("2024-01-08", "2024-01-10").map((date) => [date, close]));
+  type Link = { status: MarketLinkStatus; nextAttemptAt: Date | null };
+  const day = (link: Link) => link.nextAttemptAt?.toISOString().slice(0, 10) ?? null;
+
+  it("does not let an unverified search match end the chain: a listing a trade price confirms wins", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SYNFZ", exchange: null, currency: "USD", isin: FUND_ISIN });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    prices.isinMatches.set(FUND_ISIN, [{ symbol: "0P0000ZZZ1", fund: true }]);
+    ids.listings.set(FUND_ISIN, [{ ticker: "SYNFX", exchCode: "US", name: "SYNTHETIC FUND Z", securityType: "Open-End Fund", marketSector: "Equity" }]);
+    prices.set("0P0000ZZZ1", late("12.5"));
+    prices.set("SYNFX", flat("12.5"));
+
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    expect(report).toMatchObject({ resolved: 1, unverified: 0 });
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_isin", priceCheckPassed: true, nextAttemptAt: null });
+    expect(link.marketSymbol?.symbol).toBe("SYNFX");
+    expect(shared(link)).toEqual(["0P0000ZZZ1:yahoo_isin:unverified", "SYNFX:openfigi_isin:passed"]);
+    expect(await prisma.marketSymbol.count({ where: { symbol: "0P0000ZZZ1" } })).toBe(0);
+  });
+
+  it("never stores an unverified search match as a usable link, and resolves it once a trade price confirms it", async () => {
+    const { prices, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SYNFZ", exchange: null, currency: "USD", isin: FUND_ISIN });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    prices.isinMatches.set(FUND_ISIN, [{ symbol: "0P0000ZZZ1", fund: true }]);
+    prices.set("0P0000ZZZ1", late("12.5"));
+
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    expect(report).toMatchObject({ resolved: 0, unverified: 0, unresolved: 1 });
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.UNRESOLVED, marketSymbolId: null, method: null, priceCheckPassed: null });
+    expect(shared(link)).toEqual(["0P0000ZZZ1:yahoo_isin:unverified"]);
+    expect(day(link)).toBe("2024-01-18");
+    expect(await pendingInstruments(prisma, await factsOf(context), new Date("2024-01-12T12:00:00Z"))).toBe(0);
+
+    // A later trade on a day the listing has a close gives the check an anchor.
+    await trade(context, instrument.id, "2024-01-09", "BUY", "10", "12.5");
+    const later = new Date("2024-01-18T10:00:00Z");
+    expect(await pendingInstruments(prisma, await factsOf(context), later)).toBe(1);
+    await resolveInstrumentLinks({ prisma, providers, now: later, facts: await factsOf(context) });
+    const resolved = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(resolved).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "yahoo_isin", priceCheckPassed: true, nextAttemptAt: null });
+    expect(resolved.marketSymbol?.symbol).toBe("0P0000ZZZ1");
+  });
+
+  it("re-checks a link an earlier version stored unverified, with no retry date", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SYNFZ", exchange: null, currency: "USD", isin: FUND_ISIN });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    const listing = await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "0P0000ZZZ1", quoteCurrency: "USD" } });
+    await prisma.instrumentMarketLink.create({
+      data: {
+        instrumentId: instrument.id,
+        marketSymbolId: listing.id,
+        status: MarketLinkStatus.RESOLVED_UNVERIFIED,
+        method: "yahoo_isin",
+        candidates: [{ symbol: "0P0000ZZZ1", method: "yahoo_isin", outcome: "unverified", detail: "no priced trades to check against" }],
+        checkedAt: new Date("2024-01-02T00:00:00Z"),
+        nextAttemptAt: null
+      }
+    });
+    prices.isinMatches.set(FUND_ISIN, [{ symbol: "0P0000ZZZ1", fund: true }]);
+    ids.listings.set(FUND_ISIN, [{ ticker: "SYNFX", exchCode: "US", name: "SYNTHETIC FUND Z", securityType: "Open-End Fund", marketSector: "Equity" }]);
+    prices.set("0P0000ZZZ1", late("12.5"));
+    prices.set("SYNFX", flat("12.5"));
+
+    expect(await pendingInstruments(prisma, await factsOf(context), NOW_1)).toBe(1);
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    expect(report.considered).toBe(1);
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_isin", nextAttemptAt: null });
+    expect(link.marketSymbol?.symbol).toBe("SYNFX");
+  });
+
+  // Synthetic identifiers: IE00SY000101, IE00SY000200, FR00SY000307, and FR00SY000406 are invented
+  // ISINs whose check digits agree.
+  it("tries every identifier listing before taking an unverified one, and keeps the ledger's ticker on another market", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    // An ETF traded in London in dollars: the dollar market is the US, but the ledger's ticker is London's.
+    const etf = await createInstrument({ symbol: "ABCD", exchange: null, currency: "USD", isin: "IE00SY000101" });
+    await trade(context, etf.id, "2024-01-03", "BUY", "10", "30.1");
+    await trade(context, etf.id, "2024-01-05", "BUY", "10", "30.2");
+    ids.listings.set("IE00SY000101", [
+      { ticker: "ABCDF", exchCode: "US", name: "SYNTHETIC ETF", securityType: "ETP", marketSector: "Equity" },
+      { ticker: "ABCD", exchCode: "LN", name: "SYNTHETIC ETF", securityType: "ETP", marketSector: "Equity" }
+    ]);
+    prices.set("ABCDF", late("30.15")); // over the counter: a short history after every trade
+    prices.set("ABCD.L", flat("30.15"), { currency: "USD", timeZone: "Europe/London" });
+    // Another instrument, whose unverified listing comes first in the provider's order.
+    const other = await createInstrument({ symbol: "QQZ", exchange: null, currency: "USD", isin: "IE00SY000200" });
+    await trade(context, other.id, "2024-01-03", "BUY", "10", "8");
+    ids.listings.set("IE00SY000200", [
+      { ticker: "QQZF", exchCode: "US", name: "SYNTHETIC Q", securityType: "Common Stock", marketSector: "Equity" },
+      { ticker: "QQZG", exchCode: "US", name: "SYNTHETIC Q", securityType: "Common Stock", marketSector: "Equity" }
+    ]);
+    prices.set("QQZF", late("8"));
+    prices.set("QQZG", flat("8"));
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    const etfLink = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: etf.id }, include: { marketSymbol: true } });
+    expect(etfLink).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_isin" });
+    expect(etfLink.marketSymbol?.symbol).toBe("ABCD.L");
+    expect(shared(etfLink)).toEqual(["ABCD.L:openfigi_isin:passed", "ABCDF:openfigi_isin:unverified"]);
+    const otherLink = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: other.id }, include: { marketSymbol: true } });
+    expect(otherLink).toMatchObject({ status: MarketLinkStatus.RESOLVED });
+    expect(otherLink.marketSymbol?.symbol).toBe("QQZG");
+    expect(shared(otherLink)).toEqual(["QQZF:openfigi_isin:unverified", "QQZG:openfigi_isin:passed"]);
+  });
+
+  it("chooses the passing listing closest to the trades, and keeps the order on a tie", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const venues = (isin: string) =>
+      ids.listings.set(isin, [
+        { ticker: "XYZ", exchCode: "IM", name: "SYNTHETIC XYZ SA", securityType: "Common Stock", marketSector: "Equity" },
+        { ticker: "XYZ", exchCode: "FP", name: "SYNTHETIC XYZ SA", securityType: "Common Stock", marketSector: "Equity" }
+      ]);
+    // Traded in Paris: Milan's closes are half a percent away, and also pass the check.
+    const paris = await createInstrument({ symbol: "XYZ", exchange: null, currency: "EUR", isin: "FR00SY000307" });
+    await trade(context, paris.id, "2024-01-03", "BUY", "10", "40", "EUR");
+    await trade(context, paris.id, "2024-01-05", "BUY", "10", "40.02", "EUR");
+    venues("FR00SY000307");
+    prices.set("XYZ.MI", flat("40.2"), { currency: "EUR", timeZone: "Europe/Rome" });
+    prices.set("XYZ.PA", flat("40"), { currency: "EUR", timeZone: "Europe/Paris" });
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: paris.id }, include: { marketSymbol: true } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_isin", priceCheckPassed: true });
+    expect(link.marketSymbol?.symbol).toBe("XYZ.PA");
+    expect(shared(link)).toEqual(["XYZ.MI:openfigi_isin:passed", "XYZ.PA:openfigi_isin:passed"]);
+
+    // Equal agreement: the first in order stays.
+    await resetDatabase();
+    const fresh = fakeProviders();
+    const again = await createContext();
+    const tie = await createInstrument({ symbol: "XYZ", exchange: null, currency: "EUR", isin: "FR00SY000406" });
+    await trade(again, tie.id, "2024-01-03", "BUY", "10", "40", "EUR");
+    fresh.ids.listings.set("FR00SY000406", [
+      { ticker: "XYZ", exchCode: "IM", name: "SYNTHETIC XYZ SA", securityType: "Common Stock", marketSector: "Equity" },
+      { ticker: "XYZ", exchCode: "FP", name: "SYNTHETIC XYZ SA", securityType: "Common Stock", marketSector: "Equity" }
+    ]);
+    fresh.prices.set("XYZ.MI", flat("40"), { currency: "EUR", timeZone: "Europe/Rome" });
+    fresh.prices.set("XYZ.PA", flat("40"), { currency: "EUR", timeZone: "Europe/Paris" });
+    await resolveInstrumentLinks({ prisma, providers: fresh.providers, now: NOW_1, facts: await factsOf(again) });
+    const tied = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: tie.id }, include: { marketSymbol: true } });
+    expect(tied.marketSymbol?.symbol).toBe("XYZ.MI");
+  });
+
+  it("fetches at most five candidates, at most two of them the search's fund matches", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SYNFZ", exchange: null, currency: "USD", isin: FUND_ISIN });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    prices.isinMatches.set(FUND_ISIN, [
+      ...["0P0000ZZZ1", "0P0000ZZZ2", "0P0000ZZZ3", "0P0000ZZZ4"].map((symbol) => ({ symbol, fund: true })),
+      { symbol: "SYNFL", fund: false }
+    ]);
+    ids.listings.set(FUND_ISIN, ["SYNFA", "SYNFB", "SYNFC", "SYNFD"].map((ticker) => ({ ticker, exchCode: "US", name: null, securityType: null, marketSector: null })));
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    expect(prices.calls.map((call) => call.symbol)).toEqual(["0P0000ZZZ1", "0P0000ZZZ2", "SYNFA", "SYNFB", "SYNFC"]);
+  });
+
+  it("schedules a retry the next day when a failed search let a lower-ranked listing resolve, and the retry can choose the search's fund", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SYNFZ", exchange: null, currency: "USD", isin: FUND_ISIN });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "12.5");
+    ids.listings.set(FUND_ISIN, [{ ticker: "SYNFX", exchCode: "US", name: "SYNTHETIC FUND Z", securityType: "Open-End Fund", marketSector: "Equity" }]);
+    prices.set("SYNFX", flat("12.5"));
+    prices.set("0P0000ZZZ1", flat("12.5"));
+    prices.searchFailure = "unavailable";
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    const first = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(first).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "openfigi_isin" });
+    expect(first.marketSymbol?.symbol).toBe("SYNFX");
+    expect(day(first)).toBe("2024-01-12");
+    expect(await pendingInstruments(prisma, await factsOf(context), new Date("2024-01-11T12:00:00Z"))).toBe(0);
+    expect(await resolveInstrumentLinks({ prisma, providers, now: new Date("2024-01-11T12:00:00Z"), facts: await factsOf(context) })).toMatchObject({ considered: 0 });
+
+    prices.searchFailure = null;
+    prices.isinMatches.set(FUND_ISIN, [{ symbol: "0P0000ZZZ1", fund: true }]);
+    const retryDay = new Date("2024-01-12T10:00:00Z");
+    expect(await pendingInstruments(prisma, await factsOf(context), retryDay)).toBe(1);
+    await resolveInstrumentLinks({ prisma, providers, now: retryDay, facts: await factsOf(context) });
+    const second = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(second).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "yahoo_isin", nextAttemptAt: null });
+    expect(second.marketSymbol?.symbol).toBe("0P0000ZZZ1");
+    expect(await pendingInstruments(prisma, await factsOf(context), new Date("2024-02-01T00:00:00Z"))).toBe(0);
+  });
+
+  it("retries the next day after a candidate's transient failure, and keeps a link whose re-check cannot finish", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "QQZ", exchange: null, currency: "USD", figi: "BBG00TESTQQZ" });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "8");
+    ids.listings.set("BBG00TESTQQZ", [
+      { ticker: "QQZA", exchCode: "US", name: null, securityType: null, marketSector: null },
+      { ticker: "QQZB", exchCode: "US", name: null, securityType: null, marketSector: null }
+    ]);
+    prices.set("QQZA", flat("8"));
+    prices.set("QQZB", flat("8"));
+    prices.transientSymbols.add("QQZA");
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    const first = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(first.marketSymbol?.symbol).toBe("QQZB");
+    expect(first).toMatchObject({ status: MarketLinkStatus.RESOLVED });
+    expect(day(first)).toBe("2024-01-12");
+
+    // On the retry both fail: the link stays as it was, due again the next day.
+    prices.transientSymbols.add("QQZB");
+    const retryDay = new Date("2024-01-12T10:00:00Z");
+    const report = await resolveInstrumentLinks({ prisma, providers, now: retryDay, facts: await factsOf(context) });
+    expect(report.results[0]).toMatchObject({ status: MarketLinkStatus.RESOLVED, written: false });
+    const kept = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(kept.marketSymbol?.symbol).toBe("QQZB");
+    expect(kept.checkedAt.toISOString().slice(0, 10)).toBe("2024-01-10");
+    expect(day(kept)).toBe("2024-01-14");
+    expect(await pendingInstruments(prisma, await factsOf(context), retryDay)).toBe(0);
+  });
+
+  it("takes the first unverified listing without fetching the rest when no trade has a price, and re-checks it weekly", async () => {
+    const { prices, ids, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "QQZ", exchange: null, currency: "USD", figi: "BBG00TESTQQZ" });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "8");
+    ids.listings.set("BBG00TESTQQZ", [
+      { ticker: "QQZA", exchCode: "US", name: null, securityType: null, marketSector: null },
+      { ticker: "QQZB", exchCode: "US", name: null, securityType: null, marketSector: null }
+    ]);
+    prices.set("QQZA", flat("8"));
+    prices.set("QQZB", flat("8"));
+    const facts = await factsOf(context);
+    facts.set(instrument.id, { ...facts.get(instrument.id)!, trades: [] });
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts });
+    expect(prices.calls.map((call) => call.symbol)).toEqual(["QQZA"]);
+    const link = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } });
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED_UNVERIFIED, method: "openfigi_figi", priceCheckPassed: null });
+    expect(link.marketSymbol?.symbol).toBe("QQZA");
+    expect(day(link)).toBe("2024-01-18");
+    expect(await pendingInstruments(prisma, facts, new Date("2024-01-17T12:00:00Z"))).toBe(0);
+    expect(await pendingInstruments(prisma, facts, new Date("2024-01-18T00:00:00Z"))).toBe(1);
   });
 
   it("moves to the next candidate after a cross-check failure", async () => {

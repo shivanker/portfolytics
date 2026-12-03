@@ -112,17 +112,19 @@ export function yahooSymbolForFigiListing(listing: Pick<FigiListing, "ticker" | 
 }
 
 /**
- * Yahoo candidates from OpenFIGI listings, best first: the ledger ticker on the ledger's
- * exchange, then the ledger exchange, then the ledger ticker anywhere, then the rest in the
+ * Yahoo candidates from OpenFIGI listings, best first, by three signals in this order of
+ * weight: the listing's ticker is the ledger's, it is on the ledger's exchange, and it is on a
+ * market that trades in the instrument's currency (`CURRENCY_SUFFIXES`). Ties keep the
  * provider's order. At most `limit` candidates.
  */
 export function figiCandidates(
   listings: FigiListing[],
-  instrument: { symbol: string | null; exchange: string | null },
+  instrument: { symbol: string | null; exchange: string | null; currency?: string | null },
   limit = 3
 ): string[] {
-  const ledgerRoot = instrument.symbol?.split(".")[0]?.trim().toUpperCase() ?? null;
+  const ledgerRoot = ledgerTickerRoot(instrument.symbol);
   const ledgerSuffix = yahooSuffixForExchange(instrument.exchange) ?? suffixOf(instrument.symbol);
+  const currencySuffixes = currencySuffixesFor(instrument.currency);
   const scored = listings
     .map((listing, index) => {
       const symbol = yahooSymbolForFigiListing(listing);
@@ -130,7 +132,8 @@ export function figiCandidates(
       const suffix = yahooSuffixForFigiExchCode(listing.exchCode);
       const tickerMatch = ledgerRoot !== null && listing.ticker.trim().toUpperCase() === ledgerRoot;
       const exchangeMatch = ledgerSuffix !== undefined && suffix === ledgerSuffix;
-      const score = (tickerMatch ? 0 : 2) + (exchangeMatch ? 0 : 1);
+      const currencyMatch = currencySuffixes === undefined || (suffix !== undefined && currencySuffixes.includes(suffix));
+      const score = (tickerMatch ? 0 : 4) + (exchangeMatch ? 0 : 2) + (currencyMatch ? 0 : 1);
       return { symbol, score, index };
     })
     .filter((entry): entry is { symbol: string; score: number; index: number } => entry !== null)
@@ -154,21 +157,33 @@ const CURRENCY_SUFFIXES: Record<string, string[]> = {
   HKD: [".HK"]
 };
 
+function currencySuffixesFor(currency: string | null | undefined): string[] | undefined {
+  const code = currency?.trim() === "GBp" ? "GBX" : currency?.trim().toUpperCase();
+  return code ? CURRENCY_SUFFIXES[code] : undefined;
+}
+
+function ledgerTickerRoot(symbol: string | null | undefined): string | null {
+  return symbol?.split(".")[0]?.trim().toUpperCase() || null;
+}
+
 /**
- * Candidate 4 (`openfigi_isin`) keeps ISIN listings on the instrument's exchange or in a
- * market that trades in its currency. With neither known, every priceable listing stays.
+ * Candidate 4 (`openfigi_isin`) keeps ISIN listings on the instrument's exchange, in a market
+ * that trades in its currency, or under the ledger's own ticker (a fund that trades in dollars
+ * in London is still found under its London ticker). With no exchange or currency known, every
+ * priceable listing stays.
  */
 export function listingsMatchingInstrument(
   listings: FigiListing[],
-  instrument: { exchange: string | null; currency: string | null }
+  instrument: { symbol?: string | null; exchange: string | null; currency: string | null }
 ): FigiListing[] {
   const exchangeSuffix = yahooSuffixForExchange(instrument.exchange);
-  const currency = instrument.currency?.trim() === "GBp" ? "GBX" : instrument.currency?.trim().toUpperCase() ?? null;
-  const currencySuffixes = currency ? CURRENCY_SUFFIXES[currency] : undefined;
+  const currencySuffixes = currencySuffixesFor(instrument.currency);
   if (exchangeSuffix === undefined && !currencySuffixes) return listings;
+  const ledgerRoot = ledgerTickerRoot(instrument.symbol);
   return listings.filter((listing) => {
     const suffix = yahooSuffixForFigiExchCode(listing.exchCode);
     if (suffix === undefined) return false;
+    if (ledgerRoot !== null && listing.ticker.trim().toUpperCase() === ledgerRoot) return true;
     return suffix === exchangeSuffix || (currencySuffixes?.includes(suffix) ?? false);
   });
 }

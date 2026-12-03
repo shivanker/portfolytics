@@ -1,11 +1,14 @@
 /**
  * Symbol resolution (TECH_PLAN 2.4): finds the Yahoo listing that prices each instrument.
- * Candidates are tried in order (`candidateSymbols`: the fund listings Yahoo's search files
- * under the instrument's ISIN, OpenFIGI's listings by FIGI or by ISIN, the other listings the
- * search found, and only when none of those exist the ledger symbol and its exchange suffixes)
- * and the first that fetches, has a quote currency, and agrees with the resolving user's trade
- * prices wins. Each instrument's link records every attempt and whether
- * the cross-check passed; the figures go back to the request only.
+ * At most `MAX_CANDIDATES` candidates are fetched, in order (`candidateSymbols`: the fund
+ * listings Yahoo's search files under the instrument's ISIN, OpenFIGI's listings by FIGI or by
+ * ISIN, the other listings the search found, and only when none of those exist the ledger
+ * symbol and its exchange suffixes). Every one is tried; among those that fetch, have a quote
+ * currency, and agree with the resolving user's trade prices, the one that agrees most closely
+ * wins (`agreesBetter`; a tie keeps the order). A listing no trade price could be compared with
+ * is unverified: it is taken only when none passed, and never when the search alone found it
+ * (`chooseCandidate`). Each instrument's link records every attempt and whether the
+ * cross-check passed; the figures go back to the request only.
  */
 import { MarketDataFetchOutcome, MarketLinkStatus, Prisma, type PrismaClient } from "@prisma/client";
 import { addDays, daysBetween, toLocalDate, todayIn } from "@/lib/analytics/dates";
@@ -18,10 +21,11 @@ import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type Ec
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts, PricedTrade } from "@/lib/market-data/facts";
 import type { DailyBarsResult, FigiJob, FigiListing, IsinMatch, MarketDataProviders } from "@/lib/market-data/providers/types";
-import { crossCheckTrades, describePriceCheck, type PriceCheck } from "@/lib/market-data/cross-check";
+import { agreesBetter, crossCheckTrades, describePriceCheck, type PriceCheck } from "@/lib/market-data/cross-check";
 import { isFigi, isInstrumentName, isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 
 export {
+  agreesBetter,
   CROSS_CHECK_BAND,
   CROSS_CHECK_CLOSE_CARRY_DAYS,
   CROSS_CHECK_MAX_MEDIAN_DEVIATION,
@@ -56,6 +60,15 @@ export type CandidateRecord = { symbol: string; method: CandidateMethod; outcome
 
 export const RETRY_UNRESOLVED_DAYS = 7;
 export const RETRY_AFTER_TRANSIENT_DAYS = 1;
+/** An unverified link is resolved again after this long, in case a trade price can now check it. */
+export const RECHECK_UNVERIFIED_DAYS = 7;
+
+/** The most candidates whose history is fetched for one instrument. */
+export const MAX_CANDIDATES = 5;
+/** Of those, at most this many are the search's fund matches, so OpenFIGI's listings still get a turn. */
+export const MAX_FUND_MATCHES = 2;
+/** And at most this many are OpenFIGI's listings (ranked by `figiCandidates`). */
+export const MAX_FIGI_CANDIDATES = 3;
 
 /**
  * The day a link is retried: `days` after `now`, rounded up to the next UTC midnight. Stored as
@@ -76,7 +89,7 @@ const LEDGER_RANGE_MARGIN_DAYS = 3;
  */
 const SHARED_DETAIL: Partial<Record<CandidateOutcome, string>> = {
   passed: "price check passed",
-  unverified: "no priced trades to check against",
+  unverified: "no trade price to check against",
   price_check_failed: "price check failed",
   no_currency: "provider gave no quote currency"
 };
@@ -90,17 +103,23 @@ export function sharedCandidateRecord(record: CandidateRecord, providerDetail: s
 }
 
 /**
- * Ordered candidates for an instrument, skipping duplicates. Every candidate derived from the
- * instrument's strong identifier comes before the symbol the first importer's file gave (review
- * finding 4: a file pairing a real ISIN with another listing's ticker must not decide the
- * listing), in this order:
+ * Ordered candidates for an instrument, skipping duplicates, at most `MAX_CANDIDATES`. Every
+ * candidate derived from the instrument's strong identifier comes before the symbol the first
+ * importer's file gave (review finding 4: a file pairing a real ISIN with another listing's
+ * ticker must not decide the listing), in this order:
  *
- * 1. `yahoo_isin` fund matches: the unlisted (mutual) fund listings the price provider's search
- *    files under the ISIN. Such a fund has no ticker a price provider knows, so these go first.
- * 2. `openfigi_figi` / `openfigi_isin`: listings OpenFIGI gives for the FIGI, else the ISIN.
- * 3. `yahoo_isin` listed matches: the search's other listings, a last resort after OpenFIGI's.
+ * 1. `yahoo_isin` fund matches (at most `MAX_FUND_MATCHES`): the unlisted (mutual) fund
+ *    listings the price provider's search files under the ISIN. Such a fund has no ticker a
+ *    price provider knows, so these go first.
+ * 2. `openfigi_figi` / `openfigi_isin` (at most `MAX_FIGI_CANDIDATES`): listings OpenFIGI gives
+ *    for the FIGI, else the ISIN, ranked by `figiCandidates` (the ledger's ticker, then the
+ *    ledger's exchange, then a market trading in the instrument's catalogue currency).
+ * 3. `yahoo_isin` listed matches: the search's other listings, while there is room.
  * 4. Only when 1 to 3 gave nothing, and neither provider failed: the file's symbol
  *    (`ledger_symbol`) and its exchange suffixes (`exchange_suffix`).
+ *
+ * The order uses shared facts only (the catalogue row and the providers' answers), never the
+ * resolving user's trades, because the link stores the candidates in the order tried.
  *
  * `isinMatches` is the search's answer: undefined when no search was made (no well-formed ISIN,
  * or a provider without a search), null when the search failed. `figiListings` is null when
@@ -121,31 +140,80 @@ export function candidateSymbols(
     const trimmed = symbol?.trim();
     if (trimmed && !out.some((entry) => entry.symbol === trimmed)) out.push({ symbol: trimmed, method });
   };
-  for (const match of isinMatches ?? []) if (match.fund) push(match.symbol, "yahoo_isin");
+  for (const match of (isinMatches ?? []).filter((entry) => entry.fund).slice(0, MAX_FUND_MATCHES)) push(match.symbol, "yahoo_isin");
   // An identifier OpenFIGI could not answer for (an error, not "unknown"): its listings, and
   // everything ordered after them, wait for the retry.
   if (figiJobFor(instrument) && figiListings === null) return out;
   if (figiListings && figiListings.length > 0) {
     if (instrument.figi) {
-      for (const symbol of figiCandidates(figiListings, instrument)) push(symbol, "openfigi_figi");
+      for (const symbol of figiCandidates(figiListings, instrument, MAX_FIGI_CANDIDATES)) push(symbol, "openfigi_figi");
     } else if (instrument.isin) {
-      for (const symbol of figiCandidates(listingsMatchingInstrument(figiListings, instrument), instrument)) push(symbol, "openfigi_isin");
+      for (const symbol of figiCandidates(listingsMatchingInstrument(figiListings, instrument), instrument, MAX_FIGI_CANDIDATES)) push(symbol, "openfigi_isin");
     }
   }
   // A failed search: its listed matches are unknown, and the file's symbol is not tried in
   // their place.
-  if (isinMatches === null) return out;
+  if (isinMatches === null) return out.slice(0, MAX_CANDIDATES);
   for (const match of isinMatches ?? []) if (!match.fund) push(match.symbol, "yahoo_isin");
   // For an instrument with a strong identifier, the listing comes from the identifier-derived
   // candidates alone when there is any: the file's symbol is not tried, so no user's prices can
   // make an identifier's listing lose to it (review 2, remaining gap of earlier finding 4).
-  if (out.length > 0) return out;
+  if (out.length > 0) return out.slice(0, MAX_CANDIDATES);
   // A file's symbol is requested only when it has a ticker's shape (review 2, finding 3).
   if (instrument.symbol && isTickerSymbol(instrument.symbol.trim())) {
     push(instrument.symbol, "ledger_symbol");
     for (const symbol of exchangeSuffixCandidates(instrument)) push(symbol, "exchange_suffix");
   }
-  return out;
+  return out.slice(0, MAX_CANDIDATES);
+}
+
+type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
+
+/**
+ * The candidate a link stores, from every evaluation made for an instrument, in the order tried:
+ *
+ * - The passing candidate that agrees most closely with the trades (`agreesBetter`); a tie
+ *   keeps the one tried first. Two listings of one security on two venues both pass; the venue
+ *   the trades were made on is the one whose closes they match best.
+ * - Only when none passed, the first unverified candidate (no trade price could be compared
+ *   with it) that came from an identifier provider or the file's symbol. A listing the search
+ *   alone found is a guess until a trade price confirms it (the search answer names no ISIN,
+ *   exchange, or share class), so it is never taken unverified: the link stays unresolved and
+ *   is retried.
+ */
+export function chooseCandidate(evaluations: CandidateEvaluation[]): AcceptedEvaluation | null {
+  let best: AcceptedEvaluation | null = null;
+  let fallback: AcceptedEvaluation | null = null;
+  for (const evaluation of evaluations) {
+    if (!evaluation.accepted) continue;
+    if (evaluation.status === "RESOLVED") {
+      if (!best || agreesBetter(evaluation.priceCheck, best.priceCheck)) best = evaluation;
+    } else if (!fallback && evaluation.record.method !== "yahoo_isin") {
+      fallback = evaluation;
+    }
+  }
+  return best ?? fallback;
+}
+
+type DueLink = { status: MarketLinkStatus; nextAttemptAt: Date | null };
+
+/**
+ * Whether an existing link is due for resolution without being asked for by name: an
+ * UNRESOLVED, PRICE_CHECK_FAILED, or RESOLVED_UNVERIFIED link whose retry day has come (an
+ * unverified link with no retry day was stored before unverified links had one, and is due),
+ * and a RESOLVED link that carries a retry day (a source ranked above its listing failed when
+ * it was resolved). MANUAL and NO_MARKET_DATA links never are.
+ */
+export function linkIsDue(link: DueLink, now: Date): boolean {
+  switch (link.status) {
+    case MarketLinkStatus.MANUAL:
+    case MarketLinkStatus.NO_MARKET_DATA:
+      return false;
+    case MarketLinkStatus.RESOLVED:
+      return link.nextAttemptAt !== null && link.nextAttemptAt <= now;
+    default:
+      return !link.nextAttemptAt || link.nextAttemptAt <= now;
+  }
 }
 
 /** The ISIN the price provider's search is asked about: only one of an ISIN's shape, check digit included. */
@@ -556,9 +624,16 @@ const USABLE: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.
 
 /**
  * Resolves links for the instruments in `facts` (one user's ledger, loaded in that user's
- * request) that have none, plus their UNRESOLVED and PRICE_CHECK_FAILED links due for the
- * weekly retry. `instrumentIds` or `all` also re-check RESOLVED links. MANUAL and
- * NO_MARKET_DATA links are never touched. `dryRun` fetches but writes nothing. Candidates are
+ * request) that have none, plus their links that are due (`linkIsDue`). `instrumentIds` or
+ * `all` also re-check every other RESOLVED link. MANUAL and NO_MARKET_DATA links are never
+ * touched.
+ *
+ * The next day is stored as the link's retry day whenever the comparison was incomplete (OpenFIGI
+ * or the search failed, or a candidate's fetch failed transiently), even when a candidate was
+ * taken: the missing answer might have given a closer listing. Otherwise an unverified link is
+ * re-checked after `RECHECK_UNVERIFIED_DAYS`, an unresolved or failed one retried after
+ * `RETRY_UNRESOLVED_DAYS`, and a verified one has no retry day. When a re-check of a usable link
+ * cannot finish, the link is kept and only its retry day moves to the next day. `dryRun` fetches but writes nothing. Candidates are
  * cross-checked against that user's trades only, and a written link's need (`neededFrom`) is
  * lowered to cover that user's first trade year. The shared link stores the outcome only (its
  * status, method, listing, provider hints, whether the cross-check passed, and candidate
@@ -614,11 +689,7 @@ export async function resolveInstrumentLinks(p: {
       const link = links.get(entry.instrument.id);
       if (!link) return true;
       if (link.status === MarketLinkStatus.MANUAL || link.status === MarketLinkStatus.NO_MARKET_DATA) return false;
-      if (explicit) return true;
-      if (link.status === MarketLinkStatus.UNRESOLVED || link.status === MarketLinkStatus.PRICE_CHECK_FAILED) {
-        return !link.nextAttemptAt || link.nextAttemptAt <= now;
-      }
-      return false;
+      return explicit || linkIsDue(link, now);
     })
     .sort((a, b) => a.firstTransaction.getTime() - b.firstTransaction.getTime() || a.instrument.id.localeCompare(b.instrument.id));
   if (p.budget) due.sort((a, b) => Number(links.has(a.instrument.id)) - Number(links.has(b.instrument.id)));
@@ -663,30 +734,28 @@ export async function resolveInstrumentLinks(p: {
     const figiListings = figiByInstrument.get(instrument.id);
     const records: CandidateRecord[] = [];
     const sharedRecords: CandidateRecord[] = [];
-    let accepted: Extract<CandidateEvaluation, { accepted: true }> | null = null;
+    const evaluations: CandidateEvaluation[] = [];
     let firstFailedCheck: PriceCheck | null = null;
     // The identifier provider gave no usable answer for an instrument with a strong identifier.
     const figiFailed = figiJobFor(instrument) !== null && figiListings === null;
+    // Whether a source or candidate that could have changed the choice gave no answer.
     let sawTransient = figiFailed;
-    let searchFailed = false;
-    let yahooInstrumentType: string | null = null;
     try {
       // The search is this instrument's first provider request, inside the unit the budget
-      // check above admitted.
+      // check above admitted. The unit is bounded by `MAX_CANDIDATES` fetches after it.
       const isinMatches = await searchIsinMatches(ctx, instrument);
-      if (isinMatches === null) {
-        searchFailed = true;
-        sawTransient = true;
-      }
+      if (isinMatches === null) sawTransient = true;
       const candidates = candidateSymbols(instrument, figiListings, isinMatches);
       for (const candidate of candidates) {
         const evaluation = await evaluateCandidate(ctx, entry, candidate.symbol, candidate.method);
+        evaluations.push(evaluation);
         records.push(evaluation.record);
         sharedRecords.push(evaluation.sharedRecord);
         if (evaluation.accepted) {
-          accepted = evaluation;
-          yahooInstrumentType = evaluation.result.meta.instrumentType;
-          break;
+          // With no priced trade at all no later candidate could be verified either: take the
+          // first unverified one an identifier provider gave, without fetching the rest.
+          if (evaluation.status === "RESOLVED_UNVERIFIED" && entry.trades.length === 0 && candidate.method !== "yahoo_isin") break;
+          continue;
         }
         if (evaluation.failure === "price_check" && !firstFailedCheck) firstFailedCheck = evaluation.priceCheck;
         if (evaluation.failure === "transient") sawTransient = true;
@@ -699,6 +768,8 @@ export async function resolveInstrumentLinks(p: {
       throw error;
     }
 
+    const accepted = chooseCandidate(evaluations);
+    const yahooInstrumentType = accepted?.result.meta.instrumentType ?? null;
     const previousHints = (link?.providerHints ?? {}) as ProviderHints;
     const hints: ProviderHints = {
       ...previousHints,
@@ -735,10 +806,18 @@ export async function resolveInstrumentLinks(p: {
     else if (status === MarketLinkStatus.PRICE_CHECK_FAILED) report.priceCheckFailed += 1;
     else report.unresolved += 1;
 
+    if (!ctx.dryRun && keepExisting) {
+      // The re-check could not finish: the link stays as it was and is tried again the next day.
+      await prisma.instrumentMarketLink.update({ where: { instrumentId: instrument.id }, data: { nextAttemptAt: retryDay(now, RETRY_AFTER_TRANSIENT_DAYS) } });
+    }
     if (!ctx.dryRun && !keepExisting) {
-      // A failed identifier request (OpenFIGI's or the search) is retried the next day even after
-      // a failed check: the candidates it would have given were never tried.
-      const retryDays = figiFailed || searchFailed || (sawTransient && !firstFailedCheck) ? RETRY_AFTER_TRANSIENT_DAYS : RETRY_UNRESOLVED_DAYS;
+      // An incomplete comparison is retried the next day, even after a candidate was taken or a
+      // check failed: what the missing answer would have given was never compared.
+      const nextAttemptAt = sawTransient
+        ? retryDay(now, RETRY_AFTER_TRANSIENT_DAYS)
+        : status === MarketLinkStatus.RESOLVED
+          ? null
+          : retryDay(now, status === MarketLinkStatus.RESOLVED_UNVERIFIED ? RECHECK_UNVERIFIED_DAYS : RETRY_UNRESOLVED_DAYS);
       let marketSymbolId: string | null = null;
       await prisma.$transaction(async (tx) => {
         if (accepted) {
@@ -763,7 +842,7 @@ export async function resolveInstrumentLinks(p: {
           priceCheckPassed: result.priceCheck?.passed ?? null,
           providerHints: hints as Prisma.InputJsonValue,
           checkedAt: now,
-          nextAttemptAt: accepted ? null : retryDay(now, retryDays),
+          nextAttemptAt,
           neededFrom: entry.neededFrom
         };
         await tx.instrumentMarketLink.upsert({

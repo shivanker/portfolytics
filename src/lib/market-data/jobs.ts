@@ -20,6 +20,7 @@ import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
+import { linkIsDue } from "@/lib/market-data/resolution";
 
 /**
  * The cron route's budget. The platform runs the cron once a day (Vercel Hobby) and lets it run
@@ -170,7 +171,7 @@ export async function backfillNewInstruments(
   return outcome(report);
 }
 
-/** How many of the user's instruments have no link, or an unresolved link whose retry is due. */
+/** How many of the user's instruments have no link, or a link that is due (`linkIsDue`). */
 export async function pendingInstruments(prisma: PrismaClient, facts: Map<string, InstrumentFacts>, now: Date): Promise<number> {
   const ids = [...facts.keys()];
   if (ids.length === 0) return 0;
@@ -178,8 +179,7 @@ export async function pendingInstruments(prisma: PrismaClient, facts: Map<string
   const byId = new Map(links.map((link) => [link.instrumentId, link]));
   return ids.filter((id) => {
     const link = byId.get(id);
-    if (!link) return true;
-    return (link.status === "UNRESOLVED" || link.status === "PRICE_CHECK_FAILED") && (!link.nextAttemptAt || link.nextAttemptAt <= now);
+    return !link || linkIsDue(link, now);
   }).length;
 }
 

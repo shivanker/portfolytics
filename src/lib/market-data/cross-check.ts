@@ -22,6 +22,11 @@ export type PriceCheck = {
   withinBand: number;
   medianRatio: string | null;
   medianDeviation: string | null;
+  /**
+   * The median of |price / close − 1| over the anchors, ignoring session ranges: how close the
+   * trades are to the closes a valuation would use. Ranks listings that both pass.
+   */
+  medianCloseDeviation: string | null;
   maxDeviation: string | null;
   currencyPath: string;
   passed: boolean | null;
@@ -103,6 +108,7 @@ export function crossCheckTrades(params: {
   const dates = [...closeByDate.keys()].sort();
   const ratios: Decimal[] = [];
   const deviations: Decimal[] = [];
+  const closeDeviations: Decimal[] = [];
   const paths = new Set<string>();
   const skipped = { noClose: 0, noFx: 0 };
   for (const trade of params.trades) {
@@ -120,6 +126,7 @@ export function crossCheckTrades(params: {
     paths.add(converted.path);
     const ratio = converted.value.div(close);
     ratios.push(ratio);
+    closeDeviations.push(ratio.sub(1).abs());
     const range = closeByDate.has(date) ? rangeByDate.get(date) : undefined;
     if (range && range.low.gt(0) && range.high.gte(range.low)) {
       const price = converted.value;
@@ -130,7 +137,7 @@ export function crossCheckTrades(params: {
   }
   const currencyPath = [...paths].sort().join(", ") || `→${params.quoteCurrency}`;
   if (ratios.length === 0) {
-    return { anchors: 0, withinBand: 0, medianRatio: null, medianDeviation: null, maxDeviation: null, currencyPath, passed: null, skipped };
+    return { anchors: 0, withinBand: 0, medianRatio: null, medianDeviation: null, medianCloseDeviation: null, maxDeviation: null, currencyPath, passed: null, skipped };
   }
   const medianDeviation = median(deviations);
   const withinBand = deviations.filter((deviation) => deviation.lte(CROSS_CHECK_BAND)).length;
@@ -140,11 +147,28 @@ export function crossCheckTrades(params: {
     withinBand,
     medianRatio: median(ratios).toDecimalPlaces(6).toFixed(),
     medianDeviation: medianDeviation.toDecimalPlaces(6).toFixed(),
+    medianCloseDeviation: median(closeDeviations).toDecimalPlaces(6).toFixed(),
     maxDeviation: maxDeviation.toDecimalPlaces(6).toFixed(),
     currencyPath,
     passed: medianDeviation.lte(CROSS_CHECK_MAX_MEDIAN_DEVIATION) && withinBand / ratios.length >= CROSS_CHECK_MIN_IN_BAND,
     skipped
   };
+}
+
+/**
+ * Whether `candidate` agrees better with the trades than `best` (both passed): a smaller median
+ * deviation, then a smaller median distance from the close. Equal on both: false, so the
+ * listing tried first stays.
+ */
+export function agreesBetter(candidate: PriceCheck, best: PriceCheck): boolean {
+  for (const key of ["medianDeviation", "medianCloseDeviation"] as const) {
+    const a = candidate[key];
+    const b = best[key];
+    if (a === null || b === null) continue;
+    const order = D(a).comparedTo(D(b));
+    if (order !== 0) return order < 0;
+  }
+  return false;
 }
 
 export function describePriceCheck(check: PriceCheck): string {

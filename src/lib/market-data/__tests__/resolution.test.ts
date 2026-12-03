@@ -12,7 +12,20 @@ import { createEcbLookup } from "@/lib/market-data/fx";
 import { parseOpenFigiMapping } from "@/lib/market-data/providers/openfigi";
 import type { DailyBarsResult, FigiListing } from "@/lib/market-data/providers/types";
 import { parseYahooChart } from "@/lib/market-data/providers/yahoo";
-import { candidateSymbols, convertTradePrice, crossCheckTrades, figiJobFor, isinSearchFor } from "@/lib/market-data/resolution";
+import { MarketLinkStatus } from "@prisma/client";
+import {
+  agreesBetter,
+  candidateSymbols,
+  chooseCandidate,
+  convertTradePrice,
+  crossCheckTrades,
+  figiJobFor,
+  isinSearchFor,
+  linkIsDue,
+  MAX_CANDIDATES,
+  type CandidateEvaluation,
+  type PriceCheck
+} from "@/lib/market-data/resolution";
 import { processDailyBars } from "@/lib/market-data/store";
 import { unadjustCloses } from "@/lib/market-data/unadjust";
 import { fixture, rawExchange } from "./fixture-helpers";
@@ -113,6 +126,30 @@ describe("OpenFIGI exchange codes", () => {
     expect(listingsMatchingInstrument(listings, { exchange: "XETRA", currency: null }).map((listing) => listing.ticker)).toEqual(["B"]);
     expect(listingsMatchingInstrument(listings, { exchange: null, currency: null })).toHaveLength(3);
   });
+
+  it("keeps an ISIN listing under the ledger's own ticker on another currency's market, and ranks it first", () => {
+    // A fund traded in London in dollars: the dollar market is the US.
+    const listings: FigiListing[] = [
+      { ticker: "ABCDF", exchCode: "US", name: null, securityType: null, marketSector: null },
+      { ticker: "ABCD", exchCode: "LN", name: null, securityType: null, marketSector: null },
+      { ticker: "ABCE", exchCode: "LN", name: null, securityType: null, marketSector: null }
+    ];
+    const instrument = { symbol: "ABCD", exchange: null, currency: "USD" };
+    expect(listingsMatchingInstrument(listings, instrument).map((listing) => listing.ticker)).toEqual(["ABCDF", "ABCD"]);
+    expect(figiCandidates(listingsMatchingInstrument(listings, instrument), instrument)).toEqual(["ABCD.L", "ABCDF"]);
+  });
+
+  it("ranks by ticker, then exchange, then the currency's market, keeping the provider's order on ties", () => {
+    const listings: FigiListing[] = [
+      { ticker: "XYZ", exchCode: "GY", name: null, securityType: null, marketSector: null },
+      { ticker: "XYZ", exchCode: "US", name: null, securityType: null, marketSector: null },
+      { ticker: "XYZ", exchCode: "FP", name: null, securityType: null, marketSector: null },
+      { ticker: "XYZQ", exchCode: "FP", name: null, securityType: null, marketSector: null }
+    ];
+    expect(figiCandidates(listings, { symbol: "XYZ", exchange: null, currency: "USD" }, 4)).toEqual(["XYZ", "XYZ.DE", "XYZ.PA", "XYZQ.PA"]);
+    expect(figiCandidates(listings, { symbol: "XYZ", exchange: "XPAR", currency: "EUR" }, 4)).toEqual(["XYZ.PA", "XYZ.DE", "XYZ", "XYZQ.PA"]);
+    expect(figiCandidates(listings, { symbol: "XYZ", exchange: null, currency: "EUR" }, 4)).toEqual(["XYZ.DE", "XYZ.PA", "XYZ", "XYZQ.PA"]);
+  });
 });
 
 describe("candidate order", () => {
@@ -189,6 +226,21 @@ describe("candidate order", () => {
       expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], null)).toEqual([]);
     });
 
+    it("tries at most five candidates: two fund matches, three of OpenFIGI's listings, then listed matches while there is room", () => {
+      const funds = ["0P0000ZZZ1", "0P0000ZZZ2", "0P0000ZZZ3"].map((symbol) => ({ symbol, fund: true }));
+      const many: FigiListing[] = ["ROA", "ROB", "ROC", "ROD"].map((ticker) => ({ ticker, exchCode: "SW", name: null, securityType: null, marketSector: null }));
+      const subject = instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" });
+      expect(candidateSymbols(subject, many, [...funds, listed]).map((c) => c.symbol)).toEqual(["0P0000ZZZ1", "0P0000ZZZ2", "ROA.SW", "ROB.SW", "ROC.SW"]);
+      expect(candidateSymbols(subject, many.slice(0, 1), [...funds, listed, { symbol: "ROG.EX", fund: false }]).map((c) => c.symbol)).toEqual([
+        "0P0000ZZZ1",
+        "0P0000ZZZ2",
+        "ROA.SW",
+        "ROG.VX",
+        "ROG.EX"
+      ]);
+      expect(MAX_CANDIDATES).toBe(5);
+    });
+
     it("searches only a well-formed ISIN", () => {
       expect(isinSearchFor(instrument({ isin: " LU9999000011 " }))).toBe("LU9999000011");
       expect(isinSearchFor(instrument({ isin: "LU9999000012" }))).toBeNull();
@@ -202,6 +254,62 @@ describe("candidate order", () => {
       { ticker: "NVDA", exchCode: "US", name: null, securityType: null, marketSector: null }
     ]);
     expect(candidates).toEqual([{ symbol: "NVDA", method: "openfigi_figi" }]);
+  });
+});
+
+describe("choosing among candidates", () => {
+  const check = (medianDeviation: string | null, medianCloseDeviation: string | null, passed: boolean | null = true): PriceCheck => ({
+    anchors: passed === null ? 0 : 2,
+    withinBand: passed === null ? 0 : 2,
+    medianRatio: null,
+    medianDeviation,
+    medianCloseDeviation,
+    maxDeviation: null,
+    currencyPath: "EUR→EUR",
+    passed,
+    skipped: { noClose: 0, noFx: 0 }
+  });
+  const evaluation = (symbol: string, method: "openfigi_isin" | "yahoo_isin", priceCheck: PriceCheck): CandidateEvaluation => {
+    const record = { symbol, method, outcome: priceCheck.passed ? ("passed" as const) : ("unverified" as const), detail: null };
+    return { accepted: true, status: priceCheck.passed ? "RESOLVED" : "RESOLVED_UNVERIFIED", record, sharedRecord: record, priceCheck } as unknown as CandidateEvaluation;
+  };
+  const failed = (symbol: string): CandidateEvaluation => {
+    const record = { symbol, method: "openfigi_isin" as const, outcome: "not_found" as const, detail: null };
+    return { accepted: false, failure: "not_found", priceCheck: null, record, sharedRecord: record };
+  };
+  const chosen = (list: CandidateEvaluation[]) => chooseCandidate(list)?.record.symbol ?? null;
+
+  it("ranks passing listings by median deviation, then distance from the close; a tie keeps the order", () => {
+    expect(agreesBetter(check("0.001", "0.01"), check("0.002", "0"))).toBe(true);
+    expect(agreesBetter(check("0.002", "0"), check("0.001", "0.01"))).toBe(false);
+    // Inside both venues' session ranges (deviation 0), the closes decide.
+    expect(agreesBetter(check("0", "0.0003"), check("0", "0.005"))).toBe(true);
+    expect(agreesBetter(check("0", "0.005"), check("0", "0.005"))).toBe(false);
+  });
+
+  it("takes the closest passing listing, else the first unverified one an identifier provider gave, and never an unverified search match", () => {
+    const unverified = check(null, null, null);
+    expect(chosen([evaluation("XYZ.MI", "openfigi_isin", check("0", "0.005")), evaluation("XYZ.PA", "openfigi_isin", check("0", "0.0002"))])).toBe("XYZ.PA");
+    expect(chosen([evaluation("XYZ.MI", "openfigi_isin", check("0", "0.005")), evaluation("XYZ.PA", "openfigi_isin", check("0", "0.005"))])).toBe("XYZ.MI");
+    expect(chosen([evaluation("ABCDF", "openfigi_isin", unverified), failed("ABCD.L"), evaluation("ABCDG", "openfigi_isin", check("0.01", "0.01"))])).toBe("ABCDG");
+    expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), evaluation("ABCDF", "openfigi_isin", unverified)])).toBe("ABCDF");
+    expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), failed("ABCD.L")])).toBeNull();
+    expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", check("0.01", "0.01"))])).toBe("0P0000ZZZ1");
+  });
+
+  it("makes a link due by its status and retry day", () => {
+    const now = new Date("2024-01-12T10:00:00Z");
+    const before = new Date("2024-01-12T00:00:00Z");
+    const after = new Date("2024-01-13T00:00:00Z");
+    expect(linkIsDue({ status: MarketLinkStatus.RESOLVED, nextAttemptAt: null }, now)).toBe(false);
+    expect(linkIsDue({ status: MarketLinkStatus.RESOLVED, nextAttemptAt: before }, now)).toBe(true);
+    expect(linkIsDue({ status: MarketLinkStatus.RESOLVED, nextAttemptAt: after }, now)).toBe(false);
+    expect(linkIsDue({ status: MarketLinkStatus.RESOLVED_UNVERIFIED, nextAttemptAt: null }, now)).toBe(true);
+    expect(linkIsDue({ status: MarketLinkStatus.RESOLVED_UNVERIFIED, nextAttemptAt: after }, now)).toBe(false);
+    expect(linkIsDue({ status: MarketLinkStatus.UNRESOLVED, nextAttemptAt: before }, now)).toBe(true);
+    expect(linkIsDue({ status: MarketLinkStatus.PRICE_CHECK_FAILED, nextAttemptAt: after }, now)).toBe(false);
+    expect(linkIsDue({ status: MarketLinkStatus.MANUAL, nextAttemptAt: before }, now)).toBe(false);
+    expect(linkIsDue({ status: MarketLinkStatus.NO_MARKET_DATA, nextAttemptAt: null }, now)).toBe(false);
   });
 });
 
@@ -246,6 +354,8 @@ describe("trade-price cross-check", () => {
     expect(closeOnly.passed).toBe(false);
     const withRange = crossCheckTrades({ trades, closes, ranges, quoteCurrency: "USD", timeZone: "America/New_York" });
     expect(withRange).toMatchObject({ anchors: 2, withinBand: 2, medianDeviation: "0", passed: true });
+    // The distance from the close ignores the range: |15.60/14.10 − 1| and |19.80/17.92 − 1|.
+    expect(withRange.medianCloseDeviation).toBe("0.105647");
     // A price outside the range deviates by its distance to the nearer bound.
     const outside = crossCheckTrades({ trades: [trade("2021-01-25", "23.034")], closes, ranges, quoteCurrency: "USD", timeZone: "America/New_York" });
     expect(outside.maxDeviation).toBe("0.1");
