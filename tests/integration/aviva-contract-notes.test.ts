@@ -163,12 +163,12 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
       [TWO, "230"]
     ]);
 
-    // Stored first: the text of the confirmations that supplied new trades, not the one already known.
     expect(await listRawPayloadIds(prisma, vault)).toHaveLength(payloadsBefore + 1);
     const raw = await getRawPayloadWithContent(prisma, vault, result.rawPayloadId as string);
     expect(raw?.provider).toBe("aviva-contract-note");
-    expect(raw?.content).toBe(`==== b.txt\n${LATER.text}\n==== c.txt\n${SWITCH.text}`);
-    expect(raw?.metadata).toMatchObject({ planNumber: "AB1234567", files: [{ file: "b.txt" }, { file: "c.txt" }] });
+    // Stored first: the text of every confirmation that supplied a new trade or a new match.
+    expect(raw?.content).toBe(`==== a.txt\n${KNOWN.text}\n==== b.txt\n${LATER.text}\n==== c.txt\n${SWITCH.text}`);
+    expect(raw?.metadata).toMatchObject({ planNumber: "AB1234567", files: [{ file: "a.txt" }, { file: "b.txt" }, { file: "c.txt" }] });
 
     const again = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN, LATER, SWITCH], profile()));
     expect(again).toMatchObject({ batchId: null, rawPayloadId: null, inserted: 0 });
@@ -273,10 +273,16 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
     expect(second.matched).toEqual([]);
     expect(second.problems).toEqual(["order 800000009 (2011-03-12 BUY 400 Av MyM Fund One Managed) is not in the statement that covers its date"]);
 
-    // The statement's units, but ten pounds more: not the statement's trade.
+    // The statement's units, but ten pounds more: not the statement's trade, and the order is bound to that row.
     const dearer = note("i.txt", block("PURCHASED", "ONE", "800000001", "12 Mar 2011", "400.0000", "2.5250", "1,010.00"));
     const third = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([dearer], profile()));
-    expect(third.problems).toEqual(["order 800000001 (2011-03-12 BUY 400 Av MyM Fund One Managed) is not in the statement that covers its date"]);
+    expect(third.problems).toEqual([
+      "order 800000001 (2011-03-12 BUY 400 of GB00AAAAAAA6 for 1010.00) was recorded by an earlier run as answering for a ledger row it no longer agrees with; roll back the batch that recorded it, then load again"
+    ]);
+    // Under a number no run has recorded, the same trade is simply not the statement's.
+    const unbound = note("i2.txt", block("PURCHASED", "ONE", "800000019", "12 Mar 2011", "400.0000", "2.5250", "1,010.00"));
+    const fourth = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([unbound], profile()));
+    expect(fourth.problems).toEqual(["order 800000019 (2011-03-12 BUY 400 Av MyM Fund One Managed) is not in the statement that covers its date"]);
   });
 
   it("refuses half a switch, and finds the other half in the ledger on a later run", async () => {
@@ -346,5 +352,110 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
     const typo = { ...HISTORY, rows: HISTORY.rows.map((row) => (row.order === "800000002" ? { ...row, value: "101.00" } : row)) };
     const check = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaTransactionHistory(historyFile(typo), profile()));
     expect(check.problems).toEqual([expect.stringMatching(/^order 800000002 is in the ledger as 2012-03-01 BUY 40 of GB00BBBBBBB2 for 100\.00, and here as 2012-03-01 BUY 40 of GB00BBBBBBB2 for 101\.00; roll back/)]);
+  });
+
+  it("records a match even when every trade is already in the ledger, so a second order cannot take the same row", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-match-only@example.com" });
+    await loadFirstStatement(vault);
+    const rowsBefore = (await accountRows(vault)).length;
+    const first = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN], profile()));
+    expect(first.check.toLoad).toEqual([]);
+    expect(first.check.newMatches).toBe(1);
+    expect(first.inserted).toBe(0);
+    expect(first.batchId).not.toBeNull();
+    expect(await accountRows(vault)).toHaveLength(rowsBefore);
+    const raw = await getRawPayloadWithContent(prisma, vault, first.rawPayloadId as string);
+    expect(raw?.content).toBe(`==== a.txt\n${KNOWN.text}`);
+    expect(raw?.metadata).toMatchObject({ alreadyInLedger: [{ orderReference: "800000001" }] });
+
+    // The same run again records nothing new and stores nothing.
+    const again = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN], profile()));
+    expect(again).toMatchObject({ batchId: null, inserted: 0, check: { newMatches: 0 } });
+
+    // Another order with the same economics, in a run of its own: the statement row is taken.
+    const twin = note("h.txt", block("PURCHASED", "ONE", "800000009", "12 Mar 2011", "400.0000", "2.5000", "1,000.00"));
+    const second = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([twin], profile()));
+    expect(second.matched).toEqual([]);
+    expect(second.problems).toEqual(["order 800000009 (2011-03-12 BUY 400 Av MyM Fund One Managed) is not in the statement that covers its date"]);
+
+    // Rolling the match's batch back releases the row.
+    await rollbackImportBatch(prisma, vault, first.batchId as string);
+    const released = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([twin], profile()));
+    expect(released.problems).toEqual([]);
+    expect(released.matched.map((pair) => pair.orderReference)).toEqual(["800000009"]);
+  });
+
+  it("refuses a match-only run whose row another order took between its check and its commit", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-match-race@example.com" });
+    await loadFirstStatement(vault);
+    const twin = note("h.txt", block("PURCHASED", "ONE", "800000009", "12 Mar 2011", "400.0000", "2.5000", "1,000.00"));
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([twin], profile()));
+    });
+    await expect(commitAvivaTrades(racing.client, vault, checkAvivaContractNotes([KNOWN], profile()))).rejects.toBeInstanceOf(LoaderCommitRefused);
+    expect(racing.fired).toBe(1);
+    const committed = (await listImportBatches(prisma, vault)).filter((batch) => batch.filename?.startsWith("aviva-contract-notes") && batch.status === "COMMITTED");
+    expect(committed).toHaveLength(1);
+  });
+
+  it("never completes a switch with a sale whose proceeds a fee already spent, nor with one sale for two legs", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-switch-cash@example.com" });
+    await loadFirstStatement(vault);
+    // The sale of 8 March pays a charge: its proceeds leave as a fee.
+    await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([LATER], profile()));
+    const feeFunded = profile({
+      ...INTERNAL_CASH,
+      switches: [
+        {
+          note: "Synthetic switch funded by the charged sale",
+          trades: [
+            { date: "2012-03-08", fund: ONE, side: "SELL", value: "1.30" },
+            { date: "2012-03-09", fund: TWO, side: "BUY", value: "1.30" }
+          ]
+        }
+      ]
+    });
+    const purchase = note("j.txt", block("PURCHASED", "TWO", "800000012", "09 Mar 2012", "0.5000", "2.6000", "1.30"));
+    const spent = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([purchase], feeFunded));
+    expect(spent.problems).toEqual([expect.stringMatching(/^switch "Synthetic switch funded by the charged sale" is incomplete: its SELL of GB00AAAAAAA6 on 2012-03-08 for 1\.30 is neither among/)]);
+
+    // The switch of 2 April loads; a profile that names its one sale twice cannot use it for both.
+    await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([SWITCH], profile()));
+    const twice = profile({
+      ...INTERNAL_CASH,
+      switches: [
+        {
+          note: "Synthetic switch naming one sale twice",
+          trades: [
+            { date: "2012-04-02", fund: ONE, side: "SELL", value: "270.00" },
+            { date: "2012-04-02", fund: ONE, side: "SELL", value: "270.00" },
+            { date: "2012-04-05", fund: TWO, side: "BUY", value: "540.00" }
+          ]
+        }
+      ]
+    });
+    const bigger = note("k.txt", block("PURCHASED", "TWO", "800000013", "05 Apr 2012", "200.0000", "2.7000", "540.00"));
+    const doubled = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([bigger], twice));
+    expect(doubled.problems).toEqual([expect.stringMatching(/^switch "Synthetic switch naming one sale twice" is incomplete: its SELL of GB00AAAAAAA6 on 2012-04-02 for 270\.00 is neither among/)]);
+  });
+
+  it("refuses a re-run whose confirmation prints the loaded order differently, and recognises its own orders by any reference it reads", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-printed@example.com" });
+    await loadFirstStatement(vault);
+    const loaded = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([LATER], profile()));
+    const retimed = note("b2.txt", ...LATER.text.split("\n").slice(3, -1).join("\n").replace("01 Mar 2012 23:59:00.000", "01 Mar 2012 12:00:00.000").split("\n").map((line) => [line]));
+    const changed = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([retimed], profile()));
+    expect(changed.problems).toEqual([
+      `order 800000002 was loaded from a confirmation that prints it differently (execution date or time, settlement date, order type, fund code, or name); roll back batch(es) ${loaded.batchId} first, then load again`
+    ]);
+
+    const lettered = note("l.txt", block("PURCHASED", "TWO", "AB-800000020", "06 Mar 2012", "4.0000", "2.5000", "10.00"));
+    expect((await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([lettered], profile()))).inserted).toBe(2);
+    const rerun = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([lettered], profile()));
+    expect(rerun).toMatchObject({ problems: [], loadedEarlier: 1, toLoad: [] });
+    const dearer = note("m.txt", block("PURCHASED", "TWO", "AB-800000020", "06 Mar 2012", "4.0000", "2.5025", "10.01"));
+    const refused = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([dearer], profile()));
+    expect(refused.problems).toEqual([expect.stringMatching(/^order AB-800000020 is in the ledger as 2012-03-06 BUY 4 of GB00BBBBBBB2 for 10\.00, and here as .* for 10\.01; roll back/)]);
   });
 });

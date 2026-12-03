@@ -146,6 +146,19 @@ describe("avivaNoteFundIsin", () => {
     expect(avivaNoteFundIsin({ name: "Av MyM Example-Global Equity Tracker", sedol: null }, funds)).toBe(OWN);
   });
 
+  it("gives nothing when a SEDOL alone names one fund and the printed name exactly one other", () => {
+    // The SEDOL selects the listed fund; the name is unmistakably the provider's own fund.
+    expect(avivaNoteFundIsin({ name: "Av MyM Example Global Equity Tracker", sedol: "B0AAAA1" }, funds)).toBeNull();
+    expect(avivaNoteFundIsin({ name: "Example Listed Index Trust I Acc", sedol: "B0AAAA1" }, funds)).toBe(LISTED);
+    expect(parseAvivaContractNote(CONTRACT_NOTE.replace("Example Listed Idx Trst I", "Av MyM Example Global").replace("                              Acc", "                              Equity Tracker")).problems).toEqual([]);
+    const checked = checkAvivaContractNotes(
+      [{ filename: "n.txt", text: CONTRACT_NOTE.replace("Example Listed Idx Trst I", "Av MyM Example Global").replace("                              Acc", "                              Equity Tracker"), extraction: {} }],
+      avivaContractNoteProfileSchema.parse({ account: { institutionSlug: "aviva_mymoney", institutionName: "Aviva", durableKey: "main", name: "Pension test", accountType: "PENSION", currency: "GBP" }, planNumber: "AB1234567", funds })
+    );
+    expect(checked.trades).toEqual([]);
+    expect(checked.problems).toEqual([expect.stringMatching(/^n\.txt: order 700000101: "Av MyM Example Global Equity Tracker" \(SEDOL B0AAAA1\) matches no one fund in the profile, or its identifiers disagree$/)]);
+  });
+
   it("gives nothing for a fund the profile does not have", () => {
     expect(avivaNoteFundIsin({ name: "Some Other Fund", sedol: "B9ZZZZ9" }, funds)).toBeNull();
     expect(avivaNoteFundIsin({ name: "Some Other Fund", sedol: null }, funds)).toBeNull();
@@ -162,12 +175,14 @@ describe("matchAvivaNoteTrades", () => {
     orderReference,
     isin
   });
-  const row = (id: string, side: "BUY" | "SELL", units: string, date: string, value: string, extra: Partial<LedgerTradeForMatching> = {}) => ({
+  const row = (id: string, side: "BUY" | "SELL", units: string, date: string, value: string, extra: Partial<LedgerTradeForMatching> = {}): LedgerTradeForMatching => ({
     id,
     side,
     units: new Decimal(units),
     date,
     value: new Decimal(value),
+    currency: "GBP",
+    valueSource: "stated",
     price: null,
     orderReference: null,
     isin: LISTED as string | null,
@@ -198,11 +213,28 @@ describe("matchAvivaNoteTrades", () => {
     expect(result.fresh).toHaveLength(1);
   });
 
-  it("allows a row's cash only the rounding its own price explains", () => {
+  it("allows a value reconstructed from a rounded price only the rounding that price explains", () => {
     // 400 units at a price stored to four places explain two pence; a pound does not.
-    const priced = (value: string) => row("r", "BUY", "400", "2025-03-19", value, { price: new Decimal("2.5000") });
+    const priced = (value: string) => row("r", "BUY", "400", "2025-03-19", value, { price: new Decimal("2.5000"), valueSource: "fromPrice" });
     expect(matchAvivaNoteTrades([trade("BUY", "400.0000", "2025-03-19", "1000.00")], [priced("1000.02")]).matched).toHaveLength(1);
     expect(matchAvivaNoteTrades([trade("BUY", "400.0000", "2025-03-19", "1000.00")], [priced("1001.00")]).fresh).toHaveLength(1);
+  });
+
+  it("compares a value its source stated to the penny exactly, however many units", () => {
+    // A million units at a price stored to four places once allowed fifty pounds of difference.
+    const stated = (value: string) => row("s", "BUY", "1000000", "2025-03-19", value, { price: new Decimal("2.5000") });
+    const million = trade("BUY", "1,000,000.0000".replace(/,/g, ""), "2025-03-19", "2500000.00");
+    expect(matchAvivaNoteTrades([million], [stated("2500000.00")]).matched).toHaveLength(1);
+    expect(matchAvivaNoteTrades([million], [stated("2500050.01")]).fresh).toHaveLength(1);
+    expect(matchAvivaNoteTrades([million], [stated("2500000.01")]).fresh).toHaveLength(1);
+  });
+
+  it("never matches a trade in pounds to a row in another currency", () => {
+    const dollars = row("usd", "BUY", "100", "2025-03-19", "250.00", { currency: "USD" });
+    expect(matchAvivaNoteTrades([trade("BUY", "100.0000", "2025-03-19", "250.00")], [dollars])).toMatchObject({ matched: [], problems: [] });
+    expect(matchAvivaNoteTrades([trade("BUY", "100.0000", "2025-03-19", "250.00")], [dollars]).fresh).toHaveLength(1);
+    const loaded = row("note-usd", "BUY", "100", "2025-03-19", "250.00", { currency: "USD", orderReference: "700000900" });
+    expect(matchAvivaNoteTrades([trade("BUY", "100.0000", "2025-03-19", "250.00")], [loaded]).problems).toEqual([expect.stringMatching(/^order 700000900 is in the ledger as/)]);
   });
 
   it("refuses to choose between rows that are not copies, rather than taking the closest", () => {
@@ -239,6 +271,16 @@ describe("matchAvivaNoteTrades", () => {
     const claimed = row("statement", "BUY", "33.5", "2025-03-19", "100.50", { claimedBy: "700000800" });
     expect(matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "100.50")], [claimed]).fresh).toHaveLength(1);
     expect(matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "100.50", "700000800")], [claimed]).matched).toHaveLength(1);
+  });
+
+  it("keeps an order an earlier run bound to a row bound to it, refusing a second row", () => {
+    // The order's recorded row no longer agrees with it; another row that would agree is not taken instead.
+    const bound = row("bound", "BUY", "33.5", "2025-03-19", "100.50", { claimedBy: "700000800" });
+    const other = row("other", "BUY", "33.5", "2025-03-19", "120.00");
+    const result = matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "120.00", "700000800")], [bound, other]);
+    expect(result.matched).toEqual([]);
+    expect(result.fresh).toEqual([]);
+    expect(result.problems).toEqual([expect.stringMatching(/^order 700000800 .* was recorded by an earlier run as answering for a ledger row it no longer agrees with/)]);
   });
 });
 
@@ -388,7 +430,7 @@ describe("parseAvivaTransactionHistory", () => {
 
   it("finds a history trade the ledger has from a confirmation, and the other way round", () => {
     const { trades } = parseAvivaTransactionHistory(file);
-    const ledger = [{ id: "note", isin: OWN, side: "BUY" as const, units: new Decimal("118.3"), date: "2025-06-17", value: new Decimal("770.10"), price: null, orderReference: null }];
+    const ledger = [{ id: "note", isin: OWN, side: "BUY" as const, units: new Decimal("118.3"), date: "2025-06-17", value: new Decimal("770.10"), currency: "GBP", valueSource: "stated" as const, price: null, orderReference: null }];
     const { fresh, matched } = matchAvivaNoteTrades(trades, ledger);
     expect(matched.map(({ trade }) => trade.orderReference)).toEqual(["700000301"]);
     expect(fresh.map((trade) => trade.orderReference)).toEqual(["700000302", "700000303"]);
@@ -557,6 +599,29 @@ describe("reading a confirmation strictly", () => {
     expect(trade("40,000.0000", "£2.5000", "£100,010.00")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 40000 units at 2.5 is not 100010.00"]);
   });
 
+  it("never takes a penny for a unit at a hundred pounds: whole units may not have been rounded away", () => {
+    const trade = (units: string, price: string, consideration: string) =>
+      problemsOf(CONTRACT_NOTE.replace("7.9310", units).replace("£2.5220", price).replace("£20.00", consideration));
+    expect(trade("1", "£100.00", "£0.01")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 1 units at 100 is not 0.01"]);
+    expect(trade("1", "£100.00", "£1.00")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 1 units at 100 is not 1.00"]);
+    expect(trade("1", "£100.00", "£100.00")).toEqual([]);
+    // Truncated units and price (an exchange-traded fund's confirmation) still agree: the figures
+    // printed to four places stand for up to a ten-thousandth more.
+    expect(trade("7.9310", "£2.5220", "£20.00")).toEqual([]);
+    expect(trade("3.9999", "£5.0000", "£20.00")).toEqual([]);
+    expect(trade("3.9950", "£5.0000", "£20.00")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 3.995 units at 5 is not 20.00"]);
+  });
+
+  it("reads one grammar of order reference, the history's and the loader's too", () => {
+    expect(problemsOf(CONTRACT_NOTE.replace("700000101", "AB-700101"))).toEqual([]);
+    expect(problemsOf(CONTRACT_NOTE.replace("Order reference:       700000101", "Order reference:       7000 00101"))).toEqual([
+      "SOLD Example Listed Idx Trst I Acc (order 7000 00101): the order reference is not letters and digits (with - or _ inside), at most 40 characters"
+    ]);
+    expect(problemsOf(CONTRACT_NOTE.replace("Order reference:       700000101", "Order reference:       7000:0101"))).toEqual([
+      "SOLD Example Listed Idx Trst I Acc (order 7000:0101): the order reference is not letters and digits (with - or _ inside), at most 40 characters"
+    ]);
+  });
+
   it("refuses impossible execution and settlement dates", () => {
     expect(problemsOf(CONTRACT_NOTE.replace("12 May 2025 15:00:00.000", "30 Feb 2025 15:00:00.000"))).toEqual([
       "SOLD Example Listed Idx Trst I Acc (order 700000101): unreadable execution date"
@@ -658,7 +723,7 @@ describe("bankHolidays", () => {
 
 describe("matchAvivaNoteTrades and order numbers", () => {
   it("refuses a trade with the economics of an order already loaded under another number", () => {
-    const loaded = { id: "h", isin: OWN, side: "BUY" as const, units: new Decimal("40"), date: "2025-03-03", value: new Decimal("100.00"), price: null, orderReference: "700000777" };
+    const loaded = { id: "h", isin: OWN, side: "BUY" as const, units: new Decimal("40"), date: "2025-03-03", value: new Decimal("100.00"), currency: "GBP", valueSource: "stated" as const, price: null, orderReference: "700000777" };
     const trade = { isin: OWN, side: "BUY" as const, units: new Decimal("40"), unitPlaces: 4, value: new Decimal("100.00"), executedOn: "2025-03-03", orderReference: "700000778" };
     const result = matchAvivaNoteTrades([trade], [loaded]);
     expect(result.fresh).toEqual([]);
