@@ -5,7 +5,8 @@
  * ISIN, the other listings the search found, and only when none of those exist the ledger
  * symbol and its exchange suffixes). Every one is tried; among those that fetch, have a quote
  * currency, and agree with the resolving user's trade prices, the one that agrees most closely
- * wins (`agreesBetter`; a tie keeps the order). A listing no trade price could be compared with
+ * wins (`agreesBetter`; a tie keeps the order, and the instrument's own listing is kept over
+ * one that is closer by less than `NEAR_TIE_MARGIN`). A listing no trade price could be compared with
  * is unverified: it is taken only when none passed, and never when the search alone found it
  * (`chooseCandidate`). Each instrument's link records every attempt and whether the
  * cross-check passed; the figures go back to the request only.
@@ -15,13 +16,13 @@ import { addDays, daysBetween, toLocalDate, todayIn } from "@/lib/analytics/date
 import type { LocalDate, ProviderHints } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency, minorDivisor, normalizeQuoteCurrency, resolveQuoteCurrency } from "@/lib/market-data/currency";
-import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
+import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts, PricedTrade } from "@/lib/market-data/facts";
 import type { DailyBarsResult, FigiJob, FigiListing, IsinMatch, MarketDataProviders } from "@/lib/market-data/providers/types";
-import { agreesBetter, crossCheckTrades, describePriceCheck, type PriceCheck } from "@/lib/market-data/cross-check";
+import { agreesBetter, crossCheckTrades, describePriceCheck, nearlyAgree, type PriceCheck } from "@/lib/market-data/cross-check";
 import { isFigi, isInstrumentName, isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 
 export {
@@ -176,14 +177,18 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
  *
  * - The passing candidate that agrees most closely with the trades (`agreesBetter`); a tie
  *   keeps the one tried first. Two listings of one security on two venues both pass; the venue
- *   the trades were made on is the one whose closes they match best.
+ *   the trades were made on is the one whose closes they match best. When that one is not the
+ *   instrument's own listing (`isOwnListing`: the ledger's ticker, on its exchange when known)
+ *   and an own listing passed within `NEAR_TIE_MARGIN` of it, the own listing is taken: between
+ *   two venues the trades cannot tell apart, the holding is priced where the ledger says it is
+ *   listed, not by whichever close happened to fall nearer.
  * - Only when none passed, the first unverified candidate (no trade price could be compared
  *   with it) that came from an identifier provider or the file's symbol. A listing the search
  *   alone found is a guess until a trade price confirms it (the search answer names no ISIN,
  *   exchange, or share class), so it is never taken unverified: the link stays unresolved and
  *   is retried.
  */
-export function chooseCandidate(evaluations: CandidateEvaluation[]): AcceptedEvaluation | null {
+export function chooseCandidate(evaluations: CandidateEvaluation[], isOwnListing?: (symbol: string) => boolean): AcceptedEvaluation | null {
   let best: AcceptedEvaluation | null = null;
   let fallback: AcceptedEvaluation | null = null;
   for (const evaluation of evaluations) {
@@ -193,6 +198,15 @@ export function chooseCandidate(evaluations: CandidateEvaluation[]): AcceptedEva
     } else if (!fallback && evaluation.record.method !== "yahoo_isin") {
       fallback = evaluation;
     }
+  }
+  if (best && isOwnListing && !isOwnListing(best.record.symbol)) {
+    let own: AcceptedEvaluation | null = null;
+    for (const evaluation of evaluations) {
+      if (!evaluation.accepted || evaluation.status !== "RESOLVED" || !isOwnListing(evaluation.record.symbol)) continue;
+      if (!nearlyAgree(evaluation.priceCheck, best.priceCheck)) continue;
+      if (!own || agreesBetter(evaluation.priceCheck, own.priceCheck)) own = evaluation;
+    }
+    if (own) best = own;
   }
   return best ?? fallback;
 }
@@ -783,7 +797,7 @@ export async function resolveInstrumentLinks(p: {
       throw error;
     }
 
-    const accepted = chooseCandidate(evaluations);
+    const accepted = chooseCandidate(evaluations, ownListingTest(instrument));
     const yahooInstrumentType = accepted?.result.meta.instrumentType ?? null;
     const previousHints = (link?.providerHints ?? {}) as ProviderHints;
     const hints: ProviderHints = {

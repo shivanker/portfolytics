@@ -354,7 +354,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   listings (the ledger's own ticker first), then the search's listed matches; the file's own
   symbol only when none of those exist and neither provider failed. It fetches at most
   `MAX_CANDIDATES` (5) per instrument, tries them all, and keeps the passing one closest to the
-  trades (`chooseCandidate`, `agreesBetter` in `cross-check.ts`); an unverified candidate is
+  trades (`chooseCandidate`, `agreesBetter` in `cross-check.ts`), except that the instrument's
+  own listing (`ownListingTest` in `exchanges.ts`: the ledger's ticker, on its exchange when
+  known) is kept over one closer by less than `NEAR_TIE_MARGIN`; an unverified candidate is
   the last resort and never one only the search found. `linkIsDue` is the one rule for which
   links resolution and `pendingInstruments` pick up, and an incomplete comparison schedules a
   retry. The ISIN search follows no redirect, reads at most 256 KiB, and considers six entries;

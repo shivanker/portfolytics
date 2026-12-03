@@ -4,10 +4,12 @@ import {
   exchangeSuffixCandidates,
   figiCandidates,
   listingsMatchingInstrument,
+  ownListingTest,
   yahooSuffixForExchange,
   yahooSuffixForFigiExchCode,
   yahooSymbolForFigiListing
 } from "@/lib/market-data/exchanges";
+import { nearlyAgree } from "@/lib/market-data/cross-check";
 import { createEcbLookup } from "@/lib/market-data/fx";
 import { parseOpenFigiMapping } from "@/lib/market-data/providers/openfigi";
 import type { DailyBarsResult, FigiListing } from "@/lib/market-data/providers/types";
@@ -307,6 +309,33 @@ describe("choosing among candidates", () => {
     expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), evaluation("ABCDF", "openfigi_isin", unverified)])).toBe("ABCDF");
     expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), failed("ABCD.L")])).toBeNull();
     expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", check("0.01", "0.01"))])).toBe("0P0000ZZZ1");
+  });
+
+  it("keeps the instrument's own listing over one that is closer by less than half a point", () => {
+    const own = ownListingTest({ symbol: "XYZ", exchange: "LSEETF" })!;
+    expect([own("XYZ.L"), own("XYZ.MI"), own("XYZ"), own("XYZU.L")]).toEqual([true, false, false, false]);
+    // Without an exchange, the ledger's ticker on any venue is its own listing.
+    const anyVenue = ownListingTest({ symbol: "xyz", exchange: null })!;
+    expect([anyVenue("XYZ.L"), anyVenue("XYZ.MI"), anyVenue("XYZ"), anyVenue("XYZU.L")]).toEqual([true, true, true, false]);
+    expect(ownListingTest({ symbol: null, exchange: "LSEETF" })).toBeUndefined();
+    // Interactive Brokers' listing-exchange codes map to the venue's suffix.
+    expect(["LSEETF", "IBIS2", "AEB", "SBF", "BVME.ETF", "ARCA"].map((code) => yahooSuffixForExchange(code))).toEqual([".L", ".DE", ".AS", ".PA", ".MI", ""]);
+
+    const pick = (list: CandidateEvaluation[]) => chooseCandidate(list, own)?.record.symbol ?? null;
+    // Another venue's close fell a hair nearer: the trades cannot tell the two apart.
+    expect(pick([evaluation("XYZ.L", "openfigi_isin", check("0", "0.004")), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.0002"))])).toBe("XYZ.L");
+    expect(pick([evaluation("XYZU.L", "openfigi_isin", check("0", "0.0002")), evaluation("XYZ.L", "openfigi_isin", check("0.003", "0.004"))])).toBe("XYZ.L");
+    // Materially closer (more than half a point on either measure) still wins.
+    expect(pick([evaluation("XYZ.L", "openfigi_isin", check("0.02", "0.02")), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.0002"))])).toBe("XYZ.SW");
+    expect(pick([evaluation("XYZ.L", "openfigi_isin", check("0", "0.0061")), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.001"))])).toBe("XYZ.SW");
+    // An own listing that did not pass, or was never verified, is not preferred.
+    expect(pick([failed("XYZ.L"), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.001"))])).toBe("XYZ.SW");
+    expect(pick([evaluation("XYZ.L", "openfigi_isin", check(null, null, null)), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.001"))])).toBe("XYZ.SW");
+    // Of two own listings (no exchange known), the closer one.
+    const pickAny = (list: CandidateEvaluation[]) => chooseCandidate(list, anyVenue)?.record.symbol ?? null;
+    expect(pickAny([evaluation("XYZU.L", "openfigi_isin", check("0", "0")), evaluation("XYZ.MI", "openfigi_isin", check("0", "0.004")), evaluation("XYZ.L", "openfigi_isin", check("0", "0.002"))])).toBe("XYZ.L");
+    expect(nearlyAgree(check("0", "0.005"), check("0.005", "0"))).toBe(true);
+    expect(nearlyAgree(check("0", "0.0051"), check("0", "0"))).toBe(false);
   });
 
   it("makes a link due by its status and retry day", () => {

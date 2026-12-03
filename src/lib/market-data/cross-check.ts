@@ -171,6 +171,25 @@ export function agreesBetter(candidate: PriceCheck, best: PriceCheck): boolean {
   return false;
 }
 
+/**
+ * How far apart two passing listings may be, on both of `agreesBetter`'s measures, and still be
+ * the same security on two venues as far as the trades can tell: half a percentage point. Two
+ * venues' closes differ by less (currency conversion, closing times, a thin market's stale
+ * close); another security or share class differs by far more.
+ */
+export const NEAR_TIE_MARGIN = "0.005";
+
+/** Whether two passing checks are within `NEAR_TIE_MARGIN` of each other on every measure both have. */
+export function nearlyAgree(a: PriceCheck, b: PriceCheck): boolean {
+  for (const key of ["medianDeviation", "medianCloseDeviation"] as const) {
+    const x = a[key];
+    const y = b[key];
+    if (x === null || y === null) continue;
+    if (D(x).minus(D(y)).abs().gt(NEAR_TIE_MARGIN)) return false;
+  }
+  return true;
+}
+
 export function describePriceCheck(check: PriceCheck): string {
   if (check.anchors === 0) {
     return `no trade anchors (${check.skipped.noClose} without a close, ${check.skipped.noFx} without FX)`;

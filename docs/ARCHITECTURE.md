@@ -825,7 +825,12 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `src/lib/market-data/cross-check.ts`). The check catches a wrong listing, a pence/pound
   mix-up, and a split error. Two listings of one security on two venues both pass, so among
   passing candidates the one with the smallest median deviation wins, then the smallest median
-  distance from the close (`agreesBetter`); a tie keeps the order. A candidate no trade price
+  distance from the close (`agreesBetter`); a tie keeps the order. When the closest is not the
+  instrument's own listing (the ledger's ticker, on its exchange when the instrument has one)
+  and an own listing passed within half a percentage point of it on both measures
+  (`NEAR_TIE_MARGIN`), the own listing is taken: the trades cannot tell two venues of one
+  security apart, so the holding is priced where the ledger says it is listed and not by
+  whichever close happened to fall nearer. A candidate no trade price
   could be compared with (none on a day it has a close, or no FX) is unverified, and is the last
   resort: it is taken, as `RESOLVED_UNVERIFIED`, only when no candidate passed, and never when
   the search alone found it, because a search answer names no ISIN, exchange, or share class.

@@ -28,7 +28,18 @@ const LEDGER_EXCHANGE_SUFFIX: Record<string, string> = {
   ARCX: "",
   BATS: "",
   OTCM: "",
-  PINX: ""
+  PINX: "",
+  // Interactive Brokers' listing-exchange codes, as its statements write them.
+  LSEETF: ".L",
+  IBIS: ".DE",
+  IBIS2: ".DE",
+  AEB: ".AS",
+  SBF: ".PA",
+  BVME: ".MI",
+  "BVME.ETF": ".MI",
+  SEHK: ".HK",
+  ARCA: "",
+  AMEX: ""
 };
 
 /** Bloomberg exchange codes as OpenFIGI reports them. US exchange-level codes price on the composite. */
@@ -164,6 +175,23 @@ function currencySuffixesFor(currency: string | null | undefined): string[] | un
 
 function ledgerTickerRoot(symbol: string | null | undefined): string | null {
   return symbol?.split(".")[0]?.trim().toUpperCase() || null;
+}
+
+/**
+ * Whether a Yahoo symbol is the instrument's own listing: the ledger's ticker, on the ledger's
+ * exchange when the instrument has one that maps to a Yahoo suffix. `undefined` when the
+ * instrument has no ticker to compare with.
+ */
+export function ownListingTest(instrument: { symbol?: string | null; exchange?: string | null }): ((symbol: string) => boolean) | undefined {
+  const root = ledgerTickerRoot(instrument.symbol);
+  if (root === null) return undefined;
+  const exchangeSuffix = yahooSuffixForExchange(instrument.exchange);
+  return (symbol) => {
+    const dot = symbol.lastIndexOf(".");
+    const ticker = (dot > 0 ? symbol.slice(0, dot) : symbol).toUpperCase();
+    const suffix = dot > 0 ? symbol.slice(dot).toUpperCase() : "";
+    return ticker === root && (exchangeSuffix === undefined || suffix === exchangeSuffix.toUpperCase());
+  };
 }
 
 /**
