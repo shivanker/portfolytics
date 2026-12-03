@@ -231,6 +231,42 @@ describe.sequential("the Hargreaves Lansdown importer against Postgres", () => {
     await expect(commitHargreavesImport(prisma, vault, first)).rejects.toThrow("Refusing to commit: the ledger check has 1 problems");
   });
 
+  it("refuses a corrected file while the ledger holds a row of its period that the file no longer writes", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "hl-corrected@example.com" });
+    const loaded = await commitHargreavesImport(prisma, vault, plan([["first.csv", FIRST]]));
+    const firstFile = loaded.batches[1];
+    if (firstFile.status !== "committed") throw new Error("expected the file to commit");
+    // The interest corrected: a cash row's identity includes its value, so the corrected row is
+    // new and the first one would stay beside it.
+    const corrected = FIRST.replace('"n/a","n/a","0.20"', '"n/a","n/a","0.25"');
+    const changed = plan([["first-corrected.csv", corrected]], { ...PROFILE, closing: { ...PROFILE.closing, cash: "18.75" } });
+    expect(changed.problems).toEqual([]);
+    const check = await checkHargreavesAgainstLedger(prisma, vault, changed);
+    expect(check.problems).toEqual([
+      `the ledger holds 1 Hargreaves Lansdown row(s) of account hargreaves_lansdown:isa-test in the period these files cover that these files do not write ` +
+        `(an earlier run of an export or statement since corrected or replaced); roll back batch(es) ${firstFile.batchId} with scripts/rollback-import-batch.ts first, then load again`
+    ]);
+    await expect(commitHargreavesImport(prisma, vault, changed)).rejects.toThrow("the ledger check has 1 problems");
+    expect(await accountRows(vault)).toHaveLength(7);
+
+    // Rolled back, the corrected file loads in its place and the ledger matches its closing.
+    await rollbackImportBatch(prisma, vault, firstFile.batchId);
+    const reloaded = await commitHargreavesImport(prisma, vault, changed);
+    expect(reloaded.closing.differences).toEqual([]);
+  });
+
+  it("refuses an opening since changed while the ledger holds the earlier one's rows", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "hl-opening-changed@example.com" });
+    const loaded = await commitHargreavesImport(prisma, vault, plan([["first.csv", FIRST]]));
+    const opening = loaded.batches[0];
+    if (opening.status !== "committed") throw new Error("expected the opening to commit");
+    // The opening a day earlier: its rows' identities include its date.
+    const moved = plan([["first.csv", FIRST]], { ...PROFILE, opening: { ...PROFILE.opening, date: "2025-01-05" } });
+    expect(moved.problems).toEqual([]);
+    const check = await checkHargreavesAgainstLedger(prisma, vault, moved);
+    expect(check.problems).toEqual([expect.stringMatching(new RegExp(`^the ledger holds 3 Hargreaves Lansdown row\\(s\\) .* roll back batch\\(es\\) ${opening.batchId} with`))]);
+  });
+
   it("refuses a row that conflicts with the ledger", async () => {
     const { vault } = await createVaultUser(prisma, { email: "hl-conflict@example.com" });
     await commitHargreavesImport(prisma, vault, plan([["first.csv", FIRST]]));

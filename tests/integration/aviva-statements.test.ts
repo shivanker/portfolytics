@@ -198,6 +198,59 @@ describe.sequential("Aviva pension statements loaded through the vault", () => {
     expect(await listImportBatches(prisma, vault)).toHaveLength(batches);
   });
 
+  it("refuses a corrected statement while the ledger holds a row of its year that it no longer writes", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-corrected@example.com" });
+    const loaded = await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second], profile));
+    const secondBatch = loaded.batches[1].batchId!;
+    // The second year with one contribution a day later: a row's identity includes its date, so
+    // the corrected row is new, and the statement still adds up.
+    const corrected = file(
+      "statement-2-corrected.txt",
+      SECOND.map((line) => (line.startsWith("10/02/2012                 Employer") ? line.replace("10/02/2012", "11/02/2012") : line))
+    );
+    const checked = checkAvivaStatements([first, corrected], profile);
+    expect(checked.problems).toEqual([]);
+    const problem =
+      "the ledger holds 1 Aviva statement row(s) of account aviva_mymoney:main in the period these files cover that these files do not write " +
+      `(an earlier run of an export or statement since corrected or replaced); roll back batch(es) ${secondBatch} with scripts/rollback-import-batch.ts first, then load again`;
+    expect((await checkAvivaStatementsAgainstLedger(prisma, vault, checked)).problems).toEqual([problem]);
+    const refusal = await commitAvivaStatements(prisma, vault, checked).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(AvivaImportRefused);
+    expect((refusal as AvivaImportRefused).problems).toEqual([problem]);
+    expect(await accountRows(vault)).toHaveLength(18);
+
+    // Rolled back, the corrected year loads in its place.
+    await rollbackImportBatch(prisma, vault, secondBatch);
+    const reloaded = await commitAvivaStatements(prisma, vault, checked);
+    expect(reloaded.batches.map((batch) => batch.inserted)).toEqual([0, 8]);
+    expect(reloaded.differences).toEqual([]);
+  });
+
+  it("runs the same check again inside the commit, so a row of the plan written meanwhile refuses the run", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-stale-race@example.com" });
+    await commitAvivaStatements(prisma, vault, checkAvivaStatements([first], profile));
+    const account = await findAccountByKey(prisma, vault, ACCOUNT_KEY);
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      // A row of the plan in the second year that the second statement does not write.
+      await seedTransaction(prisma, vault, {
+        accountId: account!.id,
+        type: TransactionType.DEPOSIT,
+        tradeDate: new Date("2012-03-01T12:00:00Z"),
+        currency: "GBP",
+        amount: "5.00",
+        externalId: "aviva:AB1234567:2012-03-01:CONTRIBUTION:cash::5.00:1",
+        dedupKey: "synthetic-stale-1"
+      });
+    });
+    const refusal = await commitAvivaStatements(racing.client, vault, checkAvivaStatements([first, second], profile)).catch((error: unknown) => error);
+    expect(racing.fired).toBe(1);
+    expect(refusal).toBeInstanceOf(LoaderCommitRefused);
+    expect((refusal as LoaderCommitRefused).problems).toEqual([expect.stringMatching(/^the ledger holds 1 Aviva statement row\(s\) of account aviva_mymoney:main in the period these files cover/)]);
+    // The first year's rows and the row written meanwhile; nothing of the second statement.
+    expect(await accountRows(vault)).toHaveLength(11);
+  });
+
   it("refuses an account that holds rows from another source in the statements' period", async () => {
     const { vault } = await createVaultUser(prisma, { email: "aviva-foreign@example.com" });
     const account = await seedAccount(prisma, vault, { institutionSlug: "aviva_mymoney", durableKey: ACCOUNT_KEY, name: "Pension test", accountType: "PENSION", currency: "GBP" });

@@ -268,3 +268,45 @@ describe.sequential("Schwab refusals before anything is written", () => {
     );
   });
 });
+
+describe.sequential("a corrected export of a period already loaded", () => {
+  it("refuses, writing nothing, while the ledger holds a row of that period the corrected export no longer writes", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "schwab-corrected@example.com" });
+    const first = committed(await importSchwabExports(prisma, vault, FIRST, PROFILE, { rebuild: false }));
+    const firstBrokerage = first.batches.find((batch) => batch.file === "brokerage");
+    if (firstBrokerage?.status !== "COMMITTED") throw new Error("the first brokerage export committed nothing");
+    const before = await listLedger(prisma, vault);
+    const rawBefore = (await listRawPayloadIds(prisma, vault)).length;
+
+    // The same period, with the transfer in corrected: its identity includes its amount, so the
+    // corrected row is new and the first one would stay beside it.
+    const corrected: SchwabExportFiles = {
+      ...FIRST,
+      brokerage: { filename: "Brokerage_synthetic_corrected.csv", content: brokerage([["03/01/2013", "MoneyLink Transfer", "", "Tfr SOME BANK", "", "", "", "$1,010.00"], ...BROKERAGE_ROWS.slice(1)]) }
+    };
+    const correctedProfile: SchwabProfile = { ...PROFILE, expected: { ...PROFILE.expected!, cash: "1431.83" } };
+    const outcome = await importSchwabExports(prisma, vault, corrected, correctedProfile, { rebuild: false });
+
+    expect(outcome.status).toBe("REFUSED");
+    expect(outcome.check.problems).toEqual([
+      `the ledger holds 1 Schwab row(s) of account schwab:brokerage in the period these files cover that these files do not write ` +
+        `(an earlier run of an export or statement since corrected or replaced); roll back batch(es) ${firstBrokerage.batchId} with scripts/rollback-import-batch.ts first, then load again`
+    ]);
+    expect(await listLedger(prisma, vault)).toEqual(before);
+    expect((await listRawPayloadIds(prisma, vault)).length).toBe(rawBefore);
+
+    // Rolled back, the corrected export loads in its place and the ledger matches it.
+    await rollbackImportBatch(prisma, vault, firstBrokerage.batchId);
+    const reloaded = committed(await importSchwabExports(prisma, vault, corrected, correctedProfile, { rebuild: false }));
+    expect(reloaded.status).toBe("COMMITTED");
+    expect(reloaded.ledgerDifferences).toEqual([]);
+  });
+
+  it("leaves rows of a period the exports do not cover alone", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "schwab-later-period@example.com" });
+    committed(await importSchwabExports(prisma, vault, NEWER, PROFILE_NEWER, { rebuild: false }));
+    // An export that ends before the newer rows: they are outside its period, so not its to write.
+    const check = await checkSchwabAgainstLedger(prisma, vault, FIRST, PROFILE);
+    expect(check.problems).toEqual([]);
+  });
+});
