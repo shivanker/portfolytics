@@ -17,14 +17,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { RawPayloadKind, TransactionSource } from "@prisma/client";
-import { CORRECTION_PROVIDER, mayAddInstrument, parseCorrectionFile } from "@/lib/import/corrections";
-import { stageAndCommit } from "@/lib/import/loader-commit";
-import { classifyCanonicalTransaction } from "@/lib/ledger/ingestion";
-import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { parseCorrectionFile } from "@/lib/import/corrections";
+import { checkCorrectionAgainstLedger, commitCorrection, CorrectionRefused } from "@/lib/import/corrections-load";
 import { prisma } from "@/lib/prisma";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
-import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 function arg(name: string): string | undefined {
@@ -38,6 +34,12 @@ function tally(values: string[]): string {
   return [...counts.entries()].map(([key, count]) => `${key}=${count}`).join(" ");
 }
 
+function refuse(problems: string[]): never {
+  console.log(`Problems (${problems.length}):`);
+  for (const problem of problems.slice(0, 20)) console.log(`  - ${problem}`);
+  throw new Error("Refusing to commit while rows are not cleanly new");
+}
+
 async function main() {
   const email = arg("user");
   const filePath = arg("file");
@@ -48,81 +50,32 @@ async function main() {
   }
 
   const content = fs.readFileSync(filePath, "utf8");
-  const { file, transactions } = parseCorrectionFile(content);
+  const parsed = parseCorrectionFile(content);
+  const { file, transactions } = parsed;
 
-  const { context: vault, user } = await unlockScriptVault({ prisma });
+  const { context: vault } = await unlockScriptVault({ prisma });
 
-  // A correction repairs an existing account; a typo in the key must not create a new one.
-  const durableKey = `${file.account.institutionSlug}:${file.account.durableKey}`;
-  const account = await findAccountByKey(prisma, vault, durableKey);
-  if (!account) throw new Error(`Account ${durableKey} does not exist for this user`);
-  if (account.name !== file.account.name || account.currency !== file.account.currency) {
-    throw new Error(
-      `Account name/currency in the file (${file.account.name}, ${file.account.currency}) must equal ` +
-        `the stored account (${account.name}, ${account.currency}); committing would overwrite them`
-    );
-  }
-
-  const problems: string[] = [];
-  const dispositions: string[] = [];
-  const added = new Set<string>();
-  for (const tx of transactions) {
-    const classified = await classifyCanonicalTransaction(prisma, vault, tx);
-    dispositions.push(classified.disposition);
-    if (classified.disposition !== "NEW") {
-      problems.push(`${tx.externalId}: classified ${classified.disposition}`);
-    }
-    if (tx.instrument) {
-      // Corrections attach to instruments the ledger already knows; never mint a twin.
-      const lookup = await findInstrumentByIdentity(prisma, tx.instrument);
-      if (lookup.status === "UNRESOLVED" && newInstruments && mayAddInstrument(tx.instrument)) {
-        added.add(tx.instrument.isin ?? tx.instrument.figi ?? "");
-      } else if (lookup.status !== "RESOLVED") {
-        problems.push(
-          `${tx.externalId}: instrument ${tx.instrument.symbol} is ${lookup.status}` +
-            (lookup.status === "UNRESOLVED" ? " (--new-instruments adds one named by a valid ISIN or FIGI with a name)" : "")
-        );
-      } else if (lookup.aliasesToAttach.length) {
-        problems.push(
-          `${tx.externalId}: instrument ${tx.instrument.symbol} would gain aliases ` +
-            JSON.stringify(lookup.aliasesToAttach)
-        );
-      }
-    }
-  }
-
+  // The same check the commit's transaction runs again (src/lib/import/corrections-load.ts).
+  const check = await checkCorrectionAgainstLedger(prisma, vault, parsed, { newInstruments });
   console.log(`Correction: ${file.title}`);
-  console.log(`Account:    ${durableKey}`);
+  console.log(`Account:    ${check.accountKey}`);
   console.log(`Rows:       ${transactions.length} (${tally(transactions.map((tx) => tx.type))})`);
-  console.log(`Classified: ${tally(dispositions)}`);
-  if (added.size) console.log(`Instruments the catalogue lacks, to be added: ${added.size}`);
-  if (problems.length) {
-    console.log(`Problems (${problems.length}):`);
-    for (const problem of problems.slice(0, 20)) console.log(`  - ${problem}`);
-    throw new Error("Refusing to commit while rows are not cleanly new");
-  }
+  console.log(`Classified: ${tally(check.dispositions)}`);
+  if (check.added.length) console.log(`Instruments the catalogue lacks, to be added: ${check.added.length}`);
+  if (check.problems.length) refuse(check.problems);
   if (!commit) {
     console.log("Check only. Re-run with --commit to apply.");
     return;
   }
 
-  // Every row must be new at commit, and the account must still be there, or nothing is written.
-  const filename = path.basename(filePath);
-  const [committed] = await stageAndCommit(prisma, vault, {
-    batches: [
-      {
-        filename,
-        provider: CORRECTION_PROVIDER,
-        kind: RawPayloadKind.MANUAL_JSON,
-        source: TransactionSource.MANUAL,
-        content,
-        metadata: { title: file.title, reason: file.reason },
-        transactions
-      }
-    ],
-    expect: "ALL_NEW",
-    recheck: async (tx) => ((await findAccountByKey(tx, vault, durableKey)) ? [] : [`account ${durableKey} no longer exists`])
-  });
+  // Every row must be new at commit and the check must still pass there, or nothing is written.
+  let committed;
+  try {
+    ({ committed } = await commitCorrection(prisma, vault, { filename: path.basename(filePath), content, parsed, newInstruments }));
+  } catch (error) {
+    if (error instanceof CorrectionRefused) refuse(error.problems);
+    throw error;
+  }
   console.log(
     `Committed batch ${committed.batchId}: inserted=${committed.inserted} ` +
       `duplicate=${committed.duplicate} conflict=${committed.conflict} error=${committed.error}`

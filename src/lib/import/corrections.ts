@@ -1,6 +1,7 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { z } from "zod";
 import { zIsoDateTime } from "@/lib/zod-compat";
+import { unstorableFields } from "@/lib/import/storable";
 import { aliasProblem, checkInstrumentIdentity, isIsin, isValidFigi } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
@@ -9,6 +10,9 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  * did not deliver, or a reversal of something it delivered wrongly. The exact file is stored
  * as a `MANUAL_JSON` raw occurrence and its rows go through the normal import engine, so a
  * repair has the same provenance, dedupe, and rollback as any other batch.
+ *
+ * `parseCorrectionFile` is pure; `./corrections-load.ts` checks a file against the ledger and
+ * commits it.
  */
 export const CORRECTION_PROVIDER = "manual-correction";
 
@@ -145,6 +149,11 @@ export function parseCorrectionFile(content: string): {
         metadata: { correction: { title: file.title, evidence: row.evidence } }
       }) satisfies CanonicalTransaction
   );
+
+  // Every figure as the ledger stores it (`numeric(36,12)`): a thirteenth decimal place would be
+  // rounded on the way in, so the file is refused before anything is stored.
+  const unstorable = unstorableFields(transactions);
+  if (unstorable.length) throw new Error(`Correction figures the ledger cannot store exactly: ${unstorable.join("; ")}`);
 
   return { file, transactions };
 }
