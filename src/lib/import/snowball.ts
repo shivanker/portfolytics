@@ -5,7 +5,7 @@ import { D, Decimal } from "@/lib/decimal";
 import { currencyCell, STORED_DECIMAL_PLACES } from "@/lib/import/formats/values";
 import { createInternalCash, internalCashSchema, isRealDay, zDay, type InternalCashOptions } from "@/lib/import/internal-cash";
 import { unstorableFields, unstorableReason } from "@/lib/import/storable";
-import { checkInstrumentText, isValidFigi } from "@/lib/ledger/identifiers";
+import { checkInstrumentIdentity, checkInstrumentText, isValidFigi } from "@/lib/ledger/identifiers";
 import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
@@ -28,11 +28,15 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  *
  * Values are read exactly and never repaired: a cell with more than twelve decimal places, an
  * impossible date, an ISIN whose check digit does not agree, a symbol that is not a ticker, an
- * exchange that is not an exchange code, a name that cannot be an instrument's, a figure the
- * ledger cannot store exactly, or a row priced in pence (`GBp`) stops the file with its line.
+ * exchange that is not an exchange code as the shared catalogue accepts one, a name that cannot
+ * be an instrument's, a figure the ledger cannot store exactly, a purchase whose cost rounds to
+ * nothing, or a row priced in pence (`GBp`) stops the file with its line. Products are computed
+ * exactly before any figure is checked or rounded.
  * A blank `FeeCurrency` is the trade's currency: Snowball's import format defines it so ("if the
  * currency of the transaction fee differs from the currency of the transaction itself, specify
- * the currency of the commission; in all other cases you can leave it blank").
+ * the currency of the commission; in all other cases you can leave it blank"). A blank `FeeTax`
+ * is not zero: the format marks the column required and gives blank no meaning, so a trade or
+ * dividend without one stops the file.
  *
  * A row's identity and time depend only on the rows of its own day, never on where the rows sit
  * in the file: the rows of one day are put in a fixed order (time printed, then dividends, buys,
@@ -138,6 +142,8 @@ type Row = {
   quantity: Decimal;
   currency: string;
   feeTax: Decimal;
+  /** True when the FeeTax cell was empty (`feeTax` is then zero only as a placeholder). */
+  feeTaxBlank: boolean;
   exchange: string;
   feeCurrency: string;
   note: string;
@@ -148,9 +154,21 @@ const REQUIRED_COLUMNS = ["Event", "Date", "Symbol", "Price", "Quantity", "Curre
 const ISIN = /^[A-Z]{2}[A-Z0-9]{9}\d$/;
 const DATE = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
 const DECIMAL = /^-?\d+(\.\d+)?$/;
-/** An exchange code as Snowball writes one (`NASDAQ`, `NYSE ARCA`, `EUFUND`, `LSE`): upper-case words, no free text. */
-const EXCHANGE = /^[A-Z0-9]+(?:[ ._-][A-Z0-9]+)*$/;
-const MAX_EXCHANGE_LENGTH = 24;
+/**
+ * Products of two cells, at enough precision for both operands: each cell has at most 24 integer
+ * digits and 12 decimal places, so an exact product has at most 72 significant digits. The
+ * project's `Decimal` keeps 40, which could round away a digit before the storage check sees it.
+ */
+const Exact = Decimal.clone({ precision: 100 });
+
+function exact(value: Decimal): Decimal {
+  return new Exact(value.toFixed());
+}
+
+/** Back to the project's `Decimal`, unrounded (a constructor does not round to precision). */
+function settled(value: Decimal): Decimal {
+  return new Decimal(value.toFixed());
+}
 /** The order of a day's events: income first (it belongs to what was held before), then buys, sales, splits. */
 const EVENT_RANK: Record<string, number> = { DIVIDEND: 0, BUY: 1, SELL: 2, SPLIT: 3 };
 
@@ -169,7 +187,7 @@ function decimal(value: string | undefined, column: string, line: number): Decim
 
 /** Cash moves in whole minor units; Snowball's per-unit prices carry rounding noise. */
 function money(value: Decimal): Decimal {
-  return value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  return settled(value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP));
 }
 
 /** The fund name inside Snowball's CUSTOM_HOLDING_SETTINGS note, which is JSON with `@*@` for quotes. */
@@ -218,6 +236,7 @@ function readRows(content: string): Row[] {
       quantity: decimal(record.Quantity, "Quantity", line),
       currency,
       feeTax: decimal(record.FeeTax, "FeeTax", line),
+      feeTaxBlank: (record.FeeTax ?? "").trim() === "",
       exchange: record.Exchange ?? "",
       feeCurrency,
       note: record.Note ?? "",
@@ -272,10 +291,12 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
       return { isin: checked.isin, name: checked.name, figi: hint?.figi, currency: row.currency, assetType: "fund" };
     }
     if (!row.exchange) throw new Error(`Line ${row.line}: ${row.symbol} has no Exchange`);
-    if (row.exchange.length > MAX_EXCHANGE_LENGTH || !EXCHANGE.test(row.exchange)) {
-      throw new Error(`Line ${row.line}: Exchange "${row.exchange.slice(0, 40)}" is not an exchange code (upper-case letters and digits, at most ${MAX_EXCHANGE_LENGTH} characters)`);
-    }
-    return { symbol: checked.symbol, exchange: row.exchange, figi: hint?.figi, name: checked.name, currency: row.currency };
+    const identity = { symbol: checked.symbol, exchange: row.exchange, figi: hint?.figi, name: checked.name, currency: row.currency };
+    // The shared catalogue's own write check, so an exchange it would refuse at commit stops the
+    // file here, offline, with its line.
+    const storable = checkInstrumentIdentity(identity);
+    if (!storable.ok) throw new Error(`Line ${row.line}: ${storable.reason}`);
+    return identity;
   }
 
   /** What the file's running holdings are keyed by: the instrument, not the bare symbol. */
@@ -381,6 +402,13 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
     if (row.event === "SPLIT" && !row.price.gt(0)) throw new Error(`Line ${row.line}: SPLIT needs a positive ratio in Price`);
   }
 
+  /** A row whose fee or tax enters the cash it writes must state it, if only as 0. */
+  function requireFeeTax(row: Row) {
+    if (row.feeTaxBlank) {
+      throw new Error(`Line ${row.line}: ${row.event} has a blank FeeTax; Snowball's format requires it (0 when there is none), and a blank is not read as zero`);
+    }
+  }
+
   function move(row: Row, instrument: InstrumentIdentity, delta: Decimal) {
     const key = holdingKey(row);
     const quantity = (holdings.get(key)?.quantity ?? new Decimal(0)).plus(delta);
@@ -392,7 +420,7 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
 
   /** The shares a split adds to the holding, checked against what the ledger can store. */
   function splitAdds(row: Row, held: Decimal): Decimal {
-    const added = held.mul(row.price.minus(1));
+    const added = settled(exact(held).mul(exact(row.price).minus(1)));
     const reason = unstorableReason(added);
     if (reason) throw new Error(`Line ${row.line}: the split of ${row.symbol} adds ${added.toFixed()} shares, which ${reason}`);
     return added;
@@ -461,13 +489,19 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
         if (row.symbol !== row.currency) {
           throw new Error(`Line ${row.line}: cash row symbol ${row.symbol} differs from its currency ${row.currency}`);
         }
-        holdOut(row, "CASH_ROW", row.price.mul(row.quantity));
+        holdOut(row, "CASH_ROW", settled(exact(row.price).mul(exact(row.quantity))));
         break;
       case "BUY": {
         checkRow(row);
+        requireFeeTax(row);
+        const cost = money(exact(row.price).mul(exact(row.quantity)).plus(exact(row.feeTax)));
+        // A sale must leave positive proceeds; a purchase must likewise cost something once rounded
+        // to the penny, or it would add a holding that carries no cost.
+        if (!cost.gt(0)) {
+          throw new Error(`Line ${row.line}: BUY costs ${cost.toFixed(2)} once rounded to the penny; a purchase that costs nothing would add a holding with no cost`);
+        }
         const id = rowId(row);
         const instrument = instrumentFor(row);
-        const cost = money(row.price.mul(row.quantity).plus(row.feeTax));
         const label = instrument.symbol ?? instrument.name ?? row.symbol;
         const leg = internalCash.legFor({ date: row.date, fund: row.symbol, side: "BUY", value: cost, currency: row.currency });
         if (leg.kind === "EXTERNAL") {
@@ -502,7 +536,8 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
       }
       case "SELL": {
         checkRow(row);
-        const gross = row.price.mul(row.quantity).minus(row.feeTax);
+        requireFeeTax(row);
+        const gross = settled(exact(row.price).mul(exact(row.quantity)).minus(exact(row.feeTax)));
         const proceeds = money(gross);
         if (!gross.gt(0) || !proceeds.gt(0)) {
           throw new Error(`Line ${row.line}: SELL leaves no positive proceeds after its fee (${gross.toFixed()}); a sale cannot pay money in`);
@@ -550,6 +585,7 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
       }
       case "DIVIDEND": {
         checkRow(row);
+        requireFeeTax(row);
         // Snowball puts the gross dividend in Quantity and the tax withheld in FeeTax.
         const net = money(row.quantity.minus(row.feeTax));
         if (!net.gt(0)) throw new Error(`Line ${row.line}: DIVIDEND is not positive after tax`);
