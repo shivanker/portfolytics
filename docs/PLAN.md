@@ -75,7 +75,7 @@ an unlocked script, never by an operator alone.
 | WP4 | Sign-up, sign-in, sessions, and the key ceremony | done |
 | WP5 | Encrypted schema, vault repositories, guardrail tests | done |
 | WP6 | Statement formats and upload flow | done |
-| WP7 | Vercel and Neon deployment | configuration ready (7a); deployment waits for the owner |
+| WP7 | Vercel and Neon deployment | deployed 2026-12-03; what is still to confirm is in `docs/DEPLOYMENT.md` section 13 |
 | WP8 | Security review | two passes done; reports in `docs/reviews/` |
 | WP9 | Fixes from the security review | done |
 | WP10 | Fixes from the second review pass | done |
@@ -87,10 +87,12 @@ an unlocked script, never by an operator alone.
 | WP16 | Hargreaves Lansdown importer; broker positions and cash from a file | done |
 | WP17 | Aviva pension statements importer | done |
 | WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | done |
-| WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | in progress |
-| WP20 | Review of WP12 to WP18, and fixes | fixes done; re-check in progress |
-| WP21 | Publication: contributing guide, security contact, continuous integration | in progress |
+| WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | done |
+| WP20 | Review of WP12 to WP18, and fixes | done; re-checked in WP23 and WP24 |
+| WP21 | Publication: contributing guide, security contact, continuous integration | done; making the repository public waits for the owner |
 | WP22 | One security, one instrument across brokers | done |
+| WP23 | Fixes from the re-check of WP20 | done |
+| WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1126,8 +1128,8 @@ recorded here):
 
 ## Open questions for the owner
 
-None at present. Making the repository public and the first deployment are the owner's
-steps to confirm when the packages above are done.
+Making the repository public is the owner's step to confirm. The first deployment was made
+on 2026-12-03 at the owner's request.
 
 ## WP11: dependency upgrade (done 2026-12-03)
 
@@ -1310,7 +1312,8 @@ reason. The fixes ran as six packages, each in its own worktree.
   recorded under a lock on its rows' accounts. A build stores the fingerprint of the decisions
   it loaded. Foreign money in transit is valued at each day's rate and shown once, as its own
   cash line in combined breakdowns. Detection is indexed, not pair by pair. A link is shown as
-  applied only once a build includes it.
+  applied only when the stored build applied it to the very rows the ledger has now (WP24
+  compares a digest of both legs).
 - **Snowball and Aviva confirmations.** A confirmation is matched by its order reference
   first, then by fund, side, units, and value; an ambiguous match is refused, and a row never
   answers for two orders across runs. A named switch must be whole across the files and the
@@ -1323,8 +1326,9 @@ reason. The fixes ran as six packages, each in its own worktree.
   been deployed with data.
 - **Not changed:** the time-weighted return keeps its documented convention for a day with
   money both in and out (money in counts from the start of the day, money out at the end); a
-  review preferred another convention, and neither is wrong. Reconciliation still compares
-  evidence with present holdings unless the evidence comes from a snapshot file with a date.
+  review preferred another convention, and neither is wrong. (Reconciliation compared
+  evidence with present holdings here; since WP23 it compares each evidence set with the
+  ledger as of that set's own day.)
 - **Known limits.** An ISIN that OpenFIGI cannot map and whose only search match is a listing
   in a currency without a reference rate stays unresolved until an admin links it
   (`scripts/market-data.ts link`); the file's own ticker is not tried in its place. With a
@@ -1349,3 +1353,113 @@ separately and shown separately.
 - Row import identities did not move (`row-identity-pins.test.ts`).
 - Limit: instruments already twinned in a database are not merged by an import, and an
   Interactive Brokers import of such a share refuses until they are.
+
+## WP19: acceptance against the predecessor (done 2026-12-03)
+
+The owner's statements were loaded through the vault by the script loaders, first into fresh
+local databases and then into the deployed instance, and compared with the predecessor's ledger
+account by account: rows by type and currency, holdings, cash, money in and out, value, and
+money-weighted and time-weighted returns. The files, the profiles, the comparison scripts, and
+every figure stay outside this repository.
+
+- **Ledger.** Every account's rows equal the predecessor's by type, count, and amount, with
+  three kinds of difference, each understood: the predecessor has later rows from a live feed
+  that no export here covers yet; two opening or vest values differ by a hundredth of a
+  currency unit where this repository keeps the exact figure; and a security held on two lines
+  of one exchange is one instrument here (WP22) and two there.
+- **Analytics.** Deposits, withdrawals, net invested, and both returns agree for every account.
+  Value differs only where a fund held on a line quoted in one currency is priced from that
+  line here and from another currency's line there.
+- **Stable identities.** Running every loader again over a loaded database wrote nothing. A
+  fresh load with the final code gave a ledger identical to the deployed one.
+- **Found by the run and fixed:** the same share catalogued once per broker (WP22); a broker's
+  rounding residue printed as a currency conversion (WP20); reference rates never fetched for
+  dates before the first stored one, and a listing whose choice depended on whether rates were
+  stored yet (WP23); a statement that prints a fund under a shorter name on its cash rows,
+  which now asks for that name in the profile (WP24).
+- **Linked by hand:** an instrument for which no listing passes the trade-price check is
+  linked by an admin (`scripts/market-data.ts link`). The run needed this for two instruments.
+- **Not covered:** the upload form with the owner's files (every load ran from the scripts),
+  and any source other than the owner's.
+
+## WP23: fixes from the re-check of WP20 (done 2026-12-03)
+
+Two further reviews by the separate model read WP20's fixes. Their findings were fixed in five
+packages, each in its own worktree, each fix with a test that fails on the old code.
+
+- **The loaders' commit path.** A loader run's staged batches commit only together; the
+  single-batch commit refuses one of them. A corrected export is refused while the ledger
+  still has rows of its period that the file no longer writes. A correction file's whole check
+  runs again inside the commit, and a figure the ledger would round is refused. A statement
+  file is read once, from one descriptor, at most a byte past its limit.
+- **Interactive Brokers and the upload flow.** A row without a contract id is held out, and
+  evidence is never marked complete when a row was left out. A preview's overlap and
+  identity-rule decisions are checked again inside the commit; a preview that no longer holds
+  answers 409 `PREVIEW_STALE`. The command-line statement importer withholds the figures in
+  held-out reasons and says that its files commit one by one.
+- **Aviva and Snowball.** A statement's trades pair with cash rows of their own fund, one to
+  one, and the closing cash line is tracked. A confirmation's matches are one to one, stated
+  values are compared exactly, and one order grammar is read. Snowball refuses a costless
+  purchase, a blank fee column, and an exchange the catalogue refuses, and computes products
+  exactly.
+- **Valuation, reconciliation, and transfers.** The cost pool is cleared at the row that leaves
+  a position closed or short. A build computes under the settings its fingerprint read. Each
+  evidence set is reconciled with the ledger as of its own day. The transfer review uses
+  settled legs, reserves both ends of a link whole, and shows a link as applied only as the
+  build applied it.
+- **Catalogue and market data.** The catalogue stores the identity its check passed, refuses a
+  broker ticker another instrument holds, and makes a link due again when an identifier is
+  learned. A shared listing keeps its currency and its decision. Reference-rate history is
+  backfilled when it starts after the range that is needed, and a failed rate fetch is retried.
+  An instrument's own listing in the trades' currency, on a known exchange and passing the
+  check, is kept over a listing that needs conversion.
+
+## WP24: fixes from the second re-check (done 2026-12-03)
+
+Three reviews read WP23: the importers, transfers with valuation and reconciliation, and the
+catalogue with market data. Their findings were fixed in three packages, again each with a test
+that fails on the old code. A last review then read only this package's changes; what it left
+is under "Open after the last review".
+
+- **Importers.** A file's covered period includes the ledger date of every row it writes (a
+  Schwab vest is dated before its export's first event). An Interactive Brokers dividend or
+  withholding tax whose payer cannot be found is held out, and a position list is incomplete
+  when a lot has no summary of its instrument. A command-line loader's batch with no run is
+  refused at the single-batch commit. An Aviva confirmation's matches are recorded once,
+  compared on a re-run, and held against a rollback of the rows they name. An Aviva cash row
+  that prints a fund under a name nothing gives is refused with a request for that name in the
+  profile. The loaders print failures through one redacting function.
+- **Transfers, valuation, and reconciliation.** A build and a reconciliation run each read
+  from one database snapshot. Every writer of a user's transfer decisions takes one per-user
+  lock first, so two unlinks never deadlock. The review compares an exact digest of both legs
+  with the one the build stored, and shows settled cash.
+- **Catalogue and market data.** A listing's quote currency comes from the provider or an
+  admin, never from a user's trades. Each market link has a revision; every writer increments
+  it and takes its locks in one order, and resolution publishes only over the revision and
+  identifiers it read. A usable link is kept when a re-check cannot settle the choice. An
+  instrument's need for prices is recorded at import even before a link exists. Reference-rate
+  coverage is recorded per currency from what a response contained. When another instrument
+  holds a broker's ticker and has a different identifier, the ISIN or contract id decides and
+  the ticker is left off. The import's retry also takes a raw statement's serialization
+  failure.
+
+**Known limits, recorded and not fixed**
+
+- Snowball: one export per account is the whole account, and rows of one day share a time
+  slot. An exchange code with a space in it is refused.
+- Aviva confirmations: a switch sale that funds purchases in two runs is not balanced across
+  them (`docs/importers/aviva-trade-confirmations.md`).
+- Interactive Brokers: an import an earlier build keyed by ticker, or one whose currency
+  conversions were renumbered under repeated headers, must be rolled back and loaded again
+  (`docs/importers/interactive-brokers.md` "Known limits").
+- A file's covered period starts at its first row. A corrected export whose first row moved
+  to a later date does not check the earlier file's rows before the new start; roll the
+  earlier batch back first.
+- Transfers: a database that recorded links before link ends existed needs the documented
+  one-off step (`docs/ARCHITECTURE.md`); no deployment of this project ever did. A snapshot
+  written by this build is read by an earlier one without its leg digests, so a rollback of
+  the application shows links as not applied until a rebuild (`docs/DEPLOYMENT.md` section 10).
+- Market data: an instrument has one shared listing, chosen with the first resolving user's
+  trades (`docs/PRIVACY_MODEL.md` "One listing per instrument"). Aliases stored with padding
+  by a build before normalisation are found by the read-only check in `docs/DEPLOYMENT.md`.
+- The time-weighted return keeps its convention for a day with money both in and out.

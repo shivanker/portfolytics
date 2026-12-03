@@ -108,12 +108,30 @@ Ledger:
   writer brings the link-end rows up to date (`ensureTransferLinkEnds`) inside its transaction
   before inserting links: the oldest link naming a row holds it. A pair with both a link and a
   dismissal is reported (`LINK_AND_DISMISSAL`) and not applied. A link is shown as applied only
-  when the stored build applied it to the legs shown.
+  when the stored transfer's `legs` digest (`transferLegsDigest`: each leg's account, own
+  ledger day, and exact settled cash) equals the rows' digest now; the snapshot's rounded money
+  and applied days are never compared with the ledger.
 - Reconciliation compares each evidence set with the ledger replayed through the end of its own
   UTC day, per domain; evidence without a usable date is compared with the present ledger, and
   each item says which (`ledgerThrough`).
 - A valuation build computes under the settings its fingerprint read
-  (`readValuationFingerprint`) and stores those as its metadata.
+  (`readValuationFingerprint`) and stores those as its metadata. A build and a reconciliation
+  run read everything they compare or fingerprint inside one `readLedgerSnapshot` call (a
+  read-only `REPEATABLE READ` transaction, `src/lib/ledger/loader.ts`) and compute outside it.
+- An import's serializable commit retries a lost transaction whether a typed query reports it
+  (P2034) or a raw statement does (P2010 with the database's 40001): `isSerializationFailure`
+  in `ingestion.ts`.
+- Every writer of a user's transfer decisions takes `lockUserTransferDecisions` before its
+  account locks and before any write, including an unlink-only request and
+  `deleteAccountIfEmpty`.
+- A new optional field in a sealed payload, or a new snapshot format, needs its reader released
+  before its writer whenever a rollback must stay possible; otherwise `docs/DEPLOYMENT.md`
+  section 10 records what fails after the rollback and how a user recovers.
+- A command-line loader's batch commits only through its loader: one with no run marker is
+  recognised by its sealed provider (`LOADER_PROVIDERS` in `ingestion.ts`) and refused at the
+  single-batch commit. A rollback is refused while another committed batch's match record
+  (`MATCH_RECORD_KEY`) names one of its rows of another source; roll back the named match batch
+  first.
 - Analytics services cache only on the request's loaded rows, never in module-level state
   (`no-module-cache.test.ts`).
 - Avoid adding Python unless a specific future connector or analytics job clearly needs it.
@@ -256,9 +274,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`conid`) is authoritative within its broker: it finds its instrument when the ISIN is new
   (attaching the ISIN only if the instrument has none), an ISIN or FIGI naming another
   instrument contradicts it, and a reused ticker with a different contract id is a new
-  instrument. A catalogue broker's own ticker that belongs to another instrument than the one
-  an ISIN or contract id found is a contradiction too, and attaching an ISIN or FIGI to an
-  instrument that had none makes its market link due again (manual decisions are left alone).
+  instrument. When a catalogue broker's own ticker belongs to another instrument than the one
+  an ISIN or contract id found, and that holder has a different identifier, the ISIN or
+  contract id decides and the ticker is left off with an `UnattachedTicker` note
+  (`resolveInstrumentWithNotes`); with nothing to compare it stays a contradiction. Attaching
+  an ISIN or FIGI to an instrument that had none makes its market link due again (manual
+  decisions are left alone).
   An instrument with no identifier it can be found by is refused. `identifiers.ts`:
   the shapes an instrument's symbol, ISIN, FIGI, and name must have before they reach the
   catalogue or a provider (formats hold out, the catalogue refuses, resolution sends only
@@ -297,7 +318,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   described in Financial Instrument Information) is held out, and a conversion's commission
   must be in one `Comm in XXX` column. Evidence and openings are complete only when the
   statement states them, and a self-check that compares nothing reports that it could not be
-  made and does not pass. `checkIbkrStatementChain` checks a run of statements.
+  made and does not pass. A dividend or withholding tax whose payer cannot be found (by ISIN,
+  or by ticker for a stock described without an ISIN) is held out, never written without its
+  instrument, and an Open Positions lot with no readable summary of its instrument makes the
+  position list incomplete. `checkIbkrStatementChain` checks a run of statements.
   A format may return `openingBalances`; the upload warns when a statement does not open where
   the account's previous committed statement ended (`openingDifferences` in `statements.ts`).
   Formats are pure: no database, network, or logging, and they never repair a row: a
@@ -389,7 +413,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   its `loaderGroup`'s, so only the run commits them (discarding still works).
   `rowsNoLongerWritten` refuses a run while the account holds rows of a source's covered period
   that the files no longer write (Schwab, Hargreaves Lansdown, and Aviva statements; Snowball
-  has its own version).
+  has its own version); a covered period includes the ledger date of every row the run writes
+  (a Schwab vest is dated before the export's first event).
 - `src/lib/import/statement-cli.ts`: the logic of `scripts/import-statement.ts`
   (`importStatementFiles`). Files commit one at a time under `NEW_OR_DUPLICATE`; it exits
   non-zero on a check that could not commit, and withholds figures without `--show-figures`.
@@ -418,7 +443,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   in chunks; `list` lists no suggestions, and `loadTransferSection` takes separate `linkLimit`
   and `suggestionLimit`). Scripts print a caught error through `operatorErrorText`
   (`src/lib/script-errors.ts`): a fixed message for a usage mistake, a failed unlock, or a
-  refusal, and `safeError` for anything else. `applyOwnTransfers` in
+  refusal, and `safeError` for anything else; loader scripts wrap only pure reads of the
+  operator's input in `readInput`, read profiles with `readProfile`, and throw `ScriptRefusal`
+  for a script's own refusal. `applyOwnTransfers` in
   `src/lib/analytics/services/load.ts` is the one place a linked pair comes off money in and
   out.
 - `src/lib/market-data/`: provider adapters, symbol resolution with the trade-price
@@ -436,14 +463,22 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`ownListingOnExchangeTest`), given by OpenFIGI, in the trades' currency, and passing, beats
   every listing whose check needed a currency conversion, whatever the margin; the margin
   applies only among listings in the trades' currency, or when the exchange is unknown.
-  Resolution publishes a link only over the decision it read (a manual link or a newer
-  resolution made meanwhile is kept), only lowers `neededFrom`, reads a chart without a currency
-  in the currency the listing records, and takes the catalogue's canonical ISIN and FIGI aliases
-  as facts. `refreshFx` (`fx.ts`) backfills the whole needed range when a currency's stored
-  rates begin more than a week after it, unless a full fetch from that start already asked for
-  the currency (its report records `range` and `quotes`). `linkIsDue` is the one rule for which
-  links resolution and `pendingInstruments` pick up, and an incomplete comparison schedules a
-  retry. The ISIN search follows no redirect, reads at most 256 KiB, and considers six entries;
+  A listing's quote currency is the provider's answer or an admin's stated one
+  (`link --currency`), never inferred from trades; a chart without a currency leaves the stored
+  currency fields alone. Every writer of a market link increments
+  `InstrumentMarketLink.revision` and locks in one order: instrument row, link, listing
+  (`lockInstrumentForLink`, `lockLink`). Resolution publishes only over the revision and the
+  catalogue identifiers its facts were read with (`publication`: published, kept, skipped); a
+  usable link is kept when a re-check could not settle the choice. It only lowers `neededFrom`
+  and takes the catalogue's canonical ISIN and FIGI aliases as facts. An instrument's need is
+  recorded at import in `InstrumentMarketNeed` even with no link; planning takes the earlier of
+  it and the link's need. `refreshFx` (`fx.ts`) backfills the whole needed range when a
+  currency's stored rates begin more than a week after it; FX coverage is per currency, from
+  what each complete full response contained (a malformed entry makes a response incomplete,
+  and an omitted currency is asked for again after `FX_OMITTED_RECHECK_DAYS`). `linkIsDue` is
+  the rule for which links resolution and `pendingInstruments` pick up, and
+  `dueForResolution` adds the one re-check of a link an earlier build wrote from an alias; an
+  incomplete comparison schedules a retry. The ISIN search follows no redirect, reads at most 256 KiB, and considers six entries;
   provider text is shape-checked before a shared row stores it. A shared link stores outcomes
   only, never a user's figures. No module here reads a
   user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
