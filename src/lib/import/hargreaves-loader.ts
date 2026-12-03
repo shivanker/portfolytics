@@ -1,0 +1,234 @@
+/**
+ * The database half of the Hargreaves Lansdown importer (`scripts/import-hargreaves.ts`): a
+ * plan made offline by `planHargreavesImport` (src/lib/import/hargreaves.ts) checked against
+ * one user's ledger, and committed through the import engine.
+ *
+ * - `checkHargreavesAgainstLedger` is read-only: the account as stored, rows of another source
+ *   in the account up to the closing, each fund's catalogue instrument, and each row's
+ *   disposition (NEW, DUPLICATE, CONFLICT, INVALID).
+ * - `commitHargreavesImport` refuses while the plan or that check has a problem. Otherwise,
+ *   for the opening (from the profile) and for each file, oldest first, that has a row the
+ *   ledger lacks, it stores the exact text as a raw payload, stages a batch, and commits it;
+ *   then it compares the ledger's units and cash for the account up to the closing date with
+ *   the closing.
+ *
+ * Private rows are read through the ledger loader and the vault repositories only. Nothing
+ * here logs; the script prints what these return.
+ */
+import { RawPayloadKind, TransactionSource, TransactionType, type PrismaClient } from "@prisma/client";
+import { D, Decimal } from "@/lib/decimal";
+import { HARGREAVES_PROVIDER, hargreavesIdPrefix, type HargreavesPlan } from "@/lib/import/hargreaves";
+import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { loadTransactions } from "@/lib/ledger/loader";
+import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
+import { storeRawPayload } from "@/lib/raw-payloads";
+import type { VaultContext } from "@/lib/vault/context";
+import { findAccountByKey } from "@/lib/vault/repos/accounts";
+
+export type HargreavesBatchPlan = {
+  /** The batch's filename: a history file's name, or the profile's name with the opening date. */
+  filename: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  transactions: CanonicalTransaction[];
+};
+
+export type HargreavesLedgerCheck = {
+  accountExists: boolean;
+  /** Disposition counts over every planned row. */
+  dispositions: Record<string, number>;
+  /** Per batch, the rows the ledger lacks. */
+  fresh: Array<{ filename: string; rows: number; fresh: number }>;
+  instruments: Array<{ isin: string; name: string | undefined; status: "existing" | "new" }>;
+  problems: string[];
+};
+
+export type HargreavesClosingCheck = {
+  date: string;
+  cash: Decimal;
+  units: Array<{ isin: string; ledger: Decimal; closing: Decimal }>;
+  differences: string[];
+};
+
+export type HargreavesCommitResult = {
+  check: HargreavesLedgerCheck;
+  batches: Array<
+    | { filename: string; status: "nothing new" }
+    | { filename: string; status: "committed"; batchId: string; rawPayloadId: string; inserted: number; duplicate: number }
+  >;
+  closing: HargreavesClosingCheck;
+};
+
+/** The batches a plan commits, in order: the opening (when it has rows), then each file, oldest first. */
+export function hargreavesBatches(plan: HargreavesPlan): HargreavesBatchPlan[] {
+  const batches: HargreavesBatchPlan[] = [];
+  if (plan.ledger.opening.length && plan.profile.opening) {
+    batches.push({
+      filename: `${plan.profileName} (opening ${plan.profile.opening.date})`,
+      content: plan.profileText,
+      metadata: { format: "import profile (JSON), not CSV: the opening holdings are stated in it", opening: plan.profile.opening },
+      transactions: plan.ledger.opening
+    });
+  }
+  for (const file of plan.files) {
+    batches.push({
+      filename: file.name,
+      content: file.text,
+      metadata: { encoding: "latin1", generated: file.parsed.generated, period: { from: file.parsed.from, to: file.parsed.to }, profile: plan.profile },
+      transactions: file.transactions
+    });
+  }
+  return batches;
+}
+
+function endOfDay(date: string): Date {
+  return new Date(Date.parse(`${date}T23:59:59.999Z`));
+}
+
+function tally(values: string[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const value of values) counts[value] = (counts[value] ?? 0) + 1;
+  return counts;
+}
+
+/** Checks a plan against the user's ledger. Reads only. */
+export async function checkHargreavesAgainstLedger(prisma: PrismaClient, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesLedgerCheck> {
+  const problems: string[] = [];
+  const { account } = plan;
+  const existing = await findAccountByKey(prisma, vault, plan.accountKey);
+  if (existing && (existing.name !== account.name || existing.currency !== account.currency || existing.accountType !== account.accountType)) {
+    problems.push(
+      `account ${plan.accountKey} is stored as (${existing.name}, ${existing.currency}, ${existing.accountType}); committing this profile would overwrite it`
+    );
+  }
+
+  if (existing) {
+    // Rows of another source in the period would be counted on top of the history's rows.
+    const end = endOfDay(plan.profile.closing.date);
+    const own = hargreavesIdPrefix(plan.profile.clientNumber);
+    const foreign = (await loadTransactions(prisma, vault)).filter(
+      (tx) => tx.accountId === existing.id && tx.tradeDate <= end && !(tx.externalId ?? "").startsWith(own)
+    ).length;
+    if (foreign) {
+      problems.push(`the account already has ${foreign} rows from another source dated on or before ${plan.profile.closing.date}; roll their batch back first`);
+    }
+  }
+
+  const identities = new Map<string, InstrumentIdentity>();
+  for (const tx of plan.transactions) if (tx.instrument?.isin) identities.set(tx.instrument.isin, tx.instrument);
+  const instruments: HargreavesLedgerCheck["instruments"] = [];
+  for (const [isin, identity] of [...identities].sort(([a], [b]) => a.localeCompare(b))) {
+    const lookup = await findInstrumentByIdentity(prisma, identity);
+    if (lookup.status === "RESOLVED") instruments.push({ isin, name: identity.name, status: "existing" });
+    else if (lookup.status === "UNRESOLVED") instruments.push({ isin, name: identity.name, status: "new" });
+    else problems.push(`fund ${isin} is ${lookup.status} in the instrument catalogue`);
+  }
+
+  const dispositions: string[] = [];
+  const fresh: HargreavesLedgerCheck["fresh"] = [];
+  for (const batch of hargreavesBatches(plan)) {
+    let count = 0;
+    for (const tx of batch.transactions) {
+      const classified = await classifyCanonicalTransaction(prisma, vault, tx);
+      dispositions.push(classified.disposition);
+      if (classified.disposition === "NEW") count += 1;
+      if (classified.disposition === "CONFLICT") problems.push(`${tx.externalId}: conflicts with the ledger (${classified.conflicts.join(", ")})`);
+      if (classified.disposition === "INVALID") problems.push(`${tx.externalId}: invalid (${classified.errors.join("; ")})`);
+    }
+    fresh.push({ filename: batch.filename, rows: batch.transactions.length, fresh: count });
+  }
+
+  return { accountExists: Boolean(existing), dispositions: tally(dispositions), fresh, instruments, problems };
+}
+
+/** The ledger's units and cash for the plan's account up to the closing date, against the closing. */
+export async function compareHargreavesClosing(prisma: PrismaClient, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesClosingCheck> {
+  const { closing } = plan.profile;
+  const differences: string[] = [];
+  const account = await findAccountByKey(prisma, vault, plan.accountKey);
+  const end = endOfDay(closing.date);
+  const rows = account ? (await loadTransactions(prisma, vault)).filter((tx) => tx.accountId === account.id && tx.tradeDate <= end) : [];
+  const instrumentIds = [...new Set(rows.flatMap((row) => (row.instrumentId ? [row.instrumentId] : [])))];
+  const isins = new Map(
+    (await prisma.instrument.findMany({ where: { id: { in: instrumentIds } }, select: { id: true, isin: true } })).map((row) => [row.id, row.isin])
+  );
+
+  const units = new Map<string, Decimal>();
+  let cash = new Decimal(0);
+  for (const row of rows) {
+    if (row.currency !== "GBP") differences.push(`a ${row.type} row is in ${row.currency}`);
+    cash = cash.plus(row.amount);
+    if (row.type !== TransactionType.BUY && row.type !== TransactionType.SELL) continue;
+    const isin = (row.instrumentId && isins.get(row.instrumentId)) || "?";
+    const quantity = row.quantity ?? new Decimal(0);
+    units.set(isin, (units.get(isin) ?? new Decimal(0)).plus(row.type === TransactionType.BUY ? quantity : quantity.negated()));
+  }
+  if (!cash.eq(D(closing.cash))) differences.push(`cash: ledger ${cash.toFixed(2)}, closing ${D(closing.cash).toFixed(2)}`);
+  const held = new Map(closing.holdings.map((holding) => [holding.isin, D(holding.units)]));
+  const compared: HargreavesClosingCheck["units"] = [];
+  for (const isin of [...new Set([...units.keys(), ...held.keys()])].sort()) {
+    const ours = units.get(isin) ?? new Decimal(0);
+    const theirs = held.get(isin) ?? new Decimal(0);
+    compared.push({ isin, ledger: ours, closing: theirs });
+    if (!ours.eq(theirs)) differences.push(`${isin}: ledger ${ours.toFixed()} units, closing ${theirs.toFixed()}`);
+  }
+  return { date: closing.date, cash, units: compared, differences };
+}
+
+/**
+ * Commits a plan: refuses while it or the ledger check has a problem; then one batch for the
+ * opening and one per file that has new rows, each backed by its exact text stored first.
+ */
+export async function commitHargreavesImport(prisma: PrismaClient, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesCommitResult> {
+  if (plan.problems.length) throw new Error(`Refusing to commit: the files have ${plan.problems.length} problems`);
+  const check = await checkHargreavesAgainstLedger(prisma, vault, plan);
+  if (check.problems.length) throw new Error(`Refusing to commit: the ledger check has ${check.problems.length} problems`);
+
+  const batches: HargreavesCommitResult["batches"] = [];
+  for (const batch of hargreavesBatches(plan)) {
+    let fresh = 0;
+    for (const tx of batch.transactions) {
+      if ((await classifyCanonicalTransaction(prisma, vault, tx)).disposition === "NEW") fresh += 1;
+    }
+    if (!fresh) {
+      batches.push({ filename: batch.filename, status: "nothing new" });
+      continue;
+    }
+    const raw = await storeRawPayload({
+      prisma,
+      vault,
+      kind: RawPayloadKind.CSV_TEXT,
+      provider: HARGREAVES_PROVIDER,
+      sourceRef: batch.filename,
+      content: batch.content,
+      metadata: { filename: batch.filename, ...batch.metadata }
+    });
+    const preview = await createImportPreview({
+      prisma,
+      vault,
+      filename: batch.filename,
+      rawPayloadId: raw.id,
+      provider: HARGREAVES_PROVIDER,
+      source: TransactionSource.CSV,
+      transactions: batch.transactions
+    });
+    if (preview.rows.some((row) => row.disposition === "CONFLICT" || row.disposition === "INVALID")) {
+      throw new Error(`Batch ${preview.id} staged but not committed: some rows conflict or are invalid`);
+    }
+    const committed = await commitImportBatch(prisma, vault, preview.id);
+    if (committed.insertedCount !== fresh) {
+      throw new Error(`Batch ${committed.id} inserted ${committed.insertedCount} rows, the check expected ${fresh}; inspect the batch`);
+    }
+    batches.push({
+      filename: batch.filename,
+      status: "committed",
+      batchId: committed.id,
+      rawPayloadId: raw.id,
+      inserted: committed.insertedCount,
+      duplicate: committed.duplicateCount
+    });
+  }
+
+  return { check, batches, closing: await compareHargreavesClosing(prisma, vault, plan) };
+}
