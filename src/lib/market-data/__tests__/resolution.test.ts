@@ -374,7 +374,7 @@ describe("choosing among candidates", () => {
     expect(nearlyAgree(check("0", "0.0051"), check("0", "0"))).toBe(false);
   });
 
-  it("lets the own listing on a known exchange, in the trades' currency, win outright over a listing that needed a conversion", () => {
+  it("lets the own listing in the trades' currency win outright over a listing that needed a conversion", () => {
     const converted = (symbol: string, method: "openfigi_isin" | "yahoo_isin", priceCheck: PriceCheck, needsConversion: boolean) =>
       ({ ...evaluation(symbol, method, priceCheck), needsConversion }) as CandidateEvaluation;
     const instrument = { symbol: "XYZ", exchange: "LSEETF" };
@@ -390,9 +390,19 @@ describe("choosing among candidates", () => {
     // A listing in the trades' currency still competes under the near-tie margin.
     expect(pick([own, converted("XYZU.L", "openfigi_isin", check("0", "0.001"), false), euroLine])).toBe("XYZU.L");
     expect(pick([converted("XYZ.L", "openfigi_isin", check("0", "0.004"), false), converted("XYZU.L", "openfigi_isin", check("0", "0.001"), false), euroLine])).toBe("XYZ.L");
-    // Not when the exchange is unknown, the own listing came only from the search, or it needed a conversion itself.
-    expect(ownListingOnExchangeTest({ symbol: "XYZ", exchange: null })).toBeUndefined();
-    expect(pick([own, euroLine], { symbol: "XYZ", exchange: null })).toBe("XYZ.DE");
+    // With no exchange known, the ledger's ticker on any venue is an own listing, and the line in the trades' currency
+    // wins the same way: in either order, and whether the other line passed or could only be unverified.
+    const noExchange = { symbol: "XYZ", exchange: null };
+    expect(ownListingOnExchangeTest(noExchange)).toBeUndefined();
+    expect(pick([own, euroLine], noExchange)).toBe("XYZ.L");
+    expect(pick([euroLine, own], noExchange)).toBe("XYZ.L");
+    expect(pick([converted("XYZ", "openfigi_isin", check("0", "0.012"), false), converted("XYZ.TO", "openfigi_isin", check("0", "0.0048"), true)], noExchange)).toBe("XYZ");
+    expect(pick([converted("XYZ", "openfigi_isin", check("0", "0.012"), false), converted("XYZ.TO", "openfigi_isin", check(null, null, null), true)], noExchange)).toBe("XYZ");
+    // Two lines in the trades' currency still compete by closeness; a line under another ticker is not an own listing.
+    expect(pick([own, converted("XYZ.MI", "openfigi_isin", check("0", "0.001"), false), euroLine], noExchange)).toBe("XYZ.MI");
+    expect(pick([converted("XYZU.L", "openfigi_isin", check("0", "0.012"), false), euroLine], noExchange)).toBe("XYZ.DE");
+    // Not when the own listing came only from the search, or it needed a conversion itself.
+    expect(pick([converted("XYZ.L", "yahoo_isin", check("0", "0.012"), false), euroLine], noExchange)).toBe("XYZ.DE");
     expect(pick([converted("XYZ.L", "yahoo_isin", check("0", "0.012"), false), euroLine])).toBe("XYZ.DE");
     expect(pick([converted("XYZ.L", "openfigi_isin", check("0", "0.012"), true), euroLine])).toBe("XYZ.DE");
     // Another share class is never the own listing.

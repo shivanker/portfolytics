@@ -459,10 +459,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   trades (`chooseCandidate`, `agreesBetter` in `cross-check.ts`), except that the instrument's
   own listing (`ownListingTest` in `exchanges.ts`: the ledger's ticker, on its exchange when
   known) is kept over one closer by less than `NEAR_TIE_MARGIN`; an unverified candidate is
-  the last resort and never one only the search found. The own listing on a known exchange
-  (`ownListingOnExchangeTest`), given by OpenFIGI, in the trades' currency, and passing, beats
-  every listing whose check needed a currency conversion, whatever the margin; the margin
-  applies only among listings in the trades' currency, or when the exchange is unknown.
+  the last resort and never one only the search found. The own listing
+  (`ownListingOnExchangeTest`; with no exchange known, the ledger's ticker on any venue), given
+  by OpenFIGI, in the trades' currency, and passing, beats every listing whose check needed a
+  currency conversion, whatever the margin; the margin applies only among listings in the
+  trades' currency.
   A listing's quote currency is the provider's answer or an admin's stated one
   (`link --currency`), never inferred from trades; a chart without a currency leaves the stored
   currency fields alone. Every writer of a market link increments

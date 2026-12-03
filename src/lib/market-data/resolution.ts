@@ -201,15 +201,17 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
  *   listed, not by whichever close happened to fall nearer. Only a listing an identifier
  *   provider or the file's own symbol gave is preferred this way; one the search alone found
  *   names no ISIN or share class, so it wins only by agreeing most closely.
- * - Before that comparison, when the instrument's own listing is known with its venue
- *   (`isOwnListingOnExchange`: the ledger's ticker with the suffix its exchange maps to), an
- *   identifier provider gave it (OpenFIGI, never only the search), its check needed no currency
- *   conversion (every priced trade is in its currency), and it passed, every passing listing
- *   whose check needed a conversion is out of the running, however much closer it sat: a trade
- *   against a day's close is noisier than `NEAR_TIE_MARGIN`, and without the rule the choice
- *   would turn on whether FX rates happened to be stored (with none, such a listing is only
- *   unverified). The own listing then still competes with the listings in the trades' currency
- *   as above, the near-tie margin included.
+ * - Before that comparison, when an own listing (`isOwnListingOnExchange`: the ledger's ticker
+ *   with the suffix its exchange maps to; with no exchange known, `isOwnListing`: the ledger's
+ *   ticker on any venue) came from an identifier provider (OpenFIGI, never only the search),
+ *   its check needed no currency conversion (every priced trade is in its currency), and it
+ *   passed, every passing listing whose check needed a conversion is out of the running,
+ *   however much closer it sat: a trade against a day's close is noisier than
+ *   `NEAR_TIE_MARGIN`, and without the rule the choice would turn on whether FX rates happened
+ *   to be stored (with none, such a listing is only unverified). A file that states no exchange
+ *   still states the currency its trades were priced in, and that names the line. The own
+ *   listing then still competes with the listings in the trades' currency as above, the
+ *   near-tie margin included.
  * - Only when none passed, the first unverified candidate (no trade price could be compared
  *   with it) that came from an identifier provider or the file's symbol. A listing the search
  *   alone found is a guess until a trade price confirms it (the search answer names no ISIN,
@@ -223,15 +225,17 @@ export function chooseCandidate(
 ): AcceptedEvaluation | null {
   const fromIdentifier = (evaluation: CandidateEvaluation) => evaluation.sources.some((source) => source === "openfigi_figi" || source === "openfigi_isin");
   const notSearchOnly = (evaluation: CandidateEvaluation) => evaluation.sources.some((source) => source !== "yahoo_isin");
+  // With no exchange known, the ledger's ticker on any venue is an own listing; the trades' currency picks the line.
+  const ownTest = isOwnListingOnExchange ?? isOwnListing;
   const ownInTradeCurrency =
-    isOwnListingOnExchange !== undefined &&
+    ownTest !== undefined &&
     evaluations.some(
       (evaluation) =>
         evaluation.accepted &&
         evaluation.status === "RESOLVED" &&
         evaluation.needsConversion === false &&
         fromIdentifier(evaluation) &&
-        isOwnListingOnExchange(evaluation.record.symbol)
+        ownTest(evaluation.record.symbol)
     );
   let best: AcceptedEvaluation | null = null;
   let fallback: AcceptedEvaluation | null = null;

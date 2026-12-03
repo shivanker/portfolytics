@@ -889,13 +889,14 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   included, and a ledger ticker written with its venue's suffix, `VUSA.L`, names that listing): the trades cannot tell two venues of one
   security apart, so the holding is priced where the ledger says it is listed and not by
   whichever close happened to fall nearer. The own listing wins outright, whatever the margin,
-  over every listing whose check needed a currency conversion when it is known with its venue
-  (the instrument's exchange maps to a Yahoo suffix: `ownListingOnExchangeTest`), OpenFIGI gave
-  it, every priced trade is in its quote currency, and it passed: a trade's price against a
+  over every listing whose check needed a currency conversion when OpenFIGI gave it, every
+  priced trade is in its quote currency, and it passed: a trade's price against a
   day's close is noisier than the margin, and without this the choice would turn on whether FX
-  rates happened to be stored (with none, a listing in another currency is only unverified). It
-  still competes with listings in the trades' currency under the margin, and with an unknown
-  exchange the margin rule alone applies. A candidate no trade price
+  rates happened to be stored (with none, a listing in another currency is only unverified).
+  The own listing here is the ledger's ticker with its venue when the instrument's exchange
+  maps to a Yahoo suffix (`ownListingOnExchangeTest`), and the ledger's ticker on any venue
+  when the file states no exchange: the currency the trades were priced in then names the
+  line. It still competes with listings in the trades' currency under the margin. A candidate no trade price
   could be compared with (none on a day it has a close, or no FX) is unverified, and is the last
   resort: it is taken, as `RESOLVED_UNVERIFIED`, only when no candidate passed, and never when
   the search alone found it, because a search answer names no ISIN, exchange, or share class.
