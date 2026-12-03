@@ -1,0 +1,126 @@
+import crypto from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { parseIbkrStatement } from "@/lib/import/ibkr-statement";
+import { parseSchwabExports, type SchwabImportOptions } from "@/lib/import/schwab";
+import { computeDedupKey } from "@/lib/ledger/dedup";
+import type { CanonicalTransaction } from "@/lib/ledger/types";
+
+/**
+ * Row import identities must not move when a format learns a new instrument identifier (WP22:
+ * Interactive Brokers stocks gain their ISIN, a Schwab profile may give one). A file imported
+ * before that change and imported again must add nothing, so every row's `computeDedupKey` stays
+ * exactly what it was. The digests below were computed on the code before WP22; a change that moves
+ * any one row's identity changes them.
+ *
+ * Both formats give every row its own id (`externalId`), so a row's identity never hashes its
+ * instrument. `identityFacts` (which does, ISIN first) numbers only rows without an id; these
+ * formats have none, and the tests hold them to that.
+ *
+ * Every figure here is synthetic.
+ */
+
+const IBKR_ACCOUNT = { institutionSlug: "ibkr", durableKey: "num:U0000009", name: "IBKR pins", currency: "USD" };
+
+const IBKR_LINES = [
+  "Statement,Header,Field Name,Field Value",
+  "Statement,Data,Title,Activity Statement",
+  'Statement,Data,Period,"January 2, 2024 - March 28, 2024"',
+  "Account Information,Header,Field Name,Field Value",
+  "Account Information,Data,Account,U0000009",
+  "Account Information,Data,Base Currency,USD",
+  "Cash Report,Header,Currency Summary,Currency,Total,Securities,Futures",
+  "Cash Report,Data,Starting Cash,USD,1000,1000,0",
+  "Cash Report,Data,Ending Cash,USD,1000,1000,0",
+  "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult",
+  "Open Positions,Data,Summary,Stocks,USD,ABC,5,1",
+  "Open Positions,Data,Summary,Stocks,USD,DEF,4,1",
+  "Open Positions,Data,Summary,Stocks,USD,NEWT,3,1",
+  "Open Positions,Data,Summary,Mutual Funds,USD,FNDX,2,1",
+  "Open Positions,Total,,Stocks,USD,,,",
+  "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code",
+  'Trades,Data,Order,Stocks,USD,ABC,"2024-01-04, 10:05:00",5,100,101,-500,-1,501,O',
+  'Trades,Data,Order,Stocks,USD,DEF,"2024-01-05, 11:00:00",4,50,50,-200,-1,201,O',
+  'Trades,Data,Order,Stocks,USD,OLDT,"2024-01-08, 12:00:00",3,20,20,-60,-1,61,O',
+  'Trades,Data,Order,Mutual Funds,USD,FNDX,"2024-01-09, 09:30:00",2,10,10,-20,0,20,O',
+  "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
+  "Deposits & Withdrawals,Data,USD,2024-01-03,Electronic Fund Transfer,784",
+  "Deposits & Withdrawals,Data,Total,,,784",
+  "Dividends,Header,Currency,Date,Description,Amount",
+  "Dividends,Data,USD,2024-02-15,ABC(US00000ABC09) Cash Dividend USD 0.20 per Share (Ordinary Dividend),1",
+  "Dividends,Data,Total,,,1",
+  "Withholding Tax,Header,Currency,Date,Description,Amount,Code",
+  "Withholding Tax,Data,USD,2024-02-15,ABC(US00000ABC09) Cash Dividend USD 0.20 per Share - US Tax,-0.15,",
+  "Withholding Tax,Data,Total,,,-0.15,",
+  "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+  "Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111,US00000ABC09,,NASDAQ,1,COMMON,",
+  "Financial Instrument Information,Data,Stocks,DEF,DEF HOLDINGS,222,00000D107,,NYSE,1,COMMON,",
+  'Financial Instrument Information,Data,Stocks,"OLDT, NEWT",NEWT GROUP,333,US00000QRS05,,NYSE,1,COMMON,',
+  "Financial Instrument Information,Data,Mutual Funds,FNDX,SAMPLE FUND,444,IE00000FND04,,FUNDSERV,1,,",
+  "Codes,Header,Code,Meaning",
+  "Codes,Data,O,Opening Trade"
+];
+
+const SCHWAB_OPTIONS: SchwabImportOptions = {
+  account: { institutionSlug: "schwab", durableKey: "brokerage", name: "Schwab pins", currency: "USD" },
+  instruments: { ACME: { exchange: "NASDAQ", name: "ACME INC" }, WIDG: { exchange: "NYSE" } },
+  brokerageRef: "...111",
+  awardsRef: "...222"
+};
+
+const BROKERAGE_HEADER = '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"';
+const AWARD_HEADER =
+  '"Date","Action","Symbol","Description","Quantity","FeesAndCommissions","DisbursementElection","Amount","AwardDate","AwardId",' +
+  '"VestDate","VestFairMarketValue","Type","Shares","SalePrice","SubscriptionDate","SubscriptionFairMarketValue","PurchaseDate",' +
+  '"PurchasePrice","PurchaseFairMarketValue","DispositionType","GrantId","GrossProceeds","TotalCostBasis","RealizedGainLoss","HoldingPeriod"';
+const line = (cells: string[]) => cells.map((cell) => `"${cell}"`).join(",");
+function award(cells: Record<string, string>) {
+  const columns = AWARD_HEADER.replaceAll('"', "").split(",");
+  return line(columns.map((column) => cells[column] ?? ""));
+}
+
+const SCHWAB_BROKERAGE = [
+  BROKERAGE_HEADER,
+  line(["01/03/2013", "MoneyLink Transfer", "", "Tfr SOME BANK, N/A", "", "", "", "$1,000.00"]),
+  line(["01/04/2013", "Buy", "WIDG", "WIDGET CO", "10", "$20.00", "$1.00", "-$201.00"]),
+  line(["02/15/2013", "Qualified Dividend", "WIDG", "WIDGET CO", "", "", "", "$3.00"]),
+  line(["02/15/2013", "NRA Tax Adj", "WIDG", "WIDGET CO", "", "", "", "-$0.45"]),
+  line(["03/01/2013", "Sell", "WIDG", "WIDGET CO", "4", "$25.00", "$1.00", "$99.00"]),
+  line(["05/02/2013", "Journaled Shares", "ACME", "ACME INC", "5", "$101.00", "", ""]),
+  line(["05/03/2013", "Sell", "ACME", "ACME INC", "5", "$102.00", "", "$510.00"])
+].join("\n");
+
+const SCHWAB_AWARDS = [
+  AWARD_HEADER,
+  award({ Date: "05/02/2013", Action: "Journal", Symbol: "ACME", Description: "Share Transfer", Quantity: "5" }),
+  award({ VestDate: "04/25/2013", VestFairMarketValue: "$100.00", Type: "RS", Shares: "5", GrantId: "A1" }),
+  award({ Date: "04/29/2013", Action: "Deposit", Symbol: "ACME", Description: "RS", Quantity: "5" }),
+  award({ AwardDate: "01/02/2010", AwardId: "A1", VestDate: "04/25/2013", VestFairMarketValue: "$100.00" })
+].join("\n");
+
+function digest(rows: CanonicalTransaction[], key: (tx: CanonicalTransaction) => string) {
+  return crypto.createHash("sha256").update(rows.map(key).join("\n")).digest("hex");
+}
+
+describe("row import identities do not move (WP22)", () => {
+  it("keeps every Interactive Brokers row's identity", () => {
+    const result = parseIbkrStatement(IBKR_LINES.join("\n"), { account: IBKR_ACCOUNT });
+    expect(result.heldOut).toEqual([]);
+    expect(result.transactions).toHaveLength(PINS.ibkr.rows);
+    expect(result.transactions.every((tx) => tx.externalId)).toBe(true);
+    expect(digest(result.transactions, computeDedupKey)).toBe(PINS.ibkr.dedupKeys);
+  });
+
+  it("keeps every Schwab row's identity", () => {
+    const result = parseSchwabExports({ brokerage: SCHWAB_BROKERAGE, awards: SCHWAB_AWARDS }, SCHWAB_OPTIONS);
+    expect(result.problems).toEqual([]);
+    expect(result.transactions).toHaveLength(PINS.schwab.rows);
+    expect(result.transactions.every((tx) => tx.externalId)).toBe(true);
+    expect(digest(result.transactions, computeDedupKey)).toBe(PINS.schwab.dedupKeys);
+  });
+});
+
+/** Computed on the code before WP22. */
+const PINS = {
+  ibkr: { rows: 7, dedupKeys: "3304cd36d1d3164fac16afd752689d73574a050ccf385f2935c355b112e6c067" },
+  schwab: { rows: 8, dedupKeys: "54eca45b013f5a853178494d5f28952fc3f6d2a11fbb142d251f716fc9137c1c" }
+};
