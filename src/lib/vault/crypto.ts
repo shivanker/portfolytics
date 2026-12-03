@@ -774,7 +774,9 @@ export type BlindIndexDomain =
   | "account-identity"
   | "content-identity"
   | "valuation-fingerprint"
-  | "debug-window";
+  | "debug-window"
+  | "transfer-end"
+  | "transfer-pair";
 
 const BLIND_INDEX_DOMAINS: ReadonlySet<string> = new Set<BlindIndexDomain>([
   "instrument",
@@ -782,7 +784,9 @@ const BLIND_INDEX_DOMAINS: ReadonlySet<string> = new Set<BlindIndexDomain>([
   "account-identity",
   "content-identity",
   "valuation-fingerprint",
-  "debug-window"
+  "debug-window",
+  "transfer-end",
+  "transfer-pair"
 ]);
 const BLIND_INDEX_BYTES = 16;
 

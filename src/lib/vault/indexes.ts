@@ -12,6 +12,8 @@
  * | content-identity| the SHA-256 hex digest of the uploaded content                          |
  * | valuation-fingerprint | the SHA-256 hex of a valuation's inputs (`src/lib/valuation/fingerprint.ts`) |
  * | debug-window    | `<user id>|<end of the window, ISO 8601>`                               |
+ * | transfer-end    | a ledger row's name `[account id, dedupe key]` (JSON), a link's end      |
+ * | transfer-pair   | a pair's two names `[[out account, out key], [in account, in key]]` (JSON) |
  *
  * The debug-window tag is not used for lookups either: it is a keyed tag stored with the
  * user's debug window, so the window opens logging only when the user's own key made it (a
@@ -19,6 +21,11 @@
  *
  * The valuation fingerprint is not used for lookups: it is stored keyed so that the stored
  * fingerprint is not a stable, unkeyed digest of the user's metadata.
+ *
+ * The transfer indexes make the database enforce the user's transfer decisions
+ * (`src/lib/vault/repos/transfer-decisions.ts`): a row is an end of at most one link (unique
+ * per user), and a pair is dismissed at most once. They are in their own domains, so a link's
+ * end cannot be matched with the transaction's import identity, nor a dismissal with a link.
  *
  * The import identity hashes the dedupe key itself, so it is derived from exactly the facts
  * the dedupe key is: the same file imported twice by one user still collides on the unique
@@ -49,6 +56,17 @@ export function contentIdentityIndex(vault: VaultContext, sha256Hex: string): st
 
 export function fingerprintIndex(vault: VaultContext, sha256Hex: string): string {
   return blindIndex(vault.preparedKeys.indexKey, "valuation-fingerprint", sha256Hex);
+}
+
+/** A transaction's name as a transfer decision holds it: its account and its dedupe key. */
+export type TransferRowName = { readonly accountId: string; readonly dedupKey: string };
+
+export function transferEndIndex(vault: VaultContext, row: TransferRowName): string {
+  return blindIndex(vault.preparedKeys.indexKey, "transfer-end", JSON.stringify([row.accountId, row.dedupKey]));
+}
+
+export function transferPairIndex(vault: VaultContext, out: TransferRowName, arrived: TransferRowName): string {
+  return blindIndex(vault.preparedKeys.indexKey, "transfer-pair", JSON.stringify([[out.accountId, out.dedupKey], [arrived.accountId, arrived.dedupKey]]));
 }
 
 /**

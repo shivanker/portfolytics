@@ -14,6 +14,7 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountIdentityIndex } from "@/lib/vault/indexes";
 import { reconciliationItemCounts, removeAccountFromRuns } from "@/lib/vault/repos/reconciliation-runs";
+import { deleteTransferDecisionsOfAccount } from "@/lib/vault/repos/transfer-decisions";
 import { checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
 
 export type VaultAccount = {
@@ -195,7 +196,8 @@ export async function accountAggregates(db: Db, owner: { userId: string }): Prom
  * no broker snapshot sets, and no reconciliation result that compared against broker evidence
  * (all checked inside the transaction that deletes it). The account's other reconciliation
  * results (those that only said no evidence existed) are removed from the stored runs, as the
- * former item table's cascade removed them. Returns whether it was deleted.
+ * former item table's cascade removed them, and so are the transfer decisions that name it.
+ * Returns whether it was deleted.
  */
 export async function deleteAccountIfEmpty(db: Db, vault: VaultContext, id: string): Promise<boolean> {
   const run = async (tx: Prisma.TransactionClient) => {
@@ -205,6 +207,8 @@ export async function deleteAccountIfEmpty(db: Db, vault: VaultContext, id: stri
     const deleted = await tx.account.deleteMany({ where: { id, userId: vault.userId, transactions: { none: {} }, brokerSnapshotSets: { none: {} } } });
     if (deleted.count !== 1) return false;
     await removeAccountFromRuns(tx, vault, id);
+    // The user's transfer decisions that name the account go with it.
+    await deleteTransferDecisionsOfAccount(tx, vault, id);
     return true;
   };
   return "$transaction" in db ? (db as Prisma.DefaultPrismaClient).$transaction(run) : run(db);

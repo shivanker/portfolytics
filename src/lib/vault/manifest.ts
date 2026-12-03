@@ -263,6 +263,20 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       updatedAt: metadata("timestamp: the version an editor sends back, so a stale save is refused")
     }
   },
+  TransferDecision: {
+    kind: "private",
+    reason: "one user's decision that a withdrawal and a deposit are, or are not, one movement between their own accounts (src/lib/vault/repos/transfer-decisions.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      kind: metadata("link or dismissal: the check constraint ties each kind to its indexes"),
+      outEndIndex: index("transfer-end of the withdrawal's name (a link only): a row is the out end of at most one link (unique per user)"),
+      inEndIndex: index("transfer-end of the deposit's name (a link only): a row is the in end of at most one link (unique per user)"),
+      pairIndex: index("transfer-pair of the two names (a dismissal only): one dismissal per pair (unique per user)"),
+      payload: sealedColumn("out and in: each row's account id and dedupe key, with its trade date, currency, and amount when recorded", "kind (authenticated copy)"),
+      createdAt: CREATED
+    }
+  },
   ValuationSnapshot: {
     kind: "private",
     reason: "one user's derived valuation cache and its build lease (src/lib/vault/repos/valuation-snapshots.ts)",

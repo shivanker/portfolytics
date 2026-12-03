@@ -423,6 +423,13 @@ export async function getTransaction(db: Db, vault: VaultContext, id: string): P
   return row ? decode(vault, row) : null;
 }
 
+/** The user's transactions with these ids (another user's or an unknown id is left out), by id. */
+export async function getTransactions(db: Db, vault: VaultContext, ids: readonly string[]): Promise<Map<string, VaultTransaction>> {
+  if (ids.length === 0) return new Map();
+  const rows = await db.transaction.findMany({ where: { id: { in: [...new Set(ids)] }, userId: vault.userId }, select: SELECT });
+  return new Map(rows.map((row) => [row.id, decode(vault, row)]));
+}
+
 /** Whether the user has a transaction in the instrument (through its blind index). */
 export async function hasInstrumentTransaction(db: Db, vault: VaultContext, instrumentId: string): Promise<boolean> {
   return (await db.transaction.findFirst({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId) }, select: { id: true } })) !== null;

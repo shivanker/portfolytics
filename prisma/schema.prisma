@@ -90,6 +90,11 @@ enum ReconciliationItemKind {
   CASH
 }
 
+enum TransferDecisionKind {
+  LINK
+  DISMISSAL
+}
+
 model User {
   id                        String                         @id @default(cuid())
   email                     String                         @unique
@@ -136,6 +141,7 @@ model User {
   analyticsSettings         UserAnalyticsSettings?
   valuationSnapshot         ValuationSnapshot?
   sessions                  Session[]
+  transferDecisions         TransferDecision[]
 }
 
 /// One signed-in browser session (docs/PRIVACY_MODEL.md "Session"; src/lib/security/session-store.ts).
@@ -380,6 +386,36 @@ model ReconciliationRun {
   user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, asOf])
+}
+
+/// One user's decision about money moved between two of their own accounts (docs/ARCHITECTURE.md
+/// "Transfers Between The User's Own Accounts"; src/lib/vault/repos/transfer-decisions.ts). A LINK
+/// says a withdrawal and a deposit are the two ends of one movement; a DISMISSAL says a suggested
+/// pair is not one, so it is not suggested again. The user's own record, not derived data: it
+/// survives valuation rebuilds and a rollback and re-import of its rows, because each row is named
+/// by its account and its import identity (the dedupe key), never by its row id. Plaintext: ids,
+/// the kind, the creation time, and blind indexes; the two rows' names and what they were when
+/// the decision was made are sealed in `payload`.
+model TransferDecision {
+  id          String               @id
+  userId      String
+  kind        TransferDecisionKind
+  /// LINK only: blind index ("transfer-end") of the withdrawal's name. Unique per user, so the
+  /// database refuses a row as the out end of two links.
+  outEndIndex String?
+  /// LINK only: blind index ("transfer-end") of the deposit's name, unique per user likewise.
+  inEndIndex  String?
+  /// DISMISSAL only: blind index ("transfer-pair") of the two names; one dismissal per pair.
+  pairIndex   String?
+  /// Sealed: the kind (authenticated copy) and, for each end, the account id and dedupe key
+  /// (its name) with the trade date, currency, and amount it had when the decision was made.
+  payload     Bytes
+  createdAt   DateTime             @default(now())
+  user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, outEndIndex])
+  @@unique([userId, inEndIndex])
+  @@unique([userId, pairIndex])
 }
 
 // ---------------------------------------------------------------------------

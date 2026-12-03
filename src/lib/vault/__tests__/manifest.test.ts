@@ -107,6 +107,7 @@ describe("vault manifest", () => {
       "RawPayload",
       "ReconciliationRun",
       "Transaction",
+      "TransferDecision",
       "UserInstrumentClassification",
       "ValuationSnapshot"
     ]);
