@@ -783,6 +783,34 @@ describe("Interactive Brokers trades whose figures do not agree", () => {
     expect(result.transactions.some((tx) => tx.type === TransactionType.FX)).toBe(false);
   });
 
+  it("imports a currency conversion of no quantity whose proceeds are under a cent, and holds out one with more", () => {
+    const FX = 'Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-04, 10:00:00","-1,000",1.25,,1250,-2,,';
+    const after = (rows: string[]) => LINES.flatMap((line) => (line === FX ? [line, ...rows] : [line]));
+
+    // The broker's rounding residue: nothing of the first currency, a billionth of the second, either sign.
+    const residue = parse(
+      after([
+        'Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-05, 17:00:00",0,1.2586,,-0.000000001,0,,',
+        'Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-05, 17:00:00",0,1.2586,,0.000000001,0,,'
+      ])
+    );
+    expect(residue.heldOut).toEqual([]);
+    expect(residue.problems).toEqual([]);
+    const legs = residue.transactions.filter((tx) => tx.type === TransactionType.FX && tx.externalId?.includes("2024-01-05"));
+    expect(legs.map((tx) => [tx.externalId, tx.currency, tx.amount])).toEqual([
+      ["ibkr:U0000001:fx:GBP.USD:2024-01-05T17:00:00:0:1.2586:GBP", "GBP", "0"],
+      ["ibkr:U0000001:fx:GBP.USD:2024-01-05T17:00:00:0:1.2586:USD", "USD", "-0.000000001"],
+      ["ibkr:U0000001:fx:GBP.USD:2024-01-05T17:00:00:0:1.2586:GBP#2", "GBP", "0"],
+      ["ibkr:U0000001:fx:GBP.USD:2024-01-05T17:00:00:0:1.2586:USD#2", "USD", "0.000000001"]
+    ]);
+
+    // A cent or more for nothing, or no price, is not a residue.
+    const reasons = (cells: string) => parse(after([`Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-05, 17:00:00",${cells},0,,`])).heldOut.map((row) => row.reason);
+    expect(reasons("0,1.2586,,0.01")).toEqual(["Trades GBP.USD 2024-01-05, 17:00:00: the quantity is zero; the row is not imported."]);
+    expect(reasons("0,1.2586,,-5")).toEqual(["Trades GBP.USD 2024-01-05, 17:00:00: the quantity is zero; the row is not imported."]);
+    expect(reasons("0,0,,0.000000001")).toEqual(["Trades GBP.USD 2024-01-05, 17:00:00: the quantity is zero; the row is not imported."]);
+  });
+
   it("holds out transaction fees with a refund among them, so a trade's fee is never negative", () => {
     // A -5 tax and a +4 refund net to -1, inside a -2 commission: the tax alone exceeds the fee.
     const result = parse([

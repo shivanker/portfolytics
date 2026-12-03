@@ -1040,7 +1040,11 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     const pair = /^([A-Z]{3})\.([A-Z]{3})$/.exec(row.Symbol ?? "");
     if (!pair || pair[2] !== currency || pair[1] === pair[2]) throw new RowError(`${what}: unexpected currency pair`);
     const [, base, quote] = pair;
-    checkProceeds(quantity, price, row["T. Price"], proceeds, what);
+    // A conversion of no quantity is the broker's rounding residue (proceeds of a billionth of a
+    // unit, either sign). It is taken as the statement writes it while its proceeds are under a
+    // cent; nothing else about it can be checked.
+    const residue = quantity.isZero() && price.gt(0) && proceeds.abs().lt("0.01");
+    if (!residue) checkProceeds(quantity, price, row["T. Price"], proceeds, what);
     const commissionColumn = Object.keys(row).find((column) => column.startsWith("Comm in "));
     const commission = commissionColumn ? decimal(row[commissionColumn], what, commissionColumn) : ZERO;
     if (commission.gt(0)) throw new RowError(`${what}: the commission ${commission.toFixed()} pays the account, so it cannot be recorded as a fee`);

@@ -55,7 +55,9 @@ A trade is read only when its figures agree with each other: the quantity, price
 commission must all be stated (an empty cell or `--` is never read as zero), a purchase must pay
 and a sale receive, the proceeds must be the quantity (in the ledger's units) times the price to
 within half a unit of the price's last printed place per unit plus a cent, and a commission must
-not pay the account. A currency conversion is checked the same way on its two currencies.
+not pay the account. A currency conversion is checked the same way on its two currencies,
+except the broker's rounding residue: a conversion of no quantity whose proceeds are under a
+cent is imported as written.
 
 The statement then checks itself: opening cash plus the rows must equal the Cash Report's ending
 cash in every currency, and the opening quantities plus the trades and splits must equal Open
