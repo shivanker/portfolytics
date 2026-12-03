@@ -402,6 +402,30 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     expect(await prisma.instrument.count({ where: { symbol: "ZZPROBE" } })).toBe(2);
     expect(await listLedger(prisma, vault)).toEqual([]);
   });
+
+  it("refuses one file that names a ticker alone and also teaches the catalogue that the ticker is shared", async () => {
+    const first = ["Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference", "2025-01-03,Buy,ZZMIXED,XS0ZZMIXED12,2,10,20.00,GBP,Z-1"].join("\n");
+    await commitImportBatch(prisma, vault, (await upload(first, "a.csv", { account })).id);
+
+    // The first row resolves the ticker to its only holder; the second creates a second holder and
+    // marks the ticker; the third names the ticker alone again and would be answered from memory.
+    vault = await freshUser();
+    const mixed = [
+      "Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference",
+      "2025-02-03,Buy,ZZMIXED,,1,10,10.00,GBP,M-1",
+      "2025-02-04,Buy,ZZMIXED,XS0ZZMIXED20,1,10,10.00,GBP,M-2",
+      "2025-02-05,Buy,ZZMIXED,,1,10,10.00,GBP,M-3"
+    ].join("\n");
+    const preview = await upload(mixed, "mixed.csv", { account });
+    await expect(commitImportBatch(prisma, vault, preview.id)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/ticker ZZMIXED .*needs its ISIN/)
+    });
+    // Nothing of the file was written: no row, no second instrument, no marker for the ticker.
+    expect(await listLedger(prisma, vault)).toEqual([]);
+    expect(await prisma.instrument.count({ where: { symbol: "ZZMIXED" } })).toBe(1);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: { startsWith: "ZZMIXED" } } })).toBe(0);
+  });
 });
 
 describe("the evidence rule", () => {
