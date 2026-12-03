@@ -25,15 +25,22 @@ const GUIDES: Array<{ broker: string; file: string; steps: string[]; imports: st
     steps: [
       "In Client Portal, open Performance & Reports, then Statements.",
       "Run an Activity statement for one account, with the period you need (a custom date range or a year), in CSV format.",
-      "Download the file. Start with the statement that covers the account's opening, then the later ones; overlapping statements add only new rows."
+      "Download the file. Start with the statement that covers the account's opening, then the later ones; each statement should start the day after the last one ends, and the preview warns when one does not open where the last ended."
     ],
     imports: [
-      "Trades in stocks and ETFs, with the commission inside the amount, in the currency of the trade",
+      "Trades in stocks, ETFs, and mutual funds, with the commission inside the amount (stamp tax shown as tax), in the currency of the trade",
+      "Option trades, as contracts times the multiplier at the per-share price; an open option is valued at its trade price",
       "Currency conversions, as one row per currency plus the commission",
       "Deposits and withdrawals, dividends (before tax) with withholding tax as its own row, interest, fees, and sales tax",
+      "Splits whose ratio the statement states, and ticker or ISIN changes (the same holding, no new row)",
       "The statement's ending positions and cash, as broker evidence for Reconciliation"
     ],
-    holdsOut: ["Options, futures, bonds, and other asset classes", "Corporate actions (record them as corrections)", "Any section it does not recognise"],
+    holdsOut: [
+      "Option expiry, exercise, and assignment (record them as corrections)",
+      "Futures, bonds, and other asset classes",
+      "Mergers, spin-offs, and other corporate actions (record them as corrections)",
+      "Any section it does not recognise"
+    ],
     check: "The rows must reproduce the statement's own ending cash in every currency and its open positions. The preview shows any figure that disagrees, and such a file is committed only if you confirm."
   },
   {
