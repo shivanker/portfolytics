@@ -7,9 +7,11 @@ import {
   avivaNoteTransactions,
   checkAvivaContractNotes,
   checkAvivaTransactionHistory,
+  bankHolidays,
   matchAvivaNoteTrades,
   parseAvivaContractNote,
-  parseAvivaTransactionHistory
+  parseAvivaTransactionHistory,
+  type LedgerTradeForMatching
 } from "@/lib/import/aviva-contract-note";
 
 // Every name, number, and date here is invented.
@@ -151,55 +153,108 @@ describe("avivaNoteFundIsin", () => {
 });
 
 describe("matchAvivaNoteTrades", () => {
-  const trade = (side: "BUY" | "SELL", units: string, executedOn: string, isin = LISTED) => ({ side, units: new Decimal(units), executedOn, isin });
-  const row = (id: string, side: "BUY" | "SELL", units: string, date: string, isin: string | null = LISTED) => ({ id, side, units: new Decimal(units), date, isin });
+  const trade = (side: "BUY" | "SELL", units: string, executedOn: string, value: string, orderReference = "700000900", isin = LISTED) => ({
+    side,
+    units: new Decimal(units),
+    unitPlaces: (units.split(".")[1] ?? "").length,
+    value: new Decimal(value),
+    executedOn,
+    orderReference,
+    isin
+  });
+  const row = (id: string, side: "BUY" | "SELL", units: string, date: string, value: string, extra: Partial<LedgerTradeForMatching> = {}) => ({
+    id,
+    side,
+    units: new Decimal(units),
+    date,
+    value: new Decimal(value),
+    price: null,
+    orderReference: null,
+    isin: LISTED as string | null,
+    ...extra
+  });
 
-  it("finds a trade the ledger has under a later date and with units rounded to three places", () => {
-    const result = matchAvivaNoteTrades([trade("SELL", "1234.5678", "2025-02-17"), trade("BUY", "98.7654", "2025-02-18")], [
-      row("a", "SELL", "1234.568", "2025-02-18"),
-      row("b", "BUY", "98.765", "2025-02-18")
+  it("finds a trade the ledger has under a later date, with units rounded to three places and the same value", () => {
+    const result = matchAvivaNoteTrades([trade("SELL", "1234.5678", "2025-02-17", "3086.42", "1"), trade("BUY", "98.7654", "2025-02-18", "246.91", "2")], [
+      row("a", "SELL", "1234.568", "2025-02-18", "3086.42"),
+      row("b", "BUY", "98.765", "2025-02-18", "246.91")
     ]);
+    expect(result.problems).toEqual([]);
     expect(result.fresh).toEqual([]);
     expect(result.matched.map((pair) => pair.ledger.id)).toEqual(["a", "b"]);
   });
 
-  it("leaves a trade unmatched when the fund, the direction, the units, or the week differs", () => {
+  it("leaves a trade unmatched when the fund, the direction, the units, the value, or the week differs", () => {
     const ledger = [
-      row("fund", "BUY", "100", "2025-03-19", OWN),
-      row("none", "BUY", "100", "2025-03-19", null),
-      row("side", "SELL", "100", "2025-03-19"),
-      row("units", "BUY", "100.001", "2025-03-19"),
-      row("week", "BUY", "100", "2025-03-25")
+      row("fund", "BUY", "100", "2025-03-19", "250.00", { isin: OWN }),
+      row("none", "BUY", "100", "2025-03-19", "250.00", { isin: null }),
+      row("side", "SELL", "100", "2025-03-19", "250.00"),
+      row("units", "BUY", "100.001", "2025-03-19", "250.00"),
+      row("value", "BUY", "100", "2025-03-19", "255.00"),
+      row("week", "BUY", "100", "2025-03-25", "250.00")
     ];
-    const result = matchAvivaNoteTrades([trade("BUY", "100", "2025-03-19")], ledger);
+    const result = matchAvivaNoteTrades([trade("BUY", "100.0000", "2025-03-19", "250.00")], ledger);
     expect(result.matched).toEqual([]);
     expect(result.fresh).toHaveLength(1);
   });
 
-  it("prefers the closest date and lets one ledger trade answer for one confirmation only", () => {
-    const result = matchAvivaNoteTrades([trade("BUY", "33.5", "2025-03-19"), trade("BUY", "33.5", "2025-03-19")], [
-      row("far", "BUY", "33.5", "2025-03-23"),
-      row("near", "BUY", "33.5", "2025-03-20")
+  it("allows a row's cash only the rounding its own price explains", () => {
+    // 400 units at a price stored to four places explain two pence; a pound does not.
+    const priced = (value: string) => row("r", "BUY", "400", "2025-03-19", value, { price: new Decimal("2.5000") });
+    expect(matchAvivaNoteTrades([trade("BUY", "400.0000", "2025-03-19", "1000.00")], [priced("1000.02")]).matched).toHaveLength(1);
+    expect(matchAvivaNoteTrades([trade("BUY", "400.0000", "2025-03-19", "1000.00")], [priced("1001.00")]).fresh).toHaveLength(1);
+  });
+
+  it("refuses to choose between rows that are not copies, rather than taking the closest", () => {
+    const result = matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "100.50")], [
+      row("far", "BUY", "33.5", "2025-03-23", "100.50"),
+      row("near", "BUY", "33.5", "2025-03-20", "100.50")
     ]);
-    expect(result.matched.map((pair) => pair.ledger.id)).toEqual(["near", "far"]);
-    const one = matchAvivaNoteTrades([trade("BUY", "33.5", "2025-03-19"), trade("BUY", "33.5", "2025-03-19")], [row("only", "BUY", "33.5", "2025-03-19")]);
-    expect(one.matched).toHaveLength(1);
-    expect(one.fresh).toHaveLength(1);
+    expect(result.matched).toEqual([]);
+    expect(result.fresh).toEqual([]);
+    expect(result.problems).toEqual([expect.stringMatching(/^order 700000900 .* could be any of 2 ledger row\(s\).*will not choose$/)]);
+  });
+
+  it("pairs copies of one trade with rows, and leaves the copy the ledger lacks new", () => {
+    const copies = [trade("BUY", "33.5000", "2025-03-19", "100.50", "1"), trade("BUY", "33.5000", "2025-03-19", "100.50", "2")];
+    const two = matchAvivaNoteTrades(copies, [row("far", "BUY", "33.5", "2025-03-23", "100.50"), row("near", "BUY", "33.5", "2025-03-20", "100.50")]);
+    expect(two.problems).toEqual([]);
+    expect(two.matched.map((pair) => [pair.trade.orderReference, pair.ledger.id])).toEqual([["1", "near"], ["2", "far"]]);
+    const one = matchAvivaNoteTrades(copies, [row("only", "BUY", "33.5", "2025-03-19", "100.50")]);
+    expect(one.matched.map((pair) => pair.trade.orderReference)).toEqual(["1"]);
+    expect(one.fresh.map((fresh) => fresh.orderReference)).toEqual(["2"]);
+  });
+
+  it("lets a row this importer wrote answer only for its own order, which must agree with it", () => {
+    const loaded = row("note", "BUY", "33.5", "2025-03-19", "100.50", { orderReference: "700000900" });
+    expect(matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "120.00", "700000901")], [loaded]).fresh).toHaveLength(1);
+    expect(matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-20", "100.50")], [loaded]).matched).toHaveLength(1);
+    const changed = matchAvivaNoteTrades([trade("SELL", "33.5000", "2025-03-19", "100.50")], [loaded]);
+    expect(changed.matched).toEqual([]);
+    expect(changed.fresh).toEqual([]);
+    expect(changed.problems).toEqual([expect.stringMatching(/^order 700000900 is in the ledger as 2025-03-19 BUY 33\.5 .* and here as 2025-03-19 SELL .*roll back/)]);
+  });
+
+  it("never lets a row an earlier run recorded for one order answer for another", () => {
+    const claimed = row("statement", "BUY", "33.5", "2025-03-19", "100.50", { claimedBy: "700000800" });
+    expect(matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "100.50")], [claimed]).fresh).toHaveLength(1);
+    expect(matchAvivaNoteTrades([trade("BUY", "33.5000", "2025-03-19", "100.50", "700000800")], [claimed]).matched).toHaveLength(1);
   });
 });
 
 describe("avivaNoteTransactions", () => {
   it("records a purchase as a deposit then the buy, and a sale as the sell then a withdrawal", () => {
-    const rows = avivaNoteTransactions(allNoteTrades(), { account, funds });
+    const { transactions: rows } = avivaNoteTransactions(allNoteTrades(), { account, funds });
     expect(rows.map((tx) => [tx.tradeDate.toISOString(), tx.type, tx.amount, tx.externalId])).toEqual([
-      ["2025-01-07T12:00:00.000Z", TransactionType.SELL, "10.02", "aviva-note:AB1234567:700000201:sell"],
-      ["2025-01-07T12:00:01.000Z", TransactionType.WITHDRAWAL, "-10.02", "aviva-note:AB1234567:700000201:withdrawal"],
+      ["2025-01-07T12:00:01.000Z", TransactionType.SELL, "10.02", "aviva-note:AB1234567:700000201:sell"],
+      ["2025-01-07T12:00:02.000Z", TransactionType.WITHDRAWAL, "-10.02", "aviva-note:AB1234567:700000201:withdrawal"],
       ["2025-01-20T12:00:00.000Z", TransactionType.DEPOSIT, "600.00", "aviva-note:AB1234567:700000202:deposit"],
       ["2025-01-20T12:00:01.000Z", TransactionType.BUY, "-600.00", "aviva-note:AB1234567:700000202:buy"],
-      ["2025-01-20T12:00:02.000Z", TransactionType.DEPOSIT, "480.00", "aviva-note:AB1234567:700000203:deposit"],
-      ["2025-01-20T12:00:03.000Z", TransactionType.BUY, "-480.00", "aviva-note:AB1234567:700000203:buy"],
-      ["2025-05-12T12:00:00.000Z", TransactionType.SELL, "20.00", "aviva-note:AB1234567:700000101:sell"],
-      ["2025-05-12T12:00:01.000Z", TransactionType.WITHDRAWAL, "-20.00", "aviva-note:AB1234567:700000101:withdrawal"]
+      // Every trade's legs take the same fixed seconds after noon, whatever else is loaded with it.
+      ["2025-01-20T12:00:00.000Z", TransactionType.DEPOSIT, "480.00", "aviva-note:AB1234567:700000203:deposit"],
+      ["2025-01-20T12:00:01.000Z", TransactionType.BUY, "-480.00", "aviva-note:AB1234567:700000203:buy"],
+      ["2025-05-12T12:00:01.000Z", TransactionType.SELL, "20.00", "aviva-note:AB1234567:700000101:sell"],
+      ["2025-05-12T12:00:02.000Z", TransactionType.WITHDRAWAL, "-20.00", "aviva-note:AB1234567:700000101:withdrawal"]
     ]);
     const buy = rows[3];
     expect(buy).toMatchObject({ quantity: "118.25", price: "5.074", currency: "GBP", description: "Buy Example Global Equity Fund" });
@@ -211,6 +266,8 @@ describe("avivaNoteTransactions", () => {
         settlesOn: "2025-01-20",
         orderType: null,
         name: "Av MyM Example Global Equity Tracker",
+        file: null,
+        line: 7,
         rule: "Purchase at the confirmed price"
       }
     });
@@ -220,9 +277,16 @@ describe("avivaNoteTransactions", () => {
     expect(rows.reduce((sum, tx) => sum.plus(new Decimal(tx.amount as string)), new Decimal(0)).toFixed(2)).toBe("0.00");
   });
 
+  it("gives a trade the same rows whether or not other trades of its day are loaded with it", () => {
+    const all = allNoteTrades();
+    const alone = avivaNoteTransactions(all.filter((trade) => trade.orderReference === "700000203"), { account, funds }).transactions;
+    const together = avivaNoteTransactions(all, { account, funds }).transactions.filter((tx) => tx.externalId?.includes(":700000203:"));
+    expect(alone).toEqual(together);
+  });
+
   it("follows a sale with a fee, not a withdrawal, when the plan pays nothing out", () => {
     const trades = allNoteTrades();
-    const rows = avivaNoteTransactions(trades, { account, funds, internalCash: { chargeSalesUpTo: "50.00" } });
+    const { transactions: rows } = avivaNoteTransactions(trades, { account, funds, internalCash: { chargeSalesUpTo: "50.00" } });
     expect(rows.map((tx) => [tx.type, tx.amount, tx.externalId])).toEqual([
       [TransactionType.SELL, "10.02", "aviva-note:AB1234567:700000201:sell"],
       [TransactionType.FEE, "-10.02", "aviva-note:AB1234567:700000201:fee"],
@@ -238,7 +302,7 @@ describe("avivaNoteTransactions", () => {
     expect(() => avivaNoteTransactions(trades, { account, funds, internalCash: { chargeSalesUpTo: "15.00" } })).toThrow(/20\.00.*above the largest charge sale/);
   });
 
-  it("gives the legs of a named switch no cash row", () => {
+  it("gives the legs of a named switch no cash row, and reports a switch only half among the trades", () => {
     const trades = allNoteTrades();
     const switches = [
       {
@@ -249,10 +313,17 @@ describe("avivaNoteTransactions", () => {
         ]
       }
     ];
-    // The named purchase must match a trade's value to the penny; here none does, so it is a contribution.
-    const rows = avivaNoteTransactions(trades, { account, funds, internalCash: { switches, chargeSalesUpTo: "50.00" } });
+    // The named purchase must match a trade's value to the penny; here none does, so it is a contribution,
+    // and the switch is reported incomplete for the loader to look for its purchase in the ledger.
+    const { transactions: rows, incompleteSwitches } = avivaNoteTransactions(trades, { account, funds, internalCash: { switches, chargeSalesUpTo: "50.00" } });
     expect(rows.map((tx) => tx.type).slice(0, 2)).toEqual([TransactionType.SELL, TransactionType.DEPOSIT]);
     expect(rows[0].metadata).toMatchObject({ avivaNote: { rule: expect.stringContaining("Out of the global fund") } });
+    expect(incompleteSwitches).toEqual([{ note: "Out of the global fund", missing: [switches[0].trades[1]] }]);
+    // The sale in the switch keeps the time it has under the plain rule: only the cash legs change.
+    const plain = avivaNoteTransactions(trades, { account, funds }).transactions;
+    const tradeTimes = (list: typeof rows) =>
+      list.filter((tx) => tx.type === TransactionType.BUY || tx.type === TransactionType.SELL).map((tx) => [tx.externalId, tx.tradeDate.toISOString()]);
+    expect(tradeTimes(rows)).toEqual(tradeTimes(plain));
   });
 });
 
@@ -292,10 +363,10 @@ describe("parseAvivaTransactionHistory", () => {
 
   it("writes rows that keep the order number, both dates, and their own identity", () => {
     const { trades } = parseAvivaTransactionHistory(file);
-    const rows = avivaNoteTransactions(trades.slice(0, 2), { account, funds });
+    const rows = avivaNoteTransactions(trades.slice(0, 2), { account, funds }).transactions;
     expect(rows.map((tx) => [tx.tradeDate.toISOString(), tx.type, tx.amount, tx.externalId])).toEqual([
-      ["2025-06-09T12:00:00.000Z", TransactionType.SELL, "9.75", "aviva-history:AB1234567:700000302:sell"],
-      ["2025-06-09T12:00:01.000Z", TransactionType.WITHDRAWAL, "-9.75", "aviva-history:AB1234567:700000302:withdrawal"],
+      ["2025-06-09T12:00:01.000Z", TransactionType.SELL, "9.75", "aviva-history:AB1234567:700000302:sell"],
+      ["2025-06-09T12:00:02.000Z", TransactionType.WITHDRAWAL, "-9.75", "aviva-history:AB1234567:700000302:withdrawal"],
       ["2025-06-17T12:00:00.000Z", TransactionType.DEPOSIT, "770.10", "aviva-history:AB1234567:700000301:deposit"],
       ["2025-06-17T12:00:01.000Z", TransactionType.BUY, "-770.10", "aviva-history:AB1234567:700000301:buy"]
     ]);
@@ -308,6 +379,8 @@ describe("parseAvivaTransactionHistory", () => {
         code: "OWN_01",
         name: "Av MyM Example Global Equity Tracker",
         price: "value over units, to four places",
+        file: null,
+        row: 1,
         rule: "Purchase at the history's value over its units"
       }
     });
@@ -315,7 +388,7 @@ describe("parseAvivaTransactionHistory", () => {
 
   it("finds a history trade the ledger has from a confirmation, and the other way round", () => {
     const { trades } = parseAvivaTransactionHistory(file);
-    const ledger = [{ id: "note", isin: OWN, side: "BUY" as const, units: new Decimal("118.3"), date: "2025-06-17" }];
+    const ledger = [{ id: "note", isin: OWN, side: "BUY" as const, units: new Decimal("118.3"), date: "2025-06-17", value: new Decimal("770.10"), price: null, orderReference: null }];
     const { fresh, matched } = matchAvivaNoteTrades(trades, ledger);
     expect(matched.map(({ trade }) => trade.orderReference)).toEqual(["700000301"]);
     expect(fresh.map((trade) => trade.orderReference)).toEqual(["700000302", "700000303"]);
@@ -381,7 +454,7 @@ describe("the offline checks", () => {
     expect(checked.trades).toHaveLength(1);
     expect(checked.problems).toEqual([
       "other.txt: order 700000101 is for plan ZZ7654321, not AB1234567",
-      'fund.txt: order 700000101: "Example Listed Idx Trst I Acc" (SEDOL B9ZZZZ9) matches no one fund in the profile',
+      'fund.txt: order 700000101: "Example Listed Idx Trst I Acc" (SEDOL B9ZZZZ9) matches no one fund in the profile, or its identifiers disagree',
       "order 700000101 is in note.txt and changed.txt with different details"
     ]);
     const misfit = checkAvivaContractNotes([], profile({
@@ -392,7 +465,7 @@ describe("the offline checks", () => {
     expect(misfit.problems).toEqual([
       'the profile\'s institutionSlug is "pension"; an Aviva workplace pension belongs to the catalogue institution "aviva_mymoney"',
       "the profile's fund GB00BBBBBBB3 is not a valid ISIN (its check digit does not agree)",
-      `the profile's name for fund ${LISTED} is longer than 120 characters or contains control characters`,
+      `the profile's name for fund ${LISTED} is longer than 120 characters, contains control characters, or starts or ends with a space`,
       "the profile's internalCash: Switch \"Unbalanced\": its sales (1.00) and purchases (2.00) must be equal and not zero",
       "no confirmations"
     ]);
@@ -431,5 +504,164 @@ describe("the offline checks", () => {
     expect(profile({ internalCash: { chargeSalesUpTo: "50.00" } }).internalCash).toEqual({ chargeSalesUpTo: "50.00" });
     expect(() => profile({ internalCash: { chargeSalesUpTo: "50" } })).toThrow();
     expect(() => profile({ statementsThrough: "2025-01-31" })).toThrow();
+  });
+});
+
+describe("reading a confirmation strictly", () => {
+  const problemsOf = (text: string) => parseAvivaContractNote(text).problems;
+
+  it("reports a trade whose heading it does not recognise instead of skipping the trade", () => {
+    const changed = DEAL_NOTICE.replace("       You have SOLD:", "       You have now SOLD:");
+    const { trades, problems } = parseAvivaContractNote(changed);
+    expect(trades.map((trade) => trade.orderReference)).toEqual(["700000202", "700000203"]);
+    expect(problems).toContain('line 17: "You have now SOLD:" is a trade\'s field outside any trade block this reader recognises');
+    // Its fields are reported too, so the trade cannot vanish without a word.
+    expect(problems.some((problem) => /^line 21: "Order reference:\s+700000201" is a trade's field outside/.test(problem))).toBe(true);
+  });
+
+  it("takes only lines in the name's column as its continuation", () => {
+    const furniture = CONTRACT_NOTE.replace("                              Acc", "Acc            Page 1 of 2");
+    expect(problemsOf(furniture)).toEqual(["line 9: unreadable line in a trade: Acc            Page 1 of 2"]);
+    const afterGap = CONTRACT_NOTE.replace("Example Listed Idx Trst I\n", "Example Listed Idx Trst I\n\n");
+    expect(problemsOf(afterGap)).toEqual([expect.stringMatching(/unreadable line in a trade: Acc$/)]);
+  });
+
+  it("requires a printed ISIN to be valid and to agree with the SEDOL and the fund chosen", () => {
+    const agreeing = parseAvivaContractNote(CONTRACT_NOTE.replace("       ISIN:", `       ISIN:                  ${LISTED}`)).trades[0];
+    expect(avivaNoteFundIsin(agreeing, funds)).toBe(LISTED);
+    const contradicting = parseAvivaContractNote(CONTRACT_NOTE.replace("       ISIN:", `       ISIN:                  ${OWN}`)).trades[0];
+    expect(contradicting.printedIsin).toBe(OWN);
+    expect(avivaNoteFundIsin(contradicting, funds)).toBeNull();
+    expect(problemsOf(CONTRACT_NOTE.replace("       ISIN:", "       ISIN:                  GB00B0AAAA11"))).toEqual([
+      'SOLD Example Listed Idx Trst I Acc (order 700000101): the printed ISIN "GB00B0AAAA11" is not a valid ISIN'
+    ]);
+  });
+
+  it("reads units, prices, and considerations with their own grammars and never repairs one", () => {
+    const label = "SOLD Example Listed Idx Trst I Acc (order 700000101): unreadable";
+    expect(problemsOf(CONTRACT_NOTE.replace("£2.5220", "£2,5220"))).toEqual([`${label} price (pounds with a £)`]);
+    expect(problemsOf(CONTRACT_NOTE.replace("£2.5220", "2.5220"))).toEqual([`${label} price (pounds with a £)`]);
+    expect(problemsOf(CONTRACT_NOTE.replace("£20.00", "£2,000"))).toEqual([`${label} consideration (pounds and pence with a £)`]);
+    expect(problemsOf(CONTRACT_NOTE.replace("£20.00", "£20.004"))).toEqual([`${label} consideration (pounds and pence with a £)`]);
+    expect(problemsOf(CONTRACT_NOTE.replace("7.9310", "7,9310"))).toEqual([`${label} units (a number, thousands grouped by commas)`]);
+    // Grouped thousands are read when grouped correctly.
+    const big = CONTRACT_NOTE.replace("7.9310", "4,000.0000").replace("£2.5220", "£2.5000").replace("£20.00", "£10,000.00");
+    expect(parseAvivaContractNote(big)).toMatchObject({ problems: [], trades: [{ units: new Decimal(4000), value: new Decimal(10000) }] });
+  });
+
+  it("allows units times price only the difference the printed precision explains, however large the trade", () => {
+    const trade = (units: string, price: string, consideration: string) =>
+      problemsOf(CONTRACT_NOTE.replace("7.9310", units).replace("£2.5220", price).replace("£20.00", consideration));
+    expect(trade("40,000.0000", "£2.5000", "£100,003.00")).toEqual([]);
+    // Ten pounds on a hundred thousand is 0.01 per cent, more than four-place figures can explain.
+    expect(trade("40,000.0000", "£2.5000", "£100,010.00")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 40000 units at 2.5 is not 100010.00"]);
+  });
+
+  it("refuses impossible execution and settlement dates", () => {
+    expect(problemsOf(CONTRACT_NOTE.replace("12 May 2025 15:00:00.000", "30 Feb 2025 15:00:00.000"))).toEqual([
+      "SOLD Example Listed Idx Trst I Acc (order 700000101): unreadable execution date"
+    ]);
+    expect(problemsOf(CONTRACT_NOTE.replace("12 May 2025 15:00:00.000", "12 May 2025 then amended"))).toEqual([
+      "SOLD Example Listed Idx Trst I Acc (order 700000101): unreadable execution date"
+    ]);
+    expect(problemsOf(CONTRACT_NOTE.replace("16/05/2025", "31/02/2025"))).toEqual([
+      'SOLD Example Listed Idx Trst I Acc (order 700000101): settlement date "31/02/2025" is not a real DD/MM/YYYY date'
+    ]);
+  });
+});
+
+describe("the offline checks, strictly", () => {
+  const profile = (overrides: Record<string, unknown> = {}) =>
+    avivaContractNoteProfileSchema.parse({
+      account: { institutionSlug: "aviva_mymoney", institutionName: "Aviva", durableKey: "main", name: "Pension test", accountType: "PENSION", currency: "GBP" },
+      planNumber: "AB1234567",
+      funds,
+      ...overrides
+    });
+  const note = (filename: string, text: string) => ({ filename, text, extraction: { tool: "none (text file)" } });
+  const history = {
+    source: "Transaction history",
+    planNumber: "AB1234567",
+    from: "2025-01-01",
+    to: "2025-11-30",
+    readOn: "2025-12-01",
+    funds: { OWN_01: { isin: OWN, shownWorkingDaysAfterExecution: 1 }, "EX01.LN": { isin: LISTED } },
+    rows: [
+      { date: "2025-06-10", name: "Av MyM Example Global Equity Tracker", code: "OWN_01", type: "Sell", units: "1.5000", order: "700000302", value: "9.75" },
+      { date: "2025-06-09", name: "Example Listed Idx Trst I Acc", code: "EX01.LN", type: "Sell", units: "7.2000", order: "700000303", value: "18.36" }
+    ]
+  };
+  const historyCheck = (input: unknown) => checkAvivaTransactionHistory({ filename: "h.json", text: JSON.stringify(input), extraction: {} }, profile());
+
+  it("compares everything printed when one order is in two files", () => {
+    const repriced = note("b.txt", CONTRACT_NOTE.replace("£2.5220", "£2.5221"));
+    expect(checkAvivaContractNotes([note("a.txt", CONTRACT_NOTE), repriced], profile()).problems).toEqual(["order 700000101 is in a.txt and b.txt with different details"]);
+    const resettled = note("b.txt", CONTRACT_NOTE.replace("16/05/2025", "19/05/2025"));
+    expect(checkAvivaContractNotes([note("a.txt", CONTRACT_NOTE), resettled], profile()).problems).toEqual(["order 700000101 is in a.txt and b.txt with different details"]);
+  });
+
+  it("refuses two files of the same name and records each trade's file and line", () => {
+    expect(checkAvivaContractNotes([note("n.txt", CONTRACT_NOTE), note("n.txt", DEAL_NOTICE)], profile()).problems).toEqual([
+      "two files are named n.txt; the stored evidence names each file, so give them different names"
+    ]);
+    const checked = checkAvivaContractNotes([note("n.txt", CONTRACT_NOTE)], profile());
+    const [sell] = avivaNoteTransactions(checked.trades, { account, funds }).transactions;
+    expect(sell.metadata).toMatchObject({ avivaNote: { file: "n.txt", line: 7 } });
+  });
+
+  it("refuses internal cash on an account that is not a pension", () => {
+    const checked = checkAvivaContractNotes([note("n.txt", CONTRACT_NOTE)], profile({ account: { ...profile().account, accountType: "GIA" }, internalCash: { chargeSalesUpTo: "5.00" } }));
+    expect(checked.problems).toEqual(["the profile has internalCash, which says the plan pays nothing out, but its accountType is GIA, not PENSION"]);
+  });
+
+  it("checks a history row's name against the fund its code selects, and a code that carries two names", () => {
+    const wrongCode = { ...history, rows: [{ ...history.rows[0], name: "Example Listed Index Trust I Acc" }] };
+    expect(historyCheck(wrongCode).problems).toEqual([
+      `h.json: order 700000302: the name "Example Listed Index Trust I Acc" is the profile's fund ${LISTED}, but its code OWN_01 is fund ${OWN}`
+    ]);
+    const twoNames = { ...history, rows: [...history.rows, { ...history.rows[1], order: "700000304", name: "Something Else Entirely" }] };
+    expect(historyCheck(twoNames).problems).toEqual(["h.json: fund code EX01.LN appears with 2 different names; a code mistyped on one row would book it to the wrong fund"]);
+  });
+
+  it("refuses null, a row count the rows do not reach, and impossible dates", () => {
+    expect(checkAvivaTransactionHistory({ filename: "h.json", text: "null", extraction: {} }, profile()).problems).toEqual([expect.stringMatching(/^h\.json: file: /)]);
+    expect(historyCheck({ ...history, rowCount: 3 }).problems).toEqual(["h.json: the page listed 3 rows and the file has 2"]);
+    expect(historyCheck({ ...history, rowCount: 2 }).problems).toEqual([]);
+    expect(historyCheck({ ...history, rows: [{ ...history.rows[0], date: "2025-02-30" }] }).problems).toEqual([expect.stringMatching(/^h\.json: rows\.0\.date: is not a real YYYY-MM-DD date$/)]);
+  });
+
+  it("marks a date the lag found across a bank holiday as uncertain, unless the row gives it", () => {
+    // Shown on the Tuesday after Easter Monday 2025: one working day back is the holiday itself.
+    const easter = { ...history, rows: [{ ...history.rows[0], date: "2025-04-22" }] };
+    const uncertain = historyCheck(easter);
+    expect(uncertain.problems).toEqual([]);
+    expect(uncertain.trades[0].executedOn).toBe("2025-04-21");
+    expect([...uncertain.uncertainDates]).toEqual([["700000302", "a bank holiday (2025-04-21) falls between 2025-04-21 and the page's date 2025-04-22"]]);
+    const given = historyCheck({ ...history, rows: [{ ...easter.rows[0], executedOn: "2025-04-17" }] });
+    expect(given.trades[0].executedOn).toBe("2025-04-17");
+    expect([...given.uncertainDates]).toEqual([]);
+    expect(historyCheck({ ...history, rows: [{ ...easter.rows[0], executedOn: "2025-04-19" }] }).problems).toEqual([
+      expect.stringMatching(/executedOn 2025-04-19 is not a weekday in the ten days up to the page's date$/)
+    ]);
+  });
+});
+
+describe("bankHolidays", () => {
+  it("gives England and Wales's regular holidays with their weekend substitutes", () => {
+    expect([...bankHolidays(2025)].sort()).toEqual(["2025-01-01", "2025-04-18", "2025-04-21", "2025-05-05", "2025-05-26", "2025-08-25", "2025-12-25", "2025-12-26"]);
+    // Christmas on a Saturday: both days move to the Monday and Tuesday.
+    expect(bankHolidays(2021).has("2021-12-27") && bankHolidays(2021).has("2021-12-28")).toBe(true);
+    // A one-off holiday is listed.
+    expect(bankHolidays(2022).has("2022-09-19")).toBe(true);
+  });
+});
+
+describe("matchAvivaNoteTrades and order numbers", () => {
+  it("refuses a trade with the economics of an order already loaded under another number", () => {
+    const loaded = { id: "h", isin: OWN, side: "BUY" as const, units: new Decimal("40"), date: "2025-03-03", value: new Decimal("100.00"), price: null, orderReference: "700000777" };
+    const trade = { isin: OWN, side: "BUY" as const, units: new Decimal("40"), unitPlaces: 4, value: new Decimal("100.00"), executedOn: "2025-03-03", orderReference: "700000778" };
+    const result = matchAvivaNoteTrades([trade], [loaded]);
+    expect(result.fresh).toEqual([]);
+    expect(result.problems).toEqual([expect.stringMatching(/^order 700000778 .* has the economics of order 700000777, already in the ledger; check the order numbers$/)]);
   });
 });

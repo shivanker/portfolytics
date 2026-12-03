@@ -3,8 +3,9 @@
  * Postgres with a real vault user. The plan's first yearly statement is loaded through the
  * statement loader (synthetic, tests/fixtures/aviva-statements.ts); then confirmations and a
  * transcribed transaction history are matched against it: trades the ledger has are skipped,
- * the rest are loaded, a re-run adds nothing, and a rollback takes the batch away. Every plan
- * number, order, fund, date, and figure is invented.
+ * the rest are loaded, a re-run adds nothing, and a rollback takes the batch away. The history
+ * shows a trade under the order number its confirmation prints. Every plan number, order, fund,
+ * date, and figure is invented.
  */
 import { PrismaClient, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -85,9 +86,9 @@ const HISTORY = {
   readOn: "2012-04-01",
   funds: { ONE_01: { isin: ONE, shownWorkingDaysAfterExecution: 1 }, TWO_01: { isin: TWO, shownWorkingDaysAfterExecution: 1 } },
   rows: [
-    { date: "2011-03-14", name: "Av MyM Fund One Managed", code: "ONE_01", type: "Buy", units: "400.0000", order: "800000101", value: "1000.00" },
-    { date: "2012-03-02", name: "Av MyM Fund Two Global Equity", code: "TWO_01", type: "Buy", units: "40.0000", order: "800000102", value: "100.00" },
-    { date: "2012-03-09", name: "Av MyM Fund One Managed", code: "ONE_01", type: "Sell", units: "0.5000", order: "800000103", value: "1.30" }
+    { date: "2011-03-14", name: "Av MyM Fund One Managed", code: "ONE_01", type: "Buy", units: "400.0000", order: "800000001", value: "1000.00" },
+    { date: "2012-03-02", name: "Av MyM Fund Two Global Equity", code: "TWO_01", type: "Buy", units: "40.0000", order: "800000002", value: "100.00" },
+    { date: "2012-03-09", name: "Av MyM Fund One Managed", code: "ONE_01", type: "Sell", units: "0.5000", order: "800000003", value: "1.30" }
   ]
 };
 const historyFile = (history: object = HISTORY): AvivaTradeFile => ({ filename: "history.json", text: JSON.stringify(history, null, 2), extraction: { method: "transcribed" } });
@@ -232,18 +233,18 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
 
     const undated = { ...HISTORY, funds: { ...HISTORY.funds, TWO_X: { isin: TWO } }, rows: HISTORY.rows.map((row) => (row.code === "TWO_01" ? { ...row, code: "TWO_X" } : row)) };
     const refused = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaTransactionHistory(historyFile(undated), profile()));
-    expect(refused.problems).toEqual(["order 800000102 (Av MyM Fund Two Global Equity) is new, and the history file does not say how its fund's dates relate to execution dates"]);
+    expect(refused.problems).toEqual(["order 800000002 (Av MyM Fund Two Global Equity) is new, and the history file does not say how its fund's dates relate to execution dates"]);
 
     const file = historyFile();
     const result = await commitAvivaTrades(prisma, vault, checkAvivaTransactionHistory(file, profile()));
-    expect(result.check.matched.map((pair) => [pair.orderReference, pair.source])).toEqual([["800000101", "aviva"]]);
+    expect(result.check.matched.map((pair) => [pair.orderReference, pair.source])).toEqual([["800000001", "aviva"]]);
     expect(result.check.dateAgreement).toEqual({ aviva: { same: 0, all: 1 } });
     expect(result.inserted).toBe(4);
     expect(summary((await accountRows(vault)).filter((tx) => tx.externalId?.startsWith("aviva-history:")))).toEqual([
-      ["2012-03-01", TransactionType.DEPOSIT, "100", "aviva-history:AB1234567:800000102:deposit"],
-      ["2012-03-01", TransactionType.BUY, "-100", "aviva-history:AB1234567:800000102:buy"],
-      ["2012-03-08", TransactionType.SELL, "1.3", "aviva-history:AB1234567:800000103:sell"],
-      ["2012-03-08", TransactionType.FEE, "-1.3", "aviva-history:AB1234567:800000103:fee"]
+      ["2012-03-01", TransactionType.DEPOSIT, "100", "aviva-history:AB1234567:800000002:deposit"],
+      ["2012-03-01", TransactionType.BUY, "-100", "aviva-history:AB1234567:800000002:buy"],
+      ["2012-03-08", TransactionType.SELL, "1.3", "aviva-history:AB1234567:800000003:sell"],
+      ["2012-03-08", TransactionType.FEE, "-1.3", "aviva-history:AB1234567:800000003:fee"]
     ]);
     // The history's JSON is stored exactly as read.
     const raw = await getRawPayloadWithContent(prisma, vault, result.rawPayloadId as string);
@@ -257,5 +258,93 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
       ["800000003", "aviva-history"]
     ]);
     expect(notes.toLoad).toEqual([]);
+  });
+
+  it("never lets a statement row answer for a second order, nor for a trade whose value differs", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-claims@example.com" });
+    await loadFirstStatement(vault);
+    const first = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN, LATER], profile()));
+    expect(first.check.matched.map((pair) => pair.orderReference)).toEqual(["800000001"]);
+    expect(first.check.matched[0].dedupKey).not.toBe("");
+
+    // Another order with the same economics as the one the statement row already answers for.
+    const twin = note("h.txt", block("PURCHASED", "ONE", "800000009", "12 Mar 2011", "400.0000", "2.5000", "1,000.00"));
+    const second = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([twin], profile()));
+    expect(second.matched).toEqual([]);
+    expect(second.problems).toEqual(["order 800000009 (2011-03-12 BUY 400 Av MyM Fund One Managed) is not in the statement that covers its date"]);
+
+    // The statement's units, but ten pounds more: not the statement's trade.
+    const dearer = note("i.txt", block("PURCHASED", "ONE", "800000001", "12 Mar 2011", "400.0000", "2.5250", "1,010.00"));
+    const third = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([dearer], profile()));
+    expect(third.problems).toEqual(["order 800000001 (2011-03-12 BUY 400 Av MyM Fund One Managed) is not in the statement that covers its date"]);
+  });
+
+  it("refuses half a switch, and finds the other half in the ledger on a later run", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-switch@example.com" });
+    await loadFirstStatement(vault);
+    const purchaseOnly = note("g.txt", block("PURCHASED", "TWO", "800000005", "03 Apr 2012", "100.0000", "2.7000", "270.00"));
+    const refused = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([purchaseOnly], profile()));
+    expect(refused.problems).toEqual([
+      'switch "Synthetic switch from Fund One to Fund Two" is incomplete: its SELL of GB00AAAAAAA6 on 2012-04-02 for 270.00 is neither among the trades given nor in the ledger without a cash leg of its own; give that trade\'s confirmation, or correct the switch in the profile'
+    ]);
+    expect(await accountRows(vault).then((rows) => rows.some((tx) => tx.externalId?.startsWith("aviva-note:")))).toBe(false);
+
+    await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([SWITCH], profile()));
+    const again = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([purchaseOnly], profile()));
+    expect(again.problems).toEqual([]);
+    expect(again.toLoad).toEqual([]);
+    expect(again.loadedEarlier).toBe(1);
+  });
+
+  it("refuses a re-run under a changed cash rule until the earlier batch is rolled back", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-rule@example.com" });
+    await loadFirstStatement(vault);
+    const loaded = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([LATER], profile()));
+    const plain = avivaContractNoteProfileSchema.parse({ account: ACCOUNT, planNumber: "AB1234567", funds });
+    const changed = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([LATER], plain));
+    expect(changed.problems).toEqual([
+      `order 800000003 is in the ledger as fee FEE -1.30; sell SELL 1.30, but under this profile it would be sell SELL 1.30; withdrawal WITHDRAWAL -1.30; roll back batch(es) ${loaded.batchId} first`
+    ]);
+    await rollbackImportBatch(prisma, vault, loaded.batchId as string);
+    const reloaded = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([LATER], plain));
+    expect(reloaded.inserted).toBe(4);
+  });
+
+  it("refuses a plan no committed statement ties to the account, and a statement of the plan in another account", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-binding@example.com" });
+    await loadFirstStatement(vault);
+    const otherPlan = avivaContractNoteProfileSchema.parse({ account: ACCOUNT, planNumber: "ZZ7654321", funds, internalCash: INTERNAL_CASH });
+    const copied = note("z.txt", ...[block("PURCHASED", "TWO", "800000002", "01 Mar 2012", "40.0000", "2.5000", "100.00")].map((lines) => lines.map((line) => line.replace("AB1234567", "ZZ7654321"))));
+    const unbound = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([copied], otherPlan));
+    expect(unbound.problems).toEqual(["no committed yearly statement ties plan ZZ7654321 to account aviva_mymoney:main; load the plan's statements into that account first"]);
+
+    const elsewhere = avivaProfileSchema.parse({ account: { ...ACCOUNT, durableKey: "other", name: "Other pension" }, planNumber: "AB1234567", funds });
+    const statement = checkAvivaStatements([{ filename: "statement-1.txt", text: FIRST.join("\n"), extraction: { tool: "none (text file)" } }], elsewhere);
+    expect(statement.problems).toEqual([]);
+    await commitAvivaStatements(prisma, vault, statement);
+    const split = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([LATER], profile()));
+    expect(split.problems).toEqual([expect.stringMatching(/^a committed statement of plan AB1234567 \(batch \S+\) is in another account than aviva_mymoney:main/)]);
+  });
+
+  it("gives a trade the same rows however the trades of its day are split between runs", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-sameday@example.com" });
+    await loadFirstStatement(vault);
+    const first = note("e.txt", block("PURCHASED", "TWO", "800000010", "05 Mar 2012", "10.0000", "2.5000", "25.00"));
+    const second = note("f.txt", block("PURCHASED", "ONE", "800000011", "05 Mar 2012", "4.0000", "2.5000", "10.00"));
+    expect((await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([first], profile()))).inserted).toBe(2);
+    expect((await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([first, second], profile()))).inserted).toBe(2);
+    const both = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaContractNotes([second, first], profile()));
+    expect(both.problems).toEqual([]);
+    expect(both.toLoad).toEqual([]);
+    expect(both.loadedEarlier).toBe(2);
+  });
+
+  it("refuses a history row whose value disagrees with the confirmation already loaded for its order", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-history-typo@example.com" });
+    await loadFirstStatement(vault);
+    await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([LATER], profile()));
+    const typo = { ...HISTORY, rows: HISTORY.rows.map((row) => (row.order === "800000002" ? { ...row, value: "101.00" } : row)) };
+    const check = await checkAvivaTradesAgainstLedger(prisma, vault, checkAvivaTransactionHistory(historyFile(typo), profile()));
+    expect(check.problems).toEqual([expect.stringMatching(/^order 800000002 is in the ledger as 2012-03-01 BUY 40 of GB00BBBBBBB2 for 100\.00, and here as 2012-03-01 BUY 40 of GB00BBBBBBB2 for 101\.00; roll back/)]);
   });
 });
