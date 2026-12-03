@@ -17,13 +17,34 @@ export type ReadStatementTextOptions = {
   timeoutMs?: number;
 };
 
-/** The file's bytes, read once, refused above `limit` before and after reading. */
+/**
+ * The file's bytes, read once from one descriptor: the path is opened once (without waiting on a
+ * FIFO or a device), the descriptor must be a regular file, and at most `limit` + 1 bytes are read
+ * from it, so a file that grows, or is replaced, after it was opened is refused without reading
+ * more than that.
+ */
 function readBounded(filePath: string, limit: number, what: string): Buffer {
-  const size = fs.statSync(filePath).size;
-  if (size > limit) throw new Error(`${what} is ${size} bytes; the most read is ${limit}`);
-  const bytes = fs.readFileSync(filePath);
-  if (bytes.length > limit) throw new Error(`${what} grew to ${bytes.length} bytes while it was read; the most read is ${limit}`);
-  return bytes;
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`${what} is not a regular file`);
+    if (stat.size > limit) throw new Error(`${what} is ${stat.size} bytes; the most read is ${limit}`);
+    // Sized for the file as it is now; a file still growing is read on, a chunk at a time, only
+    // until it passes the limit.
+    const chunk = Buffer.alloc(Math.min(limit + 1, Math.max(stat.size + 1, 64 * 1024)));
+    const chunks: Buffer[] = [];
+    let length = 0;
+    while (length <= limit) {
+      const read = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit + 1 - length), null);
+      if (read === 0) break;
+      chunks.push(Buffer.from(chunk.subarray(0, read)));
+      length += read;
+    }
+    if (length > limit) throw new Error(`${what} grew past ${limit} bytes while it was read; the most read is ${limit}`);
+    return Buffer.concat(chunks, length);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Why a run of the tool failed, in words that never include the statement's text. */
