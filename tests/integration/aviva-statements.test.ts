@@ -1,0 +1,195 @@
+/**
+ * The Aviva pension statement loader (src/lib/import/aviva-statement-load.ts) against Postgres
+ * with a real vault user: synthetic statements only (tests/fixtures/aviva-statements.ts).
+ */
+import { ImportBatchStatus, PrismaClient, RawPayloadKind, TransactionSource, TransactionType } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { avivaProfileSchema, checkAvivaStatements, type AvivaStatementFile } from "@/lib/import/aviva-statement";
+import { AvivaImportRefused, checkAvivaStatementsAgainstLedger, commitAvivaStatements } from "@/lib/import/aviva-statement-load";
+import { rollbackImportBatch } from "@/lib/ledger/ingestion";
+import type { VaultContext } from "@/lib/vault/context";
+import { findAccountByKey, listAccounts } from "@/lib/vault/repos/accounts";
+import { getImportBatch, listImportBatches } from "@/lib/vault/repos/import-batches";
+import { getRawPayloadWithContent, listRawPayloadIds } from "@/lib/vault/repos/raw-payloads";
+import { listLedger } from "@/lib/vault/repos/transactions";
+import { FIRST, funds, ONE, SECOND, THIRD, THREE, TWO } from "../fixtures/aviva-statements";
+import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
+if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+  throw new Error("Refusing to run integration tests against a database not named portfolytics_test");
+}
+
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+
+const profile = avivaProfileSchema.parse({
+  account: { institutionSlug: "aviva_mymoney", institutionName: "Aviva", durableKey: "main", name: "Pension test", accountType: "PENSION", currency: "GBP" },
+  planNumber: "AB1234567",
+  funds
+});
+const ACCOUNT_KEY = "aviva_mymoney:main";
+
+const file = (filename: string, lines: string[]): AvivaStatementFile => ({ filename, text: lines.join("\n"), extraction: { tool: "none (text file)" } });
+const first = file("statement-1.txt", FIRST);
+const second = file("statement-2.txt", SECOND);
+const third = file("statement-3.txt", THIRD);
+
+async function accountRows(vault: VaultContext) {
+  const account = await findAccountByKey(prisma, vault, ACCOUNT_KEY);
+  return account ? (await listLedger(prisma, vault)).filter((tx) => tx.accountId === account.id) : [];
+}
+
+async function resetDatabase() {
+  await prisma.user.deleteMany();
+  await prisma.instrument.deleteMany();
+}
+
+beforeAll(async () => {
+  await prisma.$connect();
+  const [database] = await prisma.$queryRaw<Array<{ name: string }>>`SELECT current_database() AS name`;
+  if (database?.name !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
+});
+
+beforeEach(resetDatabase);
+
+afterAll(async () => {
+  await resetDatabase();
+  await prisma.$disconnect();
+});
+
+describe.sequential("Aviva pension statements loaded through the vault", () => {
+  it("checks against an empty ledger without writing anything", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-check@example.com" });
+    const check = await checkAvivaStatementsAgainstLedger(prisma, vault, checkAvivaStatements([first, second], profile));
+    expect(check).toEqual({
+      account: "will be created",
+      dispositions: { NEW: 18 },
+      funds: [
+        { isin: ONE, name: "Fund One Managed", status: "new" },
+        { isin: TWO, name: "Fund Two Global Equity", status: "new" },
+        { isin: THREE, name: "Fund Three World ex UK Index Tracker", status: "new" }
+      ],
+      problems: []
+    });
+    expect(await listAccounts(prisma, vault)).toEqual([]);
+    expect(await listRawPayloadIds(prisma, vault)).toEqual([]);
+    expect(await prisma.instrument.count()).toBe(0);
+  });
+
+  it("loads two chained statements, re-runs without adding anything, then adds only a third year's rows", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-load@example.com" });
+
+    // First load: one batch per statement, oldest first, whatever order the files came in.
+    const loaded = await commitAvivaStatements(prisma, vault, checkAvivaStatements([second, first], profile));
+    expect(loaded.batches.map(({ filename, inserted, duplicate, conflict, error }) => ({ filename, inserted, duplicate, conflict, error }))).toEqual([
+      { filename: "statement-1.txt", inserted: 10, duplicate: 0, conflict: 0, error: 0 },
+      { filename: "statement-2.txt", inserted: 8, duplicate: 0, conflict: 0, error: 0 }
+    ]);
+    expect(loaded.differences).toEqual([]);
+    expect(loaded.cash.toFixed(2)).toBe("0.00");
+    const rows = await accountRows(vault);
+    expect(rows).toHaveLength(18);
+    const count = (type: TransactionType) => rows.filter((tx) => tx.type === type).length;
+    expect([count(TransactionType.DEPOSIT), count(TransactionType.BUY), count(TransactionType.SELL), count(TransactionType.FEE), count(TransactionType.INTEREST)]).toEqual([4, 7, 4, 2, 1]);
+    expect(rows.every((tx) => tx.source === TransactionSource.CSV && tx.currency === "GBP")).toBe(true);
+    const [account] = await listAccounts(prisma, vault);
+    expect(account).toMatchObject({ institutionSlug: "aviva_mymoney", name: "Pension test", accountType: "PENSION", currency: "GBP" });
+
+    // Each statement's exact text is the batch's raw payload, stored before any of its rows.
+    for (const [batch, statement] of [[loaded.batches[0], first], [loaded.batches[1], second]] as const) {
+      const stored = await getImportBatch(prisma, vault, batch.batchId!);
+      expect(stored?.status).toBe(ImportBatchStatus.COMMITTED);
+      expect(stored?.rawPayloadId).toBe(batch.rawPayloadId);
+      const raw = await getRawPayloadWithContent(prisma, vault, batch.rawPayloadId!);
+      expect(raw).toMatchObject({ kind: RawPayloadKind.CSV_TEXT, provider: "aviva-statement", sourceRef: statement.filename, content: statement.text });
+      const batchRows = rows.filter((tx) => tx.importBatchId === batch.batchId);
+      expect(batchRows).toHaveLength(batch.inserted);
+      for (const tx of batchRows) expect(raw!.createdAt.getTime()).toBeLessThanOrEqual(tx.createdAt.getTime());
+    }
+
+    // An identical re-run adds nothing and stores nothing.
+    const payloads = (await listRawPayloadIds(prisma, vault)).length;
+    const again = await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second], profile));
+    expect(again.check.dispositions).toEqual({ DUPLICATE: 18 });
+    expect(again.batches.map((batch) => batch.batchId)).toEqual([null, null]);
+    expect(again.differences).toEqual([]);
+    expect(await accountRows(vault)).toHaveLength(18);
+    expect(await listRawPayloadIds(prisma, vault)).toHaveLength(payloads);
+
+    // A third statement adds only its own rows, in one new batch.
+    const extended = await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second, third], profile));
+    expect(extended.check.dispositions).toEqual({ DUPLICATE: 18, NEW: 4 });
+    expect(extended.batches.map(({ filename, batchId, inserted }) => ({ filename, added: batchId !== null, inserted }))).toEqual([
+      { filename: "statement-1.txt", added: false, inserted: 0 },
+      { filename: "statement-2.txt", added: false, inserted: 0 },
+      { filename: "statement-3.txt", added: true, inserted: 4 }
+    ]);
+    expect(extended.differences).toEqual([]);
+    expect(await accountRows(vault)).toHaveLength(22);
+    expect(await listRawPayloadIds(prisma, vault)).toHaveLength(payloads + 1);
+  });
+
+  it("rolls back the newest statement's batch, after which a re-run loads it again", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-rollback@example.com" });
+    await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second], profile));
+    const extended = await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second, third], profile));
+    const thirdBatch = extended.batches[2].batchId!;
+
+    const rolledBack = await rollbackImportBatch(prisma, vault, thirdBatch);
+    expect(rolledBack.status).toBe(ImportBatchStatus.ROLLED_BACK);
+    expect(await accountRows(vault)).toHaveLength(18);
+    expect((await accountRows(vault)).some((tx) => tx.importBatchId === thirdBatch)).toBe(false);
+
+    const reloaded = await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second, third], profile));
+    expect(reloaded.batches.map((batch) => batch.inserted)).toEqual([0, 0, 4]);
+    expect(reloaded.differences).toEqual([]);
+    expect(await accountRows(vault)).toHaveLength(22);
+    const statuses = (await listImportBatches(prisma, vault, { oldestFirst: true })).map((batch) => batch.status);
+    expect(statuses).toEqual([ImportBatchStatus.COMMITTED, ImportBatchStatus.COMMITTED, ImportBatchStatus.ROLLED_BACK, ImportBatchStatus.COMMITTED]);
+  });
+
+  it("refuses, writing nothing, a statement that does not follow from the last one", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-gap@example.com" });
+    await commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second], profile));
+    const payloads = (await listRawPayloadIds(prisma, vault)).length;
+    const batches = (await listImportBatches(prisma, vault)).length;
+
+    const reopened = file("statement-3.txt", THIRD.join("\n").replace("1 February 2013                 £2,185.95", "1 February 2013                 £2,190.00").split("\n"));
+    const checked = checkAvivaStatements([first, second, reopened], profile);
+    expect(checked.problems).toEqual(["2013-01-31 -> 2013-02-01: the plan closes at 2185.95 and reopens at 2190.00"]);
+    const refusal = await commitAvivaStatements(prisma, vault, checked).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(AvivaImportRefused);
+    expect((refusal as AvivaImportRefused).problems).toEqual(checked.problems);
+
+    // A later year without the years before it does not cover the plan from its opening.
+    const alone = checkAvivaStatements([first, third], profile);
+    expect(alone.problems).toContain("2012-01-31 -> 2013-02-01: there is a gap between the periods");
+    await expect(commitAvivaStatements(prisma, vault, alone)).rejects.toBeInstanceOf(AvivaImportRefused);
+
+    expect(await accountRows(vault)).toHaveLength(18);
+    expect(await listRawPayloadIds(prisma, vault)).toHaveLength(payloads);
+    expect(await listImportBatches(prisma, vault)).toHaveLength(batches);
+  });
+
+  it("refuses an account that holds rows from another source in the statements' period", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-foreign@example.com" });
+    const account = await seedAccount(prisma, vault, { institutionSlug: "aviva_mymoney", durableKey: ACCOUNT_KEY, name: "Pension test", accountType: "PENSION", currency: "GBP" });
+    await seedTransaction(prisma, vault, {
+      accountId: account.id,
+      type: TransactionType.DEPOSIT,
+      tradeDate: new Date("2011-06-01T12:00:00Z"),
+      currency: "GBP",
+      amount: "100",
+      externalId: "manual:synthetic-1",
+      dedupKey: "synthetic-foreign-1"
+    });
+    const check = await checkAvivaStatementsAgainstLedger(prisma, vault, checkAvivaStatements([first, second], profile));
+    expect(check.account).toBe("exists");
+    expect(check.problems).toEqual(["the account already has 1 rows from another source dated on or before 2013-01-31; roll their batch back first"]);
+    await expect(commitAvivaStatements(prisma, vault, checkAvivaStatements([first, second], profile))).rejects.toBeInstanceOf(AvivaImportRefused);
+    expect(await accountRows(vault)).toHaveLength(1);
+    expect(await listRawPayloadIds(prisma, vault)).toEqual([]);
+  });
+});
