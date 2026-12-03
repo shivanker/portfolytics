@@ -55,7 +55,7 @@ export type SnowballImportOptions = {
   supersededThrough?: string;
   /**
    * Import a dividend on an instrument the file never recorded buying, instead of holding
-   * it out. For an account whose owner says the income was real although the export has no
+   * it out. For an account whose holder says the income was real although the export has no
    * record of the shares that paid it. Such a dividend is timed after the day's other rows,
    * so turning this on leaves every other row's id and time as it was.
    */
