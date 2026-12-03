@@ -469,6 +469,30 @@ function optionNameOf(row: Row): string | null {
   return isInstrumentName(name) ? name : null;
 }
 
+/**
+ * Each entry's identity with its occurrence number: the first of a key is the key itself, the
+ * others `key#2`, `key#3`, in the order of `rank` and only then of `order` (the file). Groups are
+ * built by appending, so a long run of one key costs linear time before its sort.
+ */
+export function numberRepeated(entries: ReadonlyArray<{ key: string; rank: string; order: number }>): string[] {
+  const byKey = new Map<string, number[]>();
+  entries.forEach(({ key }, index) => {
+    const group = byKey.get(key);
+    if (group) group.push(index);
+    else byKey.set(key, [index]);
+  });
+  const ids = new Array<string>(entries.length);
+  for (const [key, group] of byKey) {
+    group
+      .sort((a, b) => {
+        const [x, y] = [entries[a], entries[b]];
+        return x.rank < y.rank ? -1 : x.rank > y.rank ? 1 : x.order - y.order;
+      })
+      .forEach((index, occurrence) => (ids[index] = occurrence > 0 ? `${key}#${occurrence + 1}` : key));
+  }
+  return ids;
+}
+
 export function parseIbkrStatement(content: string, options: IbkrStatementOptions): IbkrStatementResult {
   const timeZone = options.timeZone ?? IBKR_DEFAULT_TIME_ZONE;
   if (!isTimeZone(timeZone)) throw new Error(`"${timeZone}" is not a time zone this importer knows. Choose the zone the statement's times are written in.`);
@@ -795,18 +819,8 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     return row;
   }
   function numberIdentities() {
-    const byKey = new Map<string, CanonicalTransaction[]>();
-    for (const [row, { key }] of identities) {
-      const group = byKey.get(key);
-      if (group) group.push(row);
-      else byKey.set(key, [row]);
-    }
-    for (const [key, rows] of byKey) {
-      const ordered = rows
-        .map((row) => ({ row, ...identities.get(row)! }))
-        .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : a.order - b.order));
-      ordered.forEach(({ row }, index) => (row.externalId = `ibkr:${accountId}:${key}${index > 0 ? `#${index + 1}` : ""}`));
-    }
+    const rows = [...identities.keys()];
+    numberRepeated([...identities.values()]).forEach((id, index) => (rows[index].externalId = `ibkr:${accountId}:${id}`));
   }
 
   // Each day's start is worked out once per statement (a zone conversion is costly and cash rows

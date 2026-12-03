@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TransactionSource, TransactionType } from "@prisma/client";
-import { checkIbkrStatementChain, NOTHING_TO_CHECK, parseIbkrStatement, zonedInstant } from "@/lib/import/ibkr-statement";
+import { checkIbkrStatementChain, NOTHING_TO_CHECK, numberRepeated, parseIbkrStatement, zonedInstant } from "@/lib/import/ibkr-statement";
 
 const account = { institutionSlug: "interactive-brokers", durableKey: "num:U0000001", name: "IBKR test", currency: "GBP" };
 
@@ -1081,10 +1081,34 @@ describe("Interactive Brokers evidence and self-check when rows cannot be read",
 });
 
 describe("Interactive Brokers identity numbering", () => {
-  it("numbers a long run of identical rows in linear time", () => {
-    const count = 100_000;
+  it("numbers repeated identities by rank, then file order, whatever order the rows come in", () => {
+    const entries = [
+      { key: "a", rank: "2", order: 0 },
+      { key: "b", rank: "", order: 1 },
+      { key: "a", rank: "1", order: 2 },
+      { key: "a", rank: "1", order: 3 }
+    ];
+    expect(numberRepeated(entries)).toEqual(["a#3", "b", "a", "a#2"]);
+  });
+
+  it("numbers a long run of one identity in linear time", () => {
+    // Copying the group for every entry made this quadratic: hours at this size. Appending takes well under a second.
+    const count = 300_000;
+    const entries = Array.from({ length: count }, (_, order) => ({ key: "cash:GBP:2024-01-03:1:abc", rank: "", order }));
+    const started = performance.now();
+    const ids = numberRepeated(entries);
+    const elapsed = performance.now() - started;
+
+    expect(ids[0]).toBe("cash:GBP:2024-01-03:1:abc");
+    expect(ids[count - 1]).toBe(`cash:GBP:2024-01-03:1:abc#${count}`);
+    expect(new Set(ids).size).toBe(count);
+    expect(elapsed).toBeLessThan(15_000);
+  }, 60_000);
+
+  it("gives every row of a statement with many identical rows its own id", () => {
+    const count = 2_000;
     const deposit = "Deposits & Withdrawals,Data,GBP,2024-01-03,Electronic Fund Transfer,1";
-    const lines = [
+    const result = parse([
       "Statement,Header,Field Name,Field Value",
       "Statement,Data,Title,Activity Statement",
       'Statement,Data,Period,"January 2, 2024 - March 28, 2024"',
@@ -1093,16 +1117,10 @@ describe("Interactive Brokers identity numbering", () => {
       "Account Information,Data,Base Currency,GBP",
       "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
       ...Array.from({ length: count }, () => deposit)
-    ];
-    const started = performance.now();
-    const result = parse(lines);
-    const elapsed = performance.now() - started;
-
+    ]);
     const ids = result.transactions.map((tx) => tx.externalId!);
     expect(new Set(ids).size).toBe(count);
     expect(ids[0]).toMatch(/^ibkr:U0000001:cash:GBP:2024-01-03:1:[0-9a-f]{10}$/);
     expect(ids[count - 1]).toBe(`${ids[0]}#${count}`);
-    // Copying the group for every row took over a minute at this size; appending takes seconds.
-    expect(elapsed).toBeLessThan(20_000);
-  }, 120_000);
+  });
 });
