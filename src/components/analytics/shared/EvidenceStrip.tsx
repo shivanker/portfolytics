@@ -5,7 +5,7 @@ import { useState } from "react";
 import type { CoveragePosition, PriceSource, TrustSummary, ValuationIssueKind } from "@/lib/analytics/types";
 import { UpdateNowButton } from "@/components/analytics/shared/UpdateNow";
 import { accountEvidenceText, evidenceSummary, issueExamples, type EvidenceItem } from "@/components/analytics/shared/evidence";
-import { formatGbp, formatInstant, formatLocalDate, plural } from "@/lib/ui/format";
+import { formatGbp, formatInstant, formatLocalDate, plural, transfersToReviewText } from "@/lib/ui/format";
 
 export const PRICE_SOURCE_LABELS: Record<PriceSource, string> = {
   MARKET: "Market close",
@@ -171,6 +171,22 @@ export function EvidenceStrip({ trust, className = "" }: { trust: TrustSummary; 
               </tbody>
             </table>
           </div>
+        ) : null}
+
+        {trust.transfers ? (
+          <p>
+            {trust.transfers.toReview > 0 ? (
+              <Link href="/reconciliation#transfers" className="link-action">
+                {transfersToReviewText(trust.transfers.toReview)} ↗
+              </Link>
+            ) : null}
+            {trust.transfers.notApplied > 0 ? (
+              <span className="text-estimated">
+                {trust.transfers.toReview > 0 ? " · " : ""}
+                {plural(trust.transfers.notApplied, "recorded transfer is", "recorded transfers are")} not applied (see Reconciliation).
+              </span>
+            ) : null}
+          </p>
         ) : null}
 
         <p className="flex flex-wrap gap-4">

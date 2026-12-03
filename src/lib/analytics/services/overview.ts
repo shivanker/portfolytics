@@ -10,7 +10,7 @@ import { computeWaterfall } from "@/lib/analytics/math/waterfall";
 import { buildBreakdown, loadCashRows, openPositions, SliceReturns, type AllocationContext, type CashRow } from "@/lib/analytics/services/allocation";
 import { benchmarkIndexAt, compareWithBenchmark, loadBenchmarkCloses, type BenchmarkComparison } from "@/lib/analytics/services/benchmark";
 import { loadInstruments } from "@/lib/analytics/services/instruments";
-import { loadAccountCashAt, loadFlowEntries, loadLedger, loadScopeSeries, seriesIndex, valueAt, windowFlagQuality, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
+import { loadAccountCashAt, loadFlowEntries, loadLedger, loadScopeSeries, seriesIndex, valueAt, windowFlagQuality, windowOwnTransfers, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
 import { instrumentFigures, loadHoldingPeriodData, type HoldingFigures } from "@/lib/analytics/services/positions";
 import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { flowMarkers, scopeMwr, scopeTwr, scopeTwrIndex } from "@/lib/analytics/services/series-returns";
@@ -169,6 +169,9 @@ async function computeOverview(ctx: AnalyticsContext): Promise<{ data: Omit<Over
     const periodGainR = valueR.minus(openingR).minus(netFlowsR);
     const exactNetInvested = windowSum(series, "flow", lifetimeFrom, end);
     const capital = opening.plus(windowSum(series, "grossIn", start, end));
+    // Money moved between two accounts of the scope, named where net invested and gain are explained.
+    const ownTransfersR = pennies(windowOwnTransfers(series, start, end));
+    const lifetimeOwnTransfersR = pennies(windowOwnTransfers(series, lifetimeFrom, end));
     data.headline = {
       ...data.headline,
       value: moneyString(valueR),
@@ -183,6 +186,8 @@ async function computeOverview(ctx: AnalyticsContext): Promise<{ data: Omit<Over
       grossDeposits: moneyString(grossDepositsR),
       grossWithdrawals: moneyString(grossWithdrawalsR),
       netFlows: moneyString(netFlowsR),
+      ...(ownTransfersR.gt(0) ? { ownTransfers: moneyString(ownTransfersR) } : {}),
+      ...(lifetimeOwnTransfersR.gt(0) ? { lifetimeOwnTransfers: moneyString(lifetimeOwnTransfersR) } : {}),
       periodGain: moneyString(periodGainR),
       gainOnCapital: capital.gt(0) ? statRatio(exactGain, capital) : null,
       irr,

@@ -18,6 +18,7 @@ import {
   seriesIndex,
   valueAt,
   windowEstimated,
+  windowOwnTransfers,
   windowSum,
   type FlowEntry,
   type ScopeSeries
@@ -223,10 +224,12 @@ async function computePerformance(ctx: AnalyticsContext): Promise<PerformanceDat
 
   data.contributions = await section(errors, "contributions", () => data.contributions, () => {
     const monthly = months.map((m) => contributionBucket(series, flows, `${m.year}-${String(m.month).padStart(2, "0")}`, m));
+    const ownTransfers = pennies(windowOwnTransfers(series, start, end));
     return {
       monthly,
       yearly: years.map((y) => contributionBucket(series, flows, String(y.year), y, monthly)),
-      defaultGranularity: period.days <= 366 ? "MONTH" : "YEAR"
+      defaultGranularity: period.days <= 366 ? "MONTH" : "YEAR",
+      ...(ownTransfers.gt(0) ? { ownTransfers: moneyString(ownTransfers) } : {})
     };
   });
 

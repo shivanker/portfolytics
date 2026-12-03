@@ -1,6 +1,7 @@
 import type { AnalyticsFilters, OverviewData } from "@/lib/analytics/types";
 import { sectionError } from "@/components/analytics/shared/FigureFrame";
 import { EvidenceStrip } from "@/components/analytics/shared/EvidenceStrip";
+import { TransferNotice } from "@/components/analytics/shared/TransferNotice";
 import { SectionErrorState } from "@/components/analytics/shared/states";
 import { UpdatingNotice } from "@/components/analytics/shared/ValuationStates";
 import { OverviewLead } from "@/components/analytics/overview/OverviewLead";
@@ -48,6 +49,7 @@ export function OverviewView({
         </>
       )}
       {trustError ? <div className="my-3"><SectionErrorState name="valuation evidence" error={trustError} /></div> : <EvidenceStrip trust={data.trust} />}
+      {trustError ? null : <TransferNotice count={data.trust.transfers?.toReview} className="my-2" />}
       <div className="my-4 grid grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] gap-4 max-[1100px]:grid-cols-[minmax(0,1.24fr)_minmax(0,1fr)] max-laptop:grid-cols-1 max-sm:my-3 max-sm:gap-3">
         <WhatChanged data={data} error={sectionError(errors, "waterfall")} />
         <ShadowCard data={data} filters={filters} performanceHref={links.performance} />

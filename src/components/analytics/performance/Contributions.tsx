@@ -10,7 +10,7 @@ import { formatAxisValue, linearScale } from "@/components/analytics/shared/char
 import { BucketChart, ValueGrid } from "@/components/analytics/performance/BucketChart";
 import { bucketLabel, contributionDomain, labelIndexes } from "@/components/analytics/performance/logic";
 import { deduction } from "@/components/analytics/performance/PeriodTable";
-import { formatDateRange, formatGbp, plural, toChartNumber } from "@/lib/ui/format";
+import { formatDateRange, formatGbp, ownTransfersNote, plural, toChartNumber } from "@/lib/ui/format";
 
 export const FLOW_GRANULARITIES = ["year", "month"] as const;
 type Granularity = (typeof FLOW_GRANULARITIES)[number];
@@ -72,7 +72,7 @@ export function Contributions({ contributions, error }: { contributions: Perform
       <PanelHeader
         title="Contributions"
         titleId="perf-contributions-title"
-        subtitle="Cash paid in and taken out."
+        subtitle={`Cash paid in and taken out.${ownTransfersNote(contributions.ownTransfers)}`}
         actions={error || buckets.length === 0 ? undefined : <SegmentedControl label="Contribution buckets" options={OPTIONS} value={granularity} onChange={setGranularity} />}
       />
       {error ? (

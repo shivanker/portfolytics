@@ -214,6 +214,19 @@ async function accountRows(ctx: AnalyticsContext): Promise<TrustAccountRow[]> {
   });
 }
 
+/**
+ * Transfers between the user's own accounts as the stored build found them: suggested pairs to
+ * review and recorded links it could not apply. User-wide (a suggestion pairs two accounts,
+ * whatever the scope). Read from the snapshot, so nothing is recomputed. Undefined when both
+ * are zero.
+ */
+async function transferNotice(ctx: AnalyticsContext): Promise<TrustSummary["transfers"]> {
+  if (!ctx.run) return undefined;
+  const summary = (await loadSnapshotView(ctx)).summary().transferSummary;
+  if (!summary || (summary.toReview === 0 && summary.notApplied.length === 0)) return undefined;
+  return { toReview: summary.toReview, notApplied: summary.notApplied.length };
+}
+
 /** Cash currencies in scope whose balance on `date` has no exchange rate to the base currency. */
 async function missingCashFxAt(ctx: AnalyticsContext, date: LocalDate | null): Promise<string[]> {
   if (!ctx.run || !date || ctx.query.accountIds.length === 0) return [];
@@ -230,12 +243,13 @@ async function missingCashFxAt(ctx: AnalyticsContext, date: LocalDate | null): P
 export async function buildTrust(ctx: AnalyticsContext, asOf: LocalDate | null, missingCashFx?: string[]): Promise<TrustSummary> {
   const coverageDate = asOf ?? (ctx.run ? ctx.valuationDate : null);
   const cashFx = missingCashFx ?? (await missingCashFxAt(ctx, coverageDate));
-  const [valuation, cov, issues, accounts, latestRun] = await Promise.all([
+  const [valuation, cov, issues, accounts, latestRun, transfers] = await Promise.all([
     valuationStatus(ctx),
     coverage(ctx, coverageDate, cashFx),
     valuationIssues(ctx),
     accountRows(ctx),
-    latestReconciliation(ctx)
+    latestReconciliation(ctx),
+    transferNotice(ctx)
   ]);
   let reconciliation: ReconciliationState = "NONE";
   for (const a of accounts) if (RECONCILIATION_RANK[a.reconciliation] > RECONCILIATION_RANK[reconciliation]) reconciliation = a.reconciliation;
@@ -248,6 +262,7 @@ export async function buildTrust(ctx: AnalyticsContext, asOf: LocalDate | null, 
       asOf: reconciliation === "NONE" ? null : latestRun?.asOf.toISOString() ?? null,
       mismatches: accounts.reduce((s, a) => s + a.mismatches, 0)
     },
-    accounts
+    accounts,
+    ...(transfers ? { transfers } : {})
   };
 }

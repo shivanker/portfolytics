@@ -81,6 +81,11 @@ export type ScopeSeries = {
   interest: Decimal[];
   fees: Decimal[];
   fx: Decimal[];
+  /** Money that left one of the scope's accounts for another on the day (`ownTransfers`) and
+   *  money that arrived from another of them (`ownTransfersIn`). Neither is in a flow column
+   *  (`applyOwnTransfers`); read a window's amount with `windowOwnTransfers`. */
+  ownTransfers: Decimal[];
+  ownTransfersIn: Decimal[];
   marketPriced: Decimal[];
   unpriced: number[];
   /** Day quality: 0 market, 1 estimated, 2 incomplete. Exact: for chart points. */
@@ -93,7 +98,7 @@ export type ScopeSeries = {
   flowNum: number[];
   /** Indices of days with a non-zero external flow, ascending. */
   flowDays: number[];
-  prefix: Record<"flow" | "grossIn" | "grossOut" | "dividends" | "interest" | "fees" | "fx", Decimal[]> & {
+  prefix: Record<"flow" | "grossIn" | "grossOut" | "dividends" | "interest" | "fees" | "fx" | "ownTransfers" | "ownTransfersIn", Decimal[]> & {
     estimatedDays: number[];
     incompleteDays: number[];
     materialDays: number[];
@@ -116,7 +121,7 @@ type SeriesRow = {
   unpriced: number;
 };
 
-type SeriesInput = {
+export type SeriesInput = {
   date: LocalDate;
   holdings: Decimal;
   cash: Decimal;
@@ -132,6 +137,9 @@ type SeriesInput = {
   unpriced: number;
   /** Estimate-priced securities for the flag; absent means none. */
   flagEstimated?: Decimal;
+  /** Set by `applyOwnTransfers`; absent means none. */
+  ownTransfers?: Decimal;
+  ownTransfersIn?: Decimal;
 };
 
 function emptySeries(): ScopeSeries {
@@ -149,6 +157,8 @@ function emptySeries(): ScopeSeries {
     interest: [],
     fees: [],
     fx: [],
+    ownTransfers: [],
+    ownTransfersIn: [],
     marketPriced: [],
     unpriced: [],
     quality: [],
@@ -157,7 +167,20 @@ function emptySeries(): ScopeSeries {
     totalNum: [],
     flowNum: [],
     flowDays: [],
-    prefix: { flow: [ZERO], grossIn: [ZERO], grossOut: [ZERO], dividends: [ZERO], interest: [ZERO], fees: [ZERO], fx: [ZERO], estimatedDays: [0], incompleteDays: [0], materialDays: [0] }
+    prefix: {
+      flow: [ZERO],
+      grossIn: [ZERO],
+      grossOut: [ZERO],
+      dividends: [ZERO],
+      interest: [ZERO],
+      fees: [ZERO],
+      fx: [ZERO],
+      ownTransfers: [ZERO],
+      ownTransfersIn: [ZERO],
+      estimatedDays: [0],
+      incompleteDays: [0],
+      materialDays: [0]
+    }
   };
 }
 
@@ -188,6 +211,8 @@ function seriesFrom(rows: SeriesInput[]): ScopeSeries {
     s.interest.push(row?.interest ?? ZERO);
     s.fees.push(row?.fees ?? ZERO);
     s.fx.push(row?.fx ?? ZERO);
+    s.ownTransfers.push(row?.ownTransfers ?? ZERO);
+    s.ownTransfersIn.push(row?.ownTransfersIn ?? ZERO);
     s.marketPriced.push(marketPriced);
     s.unpriced.push(unpriced);
     s.quality.push(unpriced > 0 ? 2 : holdings.eq(marketPriced) ? 0 : 1);
@@ -199,7 +224,7 @@ function seriesFrom(rows: SeriesInput[]): ScopeSeries {
     if (!flow.isZero()) s.flowDays.push(s.dates.length - 1);
     if (row) previous = row;
   }
-  const keys = ["flow", "grossIn", "grossOut", "dividends", "interest", "fees", "fx"] as const;
+  const keys = ["flow", "grossIn", "grossOut", "dividends", "interest", "fees", "fx", "ownTransfers", "ownTransfersIn"] as const;
   for (const key of keys) {
     const prefix = s.prefix[key];
     let running = ZERO;
@@ -217,35 +242,124 @@ function seriesFrom(rows: SeriesInput[]): ScopeSeries {
   return s;
 }
 
-export function buildScopeSeries(rows: Array<{ date: LocalDate } & Omit<SeriesRow, "date">>, flagEstimates: ReadonlyMap<LocalDate, Decimal> = new Map()): ScopeSeries {
+export function buildScopeSeries(
+  rows: Array<{ date: LocalDate } & Omit<SeriesRow, "date">>,
+  flagEstimates: ReadonlyMap<LocalDate, Decimal> = new Map(),
+  transfers: readonly ScopeTransfer[] = []
+): ScopeSeries {
   return seriesFrom(
-    rows.map((r) => ({
-      flagEstimated: flagEstimates.get(r.date),
-      date: r.date,
-      holdings: dec(r.holdings),
-      cash: dec(r.cash),
-      total: dec(r.total),
-      flow: dec(r.flow),
-      grossIn: dec(r.gross_in),
-      grossOut: dec(r.gross_out),
-      dividends: dec(r.dividends),
-      interest: dec(r.interest),
-      fees: dec(r.fees),
-      fx: dec(r.fx),
-      marketPriced: dec(r.market_priced),
-      unpriced: r.unpriced
-    }))
+    applyOwnTransfers(
+      rows.map((r) => ({
+        flagEstimated: flagEstimates.get(r.date),
+        date: r.date,
+        holdings: dec(r.holdings),
+        cash: dec(r.cash),
+        total: dec(r.total),
+        flow: dec(r.flow),
+        grossIn: dec(r.gross_in),
+        grossOut: dec(r.gross_out),
+        dividends: dec(r.dividends),
+        interest: dec(r.interest),
+        fees: dec(r.fees),
+        fx: dec(r.fx),
+        marketPriced: dec(r.market_priced),
+        unpriced: r.unpriced
+      })),
+      transfers
+    )
   );
+}
+
+// ---------------------------------------------------------------------------
+// Transfers between the scope's own accounts
+// ---------------------------------------------------------------------------
+
+/**
+ * An applied movement of money from one of the user's accounts to another, as the valuation
+ * build stored it: the day each leg was applied and its value in base currency, both positive.
+ */
+export type ScopeTransfer = {
+  outAccountId: string;
+  outDate: LocalDate;
+  outValue: Decimal;
+  inAccountId: string;
+  inDate: LocalDate;
+  inValue: Decimal;
+};
+
+/**
+ * Removes transfers between accounts that are both in a combined series from its money in and
+ * out (owner's ruling, 2026-12-03). Each account's own rows keep the withdrawal and the
+ * deposit: for one account alone the money did leave or arrive. In the combined rows:
+ *
+ * - the out leg comes off `grossOut` and the in leg off `grossIn`, and `flow` loses both, so
+ *   gross deposits less gross withdrawals still equals net flow;
+ * - while the money is between the accounts it stays in `total` and `cash`: the out value is
+ *   added from the out day to the day before the in day (or, if a broker dates the arrival
+ *   first, the in value is taken off from the in day to the day before the out day, when the
+ *   money would be counted twice);
+ * - what the money gained or lost in base currency on the way (`inValue − outValue`, non-zero
+ *   only for foreign currency on different days) is an FX effect on the later of the two days.
+ *
+ * So value(d) − value(d − 1) − flow(d) is unchanged in total and no day shows a fall and a
+ * rise for money that was only moving. `rows` must hold every day the transfers touch, as the
+ * account-day series do; they are changed in place. With no transfers nothing changes.
+ *
+ * `flowOnly` is for rows that carry no gross legs or FX effect (the combined account rows):
+ * only `flow`, `total`, and `cash` change, so the columns left at zero stay zero.
+ */
+export function applyOwnTransfers(rows: SeriesInput[], transfers: readonly ScopeTransfer[], opts: { flowOnly?: boolean } = {}): SeriesInput[] {
+  if (transfers.length === 0) return rows;
+  const byDate = new Map(rows.map((r) => [r.date, r]));
+  for (const t of transfers) {
+    const out = byDate.get(t.outDate);
+    const arrived = byDate.get(t.inDate);
+    if (!out || !arrived) continue;
+    out.flow = out.flow.plus(t.outValue);
+    arrived.flow = arrived.flow.minus(t.inValue);
+    if (!opts.flowOnly) {
+      out.grossOut = out.grossOut.minus(t.outValue);
+      out.ownTransfers = (out.ownTransfers ?? ZERO).plus(t.outValue);
+      arrived.grossIn = arrived.grossIn.minus(t.inValue);
+      arrived.ownTransfersIn = (arrived.ownTransfersIn ?? ZERO).plus(t.inValue);
+      const later = t.outDate <= t.inDate ? arrived : out;
+      later.fx = later.fx.plus(t.inValue).minus(t.outValue);
+    }
+    const inTransit = t.outDate < t.inDate ? t.outValue : t.inValue.negated();
+    const [from, to] = t.outDate < t.inDate ? [t.outDate, t.inDate] : [t.inDate, t.outDate];
+    for (let date = from; date < to; date = addDays(date, 1)) {
+      const row = byDate.get(date);
+      if (!row) continue;
+      row.total = row.total.plus(inTransit);
+      row.cash = row.cash.plus(inTransit);
+    }
+  }
+  return rows;
+}
+
+/** The build's applied transfers with both accounts in the scope; none unless the scope has two accounts. */
+export function loadScopeTransfers(ctx: AnalyticsContext): Promise<ScopeTransfer[]> {
+  return memo(ctx, scopeKey(ctx, "transfers"), async () => {
+    if (!ctx.run) throw new Error("No stored valuation");
+    const scope = new Set(ctx.query.accountIds);
+    if (scope.size < 2) return [];
+    const view = await loadSnapshotView(ctx);
+    return view
+      .summary()
+      .transfers.filter((t) => scope.has(t.outAccountId) && scope.has(t.inAccountId))
+      .sort((a, b) => (a.outDate < b.outDate ? -1 : a.outDate > b.outDate ? 1 : a.linkId < b.linkId ? -1 : a.linkId > b.linkId ? 1 : 0))
+      .map(({ outAccountId, outDate, outValue, inAccountId, inDate, inValue }) => ({ outAccountId, outDate, outValue, inAccountId, inDate, inValue }));
+  });
 }
 
 export function loadScopeSeries(ctx: AnalyticsContext): Promise<ScopeSeries> {
   return memo(ctx, scopeKey(ctx, "series"), async () => {
     if (!ctx.run) throw new Error("No stored valuation");
     if (ctx.query.accountIds.length === 0) return buildScopeSeries([]);
-    const [view, estimates] = await Promise.all([loadSnapshotView(ctx), loadFlagEstimates(ctx)]);
+    const [view, estimates, transfers] = await Promise.all([loadSnapshotView(ctx), loadFlagEstimates(ctx), loadScopeTransfers(ctx)]);
     const byDate = new Map<LocalDate, Decimal>();
     for (const perAccount of estimates.values()) for (const [date, value] of perAccount) byDate.set(date, (byDate.get(date) ?? ZERO).plus(value));
-    return seriesFrom(sumAccountDays(scopeAccounts(view, ctx)).map((r) => ({ ...r, flagEstimated: byDate.get(r.date) })));
+    return seriesFrom(applyOwnTransfers(sumAccountDays(scopeAccounts(view, ctx)).map((r) => ({ ...r, flagEstimated: byDate.get(r.date) })), transfers));
   });
 }
 
@@ -412,11 +526,25 @@ export function valueAt(s: ScopeSeries, date: LocalDate): Decimal {
 }
 
 /** Σ of a flow column over [start, end] by prefix sums. */
-export function windowSum(s: ScopeSeries, key: keyof ScopeSeries["prefix"] & ("flow" | "grossIn" | "grossOut" | "dividends" | "interest" | "fees" | "fx"), start: LocalDate, end: LocalDate): Decimal {
+export function windowSum(
+  s: ScopeSeries,
+  key: keyof ScopeSeries["prefix"] & ("flow" | "grossIn" | "grossOut" | "dividends" | "interest" | "fees" | "fx" | "ownTransfers" | "ownTransfersIn"),
+  start: LocalDate,
+  end: LocalDate
+): Decimal {
   const a = seriesIndex(s, addDays(start, -1));
   const b = seriesIndex(s, end);
   if (b < 0) return ZERO;
   return s.prefix[key][b + 1].minus(s.prefix[key][a + 1]);
+}
+
+/**
+ * Money moved between two accounts of the scope that is missing from the window's deposits or
+ * withdrawals: the larger of what left and what arrived inside it. The two differ when a
+ * transfer straddles an end of the window, or by what foreign money gained on the way.
+ */
+export function windowOwnTransfers(s: ScopeSeries, start: LocalDate, end: LocalDate): Decimal {
+  return Decimal.max(windowSum(s, "ownTransfers", start, end), windowSum(s, "ownTransfersIn", start, end));
 }
 
 /**
@@ -464,6 +592,10 @@ export function windowFlagQuality(s: ScopeSeries, start: LocalDate, end: LocalDa
 // ---------------------------------------------------------------------------
 
 export type AccountDaily = {
+  /** Set by `loadAccountSeries`; with `transfersOut`, lets a combination drop transfers between its accounts. */
+  accountId?: string;
+  /** Transfers out of this account into another account of the loaded scope (none when absent). */
+  transfersOut?: ScopeTransfer[];
   dates: LocalDate[];
   total: Decimal[];
   cash: Decimal[];
@@ -479,7 +611,7 @@ export function loadAccountSeries(ctx: AnalyticsContext): Promise<Map<string, Ac
     if (!ctx.run) throw new Error("No stored valuation");
     const out = new Map<string, AccountDaily>();
     if (ctx.query.accountIds.length === 0) return out;
-    const [view, estimates] = await Promise.all([loadSnapshotView(ctx), loadFlagEstimates(ctx)]);
+    const [view, estimates, transfers] = await Promise.all([loadSnapshotView(ctx), loadFlagEstimates(ctx), loadScopeTransfers(ctx)]);
     for (const s of scopeAccounts(view, ctx)) {
       if (s.length === 0) continue;
       const total = s.column("totalValue");
@@ -487,7 +619,17 @@ export function loadAccountSeries(ctx: AnalyticsContext): Promise<Map<string, Ac
       const flow = s.column("externalFlow");
       const unpriced = s.unpricedPositions();
       const flags = estimates.get(s.accountId);
-      const a: AccountDaily = { dates: [], total: [], cash: [], flow: [], unpriced: [], flagEstimated: [], byDate: new Map() };
+      const a: AccountDaily = {
+        accountId: s.accountId,
+        transfersOut: transfers.filter((t) => t.outAccountId === s.accountId),
+        dates: [],
+        total: [],
+        cash: [],
+        flow: [],
+        unpriced: [],
+        flagEstimated: [],
+        byDate: new Map()
+      };
       for (let i = 0; i < s.length; i++) {
         const date = s.dates[i];
         a.byDate.set(date, a.dates.length);
@@ -509,7 +651,9 @@ const singleAccountSeries = new WeakMap<AccountDaily, ScopeSeries>();
 /**
  * One account's (or several accounts' summed) daily rows as a scope series, for account-scope
  * returns. Holdings are value minus cash and treated as market-priced unless a position was
- * unpriced; a single account's series is cached with its loaded rows.
+ * unpriced; a single account's series is cached with its loaded rows. A transfer between two
+ * of the accounts combined is not a flow of the combination (`applyOwnTransfers`); one account
+ * alone keeps every withdrawal and deposit.
  */
 const combinedSeries = new WeakMap<AccountDaily, Map<string, ScopeSeries>>();
 
@@ -574,7 +718,11 @@ function combine(accounts: AccountDaily[]): ScopeSeries {
       }
     }
   }
-  return seriesFrom([...byDate.values()].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0)));
+  const ids = new Set(accounts.map((a) => a.accountId).filter((id): id is string => id !== undefined));
+  const within = accounts.flatMap((a) => (a.transfersOut ?? []).filter((t) => ids.has(t.inAccountId)));
+  const rows = [...byDate.values()].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
+  // The combined rows carry no gross legs or FX effect, so only flow, value, and cash change.
+  return seriesFrom(applyOwnTransfers(rows, within, { flowOnly: true }));
 }
 
 /** The valuation's cash value per account on the given dates: `${accountId}|${date}` → value. */
@@ -608,7 +756,16 @@ export function loadFlowEntries(ctx: AnalyticsContext): Promise<FlowEntry[]> {
   return memo(ctx, scopeKey(ctx, "flows"), async () => {
     if (!ctx.run) throw new Error("No stored valuation");
     if (ctx.query.accountIds.length === 0) return [];
-    const [view, ledger] = await Promise.all([loadSnapshotView(ctx), loadLedger(ctx)]);
+    const [view, ledger, transfers] = await Promise.all([loadSnapshotView(ctx), loadLedger(ctx), loadScopeTransfers(ctx)]);
+    // A transfer between two accounts of the scope is not an external flow: each leg comes off
+    // its account's marker for the day (amount and count), and a marker left with nothing is dropped.
+    const moved = new Map<string, { amount: Decimal; count: number }>();
+    for (const t of transfers) {
+      for (const [key, value] of [[`${t.outAccountId}|${t.outDate}|WITHDRAWAL`, t.outValue], [`${t.inAccountId}|${t.inDate}|DEPOSIT`, t.inValue]] as const) {
+        const entry = moved.get(key) ?? { amount: ZERO, count: 0 };
+        moved.set(key, { amount: entry.amount.plus(value), count: entry.count + 1 });
+      }
+    }
     const counts = new Map<string, number>();
     for (const tx of ledger) {
       if (!FLOW_TYPES.has(tx.type)) continue;
@@ -632,9 +789,12 @@ export function loadFlowEntries(ctx: AnalyticsContext): Promise<FlowEntry[]> {
     days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
     const out: FlowEntry[] = [];
     for (const r of days) {
-      for (const [kind, amount] of [["DEPOSIT", r.grossIn], ["WITHDRAWAL", r.grossOut]] as const) {
-        if (amount.isZero()) continue;
-        out.push({ date: r.date, accountId: r.accountId, kind, amount, count: Math.max(1, counts.get(`${r.accountId}|${r.date}|${kind}`) ?? 0) });
+      for (const [kind, gross] of [["DEPOSIT", r.grossIn], ["WITHDRAWAL", r.grossOut]] as const) {
+        const key = `${r.accountId}|${r.date}|${kind}`;
+        const own = moved.get(key);
+        const amount = own ? gross.minus(own.amount) : gross;
+        if (own ? !amount.gt(0) : amount.isZero()) continue;
+        out.push({ date: r.date, accountId: r.accountId, kind, amount, count: Math.max(1, (counts.get(key) ?? 0) - (own?.count ?? 0)) });
       }
     }
     return out;

@@ -4,7 +4,7 @@
  * the latest valuation build, and broker reconciliation evidence.
  */
 import type { TrustAccountRow, TrustSummary } from "@/lib/analytics/types";
-import { formatCount, formatInstant, formatLocalDate, formatWeight, plural, type Tone } from "@/lib/ui/format";
+import { formatCount, formatInstant, formatLocalDate, formatWeight, plural, transfersToReviewText, type Tone } from "@/lib/ui/format";
 
 export type EvidenceItem = { key: string; icon: string; text: string; tone: Tone | "warn" };
 
@@ -58,13 +58,27 @@ export function valuationText(trust: TrustSummary): string | null {
   return v.valuationDate && v.valuationDate !== trust.coverage.asOf ? date : null;
 }
 
+/**
+ * Transfers between the user's own accounts that need the user: possible transfers to review,
+ * else recorded transfers the valuation could not apply. null when there are none.
+ */
+export function transfersItem(trust: TrustSummary): EvidenceItem | null {
+  const t = trust.transfers;
+  if (!t) return null;
+  if (t.toReview > 0) return { key: "transfers", icon: "⇄", text: transfersToReviewText(t.toReview), tone: "warn" };
+  if (t.notApplied > 0) return { key: "transfers", icon: "⇄", text: `${plural(t.notApplied, "recorded transfer", "recorded transfers")} not applied`, tone: "warn" };
+  return null;
+}
+
 /** The collapsed strip's items, in order: coverage at the analysed date, then operational state. */
 export function evidenceSummary(trust: TrustSummary): EvidenceItem[] {
   const valuation = valuationText(trust);
+  const transfers = transfersItem(trust);
   return [
     coverageItem(trust),
     ...(valuation ? [{ key: "valuation", icon: "", text: valuation, tone: (trust.valuation.state === "FAILED" ? "loss" : trust.valuation.state === "STALE" ? "warn" : "neutral") as EvidenceItem["tone"] }] : []),
-    reconciliationItem(trust)
+    reconciliationItem(trust),
+    ...(transfers ? [transfers] : [])
   ];
 }
 

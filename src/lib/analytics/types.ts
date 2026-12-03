@@ -343,6 +343,12 @@ export type TrustSummary = {
   issues: ValuationIssueSummary[];
   reconciliation: { status: ReconciliationState; asOf: Instant | null; mismatches: number };
   accounts: TrustAccountRow[]; // accounts in scope
+  /**
+   * Transfers between the user's own accounts, from the stored build (user-wide, not scoped):
+   * possible transfers to review on the Reconciliation page, and recorded links the build could
+   * not apply. Present only when either is positive.
+   */
+  transfers?: { toReview: number; notApplied: number };
 };
 
 /** One deposit or withdrawal marker: per account per day per direction. */
@@ -449,6 +455,14 @@ export type OverviewData = {
     grossDeposits: DecimalString; // in the period: deposits + in-kind receipts at market value
     grossWithdrawals: DecimalString; // in the period: withdrawals + in-kind transfers out (magnitude)
     netFlows: DecimalString; // grossDeposits − grossWithdrawals = Σ externalFlow in the period
+    /**
+     * Money moved between two accounts of the scope (applied transfer links) that is in neither
+     * deposits nor withdrawals: in the period, and from inception to the period end. It is the
+     * larger of what left and what arrived in the window, so a transfer that straddles an end of
+     * it is still named. Present only when positive (never for a single account).
+     */
+    ownTransfers?: DecimalString;
+    lifetimeOwnTransfers?: DecimalString;
     periodGain: DecimalString; // value − opening − netFlows
     gainOnCapital: number | null; // periodGain / (opening + grossDeposits); null when that is 0
     irr: ReturnFigure;
@@ -612,6 +626,8 @@ export type PerformanceData = {
     monthly: ContributionBucket[];
     yearly: ContributionBucket[];
     defaultGranularity: "MONTH" | "YEAR"; // MONTH for periods <= 1 year
+    /** Money moved between two accounts of the scope in the period, in no bucket. Present only when positive. */
+    ownTransfers?: DecimalString;
   };
   drawdown: {
     series: Array<ChartPoint<"drawdown" | "wealthIndex"> & { peakDate: LocalDate }>;

@@ -393,6 +393,21 @@ export function benchmarkShortName(name: string): string {
   return name.replace(/\s*\([^)]*\)\s*$/, "").trim() || name;
 }
 
+/**
+ * A sentence, with a leading space, for money moved between two of the selected accounts,
+ * which the pages count as neither a deposit nor a withdrawal. Empty when there is none.
+ */
+export function ownTransfersNote(amount: DecimalString | null | undefined): string {
+  const number = toChartNumber(amount);
+  if (number === null || number <= 0 || !amount) return "";
+  return ` ${formatGbp(amount, { decimals: 2 })} moved between these accounts is not counted as a deposit or a withdrawal.`;
+}
+
+/** "3 possible transfers between your accounts to review" (the notice that links to Reconciliation). */
+export function transfersToReviewText(count: number): string {
+  return `${plural(count, "possible transfer", "possible transfers")} between your accounts to review`;
+}
+
 /** "1 position" / "3 positions". */
 export function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${formatCount(count)} ${count === 1 ? singular : pluralForm}`;

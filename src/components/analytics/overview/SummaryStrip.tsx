@@ -1,7 +1,7 @@
 import type { OverviewData } from "@/lib/analytics/types";
 import { MetricStrip, type Metric } from "@/components/analytics/shared/MetricStrip";
 import { InspectorButton } from "@/components/analytics/shared/Inspector";
-import { benchmarkShortName, formatGbp, formatLocalDate, formatRate, moneyTone } from "@/lib/ui/format";
+import { benchmarkShortName, formatGbp, formatLocalDate, formatRate, moneyTone, ownTransfersNote } from "@/lib/ui/format";
 
 /**
  * The four-figure summary (DESIGN_SPEC "Summary strip"): value, period gain with gain on
@@ -56,7 +56,7 @@ export function SummaryStrip({ data, performanceHref }: { data: OverviewData; pe
           ]}
         >
           Gain is closing value minus opening value minus net flows. Gain on capital provided divides it by your opening value plus
-          deposits during the period. IRR also takes the dates of those deposits into account.
+          deposits during the period. IRR also takes the dates of those deposits into account.{ownTransfersNote(h.ownTransfers)}
         </InspectorButton>
       )
     },
@@ -76,7 +76,7 @@ export function SummaryStrip({ data, performanceHref }: { data: OverviewData; pe
             { key: "net", label: "Net invested", value: formatGbp(h.netInvested, { decimals: 2 }), strong: true }
           ]}
         >
-          Includes shares transferred in at their market value on the day they arrived.
+          Includes shares transferred in at their market value on the day they arrived.{ownTransfersNote(h.lifetimeOwnTransfers)}
         </InspectorButton>
       )
     },
