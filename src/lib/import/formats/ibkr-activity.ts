@@ -9,8 +9,13 @@
  *   currency.
  * - Self-check: opening cash plus the staged rows against the Cash Report's ending cash in every
  *   currency, and opening quantities plus the staged trades against Open Positions.
- * - Evidence: the Open Positions summary rows (stocks) and the Cash Report's ending cash, as of
- *   the end of the statement's last day in the statement's zone.
+ * - Evidence: the Open Positions summary rows (stocks, funds, and options, an option in contracts
+ *   times its multiplier) and the Cash Report's ending cash, as of the end of the statement's last
+ *   day in the statement's zone.
+ * - Instruments: known by Interactive Brokers' contract id (the `ibkr` conid alias), which survives
+ *   a ticker rename; a fund also by its ISIN; an option by its conid and its description only (its
+ *   statement symbol is not a ticker and is never sent to a price provider). See
+ *   `docs/importers/interactive-brokers.md`.
  * - Time zone: the statement writes trade times on a wall clock without naming the zone. They are
  *   read in `options.timeZone`, by default US Eastern (Interactive Brokers' default); the user can
  *   choose another, the preview states the zone used, and the batch records it. A trade's id is
@@ -19,7 +24,6 @@
 import { decimalString } from "@/lib/import/formats/values";
 import { IBKR_DEFAULT_TIME_ZONE, IBKR_STATEMENT_PROVIDER, isTimeZone, parseIbkrStatement } from "@/lib/import/ibkr-statement";
 import { ledgerAccountKey } from "@/lib/ledger/accounts";
-import { isInstrumentName } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount } from "@/lib/ledger/types";
 import { StatementFormatError, type FormatOptions, type ParsedStatement, type SelfCheck, type StatementFormat } from "./types";
 
@@ -92,18 +96,10 @@ export const ibkrActivityStatement: StatementFormat = {
       return { passed: outcome.problems.length === 0, figures, problems: outcome.otherProblems };
     };
 
-    const instrumentOf = (symbol: string) => result.transactions.find((tx) => tx.instrument?.symbol === symbol)?.instrument;
-    const info = new Map(result.instruments.map((instrument) => [instrument.symbol, instrument]));
+    // Each position names its instrument exactly as the statement's ledger rows do, so both resolve to one instrument.
     const positions = result.openPositions.complete
       ? result.openPositions.rows.map((row) => ({
-          instrument: instrumentOf(row.symbol) ?? {
-            symbol: row.symbol,
-            // A description not of a name's shape is left out rather than reaching the shared catalogue (review 2, finding 3).
-            name: [info.get(row.symbol)?.description].find((name) => name !== undefined && isInstrumentName(name)),
-            exchange: info.get(row.symbol)?.listingExchange,
-            currency: row.currency,
-            aliases: info.get(row.symbol)?.conid ? [{ source: "ibkr", aliasType: "conid", aliasValue: info.get(row.symbol)!.conid }] : []
-          },
+          instrument: row.instrument,
           quantity: decimalString(row.quantity),
           marketValue: row.value === null ? null : decimalString(row.value),
           currency: row.currency
