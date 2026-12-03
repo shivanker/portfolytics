@@ -70,8 +70,10 @@ npx tsx scripts/record-broker-snapshot.ts --file snapshot.json --user <email> --
 ```
 
 The ledger side of the comparison is the account as the broker saw it: the holdings and cash of
-the account's rows traded up to `asOf`, so a trade after the figures were read is not reported as
-a difference.
+the account's rows dated up to the end of `asOf`'s day (UTC), so a trade on a later day is not
+reported as a difference. It is the day and not the minute because a row from a source that
+gives only a date carries a nominal time of day, and the broker's page already shows it. Read
+the figures when the day's trading in the account is done, or the day before a trade.
 
 `--account` is the ledger account key, for example `hargreaves_lansdown:isa`. `--user` unlocks the
 user's vault with `PORTFOLYTICS_PASSWORD` (or a prompt), or with `--recovery-code`.

@@ -8,8 +8,9 @@
  *   the app's manual evidence path accepts.
  * - `compareBrokerSnapshotFile` resolves each position to the user's instrument and sets the
  *   broker's figures beside the ledger's for the account as of the file's `asOf`: holdings and
- *   cash from the account's rows traded up to that instant, so a trade after the broker's
- *   reading is not a difference. Reads only.
+ *   cash from the account's rows dated up to the end of that day (UTC), so a trade on a later
+ *   day is not a difference. The day, not the instant: a row from a source that gives only a
+ *   date carries a nominal time of day, and the broker's page already shows it. Reads only.
  * - `recordBrokerSnapshotFile` refuses while that comparison has a problem, then hands the
  *   file's exact text to `ingestManualSnapshot`, the path the app's form and route use: the
  *   text is stored as a raw payload first, then one complete set per domain the file gives is
@@ -84,9 +85,10 @@ export async function compareBrokerSnapshotFile(
     reported.set(result.instrumentId, D(positions[index].quantity));
   });
 
-  // The ledger as the broker saw it: the rows traded up to the file's instant.
+  // The ledger as the broker saw it: the rows dated up to the end of the file's day (UTC).
+  const dayEnd = Date.UTC(document.asOf.getUTCFullYear(), document.asOf.getUTCMonth(), document.asOf.getUTCDate() + 1);
   const { transactions, inputs } = await loadLedgerInputs(prisma, vault);
-  const ledger = computeLedgerHoldings(inputs.filter((_, index) => transactions[index].tradeDate.getTime() <= document.asOf.getTime()));
+  const ledger = computeLedgerHoldings(inputs.filter((_, index) => transactions[index].tradeDate.getTime() < dayEnd));
   const rows: BrokerSnapshotComparison["rows"] = [];
   const zero = new Decimal(0);
   if (document.positions) {

@@ -150,8 +150,19 @@ describe.sequential("a broker snapshot file against Postgres", () => {
     expect(comparison.problems).toEqual(["symbol EXMPL: names more than one of your instruments; name it by its ISIN or FIGI"]);
   });
 
-  it("compares with the ledger as of the file's instant, so a trade after the broker's reading is no difference", async () => {
+  it("compares with the ledger as of the end of the file's day, so a trade on a later day is no difference", async () => {
     const { vault, account, share } = await seed("snapshot-as-of@example.com");
+    // A fee dated the day the figures were read, at the nominal noon a date-only source gets: the
+    // broker's page, read that morning, already shows it.
+    await seedTransaction(prisma, vault, {
+      accountId: account.id,
+      source: TransactionSource.CSV,
+      type: TransactionType.FEE,
+      tradeDate: new Date("2025-12-01T12:00:00Z"),
+      currency: "GBP",
+      amount: "-1.50",
+      dedupKey: "same-day-fee"
+    });
     // The whole share holding is sold the day after the broker's figures were read.
     await seedTransaction(prisma, vault, {
       accountId: account.id,
@@ -174,7 +185,7 @@ describe.sequential("a broker snapshot file against Postgres", () => {
     expect(comparison.rows.map((row) => [row.label, row.ledger.toFixed(), row.broker.toFixed(), row.differs])).toEqual([
       ["Alpha Index Fund", "10", "10", false],
       ["Example Corp", "5", "5", false],
-      ["Cash GBP", "250", "250", false]
+      ["Cash GBP", "248.5", "250", true]
     ]);
   });
 
