@@ -3,7 +3,7 @@ import { z } from "zod";
 import { Decimal } from "@/lib/decimal";
 import { STORED_DECIMAL_PLACES } from "@/lib/import/formats/values";
 import { MAX_FILE_LINES, MAX_INFLATED_BYTES } from "@/lib/import/limits";
-import { isFigi, isInstrumentName, isIsin, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
+import { isInstrumentName, isIsin, isValidFigi, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -494,7 +494,7 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     const name = fundName(isin);
     if (!isInstrumentName(name)) problems.push(`fund ${isin}: its name is longer than ${MAX_INSTRUMENT_NAME_LENGTH} characters or contains control characters`);
     const figi = options.funds?.[isin]?.figi;
-    if (figi !== undefined && !isFigi(figi)) problems.push(`fund ${isin}: the FIGI "${figi}" is not twelve upper-case letters and digits`);
+    if (figi !== undefined && !isValidFigi(figi)) problems.push(`fund ${isin}: the FIGI "${figi}" is not a FIGI (twelve upper-case letters and digits whose check digit agrees)`);
   }
   const instrumentFor = (isin: string): InstrumentIdentity => ({
     isin,

@@ -3,7 +3,7 @@ import { AccountType, TransactionSource, TransactionType } from "@prisma/client"
 import { z } from "zod";
 import { Decimal } from "@/lib/decimal";
 import { STORED_DECIMAL_PLACES } from "@/lib/import/formats/values";
-import { isFigi, isInstrumentName, isIsin } from "@/lib/ledger/identifiers";
+import { isInstrumentName, isIsin, isValidFigi } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -188,7 +188,7 @@ export const hargreavesProfileSchema = z
         .object({
           name: instrumentName,
           statementNames: z.array(z.string().min(1)).min(1),
-          figi: z.string().refine(isFigi, { error: "not a FIGI (twelve upper-case letters and digits)" }).optional()
+          figi: z.string().refine(isValidFigi, { error: "not a FIGI (twelve upper-case letters and digits whose check digit agrees)" }).optional()
         })
         .strict()
     ),

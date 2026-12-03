@@ -72,6 +72,11 @@ Ledger:
   will.
 - A row's import identity never depends on an identifier a format learns later. Formats whose
   rows have file ids keep `computeDedupKey` fixed (`row-identity-pins.test.ts`).
+- A position that goes below zero carries no cost: an acquisition while short closes it first,
+  and only the part that opens a long becomes cost (`LedgerEffect.covered`), so no cost carries
+  into a later holding.
+- A script-only reader's row time is its date, a block of minutes for its type, and its count
+  among identical rows, never its position in the file.
 - A price quoted in another currency than the row's cash (`priceCurrency`, Trading 212) is read
   only by price anchors and the cross-check; the ledger loader gives every other reader no price
   for such a row, so cash and cost never depend on it.
@@ -246,9 +251,16 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   at most twelve places, currency codes with `GBp` as pence, cell-count checks, occurrence
   numbering). `ibkr-statement.ts` keys instruments by the broker's contract id (so a renamed
   ticker or a changed CUSIP/ISIN stays one instrument), reads stocks, mutual funds (by ISIN),
-  options (contracts times multiplier at the per-share price; named by contract id and
-  description, never a ticker), and splits it can verify against the holding; it holds out
-  option expiry, exercise, and assignment. `checkIbkrStatementChain` checks a run of statements.
+  options (contracts times multiplier at the per-share price; identified by contract id and named
+  from underlying, expiry, strike, and right, never from the description or a ticker), and
+  splits it can verify against the holding; it holds out option expiry, exercise, and
+  assignment. It also holds out an instrument whose contract id is not 1 to 12 digits or whose
+  exchange is not a code, an option without a contract id or readable parts, and a trade whose
+  proceeds do not agree with its sign and quantity times price (a conversion of no quantity with
+  proceeds under a cent, the broker's rounding residue, is imported as written). A trade's
+  identity is the contract id at the time, the wall-clock time, quantity, and price, numbered by
+  proceeds and commission. Evidence and openings are complete only when the statement states
+  them. `checkIbkrStatementChain` checks a run of statements.
   A format may return `openingBalances`; the upload warns when a statement does not open where
   the account's previous committed statement ended (`openingDifferences` in `statements.ts`).
   Formats are pure: no database, network, or logging, and they never repair a row: a
@@ -257,8 +269,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/import/statements.ts`: the upload flow (`previewStatementUpload`: format, account
   matching, raw-first storage, overlap hold-outs, self-check, staging, the preview DTO) and
   `replayStoredUpload`; `statement-summary.ts` is the sealed statement summary's schema (version
-  2 since WP10's identity rules); `upload.ts` the size limits, bounded body read, gzip inflation,
-  and the line cap (`limits.ts` holds the limits for the browser too, and the storage caps);
+  3; `ROW_IDENTITY_SINCE` names the version each format's identities date from, and a file for
+  an account holding an import staged under an earlier one is refused until that is rolled
+  back); `upload.ts` the size limits, bounded body read, gzip inflation, and the line cap
+  (`limits.ts` holds the limits for the browser too, and the storage caps);
   `batch-outcome.ts` is the bounded answer of the commit and rollback routes (never the batch's
   rows or summary); `imports-page.ts` what the Imports page lists (recent imports, every staged
   preview, every upload nothing uses, storage used); `route-errors.ts` how the import routes
@@ -273,15 +287,21 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   catalogue; a loader never adds one.
   - `src/lib/import/schwab.ts` and `schwab-import.ts`: Charles Schwab's brokerage and Equity
     Award Center exports into one account, compared with the profile's `expected` cash and
-    positions (`scripts/import-schwab.ts`).
+    positions as of `expected.asOf` (`stateAsOf`, `endOfDay`; later rows are imported and
+    counted as `rowsAfterExpected`, not checked) (`scripts/import-schwab.ts`). A vest is valued
+    from a vest of its own security, and its tax is paired by the delivery's value.
   - `src/lib/import/hargreaves.ts` and `hargreaves-loader.ts`: Hargreaves Lansdown's transaction
     history, with the opening holdings and the closing units and cash from the profile
-    (`scripts/import-hargreaves.ts`).
+    (`scripts/import-hargreaves.ts`). Two files' copies of one row must agree, and the opening's
+    value is exact.
   - `src/lib/import/aviva-statement.ts` and `aviva-statement-load.ts`: Aviva workplace pension
     yearly statements, from the text `pdftotext -layout` makes of the PDF, each checked against
-    its own summary and all of them as a chain from the plan's opening
-    (`scripts/import-aviva-statements.ts`). `pdf-text.ts` (`readStatementText`) runs the host's
-    `pdftotext`, for command-line loaders only; the app never does.
+    its own summary, trade by trade against its cash rows, and all of them as a chain from the
+    plan's opening (`scripts/import-aviva-statements.ts`). A plan is named by its number without
+    the older layout's suffix (`avivaIdPrefix`; the suffix is kept in `planSuffix` and the
+    evidence). `pdf-text.ts` (`readStatementText`) reads the file once, hashes those bytes, and
+    gives them to the host's `pdftotext` on standard input, bounded in time and size; for
+    command-line loaders only, the app never does.
   - `src/lib/import/snowball.ts` and `snowball-load.ts`: Snowball Analytics exports for an
     account without a cash record, with per-profile cutoffs (`supersededFrom`,
     `supersededThrough`), kept dividends without a holding, and a pension's internal cash
