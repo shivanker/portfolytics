@@ -108,6 +108,9 @@ describe("row import identities do not move (WP22)", () => {
     expect(result.transactions).toHaveLength(PINS.ibkr.rows);
     expect(result.transactions.every((tx) => tx.externalId)).toBe(true);
     expect(digest(result.transactions, computeDedupKey)).toBe(PINS.ibkr.dedupKeys);
+    // The statement now gives ABC its ISIN (a valid Security ID); DEF's CUSIP gives none.
+    const isins = new Map(result.transactions.flatMap((tx) => (tx.instrument ? [[tx.instrument.symbol, tx.instrument.isin]] : [])));
+    expect(Object.fromEntries(isins)).toEqual({ ABC: "US00000ABC09", DEF: undefined, NEWT: "US00000QRS05", FNDX: "IE00000FND04" });
   });
 
   it("keeps every Schwab row's identity", () => {
@@ -115,6 +118,17 @@ describe("row import identities do not move (WP22)", () => {
     expect(result.problems).toEqual([]);
     expect(result.transactions).toHaveLength(PINS.schwab.rows);
     expect(result.transactions.every((tx) => tx.externalId)).toBe(true);
+    expect(digest(result.transactions, computeDedupKey)).toBe(PINS.schwab.dedupKeys);
+  });
+
+  it("keeps every Schwab row's identity when the profile gives ISINs", () => {
+    const instruments = {
+      ACME: { ...SCHWAB_OPTIONS.instruments.ACME, isin: "US00000ABD08" },
+      WIDG: { ...SCHWAB_OPTIONS.instruments.WIDG, isin: "US00000XYZ08" }
+    };
+    const result = parseSchwabExports({ brokerage: SCHWAB_BROKERAGE, awards: SCHWAB_AWARDS }, { ...SCHWAB_OPTIONS, instruments });
+    expect(result.problems).toEqual([]);
+    expect(result.transactions.filter((tx) => tx.instrument).every((tx) => tx.instrument?.isin)).toBe(true);
     expect(digest(result.transactions, computeDedupKey)).toBe(PINS.schwab.dedupKeys);
   });
 });

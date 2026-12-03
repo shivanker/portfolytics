@@ -572,3 +572,70 @@ describe("a chain of Interactive Brokers statements", () => {
     expect(checkIbkrStatementChain([parse(), later])).toEqual([]);
   });
 });
+
+describe("Interactive Brokers stocks and ETFs carry their ISIN (WP22)", () => {
+  const ABC_INFO = "Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111,US0000000001,,NASDAQ,1,COMMON,";
+  const instrumentRows = (result: ReturnType<typeof parse>) => result.transactions.filter((tx) => tx.instrument);
+  const withoutIncome = (lines: string[]) => lines.filter((line) => !/^(Dividends|Withholding Tax),Data,USD/.test(line));
+
+  it("gives a stock the Security ID as its ISIN when the check digit agrees, and keeps every row's id", () => {
+    const result = parse(LINES.map((line) => line.replaceAll("US0000000001", "US00000ABC09")));
+
+    expect(result.problems).toEqual([]);
+    expect(result.heldOut).toEqual([]);
+    for (const tx of instrumentRows(result)) {
+      expect(tx.instrument).toMatchObject({ symbol: "ABC", isin: "US00000ABC09", exchange: "NASDAQ", aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "111" }] });
+    }
+    // A row's id comes from its own text, never from Financial Instrument Information.
+    const onlyTheIsin = parse(withoutIncome(replace(ABC_INFO, ABC_INFO.replace("US0000000001", "US00000ABC09"))));
+    expect(instrumentRows(onlyTheIsin)[0].instrument?.isin).toBe("US00000ABC09");
+    expect(onlyTheIsin.transactions.map((tx) => tx.externalId)).toEqual(parse(withoutIncome(LINES)).transactions.map((tx) => tx.externalId));
+  });
+
+  it("reads the Security ID upper-cased and trimmed", () => {
+    const result = parse(withoutIncome(replace(ABC_INFO, "Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111, us00000abc09 ,,NASDAQ,1,COMMON,")));
+    expect(result.heldOut).toEqual([]);
+    expect(instrumentRows(result).map((tx) => tx.instrument?.isin)).toEqual(instrumentRows(result).map(() => "US00000ABC09"));
+  });
+
+  it("leaves a stock known by its contract id when the Security ID is a CUSIP, empty, or an ISIN whose check digit disagrees, and holds nothing out", () => {
+    for (const securityId of ["037833100", "", "US0000000001", "US00000ABC08"]) {
+      const lines = withoutIncome(replace(ABC_INFO, `Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111,${securityId},,NASDAQ,1,COMMON,`));
+      const result = parse(lines);
+      expect(result.heldOut, securityId).toEqual([]);
+      for (const tx of instrumentRows(result)) {
+        expect(tx.instrument, securityId).not.toHaveProperty("isin");
+        expect(tx.instrument?.aliases).toEqual([{ source: "ibkr", aliasType: "conid", aliasValue: "111" }]);
+      }
+    }
+  });
+
+  it("names an instrument after an identifier change by its newest ISIN and every contract id it has had", () => {
+    const CA_HEADER = "Corporate Actions,Header,Asset Category,Currency,Report Date,Date/Time,Description,Quantity,Proceeds,Value,Realized P/L,Code";
+    const result = parse([
+      ...LINES.filter((line) => line !== ABC_INFO).map((line) => line.replaceAll("US0000000001", "US00000ABC09")),
+      "Financial Instrument Information,Data,Stocks,20240301ABC,ABC CORP,111,US00000ABC09,,NASDAQ,1,COMMON,",
+      "Financial Instrument Information,Data,Stocks,ABC,ABC CORP LTD,999,BM00000ABC02,,NASDAQ,1,COMMON,",
+      "Mark-to-Market Performance Summary,Data,Stocks,ABC,0,12,--",
+      CA_HEADER,
+      'Corporate Actions,Data,Stocks,USD,2024-03-02,"2024-03-01, 20:25:00","ABC(US00000ABC09) CUSIP/ISIN Change to (BM00000ABC02) (20240301ABC, ABC CORP, US00000ABC09)",-15,0,0,0,',
+      'Corporate Actions,Data,Stocks,USD,2024-03-02,"2024-03-01, 20:25:00","ABC(US00000ABC09) CUSIP/ISIN Change to (BM00000ABC02) (ABC, ABC CORP LTD, BM00000ABC02)",15,0,0,0,',
+      "Corporate Actions,Data,Total,,,,,,0,0,0,",
+      "Corporate Actions,Data,Total in GBP,,,,,,0,0,0,"
+    ]);
+
+    expect(result.problems).toEqual([]);
+    expect(result.heldOut).toEqual([]);
+    expect(result.identifierChanges).toEqual([{ from: "111", to: "999" }]);
+    for (const tx of instrumentRows(result)) {
+      expect(tx.instrument).toMatchObject({
+        symbol: "ABC",
+        isin: "BM00000ABC02",
+        aliases: [
+          { source: "ibkr", aliasType: "conid", aliasValue: "111" },
+          { source: "ibkr", aliasType: "conid", aliasValue: "999" }
+        ]
+      });
+    }
+  });
+});

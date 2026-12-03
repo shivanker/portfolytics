@@ -1,0 +1,422 @@
+/**
+ * One security, one catalogue instrument across brokers (WP22), against Postgres with real vault
+ * users: a Trading 212 export, an Interactive Brokers statement, and a Schwab export that name the
+ * same share by its ISIN resolve to one instrument in every order, whatever each writes for the
+ * ticker or the exchange; an instrument created before a statement gave its ISIN gains it; an
+ * identifier change keeps one instrument; and the identities that name two different securities,
+ * or none at all, are still refused. Every file and identifier here is synthetic.
+ */
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { importSchwabExports } from "@/lib/import/schwab-import";
+import type { SchwabProfile } from "@/lib/import/schwab";
+import { previewStatementUpload } from "@/lib/import/statements";
+import { commitImportBatch } from "@/lib/ledger/ingestion";
+import { findInstrumentByIdentity, resolveInstrument } from "@/lib/ledger/instruments";
+import type { InstrumentIdentity } from "@/lib/ledger/types";
+import type { VaultContext } from "@/lib/vault/context";
+import { listLedger } from "@/lib/vault/repos/transactions";
+import { createVaultUser } from "./helpers/vault-user";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+  throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
+}
+const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
+
+const EMAIL_PREFIX = "instrument-identity-";
+// Synthetic identifiers with check digits that agree.
+const XA = { symbol: "WPXA", isin: "US0000WPXA04", figi: "BBG000WPXC05", conid: "920001" };
+const AB = { isin: "GB0000WPAB07", conid: "920011" };
+const RT = { isin: "US0000WPRT01", conid: "920021" };
+const CH = { oldIsin: "US0000WPCH02", newIsin: "US0000WPCJ00", oldConid: "920031", newConid: "920032" };
+const RU = { first: "920041", second: "920042" };
+const SYMBOLS = ["WPXA", "WPAB.B", "WPAB B", "WPRT", "WPCH", "20250401WPCH", "WPRU", "WPOT", "WPNF"];
+
+let vault: VaultContext;
+let userCounter = 0;
+
+async function cleanUp() {
+  await prisma.user.deleteMany({ where: { email: { startsWith: EMAIL_PREFIX } } });
+  await prisma.instrument.deleteMany({ where: { OR: [{ symbol: { in: SYMBOLS } }, { name: { startsWith: "WP22 " } }] } });
+}
+
+beforeAll(async () => {
+  await prisma.$connect();
+  await cleanUp();
+});
+
+beforeEach(async () => {
+  await cleanUp();
+  userCounter += 1;
+  vault = (await createVaultUser(prisma, { email: `${EMAIL_PREFIX}${userCounter}-${Date.now()}@example.test` })).vault;
+});
+
+afterAll(async () => {
+  await cleanUp();
+  await prisma.$disconnect();
+});
+
+// ---- Synthetic files ----
+
+/** A Trading 212 export: a deposit and one buy of five shares at 100. */
+function t212(isin: string, ticker: string, name: string, id: string): string {
+  return [
+    "Action,Time,ISIN,Ticker,Name,No. of shares,Price / share,Currency (Price / share),Total,Currency (Total),ID",
+    `Deposit,2025-01-02T09:00:00Z,,,,,,USD,1000,USD,${id}-0`,
+    `Market buy,2025-01-03T10:00:00Z,${isin},${ticker},${name},5,100,USD,500,USD,${id}-1`
+  ].join("\n");
+}
+
+type StockLine = { symbols: string; conid: string; securityId: string; exchange: string; description?: string };
+
+/**
+ * An Interactive Brokers statement of account U9200001 that opens with `prior` shares and no cash,
+ * deposits the cost, and buys `quantity` shares at 100 (commission 1), so it ends with no cash.
+ */
+function ibkr(period: string, date: string, stock: StockLine, quantity: number, prior = 0): string {
+  const symbol = stock.symbols.split(",").at(-1)!.trim();
+  const cost = quantity * 100;
+  return [
+    "Statement,Header,Field Name,Field Value",
+    "Statement,Data,Title,Activity Statement",
+    `Statement,Data,Period,"${period}"`,
+    "Account Information,Header,Field Name,Field Value",
+    "Account Information,Data,Account,U9200001",
+    "Account Information,Data,Base Currency,USD",
+    "Mark-to-Market Performance Summary,Header,Asset Category,Symbol,Prior Quantity,Current Quantity,Prior Price",
+    `Mark-to-Market Performance Summary,Data,Stocks,${symbol},${prior},${prior + quantity},--`,
+    "Cash Report,Header,Currency Summary,Currency,Total,Securities,Futures",
+    "Cash Report,Data,Starting Cash,USD,0,0,0",
+    "Cash Report,Data,Ending Cash,USD,0,0,0",
+    "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult",
+    `Open Positions,Data,Summary,Stocks,USD,${symbol},${prior + quantity},1`,
+    "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code",
+    `Trades,Data,Order,Stocks,USD,${symbol},"${date}, 10:00:00",${quantity},100,100,-${cost},-1,${cost + 1},O`,
+    "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
+    `Deposits & Withdrawals,Data,USD,${date},Electronic Fund Transfer,${cost + 1}`,
+    "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+    `Financial Instrument Information,Data,Stocks,"${stock.symbols}",${stock.description ?? "WP22 SYNTHETIC CORP"},${stock.conid},${stock.securityId},,${stock.exchange},1,COMMON,`
+  ].join("\n");
+}
+
+const SCHWAB_HEADER = '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"';
+const cells = (values: string[]) => values.map((value) => `"${value}"`).join(",");
+
+function schwabProfile(instruments: SchwabProfile["instruments"]): SchwabProfile {
+  return {
+    account: { institutionSlug: "schwab", durableKey: "wp22", name: "Schwab (synthetic)", accountType: "GIA", currency: "USD" },
+    instruments
+  };
+}
+
+/** A Schwab brokerage export: a deposit and one buy of five shares of `symbol` at 100. */
+function schwabBrokerage(symbol: string): string {
+  return [
+    SCHWAB_HEADER,
+    cells(["01/03/2013", "MoneyLink Transfer", "", "Tfr SOME BANK, N/A", "", "", "", "$1,000.00"]),
+    cells(["01/04/2013", "Buy", symbol, "WP22 SYNTHETIC CORP", "5", "$100.00", "", "-$500.00"])
+  ].join("\n");
+}
+
+// ---- Steps ----
+
+async function importT212(content: string) {
+  const preview = await previewStatementUpload(prisma, vault, {
+    content,
+    fileName: "t212.csv",
+    account: { mode: "new", name: `Trading 212 ${userCounter}`, currency: "USD" }
+  });
+  return commitImportBatch(prisma, vault, preview.id);
+}
+
+async function importIbkr(content: string, fileName = "ibkr.csv") {
+  const preview = await previewStatementUpload(prisma, vault, { content, fileName });
+  return commitImportBatch(prisma, vault, preview.id);
+}
+
+async function importSchwab(profile: SchwabProfile, symbol: string) {
+  const outcome = await importSchwabExports(prisma, vault, { brokerage: { filename: "schwab.csv", content: schwabBrokerage(symbol) } }, profile, { rebuild: false });
+  if (outcome.status === "REFUSED") throw new Error(`refused: ${outcome.check.problems.join("; ")}`);
+  return outcome;
+}
+
+/** The catalogue instruments this user's ledger rows name. */
+async function ledgerInstrumentIds(): Promise<string[]> {
+  return [...new Set((await listLedger(prisma, vault)).flatMap((tx) => (tx.instrumentId ? [tx.instrumentId] : [])))];
+}
+
+async function aliasesOf(instrumentId: string): Promise<string[]> {
+  const aliases = await prisma.instrumentAlias.findMany({ where: { instrumentId } });
+  return aliases.map((alias) => `${alias.source}/${alias.aliasType}/${alias.aliasValue}`).sort();
+}
+
+async function instrumentsWithIsin(isin: string) {
+  return prisma.instrument.findMany({ where: { OR: [{ isin }, { aliases: { some: { source: "canonical", aliasType: "isin", aliasValue: isin } } }] } });
+}
+
+// ---- Tests ----
+
+describe.sequential("one security, one instrument across brokers (WP22)", () => {
+  const XA_STOCK: StockLine = { symbols: XA.symbol, conid: XA.conid, securityId: XA.isin, exchange: "NASDAQ" };
+  const sources = {
+    t212: () => importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-xa")),
+    ibkr: () => importIbkr(ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", XA_STOCK, 5)),
+    schwab: () => importSchwab(schwabProfile({ [XA.symbol]: { exchange: "NASDAQ", figi: XA.figi, isin: XA.isin, name: "WP22 Synthetic Corp" } }), XA.symbol)
+  };
+  const orders: Array<Array<keyof typeof sources>> = [
+    ["t212", "ibkr", "schwab"],
+    ["t212", "schwab", "ibkr"],
+    ["ibkr", "t212", "schwab"],
+    ["ibkr", "schwab", "t212"],
+    ["schwab", "t212", "ibkr"],
+    ["schwab", "ibkr", "t212"]
+  ];
+
+  for (const order of orders) {
+    it(`merges the three brokers' share into one instrument when imported ${order.join(", then ")}`, async () => {
+      for (const source of order) await sources[source]();
+
+      const ids = await ledgerInstrumentIds();
+      expect(ids).toHaveLength(1);
+      expect((await instrumentsWithIsin(XA.isin)).map((instrument) => instrument.id)).toEqual(ids);
+      expect(await prisma.instrument.count({ where: { symbol: XA.symbol } })).toBe(1);
+      // Every broker's own alias reached the one instrument; nothing was left on a twin.
+      expect(await aliasesOf(ids[0])).toEqual(
+        [
+          `canonical/figi/${XA.figi}`,
+          `canonical/isin/${XA.isin}`,
+          "canonical/symbol/WPXA",
+          "canonical/symbol/WPXA:NASDAQ",
+          `ibkr/conid/${XA.conid}`,
+          "trading212/symbol/WPXA"
+        ].sort()
+      );
+      expect((await listLedger(prisma, vault)).filter((tx) => tx.type === "BUY")).toHaveLength(3);
+    });
+  }
+
+  for (const order of [
+    ["t212", "ibkr"],
+    ["ibkr", "t212"]
+  ] as const) {
+    it(`merges across a ticker spelled two ways and a missing exchange, ${order.join(" then ")}`, async () => {
+      const steps = {
+        // Trading 212 writes the share class with a dot and gives no exchange.
+        t212: () => importT212(t212(AB.isin, "WPAB.B", "WP22 Class B", "wp22-ab")),
+        // Interactive Brokers writes it with a space and names the exchange.
+        ibkr: () => importIbkr(ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", { symbols: "WPAB B", conid: AB.conid, securityId: AB.isin, exchange: "NYSE", description: "WP22 CLASS B" }, 5))
+      };
+      for (const step of order) await steps[step]();
+
+      const ids = await ledgerInstrumentIds();
+      expect(ids).toHaveLength(1);
+      expect((await instrumentsWithIsin(AB.isin)).map((instrument) => instrument.id)).toEqual(ids);
+      expect(await aliasesOf(ids[0])).toEqual(
+        [`canonical/isin/${AB.isin}`, "canonical/symbol/WPAB B:NYSE", "canonical/symbol/WPAB.B", `ibkr/conid/${AB.conid}`, "trading212/symbol/WPAB.B"].sort()
+      );
+    });
+  }
+
+  it("gives the ISIN to an instrument created before a statement gave one, and a re-import adds nothing", async () => {
+    // Before WP22 a stock was known by its contract id alone: a Security ID that is not an ISIN gives the same identity.
+    const stock = (securityId: string): StockLine => ({ symbols: "WPRT", conid: RT.conid, securityId, exchange: "NYSE" });
+    const first = ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", stock("00000D101"), 5);
+    await importIbkr(first, "first.csv");
+    const [instrumentId] = await ledgerInstrumentIds();
+    expect(await aliasesOf(instrumentId)).not.toContain(`canonical/isin/${RT.isin}`);
+
+    // The same statement, now read with its ISIN: every row is a duplicate.
+    const again = await importIbkr(first.replace("00000D101", RT.isin), "first-again.csv");
+    expect(again).toMatchObject({ insertedCount: 0, conflictCount: 0 });
+
+    // The next statement gives the ISIN: the contract id finds the instrument and the ISIN is attached.
+    const next = await importIbkr(ibkr("April 1, 2025 - June 30, 2025", "2025-04-07", stock(RT.isin), 3, 5), "next.csv");
+    expect(next.insertedCount).toBeGreaterThan(0);
+    expect(await ledgerInstrumentIds()).toEqual([instrumentId]);
+    expect(await aliasesOf(instrumentId)).toContain(`canonical/isin/${RT.isin}`);
+
+    // Another broker's file naming the share by ISIN now finds it.
+    await importT212(t212(RT.isin, "WPRT", "WP22 Synthetic Corp", "wp22-rt"));
+    expect(await ledgerInstrumentIds()).toEqual([instrumentId]);
+    expect((await instrumentsWithIsin(RT.isin)).map((instrument) => instrument.id)).toEqual([instrumentId]);
+  });
+
+  it("keeps one instrument through an identifier change, by the contract ids, without changing its ISIN", async () => {
+    const before = ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", { symbols: "WPCH", conid: CH.oldConid, securityId: CH.oldIsin, exchange: "NYSE" }, 5);
+    await importIbkr(before, "before.csv");
+    const [instrumentId] = await ledgerInstrumentIds();
+
+    // The statement of the change: the old contract under a dated symbol, the new one under the ticker.
+    const change = [
+      "Statement,Header,Field Name,Field Value",
+      "Statement,Data,Title,Activity Statement",
+      'Statement,Data,Period,"April 1, 2025 - June 30, 2025"',
+      "Account Information,Header,Field Name,Field Value",
+      "Account Information,Data,Account,U9200001",
+      "Account Information,Data,Base Currency,USD",
+      "Mark-to-Market Performance Summary,Header,Asset Category,Symbol,Prior Quantity,Current Quantity,Prior Price",
+      "Mark-to-Market Performance Summary,Data,Stocks,WPCH,5,5,--",
+      "Cash Report,Header,Currency Summary,Currency,Total,Securities,Futures",
+      "Cash Report,Data,Starting Cash,USD,0,0,0",
+      "Cash Report,Data,Ending Cash,USD,0,0,0",
+      "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult",
+      "Open Positions,Data,Summary,Stocks,USD,WPCH,5,1",
+      "Corporate Actions,Header,Asset Category,Currency,Report Date,Date/Time,Description,Quantity,Proceeds,Value,Realized P/L,Code",
+      `Corporate Actions,Data,Stocks,USD,2025-04-02,"2025-04-01, 20:25:00","WPCH(${CH.oldIsin}) CUSIP/ISIN Change to (${CH.newIsin}) (20250401WPCH, WP22 SYNTHETIC CORP, ${CH.oldIsin})",-5,0,0,0,`,
+      `Corporate Actions,Data,Stocks,USD,2025-04-02,"2025-04-01, 20:25:00","WPCH(${CH.oldIsin}) CUSIP/ISIN Change to (${CH.newIsin}) (WPCH, WP22 SYNTHETIC CORP, ${CH.newIsin})",5,0,0,0,`,
+      "Corporate Actions,Data,Total,,,,,,0,0,0,",
+      "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+      `Financial Instrument Information,Data,Stocks,20250401WPCH,WP22 SYNTHETIC CORP,${CH.oldConid},${CH.oldIsin},,NYSE,1,COMMON,`,
+      `Financial Instrument Information,Data,Stocks,WPCH,WP22 SYNTHETIC CORP,${CH.newConid},${CH.newIsin},,NYSE,1,COMMON,`
+    ].join("\n");
+    await importIbkr(change, "change.csv");
+    // The statement's closing position named both contracts: the new one joined the instrument.
+    expect(await aliasesOf(instrumentId)).toContain(`ibkr/conid/${CH.newConid}`);
+
+    // After the change a statement knows only the new contract and the new ISIN.
+    const after = await importIbkr(
+      ibkr("July 1, 2025 - September 30, 2025", "2025-07-07", { symbols: "WPCH", conid: CH.newConid, securityId: CH.newIsin, exchange: "NYSE" }, 2, 5),
+      "after.csv"
+    );
+    expect(after.insertedCount).toBeGreaterThan(0);
+    expect(await ledgerInstrumentIds()).toEqual([instrumentId]);
+    // The catalogue keeps the first ISIN; the new one is not attached on the contract id's word alone.
+    const aliases = await aliasesOf(instrumentId);
+    expect(aliases).toContain(`canonical/isin/${CH.oldIsin}`);
+    expect(aliases).not.toContain(`canonical/isin/${CH.newIsin}`);
+    expect(await instrumentsWithIsin(CH.newIsin)).toEqual([]);
+  });
+
+  it("refuses an ISIN that names one instrument and a contract id that names another (review finding 1)", async () => {
+    // A catalogue that already holds the share twice: a contract-id-only instrument and an ISIN one.
+    const contractOnly = ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", { symbols: "WPXA", conid: XA.conid, securityId: "00000D101", exchange: "NASDAQ" }, 5);
+    await importIbkr(contractOnly, "contract-only.csv");
+    await importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-twin"));
+    const before = await ledgerInstrumentIds();
+    expect(before).toHaveLength(2);
+
+    const identity: InstrumentIdentity = { symbol: XA.symbol, isin: XA.isin, exchange: "NASDAQ", aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: XA.conid }] };
+    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toEqual({ status: "CONTRADICTORY", fields: ["conid"] });
+
+    // A statement with new rows that names the share by both is refused, and nothing is attached.
+    const preview = await previewStatementUpload(prisma, vault, {
+      content: ibkr("April 1, 2025 - June 30, 2025", "2025-04-07", { symbols: "WPXA", conid: XA.conid, securityId: XA.isin, exchange: "NASDAQ" }, 3, 5),
+      fileName: "both.csv"
+    });
+    await expect(commitImportBatch(prisma, vault, preview.id)).rejects.toMatchObject({ status: 409 });
+    await expect(prisma.importBatch.findUniqueOrThrow({ where: { id: preview.id } })).resolves.toMatchObject({ status: "STAGED" });
+    expect(await instrumentsWithIsin(XA.isin)).toHaveLength(1);
+    expect(await prisma.instrumentAlias.count({ where: { source: "ibkr", aliasValue: XA.conid } })).toBe(1);
+    expect(await ledgerInstrumentIds()).toEqual(before);
+  });
+
+  it("refuses a FIGI that names another instrument than the ISIN", async () => {
+    await importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-figi"));
+    await importSchwab(schwabProfile({ WPOT: { exchange: "NYSE", figi: "BBG000WPTH09", name: "WP22 Other Corp" } }), "WPOT");
+
+    const identity: InstrumentIdentity = { symbol: XA.symbol, exchange: "NASDAQ", isin: XA.isin, figi: "BBG000WPTH09" };
+    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toMatchObject({ status: "AMBIGUOUS" });
+    const outcome = await importSchwabExports(
+      prisma,
+      vault,
+      { brokerage: { filename: "schwab-xa.csv", content: schwabBrokerage(XA.symbol) } },
+      { ...schwabProfile({ [XA.symbol]: { exchange: "NASDAQ", isin: XA.isin, figi: "BBG000WPTH09" } }), account: { ...schwabProfile({}).account, durableKey: "wp22-figi" } },
+      { rebuild: false }
+    );
+    expect(outcome.status).toBe("REFUSED");
+    expect(outcome.check.problems).toContain(`instrument ${XA.symbol} is AMBIGUOUS in the catalogue`);
+  });
+
+  it("attaches an ISIN a Schwab profile adds later when its FIGI finds the instrument, and refuses the run when nothing but the symbol does", async () => {
+    const withFigi = { exchange: "NASDAQ", figi: XA.figi, name: "WP22 Synthetic Corp" };
+    await importSchwab(schwabProfile({ [XA.symbol]: withFigi }), XA.symbol);
+    const [instrumentId] = await ledgerInstrumentIds();
+    // The same export again, the profile now giving the ISIN: nothing new, and the FIGI finds the instrument.
+    const again = await importSchwab(schwabProfile({ [XA.symbol]: { ...withFigi, isin: XA.isin } }), XA.symbol);
+    expect(again.check.instruments).toEqual([{ symbol: XA.symbol, exchange: "NASDAQ", figi: XA.figi, status: "existing" }]);
+    expect(again.batches.every((batch) => batch.status !== "COMMITTED" || batch.inserted === 0)).toBe(true);
+    // Nothing new was committed, so nothing resolved yet; the next new row resolves by the FIGI and attaches the ISIN.
+    await expect(findInstrumentByIdentity(prisma, { symbol: XA.symbol, exchange: "NASDAQ", figi: XA.figi, isin: XA.isin })).resolves.toMatchObject({
+      status: "RESOLVED",
+      instrumentId,
+      aliasesToAttach: [{ source: "canonical", aliasType: "isin", aliasValue: XA.isin }]
+    });
+
+    // No FIGI: the symbol alone named the instrument, so a later ISIN is refused rather than making a twin.
+    const noFigi = schwabProfile({ WPNF: { exchange: "NYSE", name: "WP22 No Figi Corp" } });
+    const noFigiAccount = { ...noFigi, account: { ...noFigi.account, durableKey: "wp22-no-figi" } };
+    await importSchwab(noFigiAccount, "WPNF");
+    const refused = await importSchwabExports(
+      prisma,
+      vault,
+      { brokerage: { filename: "schwab.csv", content: schwabBrokerage("WPNF") } },
+      { ...noFigiAccount, instruments: { WPNF: { exchange: "NYSE", name: "WP22 No Figi Corp", isin: "US0000WPRT01" } } },
+      { rebuild: false }
+    );
+    expect(refused.status).toBe("REFUSED");
+    expect(refused.check.problems.some((problem) => problem.includes("differs from the ledger row with its identity in instrumentId"))).toBe(true);
+    expect(await instrumentsWithIsin("US0000WPRT01")).toEqual([]);
+  });
+
+  it("makes a new instrument for a reused ticker with another contract id, and never moves the first one's contract (review finding 2)", async () => {
+    // Neither statement gives an ISIN (a CUSIP Security ID): only the symbol and the contract id identify them.
+    await importIbkr(ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", { symbols: "WPRU", conid: RU.first, securityId: "00000D101", exchange: "NYSE", description: "WP22 FIRST CORP" }, 5), "first.csv");
+    const [first] = await ledgerInstrumentIds();
+
+    const reused: InstrumentIdentity = { symbol: "WPRU", exchange: "NYSE", aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: RU.second }] };
+    await expect(findInstrumentByIdentity(prisma, reused)).resolves.toMatchObject({ status: "UNRESOLVED" });
+
+    // Another account's statement, years later, where a different stock uses the ticker.
+    const later = ibkr("January 1, 2027 - March 31, 2027", "2027-01-06", { symbols: "WPRU", conid: RU.second, securityId: "00000D101", exchange: "NYSE", description: "WP22 SECOND CORP" }, 4).replaceAll(
+      "U9200001",
+      "U9200002"
+    );
+    await importIbkr(later, "later.csv");
+    const ids = await ledgerInstrumentIds();
+    expect(ids).toHaveLength(2);
+    const second = ids.find((id) => id !== first)!;
+    expect(await aliasesOf(first)).toEqual(["canonical/symbol/WPRU:NYSE", `ibkr/conid/${RU.first}`]);
+    expect(await aliasesOf(second)).toEqual([`ibkr/conid/${RU.second}`]);
+    // Each contract id finds its own instrument again.
+    await expect(findInstrumentByIdentity(prisma, reused)).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
+    await expect(
+      findInstrumentByIdentity(prisma, { symbol: "WPRU", exchange: "NYSE", aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: RU.first }] })
+    ).resolves.toMatchObject({ status: "RESOLVED", instrumentId: first });
+  });
+
+  it("refuses to create an instrument it could never find again (review finding 3)", async () => {
+    const before = await prisma.instrument.count();
+    for (const identity of [
+      { name: "WP22 Unnamed option", assetType: "option" },
+      // A broker outside the catalogue never reaches a shared alias, so it identifies nothing.
+      { name: "WP22 Unnamed fund", aliases: [{ source: "my-broker", aliasType: "symbol", aliasValue: "WPNF" }] }
+    ] satisfies InstrumentIdentity[]) {
+      await expect(prisma.$transaction((tx) => resolveInstrument(tx, identity))).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining("names no identifier the catalogue could find it by again")
+      });
+    }
+    expect(await prisma.instrument.count()).toBe(before);
+  });
+
+  it("refuses text not of its shape at the catalogue's boundary, writing nothing (review finding 4)", async () => {
+    const before = { instruments: await prisma.instrument.count(), aliases: await prisma.instrumentAlias.count() };
+    const good: InstrumentIdentity = { symbol: "WPNF", isin: XA.isin, name: "WP22 Boundary Corp", exchange: "NYSE", currency: "USD" };
+    for (const [change, message] of [
+      [{ figi: "BBG00TEST001" }, "is not a valid FIGI"],
+      [{ cusip: "123456789" }, "is not a valid CUSIP"],
+      [{ exchange: "New York; drop" }, "is not an exchange code"],
+      [{ currency: "dollars" }, "is not a currency code"],
+      [{ assetType: "Exchange Traded Fund" }, "is not an asset type"],
+      [{ aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "not a contract" }] }, "not of its shape"],
+      [{ aliases: [{ source: "trading212", aliasType: "note", aliasValue: "WPNF" }] }, "is not a kind of alias that source has"]
+    ] as Array<[Partial<InstrumentIdentity>, string]>) {
+      await expect(prisma.$transaction((tx) => resolveInstrument(tx, { ...good, ...change }))).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining(message)
+      });
+    }
+    expect({ instruments: await prisma.instrument.count(), aliases: await prisma.instrumentAlias.count() }).toEqual(before);
+  });
+});

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TransactionSource, TransactionType } from "@prisma/client";
-import { parseCorrectionFile } from "@/lib/import/corrections";
+import { mayAddInstrument, parseCorrectionFile } from "@/lib/import/corrections";
 
 const base = {
   title: "Splits the feed does not deliver",
@@ -52,5 +52,35 @@ describe("correction files", () => {
   it("rejects a file that repeats a correction id", () => {
     const doubled = JSON.stringify({ ...base, rows: [base.rows[0], base.rows[0]] });
     expect(() => parseCorrectionFile(doubled)).toThrow(/Duplicate correction externalId/);
+  });
+
+  it("checks the whole instrument identity before any row is classified (review finding 4)", () => {
+    const withInstrument = (instrument: Record<string, unknown>) => JSON.stringify({ ...base, rows: [{ ...base.rows[0], instrument }] });
+    const good = { symbol: "XMPL", exchange: "XNAS", isin: "US00000XYZ08", figi: "BBG000TST004", name: "Example Corp", currency: "USD" };
+
+    expect(() => parseCorrectionFile(withInstrument({ ...good, aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "265598" }] }))).not.toThrow();
+    const refusals: Array<[Record<string, unknown>, RegExp]> = [
+      [{ figi: "BBG00TEST001" }, /is not a valid FIGI/],
+      [{ isin: "US00000XYZ07" }, /is not a valid ISIN/],
+      [{ exchange: "Nasdaq Global Select" }, /is not an exchange code/],
+      [{ currency: "dollars" }, /is not a currency code/],
+      [{ name: "x".repeat(121) }, /longer than 120 characters/],
+      [{ aliases: [{ source: "my-broker", aliasType: "symbol", aliasValue: "XMPL" }] }, /does not name the canonical identifiers or a catalogue broker/],
+      [{ aliases: [{ source: "trading212", aliasType: "note", aliasValue: "XMPL" }] }, /is not a kind of alias that source has/],
+      [{ aliases: [{ source: "ibkr", aliasType: "conid", aliasValue: "free text" }] }, /not of its shape/]
+    ];
+    for (const [change, message] of refusals) {
+      expect(() => parseCorrectionFile(withInstrument({ ...good, ...change })), JSON.stringify(change)).toThrow(message);
+    }
+    expect(() => parseCorrectionFile(withInstrument({ ...good, figi: "BBG00TEST001" }))).toThrow(/^Correction correction:split:NVDA:2024-06-10: /);
+  });
+
+  it("adds an instrument only when a valid ISIN or FIGI and a name identify it", () => {
+    expect(mayAddInstrument({ symbol: "XMPL", isin: "US00000XYZ08", name: "Example Corp" })).toBe(true);
+    expect(mayAddInstrument({ symbol: "XMPL", figi: "bbg000tst004", name: "Example Corp" })).toBe(true);
+    expect(mayAddInstrument({ symbol: "XMPL", isin: "US00000XYZ07", name: "Example Corp" })).toBe(false);
+    expect(mayAddInstrument({ symbol: "XMPL", figi: "BBG00TEST001", name: "Example Corp" })).toBe(false);
+    expect(mayAddInstrument({ symbol: "XMPL", isin: "US00000XYZ08" })).toBe(false);
+    expect(mayAddInstrument({ symbol: "XMPL", name: "Example Corp" })).toBe(false);
   });
 });
