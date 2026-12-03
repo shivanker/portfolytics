@@ -7,7 +7,7 @@
 import { AccountType, ImportBatchStatus, PrismaClient, RawPayloadKind, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { LoaderCommitRefused, planLoaderBatches, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
-import { commitImportBatch, commitImportBatches, CommitRefused, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { commitImportBatch, commitImportBatches, CommitRefused, createImportPreview, discardStagedImportBatch, rollbackImportBatch } from "@/lib/ledger/ingestion";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
@@ -197,6 +197,55 @@ describe.sequential("the loaders' stageAndCommit", () => {
       problems: ["a row found already in the ledger (a) is NEW at commit"]
     });
     expect(await ledgerFigures(vault)).toEqual([]);
+  });
+
+  it("stages batches that commit only together: the single-batch commit refuses one, and the run then commits all of them", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-group@example.com" });
+    const racing = racingClient(prisma);
+    const refusals: unknown[] = [];
+    racing.beforeNextCommit(async () => {
+      // Between staging and the run's own commit, as the Imports page's commit button would.
+      const staged = await listImportBatches(prisma, vault, { status: ImportBatchStatus.STAGED });
+      expect(staged.map((batch) => batch.filename).sort()).toEqual(["first.csv", "second.csv"]);
+      for (const batch of staged) refusals.push(await commitImportBatch(prisma, vault, batch.id).catch((error: unknown) => error));
+      // Nor can another group commit, with no run or another run, take them.
+      refusals.push(await commitImportBatches(prisma, vault, [staged[0].id], { expect: "NEW_OR_DUPLICATE" }).catch((error: unknown) => error));
+      refusals.push(await commitImportBatches(prisma, vault, [staged[0].id], { expect: "NEW_OR_DUPLICATE", loaderGroup: "another run" }).catch((error: unknown) => error));
+    });
+
+    const committed = await stageAndCommit(racing.client, vault, {
+      batches: [loaderBatch("first.csv", [deposit("a", "100")]), loaderBatch("second.csv", [deposit("b", "200")])],
+      expect: "NEW_OR_DUPLICATE"
+    });
+    expect(racing.fired).toBe(1);
+    expect(refusals).toHaveLength(4);
+    for (const refusal of refusals) expect(refusal).toMatchObject({ status: 409, code: "LOADER_GROUP" });
+    expect((refusals[0] as Error).message).toBe(
+      "This import was staged by a command-line loader run and commits only together with the rest of that run. Discard it, or run the loader again."
+    );
+    expect(committed.map((batch) => [batch.filename, batch.inserted])).toEqual([["first.csv", 1], ["second.csv", 1]]);
+    expect(await ledgerFigures(vault)).toEqual([["a", "100"], ["b", "200"]]);
+  });
+
+  it("lets a batch a loader run staged be discarded, after which the run commits nothing", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-group-discard@example.com" });
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      const [staged] = await listImportBatches(prisma, vault, { status: ImportBatchStatus.STAGED });
+      expect(await discardStagedImportBatch(prisma, vault, staged.id)).toMatchObject({ status: "DISCARDED", rawPayloadDeleted: true });
+    });
+    await expect(
+      stageAndCommit(racing.client, vault, { batches: [loaderBatch("only.csv", [deposit("a", "100")])], expect: "NEW_OR_DUPLICATE" })
+    ).rejects.toBeInstanceOf(LoaderCommitRefused);
+    expect(await ledgerFigures(vault)).toEqual([]);
+    expect(await listImportBatches(prisma, vault)).toEqual([]);
+    expect(await listRawPayloadIds(prisma, vault)).toEqual([]);
+  });
+
+  it("still commits an ordinary staged batch on its own", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-group-ordinary@example.com" });
+    const staged = await stage(vault, [deposit("a", "100")]);
+    await expect(commitImportBatch(prisma, vault, staged.id)).resolves.toMatchObject({ status: ImportBatchStatus.COMMITTED, insertedCount: 1 });
   });
 
   it("calls a file nothing new only when every row is an exact duplicate, and refuses a conflicting row before storing anything", async () => {
