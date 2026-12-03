@@ -18,6 +18,7 @@
  */
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { zInteger } from "@/lib/zod-compat";
 import { fromDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import type { EncodedSnapshot } from "@/lib/valuation/snapshot";
@@ -62,7 +63,7 @@ export type SnapshotState = {
  */
 const snapshotMetaPayload = z
   .object({
-    engineVersion: z.number().int(),
+    engineVersion: zInteger(),
     inputsHash: z.string().optional(),
     baseCurrency: z.string(),
     timeZone: z.string(),

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { zInteger, zUrlString } from "@/lib/zod-compat";
 
 /**
  * The application's environment (`.env.example` lists every variable; docs/DEPLOYMENT.md says
@@ -22,7 +23,7 @@ import { z } from "zod";
 const blankAsUndefined = (value: unknown) => (value === "" ? undefined : value);
 const optionalString = (schema: z.ZodString) => z.preprocess(blankAsUndefined, schema.optional());
 const withDefault = <T extends z.ZodTypeAny>(schema: T, fallback: z.input<T>) =>
-  z.preprocess(blankAsUndefined, schema.default(fallback));
+  z.preprocess(blankAsUndefined, schema.prefault(fallback));
 /** "true" enables; anything else (including unset) disables. */
 const flag = (enabledValue: string) =>
   z.preprocess(blankAsUndefined, z.string().optional()).transform((value) => value === enabledValue);
@@ -41,7 +42,7 @@ const PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set([
 ]);
 
 const envSchema = z.object({
-  APP_URL: z.string().url().default("http://localhost:3101"),
+  APP_URL: zUrlString().default("http://localhost:3101"),
   AUTH_SECRET: z.string().min(32).default(DEVELOPMENT_AUTH_SECRET),
   DATABASE_URL: z
     .string()
@@ -53,13 +54,13 @@ const envSchema = z.object({
   // Market data. Outbound fetches happen only when MARKET_DATA_ENABLED is exactly "true".
   MARKET_DATA_ENABLED: flag("true"),
   MARKET_DATA_ALLOW_NETWORK_IN_TESTS: flag("true"),
-  YAHOO_CHART_BASE_URL: withDefault(z.string().url(), "https://query1.finance.yahoo.com"),
+  YAHOO_CHART_BASE_URL: withDefault(zUrlString(), "https://query1.finance.yahoo.com"),
   YAHOO_USER_AGENT: withDefault(z.string().min(1), DEFAULT_YAHOO_USER_AGENT),
-  FRANKFURTER_BASE_URL: withDefault(z.string().url(), "https://api.frankfurter.dev"),
-  OPENFIGI_BASE_URL: withDefault(z.string().url(), "https://api.openfigi.com"),
+  FRANKFURTER_BASE_URL: withDefault(zUrlString(), "https://api.frankfurter.dev"),
+  OPENFIGI_BASE_URL: withDefault(zUrlString(), "https://api.openfigi.com"),
   /** Optional; sent only as a request header, never logged or stored. */
   OPENFIGI_API_KEY: optionalString(z.string().min(1)),
-  MARKET_DATA_MIN_INTERVAL_MS: withDefault(z.coerce.number().int().min(0), 1500),
+  MARKET_DATA_MIN_INTERVAL_MS: withDefault(z.coerce.number().pipe(zInteger().min(0)), 1500),
 
   /** Development and component tests only: "1" serves synthetic demo data. Refused in production. */
   ANALYTICS_DEMO_DATA: flag("1")

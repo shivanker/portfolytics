@@ -1,5 +1,6 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { z } from "zod";
+import { zIsoDateTime } from "@/lib/zod-compat";
 import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
 
 /**
@@ -41,7 +42,7 @@ const rowSchema = z
     /** Stable id for this correction; re-running the same file is then a no-op. */
     externalId: z.string().min(1),
     type: z.nativeEnum(TransactionType),
-    tradeDate: z.string().datetime({ offset: true }),
+    tradeDate: zIsoDateTime({ offset: true }),
     currency: z.string().regex(/^[A-Z]{3}$/),
     amount: decimalText,
     quantity: decimalText.optional(),

@@ -5,6 +5,7 @@
  * in client code.
  */
 import { z } from "zod";
+import { zIsoDateTime } from "@/lib/zod-compat";
 import type { AccountType, ClassificationField, Dimension, InstrumentTypeBucket } from "@/lib/analytics/types";
 import { CASH_BUCKET, UNCLASSIFIED_BUCKET } from "@/lib/analytics/types";
 
@@ -159,7 +160,7 @@ export const classificationOverrideSchema = z
       .regex(/^[A-Z]{2}$/, "Country must be an ISO 3166-1 alpha-2 code")
       .nullable()
       .optional(),
-    expectedUpdatedAt: z.string().datetime().nullable().optional()
+    expectedUpdatedAt: zIsoDateTime().nullable().optional()
   })
   .strict()
   .refine((value) => ["assetClass", "vehicle", "sector", "region", "country"].some((key) => key in value), {

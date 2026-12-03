@@ -2,12 +2,12 @@
  * Request parsing for the analytics routes: a bounded JSON body validated by zod. Failures are
  * 400/413/415 with messages safe to show; nothing internal reaches the response.
  */
-import type { ZodType, ZodTypeDef } from "zod";
+import type { ZodType } from "zod";
 import { readTextBody, requireJsonContentType } from "@/lib/api/request-body";
 
 const MAX_BODY_BYTES = 4096;
 
-export async function readJsonBody<T>(request: Request, schema: ZodType<T, ZodTypeDef, unknown>): Promise<T> {
+export async function readJsonBody<T>(request: Request, schema: ZodType<T>): Promise<T> {
   requireJsonContentType(request);
   const text = await readTextBody(request, MAX_BODY_BYTES);
   let parsed: unknown;

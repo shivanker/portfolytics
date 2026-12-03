@@ -21,6 +21,7 @@
  */
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { z } from "zod";
+import { zInteger } from "@/lib/zod-compat";
 import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
 import { PRICE_SOURCES, VALUATION_ISSUE_KINDS } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
@@ -102,8 +103,12 @@ function unpack(column: string, rows: number): string[] {
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
-const zJson: z.ZodType<JsonValue, z.ZodTypeDef, JsonValue> = z.lazy(() =>
-  z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(zJson), z.record(zJson)])
+// zod 3's `z.number()` accepted +/-Infinity (not NaN) and zod 4's does not; this keeps what the
+// schema accepted when the snapshot format was written.
+const zNumberOrInfinity = z.union([z.number(), z.literal(Infinity), z.literal(-Infinity)]);
+
+const zJson: z.ZodType<JsonValue, JsonValue> = z.lazy(() =>
+  z.union([z.string(), zNumberOrInfinity, z.boolean(), z.null(), z.array(zJson), z.record(z.string(), zJson)])
 );
 
 /** What the predecessor's `Json` columns did to a value: a JSON round trip. */
@@ -164,7 +169,7 @@ const zAccountColumns = z
   } as { date: z.ZodString; unpricedPositions: z.ZodString } & Record<AccountDecimalField, z.ZodString>)
   .strict();
 
-const zAccountSeries = z.object({ accountId: z.string(), rows: z.number().int().nonnegative(), columns: zAccountColumns }).strict();
+const zAccountSeries = z.object({ accountId: z.string(), rows: zInteger().nonnegative(), columns: zAccountColumns }).strict();
 
 const zAccountDays = z.object({ format: z.literal(SNAPSHOT_FORMAT), accounts: z.array(zAccountSeries) }).strict();
 
@@ -191,7 +196,7 @@ const zPositionColumns = z
   .strict();
 
 const zPositionSeries = z
-  .object({ accountId: z.string(), instrumentId: z.string(), rows: z.number().int().nonnegative(), columns: zPositionColumns })
+  .object({ accountId: z.string(), instrumentId: z.string(), rows: zInteger().nonnegative(), columns: zPositionColumns })
   .strict();
 
 const zPositionIndexEntry = z
@@ -200,9 +205,9 @@ const zPositionIndexEntry = z
     instrumentId: z.string(),
     firstDate: zLocalDate,
     lastDate: zLocalDate,
-    rows: z.number().int().positive(),
-    offset: z.number().int().nonnegative(),
-    length: z.number().int().positive()
+    rows: zInteger().positive(),
+    offset: zInteger().nonnegative(),
+    length: zInteger().positive()
   })
   .strict();
 

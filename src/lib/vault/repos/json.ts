@@ -8,8 +8,8 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | { [key:
 
 // The union is built once: a getter that built it inside `z.lazy` would rebuild six schemas at
 // every node of every value parsed (it dominated large imports). Same schema, same results.
-export const zJson: z.ZodType<JsonValue> = z.lazy(() => JSON_VALUE);
-const JSON_VALUE: z.ZodType<JsonValue> = z.union([z.string(), z.number().finite(), z.boolean(), z.null(), z.array(zJson), z.record(zJson)]);
+export const zJson: z.ZodType<JsonValue, JsonValue> = z.lazy(() => JSON_VALUE);
+const JSON_VALUE: z.ZodType<JsonValue, JsonValue> = z.union([z.string(), z.number().finite(), z.boolean(), z.null(), z.array(zJson), z.record(z.string(), zJson)]);
 
 /** Exactly what storing a value in a JSON column and reading it back gave. */
 export function asJson(value: unknown): JsonValue {

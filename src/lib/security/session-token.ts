@@ -24,6 +24,7 @@
  */
 import { EncryptJWT, jwtDecrypt } from "jose";
 import { z } from "zod";
+import { zInteger } from "@/lib/zod-compat";
 import { asSessionKey, type ServerSecretKey, type SessionKey } from "@/lib/vault/crypto";
 
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
@@ -51,7 +52,7 @@ export interface KnownDeviceClaims {
 }
 
 const userIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-const epochSchema = z.number().int().min(0);
+const epochSchema = zInteger().min(0);
 
 const sessionPayloadSchema = z.object({
   sub: userIdSchema,

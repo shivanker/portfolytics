@@ -6,6 +6,7 @@ import {
   type PrismaClient,
 } from "@prisma/client";
 import { z } from "zod";
+import { zIsoDateTime } from "@/lib/zod-compat";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
@@ -19,7 +20,7 @@ export const MAX_MANUAL_SNAPSHOT_FUTURE_MS = 5 * 60 * 1_000;
 
 function exactDecimal(label: string) {
   return z
-    .string({ required_error: `${label} is required` })
+    .string({ error: (issue) => (issue.input === undefined ? `${label} is required` : undefined) })
     .transform((value) => value.trim())
     .superRefine((value, context) => {
       if (!/^[+-]?\d+(?:\.\d+)?$/.test(value)) {
@@ -51,9 +52,7 @@ const currency = z
 
 const manualSnapshotSchema = z
   .object({
-    asOf: z
-      .string()
-      .datetime({ offset: true })
+    asOf: zIsoDateTime({ offset: true })
       .transform((value) => new Date(value)),
     positions: z
       .array(

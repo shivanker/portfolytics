@@ -35,7 +35,7 @@
  * Errors carry a fixed message, the payload name (a constant from code), and zod issue codes.
  * They never carry values, object keys from the data, or the underlying ZodError.
  */
-import type { z, ZodTypeDef } from "zod";
+import type { z } from "zod";
 import { z as zod } from "zod";
 import { Decimal } from "@/lib/decimal";
 
@@ -271,7 +271,7 @@ export interface PayloadCodecOptions<T> {
  * (no transforms that change the type), so that whatever `encode` writes, `decode` reads back
  * as the same `T`. Use `zDecimal`/`zFiniteDecimal` and `z.date()` for exact values.
  */
-export function definePayloadCodec<T>(name: string, schema: z.ZodType<T, ZodTypeDef, T>, options: PayloadCodecOptions<T> = {}): PayloadCodec<T> {
+export function definePayloadCodec<T>(name: string, schema: z.ZodType<T, T>, options: PayloadCodecOptions<T> = {}): PayloadCodec<T> {
   if (!/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(name)) throw new TypeError("Payload codec name must be an identifier");
   const check = (value: unknown): T => {
     const result = schema.safeParse(value);
@@ -311,13 +311,13 @@ export function definePayloadCodec<T>(name: string, schema: z.ZodType<T, ZodType
  * zod schema for any decimal.js value (the project's Decimal or Prisma.Decimal). Decoded
  * payloads always hold the project's Decimal.
  */
-export const zDecimal: z.ZodType<Decimal, ZodTypeDef, Decimal> = zod.custom<Decimal>(
+export const zDecimal: z.ZodType<Decimal, Decimal> = zod.custom<Decimal>(
   (value) => Decimal.isDecimal(value),
   { message: "Expected a Decimal" }
 );
 
 /** As `zDecimal`, but rejects NaN and +/-Infinity. Use for money and quantities. */
-export const zFiniteDecimal: z.ZodType<Decimal, ZodTypeDef, Decimal> = zod.custom<Decimal>(
+export const zFiniteDecimal: z.ZodType<Decimal, Decimal> = zod.custom<Decimal>(
   (value) => Decimal.isDecimal(value) && (value as Decimal).isFinite(),
   { message: "Expected a finite Decimal" }
 );

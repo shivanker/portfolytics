@@ -15,6 +15,7 @@
  */
 import { ImportBatchStatus, ImportRowDisposition, Prisma, TransactionSource } from "@prisma/client";
 import { z } from "zod";
+import { zInteger } from "@/lib/zod-compat";
 import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { zJson, type JsonValue } from "@/lib/vault/repos/json";
@@ -39,7 +40,7 @@ export const IMPORT_BATCH_PAYLOAD = definePayloadCodec<BatchPayload>("vault.impo
 const rowPayload = z
   .object({
     importBatchId: z.string(),
-    rowNumber: z.number().int(),
+    rowNumber: zInteger(),
     disposition: z.nativeEnum(ImportRowDisposition),
     canonical: zJson,
     errors: zJson.nullable(),

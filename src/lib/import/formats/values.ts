@@ -3,7 +3,7 @@
  * parsing (never a float), and the occurrence key that keeps two identical rows of one file apart
  * without depending on where they sit in the file.
  */
-import { parse } from "csv-parse/sync";
+import { parse, type Options } from "csv-parse/sync";
 import { Decimal } from "@/lib/decimal";
 import { identityFacts } from "@/lib/ledger/dedup";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
@@ -20,13 +20,16 @@ export type CsvLine = { line: number; cells: string[] };
 export function readCsv(content: string): { header: string[]; rows: CsvLine[] } {
   let records: CsvLine[];
   try {
-    records = parse(content, {
+    const options: Options<CsvLine, string[]> = {
       bom: true,
       skip_empty_lines: true,
       relax_column_count: true,
       to: MAX_FILE_LINES + 1,
-      on_record: (record: string[], context: { lines: number }) => ({ line: context.lines, cells: record.map((cell) => cell.trim()) })
-    }) as unknown as CsvLine[];
+      on_record: (record, context) => ({ line: context.lines, cells: record.map((cell) => cell.trim()) })
+    };
+    // csv-parse 7 types `on_record` without `columns` as returning a record of cells; at run time
+    // it returns whatever the callback gives.
+    records = parse(content, options as unknown as Options) as unknown as CsvLine[];
   } catch {
     throw new StatementFormatError("The file is not a readable CSV file.");
   }
