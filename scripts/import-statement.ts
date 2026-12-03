@@ -13,7 +13,9 @@
  * The account options name the account for a file that does not name its own (a Trading 212
  * export, a generic CSV); `--identified-account-type` is the wrapper label for a new account a
  * file names itself (an Interactive Brokers statement). Files are taken in the order given;
- * give statements oldest first.
+ * give statements oldest first. A new account is created by the first file committed, and the
+ * files after it go into that account. On a later run name that account with --account-id:
+ * asking for a new account again would make a second one.
  *
  * Without --commit this is a check: each file is staged, its preview is printed, and the staged
  * batch and its upload are discarded again. With --commit each file is committed after its
@@ -33,6 +35,7 @@ import path from "node:path";
 import { AccountType } from "@prisma/client";
 import { previewStatementUpload, type AccountRequest, type StatementPreview } from "@/lib/import/statements";
 import { commitImportBatch, discardStagedImportBatch } from "@/lib/ledger/ingestion";
+import { loadAccounts } from "@/lib/ledger/loader";
 import { prisma } from "@/lib/prisma";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
@@ -132,11 +135,14 @@ async function main() {
   const commit = flag("commit");
   const acceptSelfCheckFailure = flag("accept-self-check-failure");
   const showFigures = flag("show-figures");
-  const account = accountRequest();
+  let account = accountRequest();
   const identifiedAccountType = accountType(value("identified-account-type"), "identified-account-type");
   const contents = files.map((file) => ({ file, content: fs.readFileSync(file, "utf8") }));
 
   const { context: vault } = await unlockScriptVault({ prisma });
+  // A request for a new account makes one each time it is committed, so the files after the
+  // first must name the account the first one made.
+  const accountsBefore = account?.mode === "new" ? new Set((await loadAccounts(prisma, vault)).map((existing) => existing.id)) : null;
 
   let committedAny = false;
   let stopped = false;
@@ -171,6 +177,12 @@ async function main() {
     }
     const batch = await commitImportBatch(prisma, vault, preview.id, { acceptSelfCheckFailure });
     committedAny = true;
+    if (account?.mode === "new" && accountsBefore) {
+      const made = (await loadAccounts(prisma, vault)).filter((existing) => !accountsBefore.has(existing.id));
+      if (made.length !== 1) throw new Error("The first file did not create exactly one account; the remaining files were not imported.");
+      account = { mode: "existing", accountId: made[0].id };
+      console.log(`  created account ${made[0].id}; name it with --account-id on a later run`);
+    }
     console.log(`  committed batch ${batch.id}: inserted ${batch.insertedCount}, duplicate ${batch.duplicateCount}, conflict ${batch.conflictCount}, error ${batch.errorCount}`);
   }
 
