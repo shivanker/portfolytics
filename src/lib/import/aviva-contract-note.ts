@@ -124,15 +124,36 @@ function slashDate(text: string): string | null {
 }
 
 /**
- * The most units times price can differ from the consideration when each figure is printed to
- * the places it shows: |U·P − V| ≤ U·δP + P·δU + δU·δP + δV, where δ is one unit of a figure's
- * last printed place. A whole unit, not half, because a figure may be truncated rather than
- * rounded (confirmations of exchange-traded funds are); the consideration's δV is one penny.
+ * An order reference, as every reader of this importer accepts it and as the loader recognises
+ * it in the identities of its own rows: letters and digits, with `-` or `_` allowed inside, at
+ * most 40 characters. Aviva's are digits.
  */
-export function considerationTolerance(units: Printed, price: Printed): Decimal {
-  const unit = (places: number) => new Decimal(1).div(new Decimal(10).pow(places));
-  const [du, dp] = [unit(units.places), unit(price.places)];
-  return units.value.mul(dp).plus(price.value.mul(du)).plus(du.mul(dp)).plus("0.01");
+export const ORDER_REFERENCE_PATTERN = "[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38}[A-Za-z0-9])?";
+const ORDER_REFERENCE = new RegExp(`^${ORDER_REFERENCE_PATTERN}$`);
+
+/**
+ * The underlying values a printed figure can stand for: one rounded to its last printed place
+ * lies within half a unit of that place either way; one truncated (confirmations of
+ * exchange-traded funds truncate) lies up to a whole unit above it. So [X − δ/2, X + δ], where δ
+ * is one unit of the figure's last printed place.
+ */
+function printedRange(figure: Printed, below = 0.5): [Decimal, Decimal] {
+  const unit = new Decimal(1).div(new Decimal(10).pow(figure.places));
+  return [figure.value.minus(unit.mul(below)), figure.value.plus(unit)];
+}
+
+/**
+ * Whether units, price, and consideration as printed can be one trade: some units and price each
+ * figure could stand for (`printedRange`) must multiply to a value the consideration could stand
+ * for. The consideration is allowed a penny either way, as it may be rounded half-up, truncated,
+ * or rounded up. The slack is only what each figure's own printed precision explains: units
+ * printed to four places add at most a ten-thousandth of a unit at the price, never a whole unit.
+ */
+export function considerationAgrees(units: Printed, price: Printed, value: Printed): boolean {
+  const [unitsLow, unitsHigh] = printedRange(units);
+  const [priceLow, priceHigh] = printedRange(price);
+  const [valueLow, valueHigh] = printedRange(value, 1);
+  return unitsLow.mul(priceLow).lte(valueHigh) && unitsHigh.mul(priceHigh).gte(valueLow);
 }
 
 export function parseAvivaContractNote(text: string): AvivaNoteResult {
@@ -198,6 +219,11 @@ export function parseAvivaContractNote(text: string): AvivaNoteResult {
       problems.push(`${label}: no ${missing.join(", ")}`);
       continue;
     }
+    const orderReference = fields.get("Order reference") as string;
+    if (!ORDER_REFERENCE.test(orderReference)) {
+      problems.push(`${label}: the order reference is not letters and digits (with - or _ inside), at most 40 characters`);
+      continue;
+    }
     const executedAt = fields.get("Execution date") as string;
     const executedOn = executionDate(executedAt);
     const planNumber = /^([A-Z]{2}\d{6,})(?:-\d+)?$/.exec(fields.get("Account number") as string)?.[1];
@@ -237,14 +263,14 @@ export function parseAvivaContractNote(text: string): AvivaNoteResult {
       problems.push(`${label}: units, price, and consideration must be positive`);
       continue;
     }
-    if (units.value.mul(price.value).minus(value.value).abs().gt(considerationTolerance(units, price))) {
+    if (!considerationAgrees(units, price, value)) {
       problems.push(`${label}: ${units.value.toFixed()} units at ${price.value.toFixed()} is not ${value.value.toFixed(2)}`);
     }
     trades.push({
       side: heading[1] === "SOLD" ? "SELL" : "BUY",
       name: fields.get("Investment Name") as string,
       planNumber,
-      orderReference: fields.get("Order reference") as string,
+      orderReference,
       executedOn,
       executedAt,
       settlesOn,
@@ -358,7 +384,7 @@ const historySchema = z
           code: z.string().min(1),
           type: z.enum(["Buy", "Sell"]),
           units: z.string().regex(/^\d+\.\d+$/),
-          order: z.string().regex(/^\d+$/),
+          order: z.string().regex(ORDER_REFERENCE),
           value: z.string().regex(/^\d+\.\d\d$/)
         })
         .strict()
@@ -491,8 +517,9 @@ function fundsByName(name: string, funds: Record<string, AvivaNoteFundHint>): st
 /**
  * The ISIN of a confirmed trade's fund, from the profile's funds. A UK SEDOL is characters
  * five to eleven of its ISIN; a fund without a SEDOL is matched on how its name starts. A
- * printed ISIN must be a profile fund and agree with the SEDOL, and a name that names exactly
- * one other fund contradicts it. Null when the identifiers do not give exactly one fund.
+ * printed ISIN must be a profile fund and agree with the SEDOL. A name that names exactly one
+ * other fund contradicts the fund the identifiers give, whether that is a printed ISIN or a SEDOL
+ * alone. Null when the identifiers do not give exactly one fund.
  */
 export function avivaNoteFundIsin(trade: Pick<AvivaNoteTrade, "name" | "sedol"> & { printedIsin?: string | null }, funds: Record<string, AvivaNoteFundHint>): string | null {
   const isins = Object.keys(funds);
@@ -504,7 +531,11 @@ export function avivaNoteFundIsin(trade: Pick<AvivaNoteTrade, "name" | "sedol"> 
     if (named.length === 1 && named[0] !== trade.printedIsin) return null;
     return trade.printedIsin;
   }
-  if (bySedol) return bySedol.length === 1 ? bySedol[0] : null;
+  if (bySedol) {
+    if (bySedol.length !== 1) return null;
+    const named = fundsByName(trade.name, funds);
+    return named.length === 1 && named[0] !== bySedol[0] ? null : bySedol[0];
+  }
   const byName = fundsByName(trade.name, funds);
   return byName.length === 1 ? byName[0] : null;
 }
@@ -521,6 +552,14 @@ export type LedgerTradeForMatching = {
   date: string;
   /** The cash the trade moved, without its sign. */
   value: Decimal;
+  /** The currency of that cash: a trade confirmed in pounds is never another currency's row. */
+  currency: string;
+  /**
+   * How the row's source gave its cash value: `stated` when the source printed it (a yearly
+   * statement's consideration, to the penny), `fromPrice` when the source gave units and a rounded
+   * price and the value was reconstructed from them (a Snowball export's).
+   */
+  valueSource: "stated" | "fromPrice";
   price: Decimal | null;
   /** The Aviva order the row records (rows this importer wrote, from either kind of evidence); null for every other row. */
   orderReference: string | null;
@@ -539,17 +578,24 @@ function unitsAgree(trade: MatchableTrade, row: LedgerTradeForMatching): boolean
   return trade.units.toDecimalPlaces(places, Decimal.ROUND_HALF_UP).eq(row.units.toDecimalPlaces(places, Decimal.ROUND_HALF_UP));
 }
 
+/** The plan's trades are confirmed in pounds. */
+const TRADE_CURRENCY = "GBP";
+
 /**
- * How far a ledger row's cash may be from a consideration exact to the penny: a penny of rounding,
- * plus what the row's own price, at the places it is stored with (four at least), allows over its units.
+ * Whether a ledger row's cash can be a consideration stated to the penny. Two values each stated
+ * to the penny (a yearly statement's and a confirmation's) agree only when they are equal. A value
+ * reconstructed from units and a rounded price may also be off by what that price's rounding, at
+ * the places it is stored with (four at least), allows over the units, plus a penny.
  */
-function valueTolerance(row: LedgerTradeForMatching): Decimal {
+function valueAgrees(trade: MatchableTrade, row: LedgerTradeForMatching): boolean {
+  if (row.valueSource === "stated") return row.value.eq(trade.value);
   const places = Math.max(row.price?.decimalPlaces() ?? 4, 4);
-  return new Decimal("0.01").plus(row.units.abs().mul(new Decimal(5).div(new Decimal(10).pow(places + 1))));
+  const tolerance = new Decimal("0.01").plus(row.units.abs().mul(new Decimal(5).div(new Decimal(10).pow(places + 1))));
+  return row.value.minus(trade.value).abs().lte(tolerance);
 }
 
 function sameEconomics(trade: MatchableTrade, row: LedgerTradeForMatching): boolean {
-  return row.isin === trade.isin && row.side === trade.side && unitsAgree(trade, row) && row.value.minus(trade.value).abs().lte(valueTolerance(row));
+  return row.isin === trade.isin && row.side === trade.side && row.currency === TRADE_CURRENCY && unitsAgree(trade, row) && valueAgrees(trade, row);
 }
 
 function signature(parts: { isin: string | null; side: string; units: Decimal; value: Decimal; date: string }): string {
@@ -564,9 +610,12 @@ function signature(parts: { isin: string | null; side: string; units: Decimal; v
  *   within five days (the history dates trades by a working-day lag). A disagreement is a problem,
  *   and so is a trade of another order number with that row's economics (a number copied wrongly).
  * - Any other row (a yearly statement's, a Snowball export's) answers for a trade with the same
- *   fund and direction, units that agree at the precision both print, a cash value within what
- *   the row's own rounding allows, and a date within five days (other sources date a trade by its
- *   posting or settlement); never for an order an earlier run recorded it answering for. When a
+ *   fund, direction, and currency, units that agree at the precision both print, a cash value
+ *   equal to the consideration when the row's source stated it, or within what the row's rounded
+ *   price allows when the value was reconstructed from it, and a date within five days (other
+ *   sources date a trade by its posting or settlement); never for an order an earlier run recorded
+ *   it answering for. An order an earlier run recorded as answered by a row is answered by that
+ *   row or is a problem, never by another. When a
  *   trade could be more than one row, or a row more than one trade, and the candidates are not
  *   interchangeable copies of each other, that is a problem, not a guess.
  */
@@ -586,7 +635,13 @@ export function matchAvivaNoteTrades<T extends MatchableTrade>(
     const recorded = byOrder.get(trade.orderReference);
     if (recorded) {
       const disagree = recorded.filter(
-        (row) => row.isin !== trade.isin || row.side !== trade.side || !row.units.eq(trade.units) || !row.value.eq(trade.value) || Math.abs(dayNumber(row.date) - dayNumber(trade.executedOn)) > MATCH_DAYS
+        (row) =>
+          row.isin !== trade.isin ||
+          row.side !== trade.side ||
+          row.currency !== TRADE_CURRENCY ||
+          !row.units.eq(trade.units) ||
+          !row.value.eq(trade.value) ||
+          Math.abs(dayNumber(row.date) - dayNumber(trade.executedOn)) > MATCH_DAYS
       );
       if (disagree.length) {
         const row = disagree[0];
@@ -615,6 +670,14 @@ export function matchAvivaNoteTrades<T extends MatchableTrade>(
       (row) => sameEconomics(trade, row) && Math.abs(dayNumber(row.date) - dayNumber(trade.executedOn)) <= MATCH_DAYS && (!row.claimedBy || row.claimedBy === trade.orderReference)
     );
     const claimed = candidates.find((row) => row.claimedBy === trade.orderReference);
+    // An order an earlier run bound to a row stays bound to it: it may not answer for a second row.
+    if (!claimed && open.some((row) => row.claimedBy === trade.orderReference)) {
+      problems.push(
+        `order ${trade.orderReference} (${trade.executedOn} ${trade.side} ${trade.units.toFixed()} of ${trade.isin} for ${trade.value.toFixed(2)}) ` +
+          "was recorded by an earlier run as answering for a ledger row it no longer agrees with; roll back the batch that recorded it, then load again"
+      );
+      continue;
+    }
     pending.push({ trade, candidates: claimed ? [claimed] : candidates });
   }
 

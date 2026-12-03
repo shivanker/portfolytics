@@ -115,6 +115,7 @@ async function main() {
     const printCheck = (check: Awaited<ReturnType<typeof checkAvivaTradesAgainstLedger>>) => {
       console.log(`Statements loaded through: ${check.statementsThrough ?? "none"}`);
       console.log(`Already in the ledger: ${check.matched.length} (${tally(check.matched.map((pair) => pair.source))})`);
+      console.log(`Matches no earlier run recorded (a commit records them): ${check.newMatches}`);
       if (checked.fromHistory) {
         const agreement = Object.entries(check.dateAgreement).map(([source, count]) => `${source}=${count.same}/${count.all}`);
         console.log(`Ledger date equals the history's execution date: ${agreement.join(" ") || "none"}`);
@@ -143,6 +144,10 @@ async function main() {
     printCheck(result.check);
     if (!result.batchId) {
       console.log("Nothing new to import.");
+      return;
+    }
+    if (!result.inserted) {
+      console.log(`Committed batch ${result.batchId}: no rows; it records which ledger row answers for each matched order.`);
       return;
     }
     console.log(`Committed batch ${result.batchId}: inserted=${result.inserted}`);

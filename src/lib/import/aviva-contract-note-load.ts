@@ -18,10 +18,12 @@
  * the complete record of its year.
  *
  * The raw payload is stored before any row: the transaction history's JSON exactly as read, or
- * the extracted text of every confirmation that supplies a new trade, each after a line
- * `==== <file name>`. The PDFs themselves are not stored; the metadata keeps each one's SHA-256,
- * and the trades found already in the ledger with the row (by import identity) that answers for
- * each, so a later run does not let that row answer for another order.
+ * the extracted text of every confirmation that supplies a new trade or a new match, each after a
+ * line `==== <file name>`. The PDFs themselves are not stored; the metadata keeps each one's
+ * SHA-256, and the trades found already in the ledger with the row (by import identity) that
+ * answers for each, so a later run does not let that row answer for another order nor that order
+ * be answered by another row. A run whose every trade is already in the ledger still commits a
+ * batch, with no rows, when it finds a match no earlier run recorded: the record is the batch's.
  *
  * Nothing here logs; both functions return counts, statuses, and problems for the caller to
  * print. Problems name order numbers, dates, funds, and figures, so they are for the person
@@ -35,6 +37,7 @@ import {
   avivaNoteTransactions,
   avivaOrderPrefix,
   matchAvivaNoteTrades,
+  ORDER_REFERENCE_PATTERN,
   type CheckedAvivaTrade,
   type CheckedAvivaTrades,
   type LedgerTradeForMatching
@@ -58,6 +61,8 @@ export type AvivaTradesLedgerCheck = {
   statementsThrough: string | null;
   /** Trades the ledger already has, with the row that answers for each, its import identity, and its source (its id's prefix). */
   matched: Array<{ orderReference: string; transactionId: string; dedupKey: string; source: string }>;
+  /** Matches to rows of other sources that no earlier run recorded: a commit records them, even when there is nothing to load. */
+  newMatches: number;
   /** For a history: how often the ledger row's date equals the history's execution date, by the row's source. */
   dateAgreement: Record<string, { same: number; all: number }>;
   /** Trades whose rows an earlier run of this importer, from the same kind of evidence, already loaded. */
@@ -75,7 +80,7 @@ export type AvivaTradesLedgerCheck = {
 
 export type AvivaTradesCommitResult = {
   check: AvivaTradesLedgerCheck;
-  /** Null when there was nothing new (then nothing is stored). */
+  /** Null when there was nothing new, neither a trade nor a match (then nothing is stored). */
   batchId: string | null;
   rawPayloadId: string | null;
   inserted: number;
@@ -160,6 +165,19 @@ async function planEvidence(
   return { through, bound, claims, problems };
 }
 
+/**
+ * What a confirmation or a history row printed about its order beyond the leg's figures, as the
+ * row's metadata records it: compared when the same kind of evidence presents the order again.
+ * The file and line are where it was read, not what it says, so they are left out.
+ */
+function printedOf(metadata: unknown): string {
+  const record = (metadata ?? {}) as { avivaNote?: Record<string, unknown>; avivaHistory?: Record<string, unknown> };
+  const pick = (from: Record<string, unknown>, keys: string[]) => keys.map((key) => from[key] ?? null);
+  if (record.avivaNote) return JSON.stringify(["note", ...pick(record.avivaNote, ["orderReference", "executedAt", "settlesOn", "orderType", "name"])]);
+  if (record.avivaHistory) return JSON.stringify(["history", ...pick(record.avivaHistory, ["orderReference", "shownOn", "executedOn", "code", "name"])]);
+  return "";
+}
+
 /** A leg as compared between the ledger and this run: name, type, and amount (and, for the same kind of evidence, units, price, and day). */
 function legKey(tx: { externalId?: string | null; type: TransactionType; amount: Decimal.Value | null; quantity?: Decimal.Value | null; price?: Decimal.Value | null; tradeDate: Date }, full: boolean): string {
   const leg = (tx.externalId ?? "").split(":").pop();
@@ -178,7 +196,7 @@ function legKey(tx: { externalId?: string | null; type: TransactionType; amount:
  */
 export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultContext, checked: CheckedAvivaTrades): Promise<AvivaTradesLedgerCheck> {
   const problems = [...checked.problems];
-  const empty: AvivaTradesLedgerCheck = { statementsThrough: null, matched: [], dateAgreement: {}, loadedEarlier: 0, toLoad: [], rows: [], dispositions: {}, funds: [], problems };
+  const empty: AvivaTradesLedgerCheck = { statementsThrough: null, matched: [], newMatches: 0, dateAgreement: {}, loadedEarlier: 0, toLoad: [], rows: [], dispositions: {}, funds: [], problems };
   const stored = await findAccountByKey(prisma, vault, checked.accountKey);
   if (!stored) {
     problems.push(`account ${checked.accountKey} does not exist; load the plan's statements first`);
@@ -199,7 +217,7 @@ export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultCont
   }
 
   // Every trade the account holds. A row this importer wrote records its order in its identity.
-  const orderOf = new RegExp(`^aviva-(?:note|history):${escape(planNumber)}:(\\d+):(?:buy|sell)$`);
+  const orderOf = new RegExp(`^aviva-(?:note|history):${escape(planNumber)}:(${ORDER_REFERENCE_PATTERN}):(?:buy|sell)$`);
   const held = accountRows.filter((tx) => tx.type === TransactionType.BUY || tx.type === TransactionType.SELL);
   const isins = await instrumentIsins(prisma, [...new Set(held.flatMap((tx) => (tx.instrumentId ? [tx.instrumentId] : [])))]);
   const sourceOf = new Map(held.map((tx) => [tx.id, (tx.externalId ?? "?").split(":")[0]]));
@@ -211,6 +229,9 @@ export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultCont
     units: tx.quantity ?? new Decimal(0),
     date: day(tx.tradeDate),
     value: tx.amount.abs(),
+    currency: tx.currency,
+    // A Snowball export gives units and a rounded price; the row's cash was made from them.
+    valueSource: sourceOf.get(tx.id) === "snowball" ? "fromPrice" : "stated",
     price: tx.price,
     orderReference: orderOf.exec(tx.externalId ?? "")?.[1] ?? null,
     claimedBy: evidence.claims.get(tx.dedupKey) ?? null
@@ -240,27 +261,48 @@ export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultCont
       const full = kind === ownKind;
       const wanted = built.transactions.filter((tx) => tx.externalId?.startsWith(`${avivaOrderPrefix(trade)}:`)).map((tx) => legKey(tx, full)).sort();
       const have = storedLegs.map((tx) => legKey(tx, full)).sort();
+      const batches = [...new Set(storedLegs.map((tx) => tx.importBatchId ?? "none"))].join(", ");
       if (wanted.join(",") !== have.join(",")) {
-        const batches = [...new Set(storedLegs.map((tx) => tx.importBatchId ?? "none"))].join(", ");
         problems.push(
           `order ${trade.orderReference} is in the ledger as ${have.map((key) => key.split("|").slice(0, 3).join(" ")).join("; ")}, ` +
             `but under this profile it would be ${wanted.map((key) => key.split("|").slice(0, 3).join(" ")).join("; ") || "nothing"}; roll back batch(es) ${batches} first`
+        );
+        continue;
+      }
+      // The same kind of evidence presenting the order again must print what was loaded: a
+      // corrected execution time or settlement date is not "already loaded".
+      if (!full) continue;
+      const printedNow = new Set(built.transactions.filter((tx) => tx.externalId?.startsWith(`${avivaOrderPrefix(trade)}:`)).map((tx) => printedOf(tx.metadata)));
+      if (storedLegs.some((tx) => !printedNow.has(printedOf(tx.metadata))) || printedNow.size !== 1) {
+        problems.push(
+          `order ${trade.orderReference} was loaded from a ${checked.fromHistory ? "history row" : "confirmation"} that prints it differently ` +
+            `(execution date or time, settlement date, order type, fund code, or name); roll back batch(es) ${batches} first, then load again`
         );
       }
     }
   }
 
   // A switch some of whose legs are written now must have every other leg in the ledger, as a
-  // trade with no deposit or withdrawal of its own.
+  // trade in pounds with no cash leg of its own: no deposit, withdrawal, or fee spent or supplied
+  // its money. Each ledger trade stands for one missing leg at most.
+  const ownCashLeg = new Set(
+    accountRows.flatMap((tx) => {
+      const leg = /^(.*):(?:deposit|withdrawal|fee)$/.exec(tx.externalId ?? "");
+      return leg && (tx.type === TransactionType.DEPOSIT || tx.type === TransactionType.WITHDRAWAL || tx.type === TransactionType.FEE) ? [leg[1]] : [];
+    })
+  );
+  const standsForLeg = new Set<string>();
   for (const { note, missing } of built.incompleteSwitches) {
     for (const named of missing) {
       const found = accountRows.find((tx) => {
+        if (standsForLeg.has(tx.id) || tx.currency !== "GBP") return false;
         if (tx.type !== (named.side === "BUY" ? TransactionType.BUY : TransactionType.SELL) || day(tx.tradeDate) !== named.date) return false;
         if ((tx.instrumentId && isins.get(tx.instrumentId)) !== named.fund || !tx.amount.abs().eq(named.value)) return false;
-        const base = (tx.externalId ?? "").replace(/:[a-z]+$/, "");
-        return !accountRows.some((other) => other.externalId === `${base}:deposit` || other.externalId === `${base}:withdrawal`);
+        const base = /^(.*):(?:buy|sell)$/.exec(tx.externalId ?? "")?.[1];
+        return !base || !ownCashLeg.has(base);
       });
-      if (!found) {
+      if (found) standsForLeg.add(found.id);
+      else {
         problems.push(
           `switch "${note}" is incomplete: its ${named.side} of ${named.fund} on ${named.date} for ${named.value} is neither among the trades given ` +
             "nor in the ledger without a cash leg of its own; give that trade's confirmation, or correct the switch in the profile"
@@ -320,6 +362,7 @@ export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultCont
       dedupKey: dedupOf.get(row.id) ?? "",
       source: sourceOf.get(row.id) ?? "?"
     })),
+    newMatches: matched.filter(({ trade, ledger: row }) => !row.orderReference && row.claimedBy !== trade.orderReference).length,
     dateAgreement,
     loadedEarlier: recorded.filter(({ ledger: row }) => sourceOf.get(row.id) === ownKind).length,
     toLoad: fresh,
@@ -348,14 +391,20 @@ export async function commitAvivaTrades(prisma: PrismaClient, vault: VaultContex
   let rawPayloadId: string | null = null;
   let inserted = 0;
   const { toLoad } = check;
-  if (toLoad.length) {
-    const used = new Set(toLoad.map((trade) => trade.file));
+  if (toLoad.length || check.newMatches) {
+    // The evidence: the files that supply a new trade or a match no earlier run recorded.
+    const recordedNow = new Set(check.matched.map((pair) => pair.orderReference));
+    const supplying = [...toLoad, ...checked.trades.filter((trade) => recordedNow.has(trade.orderReference))];
+    const used = new Set(supplying.map((trade) => trade.file));
     const files = checked.files.filter((file) => used.has(file.filename));
     const content = checked.fromHistory ? files[0].text : files.map((file) => `==== ${file.filename}\n${file.text}`).join("\n");
     const provider = checked.fromHistory ? AVIVA_HISTORY_PROVIDER : AVIVA_CONTRACT_NOTE_PROVIDER;
-    const filename = `${checked.fromHistory ? "aviva-transaction-history" : "aviva-contract-notes"}-${toLoad[0].executedOn}-to-${toLoad[toLoad.length - 1].executedOn}`;
-    // The commit stages exactly the rows the check built, and the recheck must build the same ones.
+    const span = toLoad.length ? toLoad : [...supplying].sort((a, b) => a.executedOn.localeCompare(b.executedOn));
+    const filename = `${checked.fromHistory ? "aviva-transaction-history" : "aviva-contract-notes"}${toLoad.length ? "" : "-matches"}-${span[0].executedOn}-to-${span[span.length - 1].executedOn}`;
+    // The commit stages exactly the rows the check built and records exactly the matches it found;
+    // the recheck must build the same rows and pair the same orders with the same ledger rows.
     const loadKey = (rows: CanonicalTransaction[]) => rows.map((tx) => tx.externalId).sort().join("\n");
+    const pairsKey = (pairs: AvivaTradesLedgerCheck["matched"]) => pairs.map((pair) => `${pair.orderReference}=${pair.dedupKey}`).sort().join("\n");
     const [committed] = await stageAndCommit(prisma, vault, {
       batches: [
         {
@@ -378,7 +427,8 @@ export async function commitAvivaTrades(prisma: PrismaClient, vault: VaultContex
       recheck: async (tx) => {
         const again = await checkAvivaTradesAgainstLedger(tx, vault, checked);
         if (again.problems.length) return again.problems;
-        return loadKey(again.rows) === loadKey(check.rows) ? [] : ["the trades the ledger lacks changed since the check"];
+        if (loadKey(again.rows) !== loadKey(check.rows)) return ["the trades the ledger lacks changed since the check"];
+        return pairsKey(again.matched) === pairsKey(check.matched) ? [] : ["the ledger rows that answer for the trades changed since the check"];
       }
     });
     batchId = committed.batchId;
