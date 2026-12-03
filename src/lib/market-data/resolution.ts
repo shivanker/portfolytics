@@ -16,7 +16,7 @@ import { addDays, daysBetween, toLocalDate, todayIn } from "@/lib/analytics/date
 import type { LocalDate, ProviderHints } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency, minorDivisor, normalizeQuoteCurrency, resolveQuoteCurrency } from "@/lib/market-data/currency";
-import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingOnExchangeTest, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
+import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingInTradeCurrencyTest, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, wellFormedFxRates, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { instrumentNeeds, lowerInstrumentNeed } from "@/lib/market-data/needs";
@@ -205,9 +205,10 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
  *   listed, not by whichever close happened to fall nearer. Only a listing an identifier
  *   provider or the file's own symbol gave is preferred this way; one the search alone found
  *   names no ISIN or share class, so it wins only by agreeing most closely.
- * - Before that comparison, when an own listing (`isOwnListingOnExchange`: the ledger's ticker
- *   with the suffix its exchange maps to; with no exchange known, `isOwnListing`: the ledger's
- *   ticker on any venue) came from an identifier provider (OpenFIGI, never only the search),
+ * - Before that comparison, when an own listing (`isOwnInTradeCurrency`, from
+ *   `ownListingInTradeCurrencyTest`: the ledger's ticker with the suffix its exchange maps to;
+ *   the ledger's ticker on any venue when the file states no exchange; never when it states an
+ *   exchange that maps to no suffix) came from an identifier provider (OpenFIGI, never only the search),
  *   its check needed no currency conversion (every priced trade is in its currency), and it
  *   passed, every passing listing whose check needed a conversion is out of the running,
  *   however much closer it sat: a trade against a day's close is noisier than
@@ -225,21 +226,19 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
 export function chooseCandidate(
   evaluations: CandidateEvaluation[],
   isOwnListing?: (symbol: string) => boolean,
-  isOwnListingOnExchange?: (symbol: string) => boolean
+  isOwnInTradeCurrency?: (symbol: string) => boolean
 ): AcceptedEvaluation | null {
   const fromIdentifier = (evaluation: CandidateEvaluation) => evaluation.sources.some((source) => source === "openfigi_figi" || source === "openfigi_isin");
   const notSearchOnly = (evaluation: CandidateEvaluation) => evaluation.sources.some((source) => source !== "yahoo_isin");
-  // With no exchange known, the ledger's ticker on any venue is an own listing; the trades' currency picks the line.
-  const ownTest = isOwnListingOnExchange ?? isOwnListing;
   const ownInTradeCurrency =
-    ownTest !== undefined &&
+    isOwnInTradeCurrency !== undefined &&
     evaluations.some(
       (evaluation) =>
         evaluation.accepted &&
         evaluation.status === "RESOLVED" &&
         evaluation.needsConversion === false &&
         fromIdentifier(evaluation) &&
-        ownTest(evaluation.record.symbol)
+        isOwnInTradeCurrency(evaluation.record.symbol)
     );
   let best: AcceptedEvaluation | null = null;
   let fallback: AcceptedEvaluation | null = null;
@@ -257,6 +256,8 @@ export function chooseCandidate(
     let own: AcceptedEvaluation | null = null;
     for (const evaluation of evaluations) {
       if (!evaluation.accepted || evaluation.status !== "RESOLVED" || !notSearchOnly(evaluation)) continue;
+      // A listing the rule above put out of the running does not come back as a near tie.
+      if (ownInTradeCurrency && evaluation.needsConversion !== false) continue;
       if (!isOwnListing(evaluation.record.symbol)) continue;
       if (!nearlyAgree(evaluation.priceCheck, best.priceCheck)) continue;
       if (!own || agreesBetter(evaluation.priceCheck, own.priceCheck)) own = evaluation;
@@ -1095,7 +1096,7 @@ export async function resolveInstrumentLinks(p: {
       throw error;
     }
 
-    const accepted = chooseCandidate(evaluations, ownListingTest(instrument), ownListingOnExchangeTest(instrument));
+    const accepted = chooseCandidate(evaluations, ownListingTest(instrument), ownListingInTradeCurrencyTest(instrument));
     const yahooInstrumentType = accepted?.result.meta.instrumentType ?? null;
     const previousHints = (link?.providerHints ?? {}) as ProviderHints;
     const hints: ProviderHints = {
@@ -1119,7 +1120,11 @@ export async function resolveInstrumentLinks(p: {
       existingSymbol !== null &&
       evaluations.some((evaluation) => {
         const symbol = evaluation.accepted ? evaluation.result.symbol || evaluation.record.symbol : evaluation.record.symbol;
-        return symbol === existingSymbol && !evaluation.accepted && (evaluation.failure === "price_check" || evaluation.failure === "not_found");
+        if (symbol !== existingSymbol || evaluation.accepted) return false;
+        // A check that failed on the trades it could convert, while others were skipped for a
+        // reason a retry can change, is not a verdict on the listing: the skipped trades might
+        // have carried it.
+        return evaluation.failure === "not_found" || (evaluation.failure === "price_check" && !fxSkipsRetryNextDay(evaluation.fxSkips));
       });
     const keepExisting =
       usable &&

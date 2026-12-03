@@ -202,16 +202,17 @@ export async function setManualMarketLink(p: {
   await prisma.$transaction(async (tx) => {
     // The order every link writer takes its locks in: the instrument, the link, the listing.
     await lockUnchangedLink(tx);
-    if (accepted.currencyRead !== null) {
-      // The chart stated no currency, so the check read the listing's: it holds only while the
-      // listing records the same currency from the same source. The row is made first (rolled back
-      // on a refusal) so a listing another request creates meanwhile is locked and compared too.
-      await tx.marketSymbol.createMany({ data: [{ provider: YAHOO, symbol: listingSymbol }], skipDuplicates: true });
-      const rows = await tx.$queryRaw<ListingCurrency[]>`
-        SELECT "quoteCurrency", "providerCurrencyRaw", "currencyInferred" FROM "MarketSymbol" WHERE "provider" = ${YAHOO} AND "symbol" = ${listingSymbol} FOR UPDATE`;
-      if (!sameListingCurrency(rows[0] ?? NO_LISTING_CURRENCY, accepted.currencyRead)) {
-        throw new MarketLinkError(`The currency recorded for ${listingSymbol} changed while it was checked; run the command again`, 409, null, candidate);
-      }
+    // The listing is locked before anything of it or its closes is written, whatever the chart
+    // stated, so two manual links to one listing never hold its row and its closes in opposite
+    // orders. The row is made first (rolled back on a refusal) so a listing another request
+    // creates meanwhile is locked too.
+    await tx.marketSymbol.createMany({ data: [{ provider: YAHOO, symbol: listingSymbol }], skipDuplicates: true });
+    const rows = await tx.$queryRaw<ListingCurrency[]>`
+      SELECT "quoteCurrency", "providerCurrencyRaw", "currencyInferred" FROM "MarketSymbol" WHERE "provider" = ${YAHOO} AND "symbol" = ${listingSymbol} FOR UPDATE`;
+    // The chart stated no currency, so the check read the listing's: it holds only while the
+    // listing records the same currency from the same source.
+    if (accepted.currencyRead !== null && !sameListingCurrency(rows[0] ?? NO_LISTING_CURRENCY, accepted.currencyRead)) {
+      throw new MarketLinkError(`The currency recorded for ${listingSymbol} changed while it was checked; run the command again`, 409, null, candidate);
     }
     const stored = await storeAcceptedListing(tx, {
       symbol,

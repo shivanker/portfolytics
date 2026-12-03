@@ -31,7 +31,7 @@ export function parseFrankfurterRange(body: string, requested: string[], raw: Ra
     return { kind: "error", retryable: false, message: `Malformed JSON: ${(error as Error).message}`, raw };
   }
   const root = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  if (!root || root.base !== "EUR" || root.rates === null || typeof root.rates !== "object") {
+  if (!root || root.base !== "EUR" || root.rates === null || typeof root.rates !== "object" || Array.isArray(root.rates)) {
     return { kind: "error", retryable: false, message: "Unexpected Frankfurter body", raw };
   }
   const rates: Array<{ date: LocalDate; quote: string; rate: string }> = [];
@@ -45,7 +45,8 @@ export function parseFrankfurterRange(body: string, requested: string[], raw: Ra
   // every requested one when the entry names none of them.
   const malformedQuotes = new Set<string>();
   for (const [date, perQuote] of Object.entries(root.rates as Record<string, unknown>)) {
-    if (!isLocalDate(date) || perQuote === null || typeof perQuote !== "object") {
+    // An array is an object too, and an empty one would pass as a day with nothing to read.
+    if (!isLocalDate(date) || perQuote === null || typeof perQuote !== "object" || Array.isArray(perQuote)) {
       malformed += 1;
       for (const quote of requested) malformedQuotes.add(quote);
       continue;

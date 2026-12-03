@@ -219,6 +219,17 @@ export function ownListingOnExchangeTest(instrument: { symbol?: string | null; e
 }
 
 /**
+ * The own-listing test for the rule that a listing in the trades' currency beats one that needs a
+ * conversion (`chooseCandidate`): the ledger's ticker with its venue when the exchange maps to a
+ * Yahoo suffix; the ledger's ticker on any venue only when the instrument states no exchange at
+ * all (the currency the trades were priced in then names the line); `undefined`, so the rule is
+ * off, when it states an exchange that maps to no suffix, because the file did say where it trades.
+ */
+export function ownListingInTradeCurrencyTest(instrument: { symbol?: string | null; exchange?: string | null }): ((symbol: string) => boolean) | undefined {
+  return instrument.exchange?.trim() ? ownListingOnExchangeTest(instrument) : ownListingTest(instrument);
+}
+
+/**
  * Candidate 4 (`openfigi_isin`) keeps ISIN listings on the instrument's exchange, in a market
  * that trades in its currency, or under the ledger's own ticker (a fund that trades in dollars
  * in London is still found under its London ticker). With no exchange or currency known, every

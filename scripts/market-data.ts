@@ -138,7 +138,8 @@ function printResolution(results: LinkResolutionResult[]) {
     ]);
   }
   console.log(table(rows));
-  const kept = results.filter((result) => result.evaluated !== null);
+  // Only a link this run kept: a result another decision overtook also carries what it evaluated.
+  const kept = results.filter((result) => result.publication === "kept" && result.evaluated !== null);
   if (kept.length) {
     console.log("\nKept (another listing was accepted while the comparison was incomplete; the row above is the kept link):");
     for (const result of kept) {
