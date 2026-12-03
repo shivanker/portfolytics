@@ -72,6 +72,12 @@ Ledger:
   will.
 - A row's import identity never depends on an identifier a format learns later. Formats whose
   rows have file ids keep `computeDedupKey` fixed (`row-identity-pins.test.ts`).
+- A preview's decisions that depend on other imports (a period total's overlap, the identity
+  rules it was staged under) are made again inside the commit; a different answer refuses the
+  commit and the file is previewed again.
+- A source that is the complete record of its period (a whole-history export, a yearly
+  statement) refuses a run while the account holds that source's rows in the period which the
+  run does not write; roll back the named batch, then load the corrected file.
 - A position that goes below zero carries no cost: an acquisition while short closes it first,
   and only the part that opens a long becomes cost (`LedgerEffect.covered`), so no cost carries
   into a later holding.
@@ -97,7 +103,17 @@ Ledger:
   Analytics leave a linked pair out of money in and out only when both of its accounts are in
   scope; either account alone keeps its row. A row is an end of at most one link, in either
   role (`TransferLinkEnd`), and a pair holds one decision. A valuation build stores the
-  fingerprint of the decisions it loaded, not of those it saw when it started.
+  fingerprint of the decisions it loaded, not of those it saw when it started. Two rows are
+  compared by the cash each settled (`settledLeg`), never by the amount they state. Every
+  writer brings the link-end rows up to date (`ensureTransferLinkEnds`) inside its transaction
+  before inserting links: the oldest link naming a row holds it. A pair with both a link and a
+  dismissal is reported (`LINK_AND_DISMISSAL`) and not applied. A link is shown as applied only
+  when the stored build applied it to the legs shown.
+- Reconciliation compares each evidence set with the ledger replayed through the end of its own
+  UTC day, per domain; evidence without a usable date is compared with the present ledger, and
+  each item says which (`ledgerThrough`).
+- A valuation build computes under the settings its fingerprint read
+  (`readValuationFingerprint`) and stores those as its metadata.
 - Analytics services cache only on the request's loaded rows, never in module-level state
   (`no-module-cache.test.ts`).
 - Avoid adding Python unless a specific future connector or analytics job clearly needs it.
@@ -271,8 +287,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   proceeds do not agree with its sign and quantity times price (a conversion of no quantity with
   proceeds under a cent, the broker's rounding residue, is imported as written). A trade's
   identity is the contract id at the time, the wall-clock time, quantity, and price, numbered by
-  proceeds and commission. Evidence and openings are complete only when the statement states
-  them. `checkIbkrStatementChain` checks a run of statements.
+  proceeds and commission. Every row of an instrument without a contract id (blank, or not
+  described in Financial Instrument Information) is held out, and a conversion's commission
+  must be in one `Comm in XXX` column. Evidence and openings are complete only when the
+  statement states them, and a self-check that compares nothing reports that it could not be
+  made and does not pass. `checkIbkrStatementChain` checks a run of statements.
   A format may return `openingBalances`; the upload warns when a statement does not open where
   the account's previous committed statement ended (`openingDifferences` in `statements.ts`).
   Formats are pure: no database, network, or logging, and they never repair a row: a
@@ -280,7 +299,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   up with its header is held out or refuses the file.
 - `src/lib/import/statements.ts`: the upload flow (`previewStatementUpload`: format, account
   matching, raw-first storage, overlap hold-outs, self-check, staging, the preview DTO) and
-  `replayStoredUpload`; `statement-summary.ts` is the sealed statement summary's schema (version
+  `replayStoredUpload`; `statement-commit.ts` has `recheckStatementPreview`, which the commit
+  runs inside its transaction: it repeats the preview's overlap and identity-rule checks
+  against committed imports and refuses a stale preview (`StalePreview`, 409 `PREVIEW_STALE`);
+  `statement-summary.ts` is the sealed statement summary's schema (version
   3; `ROW_IDENTITY_SINCE` names the version each format's identities date from, and a file for
   an account holding an import staged under an earlier one is refused until that is rolled
   back); `upload.ts` the size limits, bounded body read, gzip inflation, and the line cap
@@ -320,7 +342,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
     (`scripts/import-snowball.ts`; offline without `--user`). The loader checks the whole
     account: Snowball rows of an earlier run that this run would not write, another source's
     rows inside the file's period, and the file's holdings at `supersededThrough` against the
-    ledger's each refuse the run.
+    ledger's each refuse the run. The reader checks listed instruments with
+    `checkInstrumentIdentity`, refuses a purchase costing 0.00 after rounding and a blank
+    `FeeTax` on a trade or dividend, and computes products at full precision. One export per
+    account (a documented limit).
   - `src/lib/import/aviva-contract-note.ts` and `aviva-contract-note-load.ts`: Aviva trade
     confirmations (`pdftotext` text) or a transcribed transaction history, for months no yearly
     statement covers; each trade is matched against the plan's ledger rows through the vault
@@ -328,7 +353,13 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
     a committed statement tying the plan to the account, matches by order reference first and
     then by fund, side, units, and value, records which row answered for which order so one
     row never answers for two, refuses an ambiguous match, and requires a named switch to be
-    whole across the files and the ledger.
+    whole across the files and the ledger. A run that finds a match no earlier run recorded
+    commits a batch with no rows holding the order-to-row record, and the recheck compares
+    those pairs. A value its source stated (a yearly statement's) must equal the consideration;
+    only a value rebuilt from a rounded price keeps price slack. One order-reference grammar
+    (`ORDER_REFERENCE_PATTERN`) serves confirmations, the history, and the loader.
+  - `src/lib/import/corrections.ts` and `corrections-load.ts`: manual correction batches; the
+    check (account, rows new, instruments) runs again inside the commit.
   - `src/lib/import/storable.ts`: `unstorableFields` checks every derived figure against
     `numeric(36,12)` before a script-only loader stores anything.
   - `src/lib/import/internal-cash.ts`: a pension's cash legs for a source without a cash
@@ -347,7 +378,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`LoaderCommitRefused`). `commitImportBatch` in `ingestion.ts` takes `expect` (`ALL_NEW` or
   `NEW_OR_DUPLICATE`): a row that classifies otherwise at commit throws `CommitRefused` and
   writes nothing; `commitImportBatches` commits several staged batches in one transaction with
-  `before` and `after` checks.
+  `before` and `after` checks. A run's batches name the run in their stored input's metadata
+  (`LOADER_GROUP_KEY`); `commitImportBatch` refuses them and `commitImportBatches` commits only
+  its `loaderGroup`'s, so only the run commits them (discarding still works).
+  `rowsNoLongerWritten` refuses a run while the account holds rows of a source's covered period
+  that the files no longer write (Schwab, Hargreaves Lansdown, and Aviva statements; Snowball
+  has its own version).
 - `src/lib/import/statement-cli.ts`: the logic of `scripts/import-statement.ts`
   (`importStatementFiles`). Files commit one at a time under `NEW_OR_DUPLICATE`; it exits
   non-zero on a check that could not commit, and withholds figures without `--show-figures`.
@@ -373,7 +409,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `analytics/shared/TransferNotice.tsx` the "to review" notice;
   `scripts/transfer-links.ts` does the same from the host (`list`, `suggest`, `link`,
   `unlink`, `dismiss`; a check unless `--commit`; `suggest --commit` links every preferred pair
-  in chunks). Scripts print a caught error through `operatorErrorText`
+  in chunks; `list` lists no suggestions, and `loadTransferSection` takes separate `linkLimit`
+  and `suggestionLimit`). Scripts print a caught error through `operatorErrorText`
   (`src/lib/script-errors.ts`): a fixed message for a usage mistake, a failed unlock, or a
   refusal, and `safeError` for anything else. `applyOwnTransfers` in
   `src/lib/analytics/services/load.ts` is the one place a linked pair comes off money in and
