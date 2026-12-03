@@ -162,10 +162,10 @@ const zSuggestion = z
 
 const zTransferSummary = z
   .object({
-    recorded: z.number().int().nonnegative(),
-    applied: z.number().int().nonnegative(),
+    recorded: zInteger().nonnegative(),
+    applied: zInteger().nonnegative(),
     notApplied: z.array(z.object({ linkId: z.string(), problem: z.string() }).strict()),
-    toReview: z.number().int().nonnegative(),
+    toReview: zInteger().nonnegative(),
     suggestions: z.array(zSuggestion)
   })
   .strict();
