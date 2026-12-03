@@ -261,8 +261,9 @@ export async function findInstrumentByIdentity(
       // A strong identifier the catalogue does not know. A symbol held by another instrument is
       // no reason to refuse it: two instruments may share a ticker (two exchanges, or a broker that
       // reused its ticker), and one user's file must not decide what another user can import. The
-      // new instrument is created without the aliases another instrument holds, so a symbol-only
-      // file still resolves to one row; a broker's ticker left off is reported.
+      // new instrument is created without the aliases another instrument holds, so the ticker stays
+      // on one row; a broker's ticker left off is reported, and every ticker left off is marked as
+      // shared (`markSharedTickers`), so a symbol-only file is then refused, not resolved to its first holder.
       const tickers = await brokerTickersHeldElsewhere(prisma, aliasMatches, { strongAliases, strongKeys, contractAliases, contractKeys }, undefined);
       if (tickers.contradictory.length) return { status: "CONTRADICTORY", fields: tickers.contradictory };
       const { unattached } = tickers;

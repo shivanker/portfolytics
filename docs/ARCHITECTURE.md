@@ -382,8 +382,8 @@ serializable instrument resolution as commits. A broker-scoped alias is kept onl
 catalogue broker (aliases are shared rows), and a generic CSV claims none. A strong identifier
 the catalogue does not know creates a new instrument even when its bare symbol belongs to
 another (two instruments may share a ticker, and one user's file must not decide what another
-can import); the new instrument takes only aliases no other instrument holds, so a symbol-only
-file still resolves to one row. A catalogue broker's own ticker (Trading 212's) that belongs to
+can import); the new instrument takes only aliases no other instrument holds, so each alias stays
+on one row (a symbol-only file is then refused as ambiguous, below). A catalogue broker's own ticker (Trading 212's) that belongs to
 another instrument is left off when that instrument is another security by an identifier (it
 holds a different ISIN, CUSIP, or FIGI, or a different contract id of the same broker): the ISIN or
 contract id decides the instrument, the import goes ahead, and the ticker is reported as an
