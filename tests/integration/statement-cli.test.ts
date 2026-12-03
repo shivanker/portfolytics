@@ -6,10 +6,13 @@
  * be committed; warnings and conflicting values are withheld without `showFigures`. Every file is
  * synthetic.
  */
+import fs from "node:fs";
+import path from "node:path";
 import { ImportBatchStatus, PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { importStatementFiles, maskFigures, warningKind, type StatementCliOptions } from "@/lib/import/statement-cli";
-import type { AccountRequest } from "@/lib/import/statements";
+import { previewStatementUpload, type AccountRequest } from "@/lib/import/statements";
+import { commitImportBatch } from "@/lib/ledger/ingestion";
 import { getValuationState } from "@/lib/valuation/persist";
 import type { VaultContext } from "@/lib/vault/context";
 import { listAccounts } from "@/lib/vault/repos/accounts";
@@ -31,6 +34,9 @@ const csv = (...rows: string[]) => ["Date,Action,Amount,Currency,Reference", ...
 const JANUARY = csv("2025-01-02,Deposit,100,GBP,R-1", "2025-01-03,Deposit,50,GBP,R-2");
 const FEBRUARY = csv("2025-02-03,Deposit,70,GBP,R-3");
 const MARCH = csv("2025-03-03,Deposit,30,GBP,R-4");
+const ibkrFixture = (name: string) => fs.readFileSync(path.join(process.cwd(), "tests/fixtures/statements", name), "utf8");
+const IBKR_Q1 = ibkrFixture("ibkr-2025-q1.csv");
+const IBKR_FEB_JUN = ibkrFixture("ibkr-2025-feb-jun.csv");
 const NEW_ACCOUNT: AccountRequest = { mode: "new", institutionSlug: "manual", name: "Synthetic cash", currency: "GBP", accountNumber: "SYN-1" };
 
 function options(overrides: Partial<StatementCliOptions> = {}): StatementCliOptions {
@@ -169,5 +175,39 @@ describe.sequential("importing statement files from the command line", () => {
     expect(shown.lines.some((line) => line.startsWith("  warning:  You uploaded this exact file before"))).toBe(true);
     // A check writes nothing.
     expect((await amounts(vault)).sort()).toEqual(["100", "50"]);
+  });
+
+  it("withholds the figures a held-out row's reason quotes without figures, and prints them with", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "cli-held-out@example.com" });
+    // A purchase of 20 at 200 whose proceeds are 3,987.65: the reason quotes both figures.
+    const statement = IBKR_Q1.replace('XMPL,"2025-01-08, 10:30:00",20,200,201,-4000,-1,4001,0,20,O', 'XMPL,"2025-01-08, 10:30:00",20,200,201,-3987.65,-1,3988.65,0,20,O');
+    expect(statement).not.toBe(IBKR_Q1);
+
+    const withheld = await run(prisma, vault, [["q1.csv", statement]], { commit: false, account: null });
+    const heldOut = withheld.lines.filter((line) => line.startsWith("    held out"));
+    expect(heldOut.some((line) => line.includes("are not the quantity times the price"))).toBe(true);
+    expect(withheld.lines.join("\n")).not.toMatch(/3987\.65|3,987/);
+
+    const shown = await run(prisma, vault, [["q1.csv", statement]], { commit: false, account: null, showFigures: true });
+    expect(shown.lines.some((line) => line.includes("the proceeds -3987.65 are not the quantity times the price (-4000)"))).toBe(true);
+  });
+
+  it("stops when a statement for an overlapping period commits between the preview and the commit, so a period total is never counted twice", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "cli-overlap@example.com" });
+    const racing = racingClient(prisma);
+    // After February to June is previewed (its total staged, as nothing overlaps it yet), the first quarter commits.
+    racing.beforeNextCommit(async () => {
+      const q1 = await previewStatementUpload(prisma, vault, { content: IBKR_Q1, fileName: "q1.csv" });
+      await commitImportBatch(prisma, vault, q1.id);
+    });
+
+    const { result, lines } = await run(racing.client, vault, [["feb-jun.csv", IBKR_FEB_JUN]], { account: null });
+    expect(racing.fired).toBe(1);
+    expect(result.exitCode).toBe(1);
+    expect(result.committed).toEqual([]);
+    expect(lines.some((line) => line.startsWith("  NOT committed: the ledger changed since the preview: Since this preview, a statement of this account for an overlapping period was committed (2025-01-01 to 2025-03-31)"))).toBe(true);
+    // Only the first quarter's rows, with its one total; the refused preview was discarded.
+    expect((await listLedger(prisma, vault)).filter((tx) => tx.description?.startsWith("Sales Tax"))).toHaveLength(1);
+    expect((await listImportBatches(prisma, vault)).filter((batch) => batch.status === ImportBatchStatus.STAGED)).toEqual([]);
   });
 });

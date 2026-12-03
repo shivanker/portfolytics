@@ -11,7 +11,7 @@ import { previewStatementUpload } from "@/lib/import/statements";
 import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { JsonValue } from "@/lib/vault/repos/json";
-import { getImportBatch } from "@/lib/vault/repos/import-batches";
+import { getImportBatch, markImportCommitted } from "@/lib/vault/repos/import-batches";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { runReconciliation } from "@/lib/ledger/reconciliation";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -222,7 +222,8 @@ describe("Interactive Brokers options, funds, and renamed tickers", () => {
     const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "ibkr-statement", content: "an older statement" });
     const summary = { ...readStatementSummary((await getImportBatch(prisma, vault, first.id))!.statement)!, version: 2 as const, evidence: [] };
     const old = await createImportPreview({ prisma, vault, filename: "old.csv", rawPayloadId: raw.id, provider: "ibkr-statement", source: TransactionSource.CSV, transactions: [], statement: summary as unknown as JsonValue });
-    await commitImportBatch(prisma, vault, old.id);
+    // Committed by the earlier code: today's commit refuses a batch staged under earlier rules.
+    await markImportCommitted(prisma, vault, old.id, { insertedCount: 0, duplicateCount: 0, conflictCount: 0, errorCount: 0 });
 
     await expect(upload(second(), "second.csv")).rejects.toMatchObject({ status: 409, message: expect.stringContaining("made before the importer changed how it identifies rows (old.csv)") });
     await rollbackImportBatch(prisma, vault, old.id);

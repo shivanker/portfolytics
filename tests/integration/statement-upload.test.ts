@@ -10,7 +10,8 @@ import { gzipSync } from "node:zlib";
 import { ImportBatchStatus, PrismaClient, RawPayloadKind, ReplayStatus, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Decimal } from "@/lib/decimal";
-import { readStatementSummary, type StatementSummary } from "@/lib/import/statement-summary";
+import { getFormat } from "@/lib/import/formats";
+import { readStatementSummary, STATEMENT_SUMMARY_VERSION, type StatementSummary } from "@/lib/import/statement-summary";
 import { previewStatementUpload, replayStoredUpload, type StatementUpload } from "@/lib/import/statements";
 import { inflateUpload } from "@/lib/import/upload";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -22,7 +23,7 @@ import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey, listAccounts } from "@/lib/vault/repos/accounts";
 import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
-import { getImportBatch, getImportBatchWithRows } from "@/lib/vault/repos/import-batches";
+import { getImportBatch, getImportBatchWithRows, markImportCommitted } from "@/lib/vault/repos/import-batches";
 import type { JsonValue } from "@/lib/vault/repos/json";
 import { getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
@@ -404,7 +405,7 @@ describe("the evidence rule", () => {
   async function stage(evidence: StatementSummary["evidence"], content = "synthetic statement") {
     const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "rule-test", content });
     const summary: StatementSummary = {
-      version: 1,
+      version: STATEMENT_SUMMARY_VERSION,
       format: "generic-csv",
       options: { account: null, accountType: null },
       period: null,
@@ -612,7 +613,8 @@ describe("a preview promises exactly what its commit does (review 2, finding 4)"
     const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "generic-csv", content: "an older upload" });
     const summary = { ...(await summaryOf(first.id)), version: 1 as const, evidence: [] };
     const old = await createImportPreview({ prisma, vault, filename: "old.csv", rawPayloadId: raw.id, provider: "generic-csv", source: TransactionSource.CSV, transactions: [], statement: summary as unknown as JsonValue });
-    await commitImportBatch(prisma, vault, old.id);
+    // Committed by the earlier code: today's commit refuses a batch staged under earlier rules.
+    await markImportCommitted(prisma, vault, old.id, { insertedCount: 0, duplicateCount: 0, conflictCount: 0, errorCount: 0 });
 
     const payloads = await prisma.rawPayload.count({ where: { userId: vault.userId } });
     await expect(upload(GENERIC, "again.csv", { account: { mode: "existing", accountId: account.id } })).rejects.toMatchObject({
@@ -734,5 +736,100 @@ describe("discarding a staged upload (WP9)", () => {
     const stranger = await freshUser();
     await expect(discardStagedImportBatch(prisma, stranger, staged.id)).rejects.toMatchObject({ status: 404 });
     expect((await getImportBatch(prisma, vault, staged.id))!.status).toBe(ImportBatchStatus.STAGED);
+  });
+});
+
+describe("a commit checks again what its preview decided against the other imports", () => {
+  const salesTaxRows = async () => (await listLedger(prisma, vault)).filter((tx) => tx.description?.startsWith("Sales Tax")).length;
+  const stale = { status: 409, code: "PREVIEW_STALE" };
+
+  it("refuses a period total when a statement for an overlapping period committed after its preview, and writes nothing", async () => {
+    // Both previews are staged before either commits: neither sees the other, so both stage their total.
+    const first = await upload(Q1, "q1.csv");
+    const later = await upload(FEB_JUN, "feb-jun.csv");
+    expect(later.counts.heldOut).toBe(0);
+    expect((await summaryOf(later.id)).stagedPeriodTotals).toBe(1);
+    await commitImportBatch(prisma, vault, first.id);
+    const rows = await countTransactions(prisma, vault);
+
+    await expect(commitImportBatch(prisma, vault, later.id, { acceptSelfCheckFailure: true })).rejects.toMatchObject({
+      ...stale,
+      message: expect.stringContaining("a statement of this account for an overlapping period was committed (2025-01-01 to 2025-03-31)")
+    });
+    expect(await countTransactions(prisma, vault)).toBe(rows);
+    expect((await getImportBatch(prisma, vault, later.id))?.status).toBe(ImportBatchStatus.STAGED);
+    expect(await listSnapshotSets(prisma, vault)).toHaveLength(1);
+
+    // A fresh preview holds the total out, and commits.
+    await discardStagedImportBatch(prisma, vault, later.id);
+    const fresh = await upload(FEB_JUN, "feb-jun.csv");
+    expect(fresh.counts.heldOut).toBe(1);
+    await commitImportBatch(prisma, vault, fresh.id, { acceptSelfCheckFailure: true });
+    expect(await salesTaxRows()).toBe(1);
+  });
+
+  it("lets only one of two overlapping previews committed at once count its period total", async () => {
+    const first = await upload(Q1, "q1.csv");
+    const later = await upload(FEB_JUN, "feb-jun.csv");
+    const outcomes = await Promise.allSettled([commitImportBatch(prisma, vault, first.id), commitImportBatch(prisma, vault, later.id)]);
+
+    expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
+    const [refused] = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+    expect(refused.reason).toMatchObject(stale);
+    expect(await salesTaxRows()).toBe(1);
+  });
+
+  it("refuses a preview that held its total out once the overlapping statement has been rolled back", async () => {
+    const first = await upload(Q1, "q1.csv");
+    await commitImportBatch(prisma, vault, first.id);
+    const later = await upload(FEB_JUN, "feb-jun.csv");
+    expect(later.counts.heldOut).toBe(1);
+    await rollbackImportBatch(prisma, vault, first.id);
+
+    await expect(commitImportBatch(prisma, vault, later.id, { acceptSelfCheckFailure: true })).rejects.toMatchObject({
+      ...stale,
+      message: expect.stringContaining("was rolled back")
+    });
+    expect(await countTransactions(prisma, vault)).toBe(0);
+  });
+
+  it("counts the period totals a batch staged before the summary recorded them by the rows the reader marked", async () => {
+    const first = await upload(Q1, "q1.csv");
+    const preview = await upload(FEB_JUN, "feb-jun.csv");
+    const { stagedPeriodTotals: _recorded, ...summary } = { ...(await summaryOf(preview.id)), evidence: [] };
+    await discardStagedImportBatch(prisma, vault, preview.id);
+    const parsed = getFormat("ibkr-activity-statement")!.parse(FEB_JUN, {});
+    const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "ibkr-statement", content: "a statement staged by the earlier code" });
+    const older = await createImportPreview({ prisma, vault, filename: "feb-jun.csv", rawPayloadId: raw.id, provider: "ibkr-statement", source: TransactionSource.CSV, transactions: parsed.transactions, statement: summary as unknown as JsonValue });
+    await commitImportBatch(prisma, vault, first.id);
+
+    await expect(commitImportBatch(prisma, vault, older.id, { acceptSelfCheckFailure: true })).rejects.toMatchObject(stale);
+    expect(await salesTaxRows()).toBe(1);
+  });
+
+  it("refuses a preview staged under earlier identity rules, and a preview whose account gained an import made under them", async () => {
+    const current = await upload(Q1, "q1.csv");
+    const summary = await summaryOf(current.id);
+    const staleRaw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "ibkr-statement", content: "a statement staged under the earlier rules" });
+    const earlier = await createImportPreview({
+      prisma,
+      vault,
+      filename: "old.csv",
+      rawPayloadId: staleRaw.id,
+      provider: "ibkr-statement",
+      source: TransactionSource.CSV,
+      transactions: [],
+      statement: { ...summary, version: 2, evidence: [] } as unknown as JsonValue
+    });
+
+    // A batch staged under the earlier rules does not commit today.
+    await expect(commitImportBatch(prisma, vault, earlier.id)).rejects.toMatchObject({ ...stale, message: expect.stringContaining("before the importer changed how it identifies rows") });
+
+    // Committed by the earlier code after the current preview was staged: the current one is refused until it is rolled back.
+    await markImportCommitted(prisma, vault, earlier.id, { insertedCount: 0, duplicateCount: 0, conflictCount: 0, errorCount: 0 });
+    await expect(commitImportBatch(prisma, vault, current.id)).rejects.toMatchObject({ ...stale, message: expect.stringContaining("(old.csv)") });
+    expect(await countTransactions(prisma, vault)).toBe(0);
+    await rollbackImportBatch(prisma, vault, earlier.id);
+    await expect(commitImportBatch(prisma, vault, current.id)).resolves.toMatchObject({ insertedCount: 13 });
   });
 });
