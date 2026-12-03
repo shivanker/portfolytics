@@ -141,7 +141,8 @@ fetches.
   (an estimate, with an issue), never from the link.
 - A listing's quote currency is the provider's answer or an admin's statement, never one inferred
   from a user's trades: a listing whose provider states no currency is not linked automatically,
-  so no user's trade currency reaches a shared row.
+  so no user's trade currency reaches a shared row. One an earlier build inferred
+  (`currencyInferred` true) is cleared by the next market-data refresh.
 - Every free-text and JSON field of a shared model records its source in the vault manifest
   (provider, operator, statement, system, or a shared need); none may be derived from one user's
   private data.

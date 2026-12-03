@@ -180,6 +180,20 @@ padded row. If another instrument holds it, the catalogue already has that secur
 deploy until the two are reconciled by hand (there is no merge tool), because the new build would
 keep resolving to one of them. Do this in one transaction, with a backup taken first (section 7).
 
+**Before upgrading a database loaded by an earlier build: listing currencies inferred from trades.**
+An earlier build could store a listing's quote currency from one user's trades
+(`currencyInferred` true). The new build reads that as no currency and its first market-data
+refresh clears it (the closes stay); until then valuation would still read it. Run this read-only
+check against the production database:
+
+```sql
+SELECT id, symbol, "quoteCurrency" FROM "MarketSymbol" WHERE "currencyInferred" = true;
+```
+
+No rows: deploy. For each row, deploy and let the scheduled refresh (or `scripts/market-data.ts
+refresh`) clear it; if the provider still states no currency, an admin links the instrument again
+stating its currency (`link --currency`), else its holders are valued from ledger prices.
+
 ### Function durations
 
 All functions run on Fluid compute. The Hobby limit is 300 s, both the default and the maximum

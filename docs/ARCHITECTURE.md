@@ -921,8 +921,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   (`request_failed`); the run's one FX request did not ask for the currency, because a later
   candidate needed one the first did not (`not_requested`); or no rate lies within
   `FX_MAX_CARRY_DAYS` before the trade's own date (`no_rate_near_date`; rates near the range's
-  start do not count for a later trade, and the cross-check's lookup never carries a rate further).
-  Each of these is retried the next day. A currency the FX provider does not publish
+  start do not count for a later trade, and the cross-check's lookup never carries a rate further);
+  or the answer had a malformed entry for the currency, so none of its rates were used
+  (`malformed_answer`, `wellFormedFxRates` in `fx.ts`). Each of these is retried the next day, and
+  makes the comparison incomplete for the kept-link rule below. A currency the FX provider does not publish
   (`not_published`) is not a failure, and the link is re-checked weekly. The run makes at most one
   FX request, made the first time a candidate needs a conversion it cannot make from stored rates.
   Otherwise a `RESOLVED_UNVERIFIED` link is re-checked after seven days (a later trade may now
@@ -938,7 +940,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   rejects it); or the accepted candidate differs from the stored one, the comparison was
   incomplete, and the stored listing was not rejected (the winner may have won only because
   another candidate, the stored one included, could not be compared). The retry day is the next
-  day when the comparison was incomplete.
+  day when the comparison was incomplete. The report's row for a kept link shows the kept link
+  (its status, method, listing, the listing's currency, and this run's check of that listing when
+  it was tried); a different listing accepted but not published is reported apart
+  (`LinkResolutionResult.evaluated`), and the CLI lists it below the table.
 - **Links written before revisions existed are re-checked once.** An automatic link at revision 0
   whose instrument's ISIN or FIGI is known only as a canonical alias (so its resolution could not
   have used it) is due once (`dueForResolution` in `resolution.ts`, the rule both
@@ -955,11 +960,19 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `markMarketLinkDue` do the same), and publishes only when the revision is the one read (or no
   link exists when none was read), the catalogue's ISIN and FIGI for the instrument (column or
   canonical alias) are those the resolution used, and, for a candidate read in the currency the
-  listing recorded, that currency is still the stored provider currency. Otherwise nothing is
+  listing recorded, the listing's currency fields (`quoteCurrency`, `providerCurrencyRaw`,
+  `currencyInferred`) are still those the check read (`sameListingCurrency` in `store.ts`). Otherwise nothing is
   published for that instrument (`written: false`, `publication: "skipped"`). Either way the
   user's need is recorded, and needs are only ever lowered (`lowerInstrumentNeed` in `needs.ts`),
   so an import that lowered one meanwhile keeps its year. A manual link lowers the need the same
-  way. The report counts `published`, `kept`, and `publicationSkipped` beside the statuses; the
+  way. A manual link (`setManualMarketLink`) publishes only over the revision it read before its
+  provider request, and, when the chart stated no currency, only while the listing's currency
+  fields are those its check read (the listing row is created if missing and locked `FOR UPDATE`
+  after the link); otherwise it is refused with 409 and nothing is written, so a decision or a
+  provider's currency recorded meanwhile stays, and the admin runs it again. Its stated currency
+  must be a three-letter code (`isCurrencyCode` after `normalizeQuoteCurrency`; `GBp` reads as
+  `GBX`), checked before any request, so the CLI and the route share the check. The report counts
+  `published`, `kept`, and `publicationSkipped` beside the statuses; the
   refresh's `linksResolved` and `linksUnresolved` count only written outcomes, and the CLI shows a
   WRITTEN column and lists the outcomes it did not publish.
 - **Market facts carry the catalogue's identifiers.** `loadUserInstrumentFacts` adds to each
@@ -1020,7 +1033,12 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   it from that start: the provider began publishing it later, and re-asking on every run would
   refetch the whole history each time. An answer with malformed entries (the Frankfurter parser
   counts each entry that is not a positive rate of a requested currency on a date) is incomplete:
-  its rows are stored, but it covers nothing and the range is asked for again. A currency a
+  it covers nothing, and fail-closed, each currency a malformed entry may belong to
+  (`malformedQuotes`: its own currency, or every requested one for an entry that names none of
+  them) stores none of that answer's rates (`wellFormedFxRates`), so its range stays unfilled and
+  is asked for again on the next run, and preparation does not report the rates complete
+  (`fxFillPending`). Such a currency is neither covered nor omitted. Rates of the answer's other
+  currencies are stored. A currency a
   complete full answer omitted is not asked for the full range again until
   `FX_OMITTED_RECHECK_DAYS` (seven) have passed, a bounded recheck; incremental requests keep
   asking for it, so an answer that starts to carry it shows up. A need earlier than any full fetch
@@ -1037,10 +1055,15 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   provider currency on a listing that records none is not accepted (`no_currency`: the provider
   stated no quote currency, and the listing records none a provider stated); an admin can link it
   by stating its currency (`scripts/market-data.ts link --currency`, `currency` in the route's
-  body), which is stored as an admin's statement (`currencyInferred` true, no provider text) and
-  refused when the provider states another. Storage (`writeListingFetch`) changes the currency
-  fields only with a provider's answer or an admin's statement: a refresh whose answer has no
-  currency leaves them as they are. A resolution that read a candidate in the listing's recorded
+  body), which is stored as an admin's statement (no provider text and `currencyInferred` false;
+  `listingCurrencyOrigin` in `store.ts` tells the three apart) and refused when the provider
+  states another. Storage (`writeListingFetch`) changes the currency fields only with a provider's
+  answer or an admin's statement: a refresh whose answer has no currency leaves them as they are.
+  No current code writes `currencyInferred` true: it marks a currency an earlier build inferred
+  from one user's trades, which every refresh run clears before anything else
+  (`clearTradeInferredCurrency`, `refreshMarketData`; the closes stay and `lastChangedAt` moves),
+  so valuation reads no closes in it (`LISTING_HAS_NO_CURRENCY`) until a provider or an admin
+  states one. Resolution never relies on such a currency (`candidateCurrency`). A resolution that read a candidate in the listing's recorded
   currency does not publish if that currency changed before its transaction (see publication
   above).
 - **One shared link per instrument.** The first resolving user's trades choose among listings
