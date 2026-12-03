@@ -25,7 +25,7 @@
  * Without --user this checks the files against themselves and the profile and touches no
  * database. With --user it also checks them against the ledger, read-only; with --commit it
  * stores the profile and each file's exact text as raw payloads and commits one batch for the
- * opening and one per file, oldest first, then compares the ledger's units and cash for the
+ * opening and one per file, oldest first, all in one transaction (all or nothing), then compares the ledger's units and cash for the
  * account with the closing. It refuses while anything fails to add up, a fund is missing from
  * the profile, the account holds rows from another source in the period, or a row conflicts
  * with the ledger. Re-running, or running on a newer export with a newer closing, imports only

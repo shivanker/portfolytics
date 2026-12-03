@@ -18,7 +18,7 @@
  * Without --user this checks the statements against themselves and each other and touches no
  * database. With --user it also checks them against the ledger, read-only; with --commit it
  * stores each statement's exact text as a raw payload and commits one batch per statement,
- * oldest first, then compares the ledger's units and cash for the account with the last
+ * oldest first, all in one transaction (all or nothing), then compares the ledger's units and cash for the account with the last
  * statement. It refuses to go further unless every statement adds up to its own summary, the
  * statements cover the plan without a gap from its opening, every fund has a name in the
  * profile, the account holds no rows from another source in the period, and no row conflicts

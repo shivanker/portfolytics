@@ -25,7 +25,8 @@
  *   - with --user, also checks against that user's ledger, read-only: the stored account, the
  *     instrument catalogue, and every row's identity (a row that conflicts with the ledger stops it);
  *   - with --user and --commit, stores each exact file as a raw occurrence before its rows, commits
- *     one batch per file with rows the ledger lacks, compares the ledger's holdings and cash for the
+ *     one batch per file with rows the ledger lacks (all in one transaction, after the ledger check
+ *     runs again inside it: all or nothing), compares the ledger's holdings and cash for the
  *     account with `expected`, and rebuilds the valuation.
  * Re-running, or running on a newer export, imports only rows the ledger lacks. Undo a batch with
  * scripts/rollback-import-batch.ts.
