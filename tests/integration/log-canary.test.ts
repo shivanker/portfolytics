@@ -128,6 +128,7 @@ import { proxy } from "@/proxy";
 import { deriveVaultKeys, type VaultKeys } from "@/lib/vault/crypto";
 import { VaultContext } from "@/lib/vault/context";
 import { instrumentIndex } from "@/lib/vault/indexes";
+import { seedTransaction } from "./helpers/ledger-seed";
 
 /** A context over the canary user's keys, to compute their instrument token as the server does. */
 function canaryVault(keys: VaultKeys): VaultContext {
@@ -564,6 +565,30 @@ async function run() {
   expect((await route("api/reconciliation/route.ts", "GET")).status).toBe(200);
   expect((await route("api/transactions/route.ts", "GET")).status).toBe(200);
   expect((await route("api/holdings/route.ts", "GET")).status).toBe(200);
+  // Transfers between the user's accounts: a withdrawal from the upload's account matching the
+  // statement's deposit is suggested on the Reconciliation page, approved, approved again
+  // (refused), unlinked, and dismissed; a malformed body and an unknown link are refused.
+  const statementAccount = await db.account.findFirstOrThrow({ where: { userId, id: { not: account.id } }, select: { id: true } });
+  const sent = await seedTransaction(db, canaryVault(keys), {
+    accountId: account.id,
+    type: "WITHDRAWAL",
+    tradeDate: new Date("2024-05-02T20:00:00.000Z"),
+    currency: "GBP",
+    amount: `-${CANARY.statementDeposit}`,
+    description: CANARY.note,
+    dedupKey: `${CANARY.externalId}-transfer`
+  });
+  const arrived = await db.transaction.findFirstOrThrow({ where: { userId, accountId: statementAccount.id, type: "DEPOSIT" }, select: { id: true } });
+  const transferPair = { outTransactionId: sent.id, inTransactionId: arrived.id };
+  outcomes["reconciliation page with a transfer to review"] = await page("reconciliation/page.tsx");
+  expect((await route("api/transfers/route.ts", "POST", { json: { approve: [transferPair] } })).status).toBe(200);
+  outcomes["transfer approved twice"] = (await route("api/transfers/route.ts", "POST", { json: { approve: [transferPair] } })).status;
+  outcomes["transfer body malformed"] = (await route("api/transfers/route.ts", "POST", { text: `{"approve": [{"outTransactionId": "${CANARY.malformed}"` })).status;
+  outcomes["transfer unknown link"] = (await route("api/transfers/route.ts", "POST", { json: { unlink: [randomUUID()] } })).status;
+  const transferLink = await db.transferDecision.findFirstOrThrow({ where: { userId, kind: "LINK" }, select: { id: true } });
+  expect((await route("api/transfers/route.ts", "POST", { json: { unlink: [transferLink.id] } })).status).toBe(200);
+  expect((await route("api/transfers/route.ts", "POST", { json: { dismiss: [transferPair] } })).status).toBe(200);
+  expect(outcomes).toMatchObject({ "reconciliation page with a transfer to review": "ok", "transfer approved twice": 409, "transfer body malformed": 400, "transfer unknown link": 404 });
   // A link on another site: refused before anything is read (review finding 11).
   expect((await route("api/export/route.ts", "GET", { headers: { "sec-fetch-site": "cross-site" } })).status).toBe(403);
   const exported = await route("api/export/route.ts", "GET");
@@ -647,7 +672,8 @@ async function run() {
     ["transactions page", () => page("transactions/page.tsx")],
     ["reconciliation page", () => page("reconciliation/page.tsx")],
     ["settings page", () => page("settings/page.tsx")],
-    ["imports page", () => page("imports/page.tsx")]
+    ["imports page", () => page("imports/page.tsx")],
+    ["transfers route", () => route("api/transfers/route.ts", "POST", { json: { dismiss: [transferPair] } })]
   ];
   for (const [name, read] of readers) {
     failNext(ledgerCall, prismaFailure);

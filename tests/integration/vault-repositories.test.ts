@@ -21,6 +21,7 @@ import { deleteClassification, getClassification, listClassifications, saveClass
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
+import { deleteTransferDecisions, deleteTransferDecisionsOfAccount, insertTransferDismissals, insertTransferLinks, listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 import { fingerprintIndex } from "@/lib/vault/indexes";
 import { claimBuildLease, readSnapshotBlobs, readSnapshotState, storeBuild } from "@/lib/valuation/snapshot-store";
 import { createVaultUser } from "./helpers/vault-user";
@@ -325,6 +326,42 @@ describe("classification overrides round-trip exactly", () => {
     expect(await deleteClassification(prisma, vault, first)).toBe(true);
     expect(await getClassification(prisma, vault, first)).toBeNull();
     expect(await deleteClassification(prisma, vault, first)).toBe(false);
+  });
+});
+
+describe("transfer decisions round-trip exactly", () => {
+  it("random ends of links and dismissals, listed in order, by kind, and deleted", async () => {
+    const r = rng(53);
+    let ends = 0;
+    const end = (sign: 1 | -1) => {
+      const amount = exactDecimal(r).replace(/^-/, "");
+      ends += 1;
+      return { accountId: `${text(r)}#${ends}`, dedupKey: `${text(r)}:${digits(r, 6)}`, tradeDate: instant(r), currency: pick(r, ["GBP", "USD", "EUR", "GBX"]), amount: new Decimal(sign < 0 && amount !== "0" ? `-${amount}` : amount) };
+    };
+    const links = Array.from({ length: 8 }, () => ({ out: end(-1), in: end(1) }));
+    const dismissals = Array.from({ length: 5 }, () => ({ out: end(-1), in: end(1) }));
+    const linkIds = await insertTransferLinks(prisma, vault, links);
+    const dismissalIds = await insertTransferDismissals(prisma, vault, dismissals);
+    expect(linkIds).toHaveLength(8);
+    expect(dismissalIds).toHaveLength(5);
+    const listed = await listTransferDecisions(prisma, vault);
+    expect(listed.map((d) => d.id)).toEqual([...linkIds, ...dismissalIds]);
+    const expected = [...links.map((p) => ["LINK", p] as const), ...dismissals.map((p) => ["DISMISSAL", p] as const)];
+    listed.forEach((decision, i) => {
+      const [kind, pair] = expected[i];
+      expect(decision.kind).toBe(kind);
+      for (const side of ["out", "in"] as const) {
+        expect({ ...decision[side], amount: decision[side].amount.toString() }).toEqual({ ...pair[side], amount: pair[side].amount.toString() });
+        sameDecimal(decision[side].amount, pair[side].amount.toString());
+      }
+    });
+    expect((await listTransferDecisions(prisma, vault, "DISMISSAL")).map((d) => d.id)).toEqual(dismissalIds);
+    expect(await deleteTransferDecisions(prisma, vault, "DISMISSAL", linkIds)).toBe(0);
+    expect(await deleteTransferDecisions(prisma, vault, "LINK", [linkIds[0], linkIds[0]])).toBe(1);
+    expect(await deleteTransferDecisionsOfAccount(prisma, vault, links[1].in.accountId)).toBe(1);
+    expect((await listTransferDecisions(prisma, vault, "LINK")).map((d) => d.id)).toEqual(linkIds.slice(2));
+    await deleteTransferDecisions(prisma, vault, "LINK", linkIds);
+    await deleteTransferDecisions(prisma, vault, "DISMISSAL", dismissalIds);
   });
 });
 

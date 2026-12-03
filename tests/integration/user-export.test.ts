@@ -100,6 +100,7 @@ describe("the user's export", () => {
     expect(exported.reconciliationRuns).toHaveLength(1);
     expect(exported.reconciliationRuns[0].items.every((item: { brokerSnapshotSetId: string | null }) => item.brokerSnapshotSetId === exported.brokerEvidence[0].id)).toBe(true);
     expect(exported.classificationOverrides).toEqual([expect.objectContaining({ sector: "ENERGY" })]);
+    expect(exported.transferDecisions).toEqual([]); // filled in tests/integration/own-transfers.test.ts
     expect(exported.instruments.map((i: { isin: string }) => i.isin)).toEqual(["XS0EXPORT000"]);
   });
 

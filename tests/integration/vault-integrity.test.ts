@@ -26,6 +26,8 @@ import { CLASSIFICATION_PAYLOAD, getClassification, listClassifications, saveCla
 import { createReconciliationRun, latestReconciliationRun, listReconciliationRuns, RECONCILIATION_RUN_PAYLOAD } from "@/lib/vault/repos/reconciliation-runs";
 import { getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, listLedger, TRANSACTION_PAYLOAD } from "@/lib/vault/repos/transactions";
+import { deleteTransferDecisions, insertTransferDismissals, insertTransferLinks, listTransferDecisions, TRANSFER_DECISION_PAYLOAD, TransferRowTakenError } from "@/lib/vault/repos/transfer-decisions";
+import { D } from "@/lib/decimal";
 import { openColumn, VaultIntegrityError } from "@/lib/vault/rows";
 import { rebuildValuation } from "@/lib/valuation/persist";
 import { openSnapshot, readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
@@ -353,6 +355,53 @@ describe("classification overrides", () => {
     await expectIntegrity(listClassifications(prisma, alice.vault), "instrumentIndex");
     await prisma.userInstrumentClassification.update({ where: { id: r1.id }, data: { instrumentIndex: r1.instrumentIndex, payload: r2.payload } });
     await expectCrypto(getClassification(prisma, alice.vault, one.id));
+  });
+});
+
+describe("transfer decisions", () => {
+  const end = (accountId: string, dedupKey: string, amount: string) => ({ accountId, dedupKey, tradeDate: new Date("2024-01-04T12:00:00.000Z"), currency: "GBP", amount: D(amount) });
+  const pair = { out: end("acct-integrity-a", "integrity-out", "-75"), in: end("acct-integrity-b", "integrity-in", "75") };
+
+  it("another user can neither list nor open a decision, and the same rows give unrelated indexes", async () => {
+    const [link] = await insertTransferLinks(prisma, alice.vault, [pair]);
+    await insertTransferLinks(prisma, bob.vault, [pair]);
+    await insertTransferDismissals(prisma, alice.vault, [pair]);
+    await insertTransferDismissals(prisma, bob.vault, [pair]);
+    expect((await listTransferDecisions(prisma, bob.vault)).map((d) => d.id)).not.toContain(link);
+    expect(await deleteTransferDecisions(prisma, bob.vault, "LINK", [link])).toBe(0);
+    const rows = await prisma.transferDecision.findMany({ where: { userId: { in: [alice.id, bob.id] } }, select: { userId: true, kind: true, outEndIndex: true, inEndIndex: true, pairIndex: true } });
+    const of = (userId: string, kind: string) => rows.find((r) => r.userId === userId && r.kind === kind)!;
+    for (const field of ["outEndIndex", "inEndIndex"] as const) expect(of(alice.id, "LINK")[field]).not.toBe(of(bob.id, "LINK")[field]);
+    expect(of(alice.id, "DISMISSAL").pairIndex).not.toBe(of(bob.id, "DISMISSAL").pairIndex);
+    const stored = await prisma.transferDecision.findUniqueOrThrow({ where: { id: link }, select: { payload: true } });
+    expect(() => openColumn(bob.vault, TRANSFER_DECISION_PAYLOAD, { table: "TransferDecision", column: "payload", rowId: link }, stored.payload)).toThrow(VaultCryptoError);
+  });
+
+  it("a payload moved to another decision fails to open, and a changed or swapped index is detected", async () => {
+    const [first, second] = await insertTransferLinks(prisma, alice.vault, [pair, { out: end("acct-integrity-a", "integrity-out-2", "-80"), in: end("acct-integrity-b", "integrity-in-2", "80") }]);
+    const [dismissal] = await insertTransferDismissals(prisma, alice.vault, [pair]);
+    const rows = await prisma.transferDecision.findMany({ where: { userId: alice.id }, select: { id: true, outEndIndex: true, inEndIndex: true, pairIndex: true, payload: true } });
+    const row = (id: string) => rows.find((r) => r.id === id)!;
+    await prisma.transferDecision.update({ where: { id: first }, data: { payload: row(second).payload } });
+    await expectCrypto(listTransferDecisions(prisma, alice.vault));
+    await prisma.transferDecision.update({ where: { id: first }, data: { payload: row(first).payload, outEndIndex: row(first).inEndIndex, inEndIndex: row(first).outEndIndex } });
+    await expectIntegrity(listTransferDecisions(prisma, alice.vault), "outEndIndex");
+    await prisma.transferDecision.update({ where: { id: first }, data: { outEndIndex: row(first).outEndIndex, inEndIndex: "AAAAAAAAAAAAAAAAAAAAAA" } });
+    await expectIntegrity(listTransferDecisions(prisma, alice.vault), "inEndIndex");
+    await prisma.transferDecision.update({ where: { id: first }, data: { inEndIndex: row(first).inEndIndex } });
+    await prisma.transferDecision.update({ where: { id: dismissal }, data: { pairIndex: "AAAAAAAAAAAAAAAAAAAAAA" } });
+    await expectIntegrity(listTransferDecisions(prisma, alice.vault), "pairIndex");
+  });
+
+  it("the database refuses a row as an end of two links, a repeated dismissal, and a decision whose indexes do not fit its kind", async () => {
+    await insertTransferLinks(prisma, alice.vault, [pair]);
+    await expect(insertTransferLinks(prisma, alice.vault, [{ out: pair.out, in: end("acct-integrity-c", "integrity-other", "75") }])).rejects.toBeInstanceOf(TransferRowTakenError);
+    await expect(insertTransferLinks(prisma, alice.vault, [{ out: end("acct-integrity-c", "integrity-other", "-75"), in: pair.in }])).rejects.toBeInstanceOf(TransferRowTakenError);
+    expect(await insertTransferDismissals(prisma, alice.vault, [pair])).toHaveLength(1);
+    expect(await insertTransferDismissals(prisma, alice.vault, [pair])).toHaveLength(0);
+    const [link] = await listTransferDecisions(prisma, alice.vault, "LINK");
+    await expect(prisma.transferDecision.update({ where: { id: link.id }, data: { pairIndex: "AAAAAAAAAAAAAAAAAAAAAA" } })).rejects.toThrow();
+    await expect(prisma.transferDecision.update({ where: { id: link.id }, data: { kind: "DISMISSAL" } })).rejects.toThrow();
   });
 });
 

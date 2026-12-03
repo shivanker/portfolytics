@@ -385,7 +385,9 @@ describe.sequential("transfers between the user's own accounts, against Postgres
   it("deleting an emptied account removes the decisions that name it, and the export holds the user's decisions", async () => {
     const s = await seed();
     await approveSuggested(s.vault);
-    const exported = JSON.parse((await Array.fromAsync(streamUserExport(prisma, s.vault))).join(""));
+    let text = "";
+    for await (const piece of streamUserExport(prisma, s.vault)) text += piece;
+    const exported = JSON.parse(text);
     expect(exported.transferDecisions).toEqual([
       {
         id: expect.any(String),

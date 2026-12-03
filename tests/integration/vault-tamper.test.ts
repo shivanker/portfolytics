@@ -25,6 +25,8 @@ import { getImportBatch, getImportBatchWithRows } from "@/lib/vault/repos/import
 import { getRawPayload } from "@/lib/vault/repos/raw-payloads";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 import { getTransaction } from "@/lib/vault/repos/transactions";
+import { insertTransferLinks, listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
+import { D } from "@/lib/decimal";
 import { VaultIntegrityError } from "@/lib/vault/rows";
 import { seedSnapshotSet } from "./helpers/evidence-seed";
 import { seedAccount } from "./helpers/ledger-seed";
@@ -73,6 +75,7 @@ type Fixture = {
   otherAccountId: string;
   snapshotSetId: string;
   runId: string;
+  transferDecisionId: string;
 };
 
 async function importCsv(vault: VaultContext, durableKey: string) {
@@ -110,6 +113,8 @@ beforeEach(async () => {
   await runReconciliation(prisma, vault);
   const run = (await latestReconciliationRun(prisma, vault))!;
   expect((await rebuildValuation(prisma, vault, { force: true, now: new Date("2024-01-10T12:00:00.000Z") })).status).toBe("BUILT");
+  const end = (accountId: string, dedupKey: string, amount: string) => ({ accountId, dedupKey, tradeDate: new Date("2024-01-04T12:00:00.000Z"), currency: "GBP", amount: D(amount) });
+  const [transferDecisionId] = await insertTransferLinks(prisma, vault, [{ out: end(buy.accountId, "tamper-out", "-50"), in: end(other.id, "tamper-in", "50") }]);
   f = {
     vault,
     userId: user.id,
@@ -121,7 +126,8 @@ beforeEach(async () => {
     transactionId: buy.id,
     otherAccountId: other.id,
     snapshotSetId: set.id,
-    runId: run.id
+    runId: run.id,
+    transferDecisionId
   };
 });
 
@@ -197,6 +203,13 @@ const CASES: Record<string, Record<string, Case>> = {
         await prisma.reconciliationRun.update({ where: { id: f.runId }, data: { asOf: later(row.asOf) } });
       },
       read: () => latestReconciliationRun(prisma, f.vault)
+    }
+  },
+  TransferDecision: {
+    // The check constraint ties the indexes to the kind, so the indexes change with it.
+    kind: {
+      tamper: () => prisma.transferDecision.update({ where: { id: f.transferDecisionId }, data: { kind: "DISMISSAL", outEndIndex: null, inEndIndex: null, pairIndex: "AAAAAAAAAAAAAAAAAAAAAA" } }),
+      read: () => listTransferDecisions(prisma, f.vault)
     }
   },
   ValuationSnapshot: {
