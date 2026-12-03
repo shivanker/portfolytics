@@ -19,7 +19,10 @@ Trade date,Settle date,Reference,Description,Unit cost (p),Quantity,Value (£)
 The file is Latin-1 (its pound sign is not valid UTF-8); the script reads it as such and stores
 that exact text. When the history covers more than the site lets you download at once, download
 consecutive periods and pass every file each time: they may overlap, and a row two files share
-is loaded once.
+is loaded once, but only when both copies state the same thing. A deal reference that two files
+give different dates, settlement, fund, units, price, value, or charge stops the import, and so
+does a cash row whose copies differ in their settlement date; a deal reference repeated within
+one file is a problem too.
 
 Each row becomes one ledger row with the history's own cash:
 
@@ -36,7 +39,9 @@ by exactly a dealing charge in force on the trade date (from the profile), the c
 row's fee and the amount stays the history's value. Any other difference, any reference this
 reader does not know, a fund missing from the profile, a sign that contradicts the deal, or a
 units or price figure the ledger cannot store exactly (more than twelve decimal places) is a
-problem that stops the import; nothing is skipped or repaired. Nothing is a deposit or a
+problem that stops the import; nothing is skipped or repaired. The value column must be headed
+`Value (£)`: a file headed in another currency (`Value ($)`) gives no rows. A figure's thousands
+must be grouped in threes (`1,234.50`); `1,2.00` or `12,34.00` is not a figure. Nothing is a deposit or a
 withdrawal unless the history says so.
 
 ## The profile
@@ -103,8 +108,9 @@ Every amount is a decimal string with at most twelve places.
 states those holdings, and under the rule for shares that arrive without a cash record
 (AGENTS.md "Acquisitions Without A Cash Record") it becomes one `DEPOSIT` of their value
 followed by one `BUY` of each fund, all on the opening date, at that day's price in pence, which
-the profile supplies along with where it came from. Each purchase's value is units times price,
-to the penny; the deposit is their sum. The opening must not be dated after the first row.
+the profile supplies along with where it came from. Each purchase's value is exactly units
+times price (no broker amount stands behind it to round it to); the deposit is their sum. A
+value with more than twelve decimal places is refused rather than rounded. The opening must not be dated after the first row.
 
 **Closing.** The opening plus every row must equal the closing's units for every fund and its
 cash, no fund may go below zero on the way, and no day may end with cash below zero. This is the
@@ -156,6 +162,8 @@ first.
    Rows the ledger already has are recognised and skipped; only the newer rows are added.
 
 A row's identity is its deal reference (`B…`, `S…`) or, for a cash row, its date, kind,
-reference, value, and its count among identical rows that day. Its time within the day comes
-from a fixed block per kind, so a newer export that adds rows to a day already loaded does not
-change the identity of a row already in the ledger.
+reference, value, and its count among identical rows that day. Its time is its trade date, a
+fixed block of minutes for its kind, and that same count in seconds (a deal's count is always
+the first), never its place in the file. So a newer export that adds rows to a day already
+loaded, or lists them in another order, changes neither the identity nor the time of a row
+already in the ledger.

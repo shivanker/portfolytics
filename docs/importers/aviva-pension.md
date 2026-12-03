@@ -28,16 +28,23 @@ real cash record, and the rule for acquisitions without one (AGENTS.md) does not
 | BUY / SELL in the trade table    | `BUY` / `SELL` on the day it was priced, at the statement's unit price |
 | Buy, Buying GBP, Sell cash rows  | none: the cash side of the trades, used to check them |
 
-Trades carry the day they were priced; Aviva posts their cash up to three days later, so the
-ledger's cash can differ from Aviva's by an unsettled trade for a day or two inside a year. At
-each statement's end they agree.
+Trades carry the day they were priced; Aviva posts their cash a few days later, so the ledger's
+cash can differ from Aviva's by an unsettled trade for a few days inside a year. At each
+statement's end they agree. Within one day the rows come in a fixed order whatever order the
+statement prints them in: contributions and transfers in, then interest, sales, purchases, and
+charges, so money that arrives on the day a fund is bought is in the account before the
+purchase.
 
 ## `pdftotext`
 
 A PDF is read with poppler's `pdftotext -layout` (Debian and Ubuntu: `apt install
 poppler-utils`; macOS: `brew install poppler`), which keeps each table row on one line. When it
 is missing the loader stops with "pdftotext is not installed; install poppler-utils to read PDF
-statements". A `.txt` file is taken to be that command's output, so the text can be made on
+statements". The PDF is read once: those bytes are hashed for the record and given to
+`pdftotext` on its standard input, so the text always comes from the file the hash names and a
+file name that begins with a dash is never read as an option. A run that fails, takes more than
+a minute, or writes more than 16 MiB of text stops the loader, and so does a PDF over 32 MiB or
+a text file over 16 MiB. A `.txt` file is taken to be that command's output, so the text can be made on
 another machine (`pdftotext -layout statement.pdf statement.txt`) and passed instead of the PDF.
 Only this loader (and the trade-confirmation loader) uses `pdftotext`; the app never does, and
 its hosting has no such program.
@@ -67,6 +74,11 @@ catalogue's Aviva institution (`src/lib/ledger/institutions.ts`). A synthetic ex
 }
 ```
 
+- `planNumber` names the plan as the statements print it. The older layout prints a suffix
+  after it (`AB1234567-001`) and the newer one does not; the profile may give it with or without
+  the suffix. Rows are named by the number without it, so the same plan's statements in either
+  layout are one plan, and statements that print two different suffixes are refused as two
+  plans.
 - `durableKey` is the account's lasting identity in the ledger (stored as
   `aviva_mymoney:<durableKey>`); never change it once rows are loaded.
 - `institutionName` is accepted and not used; the catalogue's name is shown.
@@ -75,7 +87,7 @@ catalogue's Aviva institution (`src/lib/ledger/institutions.ts`). A synthetic ex
   ISIN, so it gives how that table starts the fund's name. `figi` is optional.
 - `internalCash` may be present; the trade-confirmation loader reads it, and this one ignores it.
 
-A profile describes the owner's accounts, so keep it with the statements in the git-ignored
+A profile describes the account holder's accounts, so keep it with the statements in the git-ignored
 `exports/` directory, never in the repository.
 
 ## Running it
@@ -100,26 +112,38 @@ statements), the staged batches are discarded, and the script says so; run it ag
 ledger's units per fund and cash for the account up to the last statement's end are compared
 with that statement, and the valuation is rebuilt. A statement is skipped as nothing new only
 when every one of its rows is already in the ledger exactly. A re-run with the same files
-imports nothing; adding next year's statement imports only its rows. Undo with `scripts/rollback-import-batch.ts`, newest batch
+imports nothing; adding next year's statement imports only its rows. A row's identity is the
+plan number (without its suffix), its date, kind, fund, units, and value, and its place among
+identical rows; its time is noon on its date, its kind's block of minutes, and that same place
+in seconds. Neither depends on the statement's other rows or their order. Undo with
+`scripts/rollback-import-batch.ts`, newest batch
 first.
 
 ## What is checked
 
 The loader refuses to go further (and with `--commit` writes nothing) unless all of these hold:
 
-- **Each statement adds up.** Its rows equal its summary (payments in, charges, interest), the
-  trades equal their cash rows, units times price gives each trade's and holding's value, and
-  the holdings table adds up to the closing value. Payments out, adjustments, and trade charges
-  are not handled and stop the import. A row the reader does not recognise is a problem, never
-  skipped.
+- **Each statement adds up.** The rows as they will be written equal its summary (payments in,
+  charges, interest), read to every place it prints. Each trade has its own cash row of the same
+  side and amount (and units, where the cash row states them) posted between three days before
+  and seven days after the day it was priced, and each cash row of a trade has its trade; one
+  without the other is a problem. In the older layout each row's running balance must follow
+  from the one before it, from the balance brought forward to the balance carried forward.
+  Units times price gives each trade's and holding's value within what the printed figures'
+  precision explains (a unit in the last place of the units and of the price, and a penny). The
+  holdings table adds up to the closing value. Payments out, adjustments, and trade charges are
+  not handled and stop the import. A row the reader does not recognise is a problem, never
+  skipped, and so is a line with figures inside a contribution or transaction table that is not
+  a row it reads, a heading, or a page footer.
 - **The statements chain.** The first opens at zero (the plan's opening: a statement lists no
   opening holdings, so a later start cannot be checked), each opens on the day after the last
   one closed with the value it closed at (a penny of rounding is allowed), all are of the
   profile's plan, and units and cash carried from the opening equal every statement's holdings.
 - **The profile fits.** `institutionSlug` is `aviva_mymoney`, and every fund has a name.
 - **The ledger's boundary rules.** ISINs have a check digit that agrees, names are security names
-  (printable, at most 120 characters), figures have at most twelve decimal places, and dates are
-  calendar dates (`src/lib/ledger/identifiers.ts`, AGENTS.md "Important Invariants"). Nothing is
+  (printable, at most 120 characters), figures have at most twelve decimal places and their
+  thousands grouped in threes, a trade's value is pounds and pence (not fractions of a penny),
+  and dates are calendar dates (`src/lib/ledger/identifiers.ts`, AGENTS.md "Important Invariants"). Nothing is
   repaired to make it importable.
 - **The ledger agrees** (with `--user`). The stored account matches the profile, the account has
   no rows from another source dated up to the last statement's end (they would be counted on top
