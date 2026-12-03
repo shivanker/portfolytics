@@ -558,6 +558,22 @@ function unfindableInstrumentError() {
   );
 }
 
+/** How many shared-ticker markers the catalogue holds; a commit compares it before and after its resolutions. */
+export async function countSharedTickerMarkers(prisma: Prisma.TransactionClient): Promise<number> {
+  return prisma.instrumentAlias.count({ where: { aliasType: SHARED_TICKER_ALIAS_TYPE } });
+}
+
+/**
+ * Refuses an identity that the catalogue, as it is now, cannot tell apart. For a commit that
+ * resolved an identity naming only a ticker and then, from a later row, learned that the ticker
+ * is shared (a marker written inside the same transaction): the earlier resolution was made
+ * before the marker and a remembered one never looks again.
+ */
+export async function assertIdentityStillResolves(prisma: Prisma.TransactionClient, given: InstrumentIdentity): Promise<void> {
+  const found = await findInstrumentByIdentity(prisma, assertCatalogueIdentity(given));
+  if (found.status === "AMBIGUOUS") throw ambiguousInstrumentError(found.sharedTicker);
+}
+
 export async function resolveInstrument(
   prisma: Prisma.TransactionClient,
   given: InstrumentIdentity | undefined,

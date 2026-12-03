@@ -36,6 +36,8 @@ import {
 } from "@/lib/vault/repos/transactions";
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
 import {
+  assertIdentityStillResolves,
+  countSharedTickerMarkers,
   findInstrumentByIdentity,
   isRetryableInstrumentResolutionError,
   resolveInstrument,
@@ -733,6 +735,7 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
     pendingKeys.clear();
   };
 
+  const sharedTickersBefore = await countSharedTickerMarkers(tx);
   for (const row of staged) {
     if (row.disposition === ImportRowDisposition.INVALID) {
       counts.error += 1;
@@ -828,6 +831,16 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
     if (pending.length >= INSERT_CHUNK) await flush();
   }
   await flush();
+
+  // A row of this commit marked a ticker as shared: every identity resolved here is looked up once
+  // more, because one resolved before the marker (or remembered from before it) may name that
+  // ticker alone. Throwing rolls back the inserts above with the rest of the transaction.
+  if ((await countSharedTickerMarkers(tx)) !== sharedTickersBefore) {
+    for (const key of memo.instruments.keys()) {
+      const identity = JSON.parse(key) as CanonicalTransaction["instrument"] | null;
+      if (identity) await assertIdentityStillResolves(tx, identity);
+    }
+  }
 
   if (options.expect) {
     // Throwing here rolls back the inserts above with the rest of the transaction.
