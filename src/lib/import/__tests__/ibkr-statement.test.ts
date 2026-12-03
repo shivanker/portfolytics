@@ -1022,10 +1022,27 @@ describe("Interactive Brokers instruments without a contract id", () => {
     const result = parse(LINES.filter((line) => line !== ABC_INFO));
 
     expect(result.heldOut.filter((row) => row.section === "Dividends" || row.section === "Withholding Tax").map((row) => row.reason)).toEqual([
-      "The paying instrument (ISIN US0000000001) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included; the row is not imported.",
-      "The paying instrument (ISIN US0000000001) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included; the row is not imported."
+      "The paying instrument (ABC, ISIN US0000000001) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included; the row is not imported.",
+      "The paying instrument (ABC, ISIN US0000000001) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included; the row is not imported."
     ]);
     expect(result.transactions.filter((tx) => tx.description?.includes("Cash Dividend"))).toEqual([]);
+  });
+
+  it("finds a dividend's payer by its ticker when Financial Instrument Information gives a CUSIP or no Security ID", () => {
+    for (const securityId of ["000000AB1", ""]) {
+      const result = parse(replace(ABC_INFO, ABC_INFO.replace(",US0000000001,", `,${securityId},`)));
+      expect(result.heldOut).toEqual([]);
+      const income = result.transactions.filter((tx) => tx.description?.includes("Cash Dividend"));
+      expect(income.map((tx) => [tx.type, tx.instrument?.symbol])).toEqual([
+        [TransactionType.DIVIDEND, "ABC"],
+        [TransactionType.TAX, "ABC"]
+      ]);
+      // The row's identity is as before: it never names the instrument.
+      expect(income.map((tx) => tx.externalId)).toEqual(parse().transactions.filter((tx) => tx.description?.includes("Cash Dividend")).map((tx) => tx.externalId));
+    }
+    // A ticker described with another ISIN is another security: the row is held out.
+    const other = parse(replace(ABC_INFO, ABC_INFO.replace(",US0000000001,", ",US00000QRS05,")));
+    expect(other.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Dividends 1", "Withholding Tax 1"]);
   });
 
   it("holds out a dividend whose description names no instrument", () => {

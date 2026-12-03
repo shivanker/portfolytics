@@ -788,14 +788,17 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
     const sameIsin = [...byId.values()].filter((instrument) => instrument.isin === isin);
     const found =
       sameIsin.find((instrument) => instrument.symbols.includes(ticker)) ?? (sameIsin.length === 1 ? sameIsin[0] : undefined);
-    if (!found) {
-      throw new RowError(
-        sameIsin.length
-          ? `Financial Instrument Information lists more than one instrument with ISIN ${isin} and none as ${ticker.slice(0, 40)}, so which one paid cannot be told`
-          : `The paying instrument (ISIN ${isin}) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included`
-      );
+    if (found) return found.id;
+    if (sameIsin.length) {
+      throw new RowError(`Financial Instrument Information lists more than one instrument with ISIN ${isin} and none as ${ticker.slice(0, 40)}, so which one paid cannot be told`);
     }
-    return found.id;
+    // A stock whose Security ID is blank or a CUSIP is described without its ISIN: the ticker
+    // finds it, when it names one instrument and that instrument states no other ISIN.
+    const byTicker = [...(byName.get(ticker) ?? [])].filter((id) => !isIsin((byId.get(id)?.isin ?? "").trim().toUpperCase()));
+    if (byTicker.length && new Set(byTicker.map(newest)).size === 1) return byTicker[0];
+    throw new RowError(
+      `The paying instrument (${ticker.slice(0, 40)}, ISIN ${isin}) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included`
+    );
   }
 
   const transactions: CanonicalTransaction[] = [];
