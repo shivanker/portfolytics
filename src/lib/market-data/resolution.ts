@@ -181,7 +181,9 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
  *   instrument's own listing (`isOwnListing`: the ledger's ticker, on its exchange when known)
  *   and an own listing passed within `NEAR_TIE_MARGIN` of it, the own listing is taken: between
  *   two venues the trades cannot tell apart, the holding is priced where the ledger says it is
- *   listed, not by whichever close happened to fall nearer.
+ *   listed, not by whichever close happened to fall nearer. Only a listing an identifier
+ *   provider or the file's own symbol gave is preferred this way; one the search alone found
+ *   names no ISIN or share class, so it wins only by agreeing most closely.
  * - Only when none passed, the first unverified candidate (no trade price could be compared
  *   with it) that came from an identifier provider or the file's symbol. A listing the search
  *   alone found is a guess until a trade price confirms it (the search answer names no ISIN,
@@ -202,7 +204,8 @@ export function chooseCandidate(evaluations: CandidateEvaluation[], isOwnListing
   if (best && isOwnListing && !isOwnListing(best.record.symbol)) {
     let own: AcceptedEvaluation | null = null;
     for (const evaluation of evaluations) {
-      if (!evaluation.accepted || evaluation.status !== "RESOLVED" || !isOwnListing(evaluation.record.symbol)) continue;
+      if (!evaluation.accepted || evaluation.status !== "RESOLVED" || evaluation.record.method === "yahoo_isin") continue;
+      if (!isOwnListing(evaluation.record.symbol)) continue;
       if (!nearlyAgree(evaluation.priceCheck, best.priceCheck)) continue;
       if (!own || agreesBetter(evaluation.priceCheck, own.priceCheck)) own = evaluation;
     }

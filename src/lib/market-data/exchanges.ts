@@ -178,19 +178,23 @@ function ledgerTickerRoot(symbol: string | null | undefined): string | null {
 }
 
 /**
- * Whether a Yahoo symbol is the instrument's own listing: the ledger's ticker, on the ledger's
- * exchange when the instrument has one that maps to a Yahoo suffix. `undefined` when the
+ * Whether a Yahoo symbol is the instrument's own listing: the ledger's whole ticker, share
+ * class included, on the ledger's exchange when the instrument has one that maps to a Yahoo
+ * suffix. A ledger ticker's class separator (`QRS.B`, `QRS B`, `QRS/B`) is compared in Yahoo's
+ * spelling (`QRS-B`), so `QRS` is never the own listing of `QRS.B`. `undefined` when the
  * instrument has no ticker to compare with.
  */
 export function ownListingTest(instrument: { symbol?: string | null; exchange?: string | null }): ((symbol: string) => boolean) | undefined {
-  const root = ledgerTickerRoot(instrument.symbol);
-  if (root === null) return undefined;
-  const exchangeSuffix = yahooSuffixForExchange(instrument.exchange);
+  const ledger = instrument.symbol?.trim().toUpperCase();
+  if (!ledger) return undefined;
+  const ledgerTicker = ledger.replace(/[ ./]+/g, "-");
+  const exchangeSuffix = yahooSuffixForExchange(instrument.exchange)?.toUpperCase();
   return (symbol) => {
-    const dot = symbol.lastIndexOf(".");
-    const ticker = (dot > 0 ? symbol.slice(0, dot) : symbol).toUpperCase();
-    const suffix = dot > 0 ? symbol.slice(dot).toUpperCase() : "";
-    return ticker === root && (exchangeSuffix === undefined || suffix === exchangeSuffix.toUpperCase());
+    const candidate = symbol.trim().toUpperCase();
+    const dot = candidate.lastIndexOf(".");
+    const ticker = dot > 0 ? candidate.slice(0, dot) : candidate;
+    const suffix = dot > 0 ? candidate.slice(dot) : "";
+    return ticker === ledgerTicker && (exchangeSuffix === undefined || suffix === exchangeSuffix);
   };
 }
 

@@ -318,6 +318,11 @@ describe("choosing among candidates", () => {
     const anyVenue = ownListingTest({ symbol: "xyz", exchange: null })!;
     expect([anyVenue("XYZ.L"), anyVenue("XYZ.MI"), anyVenue("XYZ"), anyVenue("XYZU.L")]).toEqual([true, true, true, false]);
     expect(ownListingTest({ symbol: null, exchange: "LSEETF" })).toBeUndefined();
+    // A share class is part of the ticker: the other class is never the own listing.
+    for (const written of ["QRS.B", "QRS B", "qrs/b"]) {
+      const classB = ownListingTest({ symbol: written, exchange: "NYSE" })!;
+      expect([classB("QRS-B"), classB("QRS"), classB("QRS-A"), classB("QRS-B.L")], written).toEqual([true, false, false, false]);
+    }
     // Interactive Brokers' listing-exchange codes map to the venue's suffix.
     expect(["LSEETF", "IBIS2", "AEB", "SBF", "BVME.ETF", "ARCA"].map((code) => yahooSuffixForExchange(code))).toEqual([".L", ".DE", ".AS", ".PA", ".MI", ""]);
 
@@ -331,6 +336,9 @@ describe("choosing among candidates", () => {
     // An own listing that did not pass, or was never verified, is not preferred.
     expect(pick([failed("XYZ.L"), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.001"))])).toBe("XYZ.SW");
     expect(pick([evaluation("XYZ.L", "openfigi_isin", check(null, null, null)), evaluation("XYZ.SW", "openfigi_isin", check("0", "0.001"))])).toBe("XYZ.SW");
+    // A listing only the search found is never preferred; it can still win by being closest.
+    expect(pick([evaluation("XYZ.SW", "openfigi_isin", check("0", "0.0002")), evaluation("XYZ.L", "yahoo_isin", check("0", "0.004"))])).toBe("XYZ.SW");
+    expect(pick([evaluation("XYZ.SW", "openfigi_isin", check("0", "0.004")), evaluation("XYZ.L", "yahoo_isin", check("0", "0.0002"))])).toBe("XYZ.L");
     // Of two own listings (no exchange known), the closer one.
     const pickAny = (list: CandidateEvaluation[]) => chooseCandidate(list, anyVenue)?.record.symbol ?? null;
     expect(pickAny([evaluation("XYZU.L", "openfigi_isin", check("0", "0")), evaluation("XYZ.MI", "openfigi_isin", check("0", "0.004")), evaluation("XYZ.L", "openfigi_isin", check("0", "0.002"))])).toBe("XYZ.L");
