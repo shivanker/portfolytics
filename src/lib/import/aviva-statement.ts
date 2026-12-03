@@ -235,14 +235,9 @@ function compact(line: string): string {
   return line.trim().replace(/\s+/g, " ");
 }
 
-/** The plan number without its suffix, as the rows' identity carries it: "AB1234567-001" -> "AB1234567". */
-export function avivaPlanBase(planNumber: string): string {
-  return planNumber.replace(/-\d{1,4}$/, "");
-}
-
-/** The prefix of every external id this reader writes for a plan. */
+/** The prefix of every external id this reader writes for a plan (its number without a suffix). */
 export function avivaIdPrefix(planNumber: string): string {
-  return `aviva:${avivaPlanBase(planNumber)}:`;
+  return `aviva:${planNumber}:`;
 }
 
 export function parseAvivaStatement(text: string, options: AvivaStatementOptions): AvivaStatementResult {
@@ -670,7 +665,7 @@ export function checkAvivaStatementChain(statements: AvivaStatementResult[]): st
  *
  *   { "account": { "institutionSlug", "institutionName", "durableKey", "name",
  *                  "accountType", "currency" },
- *     "planNumber": "AB1234567" (or with its suffix, "AB1234567-001"),
+ *     "planNumber": "AB1234567" (without the older layout's suffix, "-001"),
  *     "funds": { "<ISIN>": { "name", "figi"?, "statementNames"? } },
  *     "internalCash"?: ... }
  *
@@ -690,7 +685,12 @@ export const avivaProfileSchema = z
         currency: z.string().regex(/^[A-Z]{3}$/)
       })
       .strict(),
-    planNumber: z.string().min(1),
+    planNumber: z
+      .string()
+      .min(1)
+      .refine((value) => !/-\d{1,4}$/.test(value), {
+        message: "give the plan number without its suffix (AB1234567, not AB1234567-001), as the newer statements and the trade confirmations print it"
+      }),
     funds: z.record(
       z.string().regex(/^[A-Z]{2}[0-9A-Z]{9}\d$/),
       z.object({ name: z.string().min(1), figi: z.string().min(1).optional(), statementNames: z.array(z.string().min(1)).optional() }).strict()
@@ -753,11 +753,10 @@ export function checkAvivaStatements(files: AvivaStatementFile[], profile: Aviva
       problems.push(`${file.filename}: ${error instanceof Error ? error.message : "unreadable"}`);
       continue;
     }
-    // The profile may name the plan with or without its suffix; a statement without one (the
-    // newer layout) cannot be told apart by it, and the chain's continuity checks it instead.
-    const [profileBase, profileSuffix] = [avivaPlanBase(profile.planNumber), /-(\d{1,4})$/.exec(profile.planNumber)?.[1] ?? null];
+    // The profile names the plan without its suffix, as the newer layout and the trade
+    // confirmations print it; two suffixes on one number are refused by the chain.
     const { planNumber, planSuffix } = parsed.statement;
-    if (planNumber !== profileBase || (profileSuffix && planSuffix && planSuffix !== profileSuffix)) {
+    if (planNumber !== profile.planNumber) {
       problems.push(`${file.filename} is a statement of plan ${planSuffix ? `${planNumber}-${planSuffix}` : planNumber}, not of ${profile.planNumber}`);
     }
     for (const problem of parsed.problems) problems.push(`${file.filename}: ${problem}`);

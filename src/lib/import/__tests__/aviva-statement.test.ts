@@ -358,11 +358,12 @@ describe("lines inside a transaction table", () => {
 });
 
 describe("the plan number's suffix", () => {
-  const profile = avivaProfileSchema.parse({
+  const written = {
     account: { institutionSlug: "aviva_mymoney", institutionName: "Aviva", durableKey: "main", name: "Pension test", accountType: "PENSION", currency: "GBP" },
-    planNumber: "AB1234567-001",
+    planNumber: "AB1234567",
     funds
-  });
+  };
+  const profile = avivaProfileSchema.parse(written);
   const file = (filename: string, lines: string[]) => ({ filename, text: lines.join("\n"), extraction: { tool: "none (text file)" } });
   const otherSuffix = SECOND.map((line) => line.replace("Account number - AB1234567", "Account number - AB1234567-002"));
 
@@ -373,14 +374,18 @@ describe("the plan number's suffix", () => {
     );
   });
 
-  it("accepts a profile that names the suffix, and refuses a statement printed with another", () => {
+  it("reads the suffix into the evidence and names the rows by the number without it", () => {
+    const parsed = first();
+    expect(parsed.statement).toMatchObject({ planNumber: "AB1234567", planSuffix: "001" });
+    expect(parsed.transactions[0].metadata).toMatchObject({ aviva: { planNumber: "AB1234567-001" } });
     expect(checkAvivaStatements([file("first.txt", FIRST), file("second.txt", SECOND), file("third.txt", THIRD)], profile).problems).toEqual([]);
-    expect(checkAvivaStatements([file("first.txt", FIRST)], { ...profile, planNumber: "AB1234567-002" }).problems).toEqual([
-      "first.txt is a statement of plan AB1234567-001, not of AB1234567-002"
-    ]);
-    // The rows' identity carries the plan number without its suffix, which both layouts print.
-    expect(avivaIdPrefix("AB1234567-001")).toBe("aviva:AB1234567:");
-    expect(first().transactions[0].externalId?.startsWith(avivaIdPrefix(profile.planNumber))).toBe(true);
+    expect(parsed.transactions.every((tx) => tx.externalId?.startsWith(avivaIdPrefix(profile.planNumber)))).toBe(true);
+  });
+
+  it("refuses a profile that names the plan with its suffix, as the trade confirmations never print it", () => {
+    const refused = avivaProfileSchema.safeParse({ ...written, planNumber: "AB1234567-001" });
+    expect(refused.success).toBe(false);
+    expect(refused.error?.issues[0]).toMatchObject({ path: ["planNumber"], message: expect.stringContaining("without its suffix") });
   });
 });
 
