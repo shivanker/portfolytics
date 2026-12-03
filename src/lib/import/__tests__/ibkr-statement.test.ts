@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TransactionSource, TransactionType } from "@prisma/client";
-import { checkIbkrStatementChain, parseIbkrStatement, zonedInstant } from "@/lib/import/ibkr-statement";
+import { checkIbkrStatementChain, NOTHING_TO_CHECK, parseIbkrStatement, zonedInstant } from "@/lib/import/ibkr-statement";
 
 const account = { institutionSlug: "interactive-brokers", durableKey: "num:U0000001", name: "IBKR test", currency: "GBP" };
 
@@ -970,4 +970,139 @@ describe("Interactive Brokers trade identities", () => {
     // Both trades happened before the change, under contract 111, as the earlier statement says.
     expect(ids(changed)).toEqual(ids(before));
   });
+});
+
+describe("Interactive Brokers instruments without a contract id", () => {
+  const ABC_INFO = "Financial Instrument Information,Data,Stocks,ABC,ABC CORP,111,US0000000001,,NASDAQ,1,COMMON,";
+  const NO_CONID = "An instrument in Financial Instrument Information has no contract id, so its rows would take another identity in a statement that states one; the row is not imported.";
+
+  it("holds out every row of a stock whose contract id is blank, so a later statement stating it cannot add the trade again", () => {
+    const blank = parse(replace(ABC_INFO, ABC_INFO.replace(",111,", ",,")));
+
+    expect(blank.heldOut.map((row) => [`${row.section} ${row.row}`, row.reason])).toEqual([
+      ["Trades 1", NO_CONID],
+      ["Trades 3", NO_CONID],
+      ["Dividends 1", NO_CONID],
+      ["Withholding Tax 1", NO_CONID],
+      ["Open Positions 1", NO_CONID]
+    ]);
+    expect(blank.transactions.some((tx) => tx.instrument?.symbol === "ABC")).toBe(false);
+    expect(blank.transactions.some((tx) => tx.externalId?.includes("?ABC"))).toBe(false);
+    expect(blank.openPositions.complete).toBe(false);
+    // The statement that states the contract id imports the trade under its one identity.
+    expect(parse().transactions.find((tx) => tx.type === TransactionType.BUY)?.externalId).toBe("ibkr:U0000001:trade:111:2024-01-04T10:05:00:5:100");
+  });
+
+  it("holds out every row of a fund whose contract id is blank", () => {
+    const fund = [
+      ...withUsdEnding("-1116.125"),
+      "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Trade Date,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code",
+      "Trades,Data,Order,Mutual Funds,USD,FUNDX,2024-02-06,20.5,107.3170732,107.32,-2200,0,2200,O",
+      "Open Positions,Data,Summary,Mutual Funds,USD,FUNDX,20.5,1",
+      ...FUND_INFO.map((line) => line.replace(",333,", ",,"))
+    ];
+    const result = parse(fund);
+
+    expect(result.heldOut.filter((row) => row.reason === NO_CONID).map((row) => `${row.section} ${row.row}`)).toEqual(["Trades 5", "Open Positions 2"]);
+    expect(result.transactions.some((tx) => tx.instrument?.assetType === "fund")).toBe(false);
+  });
+
+  it("holds out the rows of a stock Financial Instrument Information does not describe, and still reports it", () => {
+    const result = parse(LINES.filter((line) => line !== ABC_INFO));
+
+    expect(result.heldOut.map((row) => `${row.section} ${row.row}`)).toEqual(["Trades 1", "Trades 3", "Open Positions 1"]);
+    expect(result.heldOut[0].reason).toBe(
+      "ABC is not described in Financial Instrument Information, so it has no contract id to identify its rows to a later statement; the row is not imported."
+    );
+    expect(result.transactions.some((tx) => tx.type === TransactionType.BUY || tx.type === TransactionType.SELL)).toBe(false);
+    expect(result.problems).toContain("symbol ABC is missing from Financial Instrument Information");
+  });
+});
+
+describe("Interactive Brokers evidence and self-check when rows cannot be read", () => {
+  it("does not store cash as complete when a Cash Report row's currency cannot be read", () => {
+    const result = parse(replace("Cash Report,Data,Ending Cash,USD,1083.875,1083.875,0", "Cash Report,Data,Ending Cash,US$,1083.875,1083.875,0"));
+
+    expect(result.heldOut.map((row) => [`${row.section} ${row.row}`, row.reason])).toEqual([
+      ["Cash Report 8", 'Cash Report Ending Cash: "US$" is not a currency code; the row is not imported.']
+    ]);
+    expect(result.endingCash).toBeNull();
+    expect(result.problems).toContain("1 row of Cash Report could not be read, so the figures it states are not complete");
+    // The base-currency summary is known and restates the blocks: it is not a row that could not be read.
+    expect(parse().heldOut).toEqual([]);
+    expect(parse().endingCash).not.toBeNull();
+  });
+
+  it("does not store positions as complete when an Open Positions row is of a kind not known, and notes the lots", () => {
+    const unknown = parse([...LINES, "Open Positions,Data,Pending,Stocks,USD,ABC,5,1"]);
+    expect(unknown.heldOut.map((row) => [`${row.section} ${row.row}`, row.reason])).toEqual([
+      ["Open Positions 2", 'Open Positions rows of kind "Pending" are not understood by this importer; the row is not imported.']
+    ]);
+    expect(unknown.openPositions).toMatchObject({ complete: false, note: "A position row could not be read, so the position list is not stored as complete evidence." });
+    expect(unknown.problems).toContain("1 row of Open Positions could not be read, so the figures it states are not complete");
+
+    const lots = parse([...LINES, "Open Positions,Data,Lot,Stocks,USD,ABC,12,1"]);
+    expect(lots.heldOut).toEqual([]);
+    expect(lots.openPositions.complete).toBe(true);
+    expect(lots.ignored["Open Positions Lot rows (detail of a Summary row)"]).toBe(1);
+  });
+
+  it("reports that the self-check could not be made when the statement states no cash and no positions", () => {
+    const empty = parse([
+      "Statement,Header,Field Name,Field Value",
+      "Statement,Data,Title,Activity Statement",
+      'Statement,Data,Period,"January 2, 2024 - March 28, 2024"',
+      "Account Information,Header,Field Name,Field Value",
+      "Account Information,Data,Account,U0000001",
+      "Account Information,Data,Base Currency,GBP"
+    ]);
+
+    expect(empty.problems).toEqual([NOTHING_TO_CHECK]);
+    expect(empty.check([]).otherProblems).toEqual([NOTHING_TO_CHECK]);
+    expect(parse().problems).toEqual([]);
+  });
+
+  it("holds out a currency conversion whose commission is not stated in a column that names its currency", () => {
+    const fx = 'Trades,Data,Order,Forex,USD,GBP.USD,"2024-01-04, 10:00:00","-1,000",1.25,,1250,-2,,';
+    const fxHeader = "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,,Proceeds,Comm in GBP,,Code";
+    const reason = 'Trades GBP.USD 2024-01-04, 10:00:00: the conversion\'s commission is not stated in one "Comm in" column that names its currency; the row is not imported.';
+
+    // A Comm/Fee cell names no currency: the commission would otherwise be read as zero.
+    const commFee = parse(replace(fxHeader, fxHeader.replace("Comm in GBP", "Comm/Fee")));
+    expect(commFee.heldOut.map((row) => row.reason)).toEqual([reason]);
+    expect(commFee.transactions.some((tx) => tx.type === TransactionType.FX)).toBe(false);
+
+    const none = parse(replace(fxHeader, fxHeader.replace("Comm in GBP", "Note")));
+    expect(none.heldOut.map((row) => row.reason)).toEqual([reason]);
+
+    expect(parse().transactions.filter((tx) => tx.type === TransactionType.FEE && tx.description?.startsWith("Commission on currency")).map((tx) => tx.amount)).toEqual(["-2"]);
+    expect(LINES).toContain(fx);
+  });
+});
+
+describe("Interactive Brokers identity numbering", () => {
+  it("numbers a long run of identical rows in linear time", () => {
+    const count = 100_000;
+    const deposit = "Deposits & Withdrawals,Data,GBP,2024-01-03,Electronic Fund Transfer,1";
+    const lines = [
+      "Statement,Header,Field Name,Field Value",
+      "Statement,Data,Title,Activity Statement",
+      'Statement,Data,Period,"January 2, 2024 - March 28, 2024"',
+      "Account Information,Header,Field Name,Field Value",
+      "Account Information,Data,Account,U0000001",
+      "Account Information,Data,Base Currency,GBP",
+      "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount",
+      ...Array.from({ length: count }, () => deposit)
+    ];
+    const started = performance.now();
+    const result = parse(lines);
+    const elapsed = performance.now() - started;
+
+    const ids = result.transactions.map((tx) => tx.externalId!);
+    expect(new Set(ids).size).toBe(count);
+    expect(ids[0]).toMatch(/^ibkr:U0000001:cash:GBP:2024-01-03:1:[0-9a-f]{10}$/);
+    expect(ids[count - 1]).toBe(`${ids[0]}#${count}`);
+    // Copying the group for every row took over a minute at this size; appending takes seconds.
+    expect(elapsed).toBeLessThan(20_000);
+  }, 120_000);
 });

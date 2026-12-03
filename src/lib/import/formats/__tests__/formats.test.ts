@@ -588,6 +588,18 @@ describe("Interactive Brokers activity statements through the registry", () => {
     expect(check.figures.find((f) => f.label === "USD")?.ok).toBe(false);
   });
 
+  it("does not pass a self-check that compared nothing: a statement with no cash and no positions could not be checked", () => {
+    const header = IBKR_Q1.split("\n").filter((line) => line.startsWith("Statement,") || line.startsWith("Account Information,")).join("\n");
+    const parsed = format.parse(header, {});
+    const check = parsed.check!(parsed.transactions);
+    expect(check.figures).toEqual([]);
+    expect(check.passed).toBe(false);
+    expect(check.problems).toEqual([
+      "The statement states no cash balances and no positions, so its rows could not be checked against it (the self-check could not be made)"
+    ]);
+    expect(parsed.evidence).toEqual([]);
+  });
+
   it("refuses a statement that covers several accounts", () => {
     const content = IBKR_Q1.replace("Deposits & Withdrawals,Header,Currency,", "Deposits & Withdrawals,Header,Account,Currency,");
     expect(() => format.parse(content, {})).toThrow("This statement covers several accounts. Download one activity statement per account and upload each.");
