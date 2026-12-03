@@ -1147,3 +1147,80 @@ pass; one test changed (zod 4's name for an issue code); no expected figure move
 - Not checked: whether the three Edge Runtime build warnings about `process` predate the
   upgrade; decoding a payload actually stored by the old build (the codec's byte tests and the
   crypto vectors pass unchanged).
+
+## WP12: time-weighted return timing and the ISIN price search (done 2026-12-03)
+
+- **Time-weighted return.** `dayFactor` in `src/lib/analytics/math/twr.ts` is the one
+  daily-return formula: money in counts from the start of its day, money out at the end, and a
+  day with no positive base has no return. Every chain goes through it. Before, a withdrawal
+  was taken off the day's base, so the day an account was sold down and paid out read as a
+  total loss.
+- **Resolution order.** Candidates for an instrument's price listing are tried in the order of
+  `candidateSymbols` in `src/lib/market-data/resolution.ts`: the fund matches of Yahoo's ISIN
+  search, then OpenFIGI's listings (by FIGI or ISIN), then the search's listed matches. The
+  file's own symbol is tried only when none of those exist and neither provider failed, which
+  is stricter than before: a ticker is never preferred to an identifier.
+- The search is sent only for an ISIN whose check digit agrees, to the host
+  `YAHOO_CHART_BASE_URL` names. A failed search or a failed OpenFIGI call retries the next day;
+  a rate-limited search stops the run. It adds one request per instrument that has an ISIN,
+  inside the same time budgets as before.
+- Not checked in this package: Yahoo's live search response (no request was made; WP19 does),
+  and whether Yahoo answers from the hosting platform's addresses.
+
+## WP13: Interactive Brokers statements, every kind of row (done 2026-12-03)
+
+The format now reads what the earlier one held out, and a statement that holds nothing out
+reproduces its own ending cash and positions. See `docs/importers/interactive-brokers.md`.
+
+- **Instruments are keyed by the broker's contract id,** so a renamed ticker and a changed
+  CUSIP or ISIN stay one instrument. An identifier change with one side missing or unequal
+  quantities is held out.
+- **Mutual funds** are read like stocks and named by ISIN; a fund order has no time and is
+  dated at midnight in the statement's zone.
+- **Options** are a `BUY` or `SELL` of contracts times multiplier at the per-share price, in an
+  instrument of their own named by contract id and description (never a ticker, so nothing is
+  sent to a price provider). Expiry, exercise, and assignment are held out, including the stock
+  trade they produce; an option whose multiplier the statement does not give is held out.
+- **A split** becomes a `SPLIT` row only when its quantity agrees with the holding and the
+  stated ratio. Other corporate actions are held out.
+- **A transaction fee** is matched to its trade by symbol and time; one that cannot be matched
+  is held out and the commission kept whole.
+- **A chain check** (`checkIbkrStatementChain`, and `scripts/check-ibkr-statement.ts` with
+  several files) reports gaps, overlaps, a statement lying inside another, and an opening that
+  is not the last closing. The upload flow warns of the same when a statement does not open
+  where the account's previous committed statement ended; it is a warning, not a refusal.
+- A statement committed before this package that has transaction-fee rows shows conflicts on
+  fees and taxes if uploaded again: roll it back and import it again.
+
+## WP15 to WP17: script importers for sources that need a profile (done 2026-12-03)
+
+Charles Schwab (`docs/importers/schwab.md`), Hargreaves Lansdown
+(`docs/importers/hargreaves-lansdown.md`), and Aviva workplace pension statements
+(`docs/importers/aviva-pension.md`). Each cannot be read from the file alone: it needs fund
+names, an opening or closing position, or which of two accounts a row belongs to. Those facts
+go in a profile the account holder writes once and keeps outside the repository.
+
+- Each has a pure library (reader, profile schema, offline check) and a loader with three
+  modes: offline, a read-only check against the user's ledger, and `--commit`. A commit stores
+  the exact input as a raw payload first, then one batch per file, then compares the ledger's
+  units and cash with what the source or the profile says the account holds. A re-run adds
+  nothing; a newer file adds only its rows.
+- **Schwab:** a vest is a deposit plus a purchase on the vest date at the fair market value
+  the award export states. Tax taken in cash on a vest comes off that vest's deposit and
+  writes no row; the account's cash is short by it until the shares are sold. Dividends are
+  recorded before tax, with the tax as its own row.
+- **Hargreaves Lansdown:** the account opens with one deposit and a purchase of each fund held
+  before the first file, at that day's price; after that nothing is deposited or withdrawn
+  unless the history says so. Unit rebates are dividends on the fund.
+- **Aviva:** the statement's text (from `pdftotext -layout`, a host program the loaders use and
+  the app never does) is the raw payload; the PDF is not stored. Statements must chain from
+  the plan's opening.
+- **A profile's institution must be in the catalogue.** A loader never adds an institution.
+- **Broker positions and cash from a file** (`docs/importers/broker-snapshot-file.md`) records
+  what a broker's site shows as reconciliation evidence, through the same path as the app's
+  manual evidence form. That form's schema now also accepts a position named by ISIN, FIGI, or
+  symbol, resolved only among instruments the user has traded or evidenced.
+- `scripts/import-statement.ts` runs files of an upload format from the command line, and
+  `scripts/import-corrections.ts --new-instruments` lets a correction add an instrument the
+  catalogue lacks when the row names it by ISIN or FIGI (shares that arrived by an in-kind
+  transfer and were never traded in a statement).
