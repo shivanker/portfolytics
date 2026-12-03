@@ -204,6 +204,12 @@ export type ResolvedSnapshotInstrument =
  * the catalogue, and in one of the user's transactions (found through the instrument blind
  * index) or broker positions. An instrument the user has neither traded nor evidenced is not
  * found; a symbol (or ISIN) that names more than one of the user's instruments is ambiguous.
+ *
+ * An identifier matches as the importers' identity lookup (`findInstrumentByIdentity`) matches
+ * it: an ISIN or FIGI by the instrument's own field or a canonical alias of that type (the
+ * catalogue learns identifiers as aliases without changing the field), and a symbol by the
+ * instrument's field or a canonical symbol alias (`SYMBOL` or `SYMBOL:EXCHANGE`). All references
+ * are looked up together, in two queries.
  */
 export async function resolveSnapshotInstruments(
   prisma: PrismaClient,
@@ -214,9 +220,10 @@ export async function resolveSnapshotInstruments(
     ...new Set(refs.filter((ref) => ref.kind === kind).map((ref) => ref.value)),
   ];
   const [isins, figis, symbols] = [byKind("isin"), byKind("figi"), byKind("symbol")];
-  const named =
-    isins.length || figis.length || symbols.length
-      ? await prisma.instrument.findMany({
+  const any = isins.length || figis.length || symbols.length;
+  const [named, aliased] = any
+    ? await Promise.all([
+        prisma.instrument.findMany({
           where: {
             OR: [
               ...(isins.length ? [{ isin: { in: isins } }] : []),
@@ -225,12 +232,33 @@ export async function resolveSnapshotInstruments(
             ],
           },
           select: { id: true, isin: true, figi: true, symbol: true },
-        })
-      : [];
+        }),
+        prisma.instrumentAlias.findMany({
+          where: {
+            source: "canonical",
+            OR: [
+              ...(isins.length ? [{ aliasType: "isin", aliasValue: { in: isins } }] : []),
+              ...(figis.length ? [{ aliasType: "figi", aliasValue: { in: figis } }] : []),
+              ...(symbols.length
+                ? [
+                    { aliasType: "symbol", aliasValue: { in: symbols } },
+                    ...symbols.map((symbol) => ({ aliasType: "symbol", aliasValue: { startsWith: `${symbol}:` } })),
+                  ]
+                : []),
+            ],
+          },
+          select: { instrumentId: true, aliasType: true, aliasValue: true },
+        }),
+      ])
+    : [[], []];
   const candidates = (ref: SnapshotInstrumentRef): string[] => {
     const kind = ref.kind;
     if (kind === "instrumentId") return [ref.value];
-    return named.filter((instrument) => instrument[kind] === ref.value).map((instrument) => instrument.id);
+    const byAlias = aliased
+      .filter((alias) => alias.aliasType === kind && (alias.aliasValue === ref.value || (kind === "symbol" && alias.aliasValue.startsWith(`${ref.value}:`))))
+      .map((alias) => alias.instrumentId);
+    const byField = named.filter((instrument) => instrument[kind] === ref.value).map((instrument) => instrument.id);
+    return [...new Set([...byField, ...byAlias])];
   };
 
   const ids = [...new Set(refs.flatMap(candidates))];

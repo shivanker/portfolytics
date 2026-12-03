@@ -149,4 +149,47 @@ describe.sequential("a broker snapshot file against Postgres", () => {
     const comparison = await compareBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content: snapshot([{ symbol: "EXMPL", quantity: "5" }]) });
     expect(comparison.problems).toEqual(["symbol EXMPL: names more than one of your instruments; name it by its ISIN or FIGI"]);
   });
+
+  it("finds an ISIN or FIGI the catalogue holds only as an alias, still only among the user's instruments", async () => {
+    const { vault, account } = await seed("snapshot-alias@example.com");
+    // The catalogue learned these identifiers as aliases; the instruments' own fields are empty.
+    const aliased = await prisma.instrument.create({
+      data: {
+        name: "Beta Fund",
+        currency: "GBP",
+        aliases: { create: [{ source: "canonical", aliasType: "isin", aliasValue: "GB00EEEEEEE0" }, { source: "canonical", aliasType: "figi", aliasValue: "BBG000000EF2" }] }
+      }
+    });
+    await prisma.instrument.create({
+      data: { name: "Gamma Fund", currency: "GBP", aliases: { create: [{ source: "canonical", aliasType: "isin", aliasValue: "GB00FFFFFFF9" }] } }
+    });
+    await seedTransaction(prisma, vault, {
+      accountId: account.id,
+      instrumentId: aliased.id,
+      source: TransactionSource.CSV,
+      type: TransactionType.BUY,
+      tradeDate: new Date("2025-11-05T12:00:00Z"),
+      currency: "GBP",
+      quantity: "3",
+      price: "10",
+      amount: "-30.00",
+      dedupKey: "buy-aliased"
+    });
+
+    const byIsin = await compareBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content: snapshot([{ isin: "GB00EEEEEEE0", quantity: "3" }], "220.00") });
+    expect(byIsin.problems).toEqual([]);
+    expect(byIsin.rows.find((row) => row.label === "Beta Fund")).toMatchObject({ differs: false });
+    const byFigi = await compareBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content: snapshot([{ figi: "BBG000000EF2", quantity: "3" }], "220.00") });
+    expect(byFigi.problems).toEqual([]);
+    // An alias of an instrument the user has not traded is still not theirs to evidence.
+    const other = await compareBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content: snapshot([{ isin: "GB00FFFFFFF9", quantity: "1" }]) });
+    expect(other.problems).toEqual(["isin GB00FFFFFFF9: not an instrument you have traded or recorded evidence for (the evidence path takes only those)"]);
+
+    const { recorded } = await recordBrokerSnapshotFile(prisma, vault, {
+      accountKey: ACCOUNT_KEY,
+      content: snapshot([{ isin: "GB00AAAAAAA6", quantity: "10" }, { figi: "BBG000000AB1", quantity: "5" }, { isin: "GB00EEEEEEE0", quantity: "3" }], "220.00")
+    });
+    const [set] = await listSnapshotSets(prisma, vault, { rawPayloadId: recorded.rawPayloadId });
+    expect(set.positions.map((position) => position.instrumentId)).toContain(aliased.id);
+  });
 });
