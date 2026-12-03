@@ -62,6 +62,34 @@ async function recentlyMissing(db: Db, now: Date): Promise<Set<string>> {
   return new Set(Array.isArray(missing) ? missing.filter((value): value is string => typeof value === "string") : []);
 }
 
+/**
+ * For each currency, the earliest start of a successful full-range FX fetch that asked for it:
+ * the provider was asked for everything from that day, so a currency whose stored rates begin
+ * later has no earlier rates to give (it began publishing later). A full fetch's report names
+ * its range and quotes; a report written before it named its quotes gives them through the
+ * request key (`EUR-><quotes> <from>..<to>`). Fetch rows are kept (pruning clears only bodies).
+ */
+async function fullFetchCoverage(db: Db): Promise<Map<string, LocalDate>> {
+  const rows = await db.marketDataFetch.findMany({
+    where: { provider: "frankfurter", outcome: MarketDataFetchOutcome.OK, isFullHistory: true },
+    select: { requestKey: true, report: true }
+  });
+  const covered = new Map<string, LocalDate>();
+  for (const row of rows) {
+    const report = row.report as { range?: { from?: unknown }; quotes?: unknown } | null;
+    const from = typeof report?.range?.from === "string" ? report.range.from : null;
+    if (!from || !/^\d{4}-\d{2}-\d{2}$/.test(from)) continue;
+    const quotes = Array.isArray(report?.quotes)
+      ? report.quotes.filter((value): value is string => typeof value === "string")
+      : (/^EUR->([A-Z,]+) /.exec(row.requestKey)?.[1]?.split(",") ?? []);
+    for (const quote of quotes) {
+      const previous = covered.get(quote);
+      if (!previous || from < previous) covered.set(quote, from);
+    }
+  }
+  return covered;
+}
+
 /** Upserts EUR-based rows, inserting new ones and updating changed values. */
 export async function writeFxRates(
   db: Db,
@@ -95,8 +123,12 @@ export async function writeFxRates(
 
 /**
  * Fills FX gaps: the full range (earliest need − 30 days to today) when a needed currency has
- * no rows yet, otherwise from the newest stored date − 5 days. One request. The earliest need
- * is the earliest `neededFrom` of any market link or recorded currency.
+ * no rows yet, or its stored rates begin more than `FX_MAX_CARRY_DAYS` after that range starts
+ * (rates stored by resolution's narrower fetch, or a need an import lowered later), unless a
+ * full fetch from that start already asked for it (`fullFetchCoverage`: the provider has nothing
+ * earlier, so it is not asked again on every run). Otherwise from the newest stored date − 5
+ * days. One request. The earliest need is the earliest `neededFrom` of any market link or
+ * recorded currency. A full fetch's report records its range and quotes.
  */
 export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date): Promise<FxRefreshReport> {
   const currencies = await neededFxCurrencies(prisma);
@@ -104,16 +136,28 @@ export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date)
   const earliest = await earliestNeededFrom(prisma);
   if (!earliest || currencies.length === 0) return report;
 
-  const latest = await prisma.fxRate.groupBy({
+  const stored = await prisma.fxRate.groupBy({
     by: ["quote"],
     where: { source: FX_SOURCE, base: FX_BASE, quote: { in: currencies } },
+    _min: { date: true },
     _max: { date: true }
   });
-  const latestByQuote = new Map(latest.map((row) => [row.quote, row._max.date]));
+  const latestByQuote = new Map(stored.map((row) => [row.quote, row._max.date]));
+  const earliestByQuote = new Map(stored.map((row) => [row.quote, row._min.date]));
   const unsupported = await recentlyMissing(prisma, now);
-  const unfilled = currencies.filter((code) => !latestByQuote.get(code) && !unsupported.has(code));
   const today = todayIn("UTC", now);
   const fullFrom = addDays(todayIn("UTC", earliest), -BACKFILL_LEAD_DAYS);
+  const coverage = await fullFetchCoverage(prisma);
+  const unfilled = currencies.filter((code) => {
+    if (unsupported.has(code)) return false;
+    const first = earliestByQuote.get(code);
+    if (!first) return true;
+    // Stored history begins after the needed range (allowing for weekends and holidays):
+    // backfill, unless a full fetch from this start already asked for the currency.
+    if (fromDbDate(first) <= addDays(fullFrom, FX_MAX_CARRY_DAYS)) return false;
+    const covered = coverage.get(code);
+    return !covered || covered > fullFrom;
+  });
   let from: LocalDate;
   if (unfilled.length > 0 || latestByQuote.size === 0) {
     from = fullFrom;
@@ -147,7 +191,7 @@ export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date)
       raw: result.raw,
       outcome: MarketDataFetchOutcome.OK,
       isFullHistory: report.full,
-      report: { range: { from, to: today }, missingQuotes: report.missing, rates: result.rates.length }
+      report: { range: { from, to: today }, quotes: currencies, missingQuotes: report.missing, rates: result.rates.length }
     });
     const written = await writeFxRates(tx, result.rates, fetch.id, now);
     report.rowsWritten = written.inserted + written.changed;

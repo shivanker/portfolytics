@@ -16,7 +16,7 @@ import { addDays, daysBetween, toLocalDate, todayIn } from "@/lib/analytics/date
 import type { LocalDate, ProviderHints } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency, minorDivisor, normalizeQuoteCurrency, resolveQuoteCurrency } from "@/lib/market-data/currency";
-import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
+import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingOnExchangeTest, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { lowerInstrumentNeed } from "@/lib/market-data/needs";
@@ -185,17 +185,43 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
  *   listed, not by whichever close happened to fall nearer. Only a listing an identifier
  *   provider or the file's own symbol gave is preferred this way; one the search alone found
  *   names no ISIN or share class, so it wins only by agreeing most closely.
+ * - Before that comparison, when the instrument's own listing is known with its venue
+ *   (`isOwnListingOnExchange`: the ledger's ticker with the suffix its exchange maps to), an
+ *   identifier provider gave it (OpenFIGI, never only the search), its check needed no currency
+ *   conversion (every priced trade is in its currency), and it passed, every passing listing
+ *   whose check needed a conversion is out of the running, however much closer it sat: a trade
+ *   against a day's close is noisier than `NEAR_TIE_MARGIN`, and without the rule the choice
+ *   would turn on whether FX rates happened to be stored (with none, such a listing is only
+ *   unverified). The own listing then still competes with the listings in the trades' currency
+ *   as above, the near-tie margin included.
  * - Only when none passed, the first unverified candidate (no trade price could be compared
  *   with it) that came from an identifier provider or the file's symbol. A listing the search
  *   alone found is a guess until a trade price confirms it (the search answer names no ISIN,
  *   exchange, or share class), so it is never taken unverified: the link stays unresolved and
  *   is retried.
  */
-export function chooseCandidate(evaluations: CandidateEvaluation[], isOwnListing?: (symbol: string) => boolean): AcceptedEvaluation | null {
+export function chooseCandidate(
+  evaluations: CandidateEvaluation[],
+  isOwnListing?: (symbol: string) => boolean,
+  isOwnListingOnExchange?: (symbol: string) => boolean
+): AcceptedEvaluation | null {
+  const fromIdentifier = (evaluation: CandidateEvaluation) => evaluation.record.method === "openfigi_figi" || evaluation.record.method === "openfigi_isin";
+  const ownInTradeCurrency =
+    isOwnListingOnExchange !== undefined &&
+    evaluations.some(
+      (evaluation) =>
+        evaluation.accepted &&
+        evaluation.status === "RESOLVED" &&
+        evaluation.needsConversion === false &&
+        fromIdentifier(evaluation) &&
+        isOwnListingOnExchange(evaluation.record.symbol)
+    );
   let best: AcceptedEvaluation | null = null;
   let fallback: AcceptedEvaluation | null = null;
   for (const evaluation of evaluations) {
     if (!evaluation.accepted) continue;
+    // The own listing in the trades' currency passed: a listing that needed a conversion cannot win.
+    if (ownInTradeCurrency && evaluation.status === "RESOLVED" && evaluation.needsConversion !== false) continue;
     if (evaluation.status === "RESOLVED") {
       if (!best || agreesBetter(evaluation.priceCheck, best.priceCheck)) best = evaluation;
     } else if (!fallback && evaluation.record.method !== "yahoo_isin") {
@@ -450,6 +476,8 @@ export type CandidateEvaluation =
       priceCheck: PriceCheck;
       /** The cross-check lacked FX rates because the FX request failed (`fxLookupFor`). */
       fxIncomplete?: boolean;
+      /** Some priced trade is in another currency than the listing's, so the check converted it (or could not). */
+      needsConversion?: boolean;
     }
   | {
       accepted: false;
@@ -543,7 +571,8 @@ export async function evaluateCandidate(
       quoteCurrency: currency.currency,
       currencyInferred: currency.inferred,
       priceCheck,
-      fxIncomplete
+      fxIncomplete,
+      needsConversion: foreign.length > 0
     };
   }
   if (priceCheck.passed) {
@@ -560,7 +589,8 @@ export async function evaluateCandidate(
       quoteCurrency: currency.currency,
       currencyInferred: currency.inferred,
       priceCheck,
-      fxIncomplete
+      fxIncomplete,
+      needsConversion: foreign.length > 0
     };
   }
   const record: CandidateRecord = { symbol, method, outcome: "price_check_failed", detail: `${describePriceCheck(priceCheck)}${currencyNote}` };
@@ -890,7 +920,7 @@ export async function resolveInstrumentLinks(p: {
       throw error;
     }
 
-    const accepted = chooseCandidate(evaluations, ownListingTest(instrument));
+    const accepted = chooseCandidate(evaluations, ownListingTest(instrument), ownListingOnExchangeTest(instrument));
     const yahooInstrumentType = accepted?.result.meta.instrumentType ?? null;
     const previousHints = (link?.providerHints ?? {}) as ProviderHints;
     const hints: ProviderHints = {

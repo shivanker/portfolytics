@@ -210,6 +210,15 @@ export function ownListingTest(instrument: { symbol?: string | null; exchange?: 
 }
 
 /**
+ * `ownListingTest` when the instrument's exchange maps to a Yahoo suffix, so its own listing is
+ * known with its venue (the ledger's ticker with that suffix); `undefined` when the exchange is
+ * unknown or unmapped, or there is no ticker.
+ */
+export function ownListingOnExchangeTest(instrument: { symbol?: string | null; exchange?: string | null }): ((symbol: string) => boolean) | undefined {
+  return yahooSuffixForExchange(instrument.exchange) === undefined ? undefined : ownListingTest(instrument);
+}
+
+/**
  * Candidate 4 (`openfigi_isin`) keeps ISIN listings on the instrument's exchange, in a market
  * that trades in its currency, or under the ledger's own ticker (a fund that trades in dollars
  * in London is still found under its London ticker). With no exchange or currency known, every
