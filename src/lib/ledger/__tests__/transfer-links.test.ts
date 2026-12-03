@@ -170,6 +170,40 @@ describe("findTransferPairs at scale", () => {
     }
   });
 
+  it("agrees with the quadratic definition where several withdrawals compete for the same deposits, with a dismissal and both window edges", () => {
+    // One amount throughout. Deposits are made first so ids do not follow dates.
+    const d1 = row("b", "2025-03-03", "100.00", "GBP"); // W1's own day (the window's first day), dismissed for W1
+    const d2 = row("c", "2025-03-07", "100.00", "GBP"); // the fourth day after W1 and W2 (the last day), the third after W3
+    const d3 = row("a", "2025-03-08", "100.00", "GBP"); // a day too late for W1 and W2, W3's own account, the third day after W4
+    const d4 = row("b", "2025-03-02", "100.00", "GBP"); // before every withdrawal
+    const d5 = row("c", "2025-03-08", "100.00", "GBP"); // a day too late for W1 and W2, the fourth day after W3, W4's own account
+    const w2 = row("b", "2025-03-03", "-100.00", "GBP"); // same day as W1 but a later id
+    const w1 = row("a", "2025-03-03", "-100.00", "GBP");
+    const w3 = row("a", "2025-03-04", "-100.00", "GBP");
+    const w4 = row("c", "2025-03-05", "-100.00", "GBP");
+    const rows = [d1, w3, d2, w1, d3, d4, w4, d5, w2];
+    const dismissed: Array<[CashRow, CashRow]> = [[w1, d1]];
+    const expected = reference(rows, 4, dismissed);
+    const found = findTransferPairs(rows, { maxDays: 4, dismissed });
+    const listed = found.listed.map((p) => ({ label: `${p.out.id}>${p.in.id}`, preferred: p.preferred, alternatives: p.alternatives }));
+    expect(listed).toEqual(expected);
+    expect(found.total).toBe(expected.length);
+    expect(found.toReview).toBe(expected.filter((p) => p.preferred).length);
+    // Worked by hand, so the reference itself is checked. W2 was made before W1, so on their
+    // shared day W2 goes first.
+    const pair = (o: CashRow, i: CashRow) => `${o.id}>${i.id}`;
+    expect(w2.id < w1.id).toBe(true);
+    // W2 goes first on the 3rd (smaller id) and takes D2, its only candidate (D1 is in its own
+    // account); W1's other candidate D1 is dismissed, so W1 is left without a deposit. W3 then
+    // takes D5 on its window's last day (D2 is taken), and W4 takes D3.
+    expect(found.listed.filter((p) => p.preferred).map((p) => pair(p.out, p.in))).toEqual([pair(w2, d2), pair(w3, d5), pair(w4, d3)]);
+    expect(listed.map((p) => p.label)).toEqual([pair(w2, d2), pair(w1, d2), pair(w3, d2), pair(w3, d5), pair(w4, d3)]);
+    expect(found.total).toBe(5);
+    // Without the dismissal W1 would take D1 on its own day.
+    expect(findTransferPairs(rows, { maxDays: 4 }).listed.filter((p) => p.preferred).map((p) => pair(p.out, p.in))).toEqual([pair(w2, d2), pair(w1, d1), pair(w3, d5), pair(w4, d3)]);
+    expect(reference(rows, 4, []).filter((p) => p.preferred).map((p) => p.label)).toEqual([pair(w2, d2), pair(w1, d1), pair(w3, d5), pair(w4, d3)]);
+  });
+
   it("counts millions of candidates without building them, and keeps at most the limit", () => {
     // 3,000 equal withdrawals from one account and 3,000 equal deposits into another, one day:
     // every withdrawal is a candidate for every deposit (nine million pairs).
