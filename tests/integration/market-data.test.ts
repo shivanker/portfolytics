@@ -1674,6 +1674,39 @@ describe("currency provenance, manual-link races, and malformed FX answers", () 
     expect(kept.nextAttemptAt?.toISOString()).toBe("2024-01-13T00:00:00.000Z");
     expect(await prisma.fxRate.count({ where: { quote: "GBP" } })).toBe(0);
   });
+
+  it("keeps a working listing whose check failed only on the one trade a malformed FX answer left it", async () => {
+    const { prices, ids, fx, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "KMP", exchange: null, figi: "BBG00TESTKMP" });
+    // One early trade far from any close, then three that agree with the London line exactly.
+    await trade(context, instrument.id, "2023-12-04", "BUY", "10", "13");
+    for (const date of ["2024-01-03", "2024-01-08", "2024-01-09"]) await trade(context, instrument.id, date, "BUY", "10", "10");
+    ids.listings.set("BBG00TESTKMP", [figi("KPD", "US"), figi("KPM", "LN")]);
+    prices.set("KPD", flat("10.4"));
+    prices.set("KPM.L", flat("800"), { currency: "GBp", timeZone: "Europe/London" });
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    expect((await linkOf(instrument.id)).marketSymbol?.symbol).toBe("KPM.L");
+
+    // A re-check with pound rates stored only around the early trade, and every pound entry of the
+    // FX answer malformed: only the outlier can be converted, and the check fails on it alone.
+    await prisma.fxRate.deleteMany({ where: { quote: "GBP", date: { gt: toDbDate("2023-12-06") } } });
+    const malformedFx: FxProvider = {
+      id: "frankfurter",
+      async fetchRange(range, quotes) {
+        const result = await fx.fetchRange(range, quotes);
+        if (result.kind !== "ok") return result;
+        const rates = result.rates.filter((row) => row.quote !== "GBP");
+        return { ...result, rates, malformed: result.rates.length - rates.length, malformedQuotes: ["GBP"] };
+      }
+    };
+    const recheck = await resolveInstrumentLinks({ prisma, providers: { ...providers, fx: malformedFx }, now: NOW_2, instrumentIds: [instrument.id], facts: await factsOf(context) });
+    expect(recheck.results[0].candidates.find((candidate) => candidate.symbol === "KPM.L")).toMatchObject({ outcome: "price_check_failed" });
+    expect(recheck.results[0]).toMatchObject({ symbol: "KPM.L", publication: "kept", written: false });
+    const kept = await linkOf(instrument.id);
+    expect(kept.marketSymbol?.symbol).toBe("KPM.L");
+    expect(kept.nextAttemptAt?.toISOString()).toBe("2024-01-13T00:00:00.000Z");
+  });
 });
 
 describe("FX", () => {

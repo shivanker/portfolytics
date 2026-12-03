@@ -82,6 +82,19 @@ describe("Frankfurter adapter", () => {
     expect(result).toMatchObject({ kind: "ok", malformed: 1, malformedQuotes: ["USD"] });
   });
 
+  it("takes a day given as an array, even an empty one, as malformed for every requested currency", async () => {
+    const days = (middle: unknown) =>
+      JSON.stringify({ amount: 1, base: "EUR", rates: { "2024-06-03": { GBP: 0.85175, USD: 1.0842 }, "2024-06-04": middle, "2024-06-05": { GBP: 0.8516, USD: 1.0851 } } });
+    for (const middle of [[], [0.8517, 1.0849]]) {
+      const { fx } = provider([{ status: 200, body: days(middle) }]);
+      const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "USD"]);
+      expect(result, JSON.stringify(middle)).toMatchObject({ kind: "ok", malformed: 1, malformedQuotes: ["GBP", "USD"] });
+    }
+    // The whole table given as an array is not an answer at all.
+    const { fx } = provider([{ status: 200, body: JSON.stringify({ amount: 1, base: "EUR", rates: [] }) }]);
+    expect(await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "USD"])).toMatchObject({ kind: "error" });
+  });
+
   it("reports currencies the ECB does not publish", async () => {
     const { fx } = provider([{ status: 200, body: fixture("frankfurter/range-unsupported-currency.json") }]);
     const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "ARS"]);

@@ -4,6 +4,7 @@ import {
   exchangeSuffixCandidates,
   figiCandidates,
   listingsMatchingInstrument,
+  ownListingInTradeCurrencyTest,
   ownListingOnExchangeTest,
   ownListingTest,
   yahooSuffixForExchange,
@@ -379,7 +380,7 @@ describe("choosing among candidates", () => {
       ({ ...evaluation(symbol, method, priceCheck), needsConversion }) as CandidateEvaluation;
     const instrument = { symbol: "XYZ", exchange: "LSEETF" };
     const pick = (list: CandidateEvaluation[], on: { symbol: string; exchange: string | null } = instrument) =>
-      chooseCandidate(list, ownListingTest(on), ownListingOnExchangeTest(on))?.record.symbol ?? null;
+      chooseCandidate(list, ownListingTest(on), ownListingInTradeCurrencyTest(on))?.record.symbol ?? null;
     const own = converted("XYZ.L", "openfigi_isin", check("0", "0.012"), false);
     const euroLine = converted("XYZ.DE", "openfigi_isin", check("0", "0.001"), true);
     // A line in another currency sat a point nearer the trade's close: the own listing still wins.
@@ -403,6 +404,19 @@ describe("choosing among candidates", () => {
     expect(pick([converted("XYZU.L", "openfigi_isin", check("0", "0.012"), false), euroLine], noExchange)).toBe("XYZ.DE");
     // Not when the own listing came only from the search, or it needed a conversion itself.
     expect(pick([converted("XYZ.L", "yahoo_isin", check("0", "0.012"), false), euroLine], noExchange)).toBe("XYZ.DE");
+    // A converted line the rule put out of the running does not come back as a near tie of the winner: another
+    // ticker in the trades' currency agrees materially better than the own line, and the euro line sits within
+    // the margin of that winner. In either order, and the same when the euro line could only be unverified.
+    const other = converted("ALT", "openfigi_isin", check("0", "0.001"), false);
+    const nearEuro = converted("XYZ.DE", "openfigi_isin", check("0", "0.002"), true);
+    expect(pick([own, other, nearEuro], noExchange)).toBe("ALT");
+    expect(pick([nearEuro, other, own], noExchange)).toBe("ALT");
+    expect(pick([own, other, converted("XYZ.DE", "openfigi_isin", check(null, null, null), true)], noExchange)).toBe("ALT");
+    // A file that states an exchange the suffix map does not know did say where it trades: the any-venue rule is
+    // off, and the listings compete by closeness as before.
+    const unmapped = { symbol: "XYZ", exchange: "ZZUNKNOWN" };
+    expect(ownListingInTradeCurrencyTest(unmapped)).toBeUndefined();
+    expect(pick([own, euroLine], unmapped)).toBe("XYZ.DE");
     expect(pick([converted("XYZ.L", "yahoo_isin", check("0", "0.012"), false), euroLine])).toBe("XYZ.DE");
     expect(pick([converted("XYZ.L", "openfigi_isin", check("0", "0.012"), true), euroLine])).toBe("XYZ.DE");
     // Another share class is never the own listing.
