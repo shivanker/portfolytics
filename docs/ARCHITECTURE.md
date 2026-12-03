@@ -680,16 +680,29 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   instrument behind them (`Benchmark`); four GBP accumulating ETFs are seeded as
   total-return proxies (FTSE All-World, S&P 500, FTSE 100, Nasdaq 100).
 - Prices come from Yahoo Finance's chart API, FX from Frankfurter (ECB reference rates, stored
-  EUR-based), and identifier lookups from OpenFIGI. Only tickers, FIGI or ISIN identifiers,
-  and date ranges leave the host; nothing about users, accounts, quantities, or amounts does.
+  EUR-based), and identifier lookups from OpenFIGI and from Yahoo's search, asked for an ISIN
+  (`searchIsin` in `providers/yahoo.ts`). Only tickers, FIGI or ISIN identifiers, and date
+  ranges leave the host; nothing about users, accounts, quantities, or amounts does.
   `MARKET_DATA_ENABLED=false` stops all outbound requests.
-- Symbol resolution tries OpenFIGI's listings for the instrument's FIGI (else its ISIN). When
-  that answer gives any candidate, those are the only candidates: the file's symbol is not tried,
-  so no user's prices can make an identifier's listing lose to it (WP10). Only when OpenFIGI knows
-  no such identifier (or the instrument has none) are the ledger symbol and its exchange-suffix
-  rewrites tried; while OpenFIGI cannot answer (an error), nothing is tried and the link is
-  retried after a day. Only a symbol of a ticker's shape and an identifier of its shape are
-  requested (`src/lib/ledger/identifiers.ts`). Once OpenFIGI names the listings, the catalogue
+- Symbol resolution (`candidateSymbols` in `resolution.ts`) tries, in order: the unlisted
+  (mutual) fund listings Yahoo's search files under the instrument's ISIN (`yahoo_isin`; such a
+  fund has no ticker any price provider knows, and Yahoo's own codes of the form `0P0000XXXX`
+  are found only this way); OpenFIGI's listings for the instrument's FIGI (else its ISIN); then
+  the search's other, listed matches (`yahoo_isin`). When these identifier-derived candidates
+  give any, they are the only candidates: the file's symbol is not tried, so no user's prices can
+  make an identifier's listing lose to it (WP10). Only when both providers answered with nothing
+  (or the instrument has no identifier) are the ledger symbol and its exchange-suffix rewrites
+  tried. While OpenFIGI cannot answer (an error), only the search's fund matches are tried
+  (they come before its listings either way); after a failed search the file's symbol is not
+  tried. Either failure is retried the next day, even when a tried candidate failed its check.
+  Only a symbol of a ticker's shape and an identifier of its shape are requested
+  (`src/lib/ledger/identifiers.ts`); the search is sent only for an ISIN whose check digit
+  agrees, with fixed flags, and keeps only the answer's fund, ETF, and equity symbols of a
+  ticker's shape. It is the instrument's first request inside the resolution unit the time
+  budget admits, goes through the Yahoo rate limiter, counts as a Yahoo request, and a 429
+  stops the run as a listing fetch's does. Its `MarketDataFetch` row has the key
+  `search <ISIN>` and a report of the provider's symbols only (`{purpose: "isin-search",
+  matches}`). The cron resolves nothing, so it never searches. Once OpenFIGI names the listings, the catalogue
   row takes that name over the first importer's. A candidate listing is accepted only when the
   resolving user's trade prices fall inside that day's low-high range from the provider (median
   deviation at most 5%, 70% within 15%; `src/lib/market-data/cross-check.ts`). The

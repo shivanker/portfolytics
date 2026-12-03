@@ -120,7 +120,8 @@ benchmarks, and the audit of market-data fetches.
   never read as a name. The catalogue refuses such text from any other caller
   (`src/lib/ledger/identifiers.ts`). Once resolution has the identifier provider's answer, the
   catalogue row takes the provider's name instead of the file's. Only a symbol and an identifier
-  of those shapes are sent to a provider and stored in the fetch audit.
+  of those shapes are sent to a provider and stored in the fetch audit. An ISIN search's audit
+  row keys on the ISIN and reports only the symbols the provider returned.
 - Institutions come only from the seeded catalogue. An import never creates one: a broker the
   user names that is not in the catalogue exists only as the slug sealed in the account's
   payload, and broker-scoped instrument aliases are kept only for catalogue brokers.
@@ -275,7 +276,10 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 4. Outbound requests carry tickers, FIGI or ISIN identifiers, currency codes, and date
    ranges only, and a ticker or identifier only of its shape (`src/lib/ledger/identifiers.ts`):
    a format holds out a row whose symbol, ISIN, or name is not, and resolution requests nothing
-   else.
+   else. The requests are Yahoo's chart (a ticker and a date range), Yahoo's search (an ISIN
+   whose check digit agrees, and fixed flags; made only by resolution, in the resolving user's
+   request), OpenFIGI's mapping (a FIGI or an ISIN), and Frankfurter's rates (currency codes and
+   a date range).
 5. Logging goes through `src/lib/log.ts`. `console.*` is forbidden elsewhere in `src/`.
    A production log line carries only an event name, ids, counts, durations, statuses, and
    an error's class, code, and stack location. Never a raw error object or message from an
