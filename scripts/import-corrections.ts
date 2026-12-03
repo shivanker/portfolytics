@@ -18,9 +18,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { RawPayloadKind, TransactionSource } from "@prisma/client";
-import { CORRECTION_PROVIDER, parseCorrectionFile } from "@/lib/import/corrections";
+import { CORRECTION_PROVIDER, mayAddInstrument, parseCorrectionFile } from "@/lib/import/corrections";
 import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
-import { isIsin, isValidFigi } from "@/lib/ledger/identifiers";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { prisma } from "@/lib/prisma";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
@@ -76,11 +75,7 @@ async function main() {
     if (tx.instrument) {
       // Corrections attach to instruments the ledger already knows; never mint a twin.
       const lookup = await findInstrumentByIdentity(prisma, tx.instrument);
-      // A new instrument must be named by an identifier that is valid (the file's identity was already
-      // checked whole by parseCorrectionFile), not merely present.
-      const upper = (value: string | undefined) => value?.trim().toUpperCase() ?? "";
-      const namedByIdentifier = isIsin(upper(tx.instrument.isin)) || isValidFigi(upper(tx.instrument.figi));
-      if (lookup.status === "UNRESOLVED" && newInstruments && namedByIdentifier && tx.instrument.name) {
+      if (lookup.status === "UNRESOLVED" && newInstruments && mayAddInstrument(tx.instrument)) {
         added.add(tx.instrument.isin ?? tx.instrument.figi ?? "");
       } else if (lookup.status !== "RESOLVED") {
         problems.push(

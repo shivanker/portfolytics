@@ -1,8 +1,8 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { z } from "zod";
 import { zIsoDateTime } from "@/lib/zod-compat";
-import { aliasProblem, checkInstrumentIdentity } from "@/lib/ledger/identifiers";
-import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
+import { aliasProblem, checkInstrumentIdentity, isIsin, isValidFigi } from "@/lib/ledger/identifiers";
+import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
  * A correction file is the auditable form of a manual ledger repair: events the live feed
@@ -85,6 +85,15 @@ function instrumentProblem(instrument: NonNullable<CorrectionFile["rows"][number
     if (problem) return problem;
   }
   return null;
+}
+
+/**
+ * Whether `--new-instruments` may add this instrument to the catalogue: it is named by a valid ISIN
+ * or FIGI (check digits that agree, not merely present) and has a name.
+ */
+export function mayAddInstrument(instrument: InstrumentIdentity): boolean {
+  const upper = (value: string | undefined) => value?.trim().toUpperCase() ?? "";
+  return (isIsin(upper(instrument.isin)) || isValidFigi(upper(instrument.figi))) && Boolean(instrument.name?.trim());
 }
 
 export function parseCorrectionFile(content: string): {
