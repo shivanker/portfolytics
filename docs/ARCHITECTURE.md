@@ -394,7 +394,15 @@ identifier it now holds. When the ticker's holder has no identifier to tell the 
 be the same security known so far by its ticker alone, and the row stays a conflict to review (a
 commit of a new row with it is refused): an identifier reaches an instrument only through a
 strong anchor. A bare (canonical) ticker another instrument holds is never a conflict; it is only
-left unattached.
+left unattached. Whenever resolution leaves a ticker (canonical or a broker's) off an instrument
+because another holds it, it records that the ticker names more than one instrument: an alias of
+type `symbol-shared` (`SHARED_TICKER_ALIAS_TYPE`) under the ticker's source and value, on the
+instrument it was left off. An identity with no ISIN, CUSIP, FIGI, or contract id that names an
+instrument by such a ticker is then `AMBIGUOUS` (with `sharedTicker`), and its commit is refused
+with a message naming the ticker and asking for the row's ISIN, instead of taking the ticker's
+first holder. A row that carries the ISIN or contract id resolves as before. A ticker left off
+before this marker existed carries none until an identity that names it with its identifier is
+resolved again.
 
 One security is one instrument across brokers (WP22). The ISIN is what lets files from different
 brokers meet: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,

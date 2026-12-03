@@ -178,7 +178,8 @@ Pass every confirmation you have, in any order; the ones whose trades the ledger
 skipped. Two files with the same name are refused. The new trades are loaded as **one** import
 batch. The commit's transaction matches the trades again and loads only if it would write the same
 rows, every one is new, and every matched order is answered by the same ledger row as at the
-check; if the ledger changed meanwhile (another run loaded them, say), nothing is written and the
+check, by its id as well as its import identity; if the ledger changed meanwhile (another run
+loaded them, or the statement was rolled back and loaded again, say), nothing is written and the
 script says so. A run whose every trade is already in the ledger still commits a batch with no rows
 when it found a match no earlier run recorded, so the match is kept (below). When an identical run
 recorded the same matches between this run's check and its commit, this run writes nothing and
