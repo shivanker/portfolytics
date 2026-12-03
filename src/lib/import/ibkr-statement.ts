@@ -785,7 +785,10 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       );
     }
     const [, ticker, isin] = match;
-    const sameIsin = [...byId.values()].filter((instrument) => instrument.isin === isin);
+    // Security IDs are compared in the form the description prints (upper case, trimmed): a payer
+    // described in lower case must not miss here and fall to the ticker (review finding 4).
+    const securityIdOf = (id: string) => (byId.get(id)?.isin ?? "").trim().toUpperCase();
+    const sameIsin = [...byId.values()].filter((instrument) => securityIdOf(instrument.id) === isin);
     const found =
       sameIsin.find((instrument) => instrument.symbols.includes(ticker)) ?? (sameIsin.length === 1 ? sameIsin[0] : undefined);
     if (found) return found.id;
@@ -793,9 +796,16 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       throw new RowError(`Financial Instrument Information lists more than one instrument with ISIN ${isin} and none as ${ticker.slice(0, 40)}, so which one paid cannot be told`);
     }
     // A stock whose Security ID is blank or a CUSIP is described without its ISIN: the ticker
-    // finds it, when it names one instrument and that instrument states no other ISIN.
-    const byTicker = [...(byName.get(ticker) ?? [])].filter((id) => !isIsin((byId.get(id)?.isin ?? "").trim().toUpperCase()));
-    if (byTicker.length && new Set(byTicker.map(newest)).size === 1) return byTicker[0];
+    // finds it, when exactly one instrument (one contract lineage) carries the ticker and it
+    // states no other ISIN. A ticker two instruments carry cannot say which paid (review finding 4).
+    const carriers = [...(byName.get(ticker) ?? [])];
+    if (new Set(carriers.map(newest)).size > 1) {
+      throw new RowError(
+        `Financial Instrument Information lists more than one instrument as ${ticker.slice(0, 40)} and none with ISIN ${isin}, so which one paid cannot be told`
+      );
+    }
+    const byTicker = carriers.filter((id) => !isIsin(securityIdOf(id)));
+    if (byTicker.length) return byTicker[0];
     throw new RowError(
       `The paying instrument (${ticker.slice(0, 40)}, ISIN ${isin}) is not described in Financial Instrument Information, so the income cannot be given to a holding; download the statement again with that section included`
     );
