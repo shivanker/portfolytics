@@ -83,6 +83,14 @@ const PRIVATE = {
   statementValue: "2718281828.4591",
   statementHeldOut: "canary-held-out-cell-77b3",
   statementDescription: "canary-statement-desc-1e5d",
+  // The next statement: an opening that differs from the first one's ending (so the upload warns),
+  // a contract id and an exchange that are not of their shape (so their rows are held out), and an
+  // option whose description is free text (never its catalogue name).
+  nextStatementFile: "canary-next-statement-file-0b6d.csv",
+  nextOpening: "5791357913.57",
+  rejectedConid: "canary-conid-text-6e21",
+  rejectedExchange: "CANARY EXCH 8F12",
+  optionDescription: "CANARY OPTION NOTE 3D9A",
   // A withdrawal matching the statement's deposit, linked as a transfer between the accounts.
   transferDedupKey: "canary-transfer-dedup-5b3e"
 };
@@ -107,6 +115,35 @@ const STATEMENT = [
   `Unknown Canary Section,Data,${PRIVATE.statementHeldOut}`,
   "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
   `Financial Instrument Information,Data,Stocks,${STATEMENT_INSTRUMENT.symbol},${STATEMENT_INSTRUMENT.name},987650099,${STATEMENT_INSTRUMENT.isin},${STATEMENT_INSTRUMENT.symbol},LSE,1,COMMON,`
+].join("\n");
+
+const OPTION_CONID = "987650098";
+
+const NEXT_STATEMENT = [
+  "Statement,Header,Field Name,Field Value",
+  "Statement,Data,Title,Activity Statement",
+  'Statement,Data,Period,"April 1, 2024 - April 30, 2024"',
+  "Account Information,Header,Field Name,Field Value",
+  `Account Information,Data,Account,${PRIVATE.statementAccount}`,
+  "Account Information,Data,Base Currency,GBP",
+  "Cash Report,Header,Currency Summary,Currency,Total",
+  `Cash Report,Data,Starting Cash,GBP,${PRIVATE.nextOpening}`,
+  "Cash Report,Data,Ending Cash,GBP,5791357903.57",
+  "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Code",
+  `Trades,Data,Order,Equity and Index Options,GBP,${PRIVATE.optionDescription},"2024-04-10, 11:00:00",1,0.1,0.1,-10,0,10,O`,
+  "Mark-to-Market Performance Summary,Header,Asset Category,Symbol,Prior Quantity,Current Quantity,Prior Price",
+  `Mark-to-Market Performance Summary,Data,Stocks,${STATEMENT_INSTRUMENT.symbol},${PRIVATE.statementQuantity},${PRIVATE.statementQuantity},1`,
+  "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Value",
+  `Open Positions,Data,Summary,Stocks,GBP,${STATEMENT_INSTRUMENT.symbol},${PRIVATE.statementQuantity},1,${PRIVATE.statementValue}`,
+  "Open Positions,Data,Summary,Stocks,GBP,CNRYRJC,5,1,50",
+  "Open Positions,Data,Summary,Stocks,GBP,CNRYRJX,7,1,70",
+  `Open Positions,Data,Summary,Equity and Index Options,GBP,${PRIVATE.optionDescription},1,100,10`,
+  "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+  `Financial Instrument Information,Data,Stocks,${STATEMENT_INSTRUMENT.symbol},${STATEMENT_INSTRUMENT.name},987650099,${STATEMENT_INSTRUMENT.isin},${STATEMENT_INSTRUMENT.symbol},LSE,1,COMMON,`,
+  `Financial Instrument Information,Data,Stocks,CNRYRJC,CANARY REJECTED ONE,${PRIVATE.rejectedConid},,CNRYRJC,LSE,1,COMMON,`,
+  `Financial Instrument Information,Data,Stocks,CNRYRJX,CANARY REJECTED TWO,987650097,,CNRYRJX,${PRIVATE.rejectedExchange},1,COMMON,`,
+  "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Underlying,Listing Exch,Multiplier,Expiry,Delivery Month,Type,Strike,Code",
+  `Financial Instrument Information,Data,Equity and Index Options,CNRYSTM 240621C00050000,${PRIVATE.optionDescription},${OPTION_CONID},${STATEMENT_INSTRUMENT.symbol},CBOE,100,2024-06-21,2024-06,C,50,`
 ].join("\n");
 
 const INSTRUMENT = { name: "Canary Instrument Name 7f3a", ticker: "CNRYTKR", isin: "XS0CANARY014" };
@@ -195,6 +232,22 @@ beforeAll(async () => {
   expect(statementSet.positions[0].marketValue!.toString()).toBe(PRIVATE.statementValue);
   expect(statementSet.cashBalances[0].balance.toString()).toBe(PRIVATE.statementDeposit);
 
+  // The next statement: a warning, two held-out rows, and an option named from its parts, all
+  // sealed in the batch's summary; none of their text reaches a plaintext column.
+  const next = await previewStatementUpload(prisma, vault, { content: NEXT_STATEMENT, fileName: PRIVATE.nextStatementFile });
+  expect(next.warnings.join(" ")).toContain(`GBP cash ended at ${PRIVATE.statementDeposit} and opens at ${PRIVATE.nextOpening}`);
+  await commitImportBatch(prisma, vault, next.id, { acceptSelfCheckFailure: true });
+  const nextSummary = readStatementSummary((await getImportBatch(prisma, vault, next.id))!.statement)!;
+  expect(nextSummary.warnings.join(" ")).toContain(PRIVATE.nextOpening);
+  // The positions of both rejected instruments are held out with the reason; the rejected text itself
+  // is only in the sealed raw payload.
+  expect(nextSummary.heldOut.map((row) => [row.text.split(", ")[3], row.reason.split(" (")[0].split(";")[0]])).toEqual([
+    ["CNRYRJC", "The contract id of an instrument in Financial Instrument Information is not a number of at most 12 digits"],
+    ["CNRYRJX", "The listing exchange of an instrument in Financial Instrument Information is not an exchange code"]
+  ]);
+  const option = await prisma.instrument.findFirstOrThrow({ where: { aliases: { some: { source: "ibkr", aliasType: "conid", aliasValue: OPTION_CONID } } } });
+  expect(option.name).toBe(`${STATEMENT_INSTRUMENT.symbol} 21JUN24 50 C`);
+
   await saveClassification(prisma, vault, instrumentId, { assetClass: null, vehicle: null, sector: PRIVATE.overrideSector, region: PRIVATE.overrideRegion, country: null });
   await updateAnalyticsSettings(prisma, vault.userId, { timeZone: "Europe/London" });
   // A transfer between the two accounts: the upload's account sends what the statement's
@@ -224,7 +277,7 @@ beforeAll(async () => {
   const { snapshot } = await readSnapshotState(prisma, vault);
   const rows = decodeAllRows((await readSnapshotBlobs(prisma, vault, snapshot!.id))!);
   const lastDay = rows.portfolioDays.at(-1)!;
-  const lastPosition = rows.positionDays.at(-1)!;
+  const lastPosition = rows.positionDays.filter((day) => day.instrumentId === instrumentId).at(-1)!;
   derived.valuationTotal = lastDay.totalValue.toFixed();
   derived.valuationCash = lastDay.cashValue.toFixed();
   derived.valuationCostBasis = lastPosition.costBasis.toFixed();
@@ -246,6 +299,7 @@ afterAll(async () => {
   await prisma.user.deleteMany({ where: { email: EMAIL } });
   await prisma.instrument.deleteMany({ where: { isin: INSTRUMENT.isin } });
   await prisma.instrument.deleteMany({ where: { symbol: STATEMENT_INSTRUMENT.symbol } });
+  await prisma.instrument.deleteMany({ where: { aliases: { some: { source: "ibkr", aliasType: "conid", aliasValue: OPTION_CONID } } } });
   await prisma.institution.deleteMany({ where: { slug: INSTITUTION } });
   await prisma.$disconnect();
 });

@@ -173,6 +173,9 @@ const CANARY = {
   statementQuantity: "86429.753108642",
   statementValue: "3197531086.42",
   statementInstrument: "LogCanary Statement Holding 2d7e",
+  nextOpening: "4826037159.26",
+  rejectedConid: "logcanary-conid-5d1f",
+  rejectedExchange: "LOGCANARY EXCH 7B3E",
   email: EMAIL,
   password: PASSWORD,
   newPassword: NEW_PASSWORD,
@@ -209,6 +212,29 @@ const STATEMENT = [
   `${CANARY.malformed} Section,Data,${CANARY.total}`,
   "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
   `Financial Instrument Information,Data,Stocks,LCSTM,${CANARY.statementInstrument},987650001,XS0LOGCNRY09,LCSTM,LSE,1,COMMON,`
+].join("\n");
+
+/**
+ * The same account's next statement: it opens with other cash than the first one ended with (so
+ * the upload warns, quoting both), and names a contract id and an exchange that are not of their
+ * shape (so those rows are held out, never written).
+ */
+const NEXT_STATEMENT = [
+  "Statement,Header,Field Name,Field Value",
+  "Statement,Data,Title,Activity Statement",
+  'Statement,Data,Period,"June 1, 2024 - June 30, 2024"',
+  "Account Information,Header,Field Name,Field Value",
+  `Account Information,Data,Account,${CANARY.statementAccount}`,
+  "Account Information,Data,Base Currency,GBP",
+  "Cash Report,Header,Currency Summary,Currency,Total",
+  `Cash Report,Data,Starting Cash,GBP,${CANARY.nextOpening}`,
+  `Cash Report,Data,Ending Cash,GBP,${CANARY.nextOpening}`,
+  "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Value",
+  "Open Positions,Data,Summary,Stocks,GBP,LCRJC,5,1,50",
+  "Open Positions,Data,Summary,Stocks,GBP,LCRJX,7,1,70",
+  "Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code",
+  `Financial Instrument Information,Data,Stocks,LCRJC,LOGCANARY REJECTED ONE,${CANARY.rejectedConid},,LCRJC,LSE,1,COMMON,`,
+  `Financial Instrument Information,Data,Stocks,LCRJX,LOGCANARY REJECTED TWO,987650002,,LCRJX,${CANARY.rejectedExchange},1,COMMON,`
 ].join("\n");
 
 /** The upload form as the browser sends it: the file gzipped, its name, and the account fields. */
@@ -556,6 +582,15 @@ async function run() {
   const again = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT, `${CANARY.filename}.again.csv`) });
   expect(again.status).toBe(200);
   outcomes["statement again"] = (await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: String((await json(again)).id) }, json: { acceptSelfCheckFailure: true } })).status;
+  // The next statement: a consecutive-statement warning and rejected identifiers, in the
+  // response only; then discarded.
+  const nextPreview = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(NEXT_STATEMENT, `${CANARY.filename}.next.csv`) });
+  expect(nextPreview.status).toBe(200);
+  const nextBody = await json(nextPreview);
+  expect(JSON.stringify(nextBody.warnings)).toContain(CANARY.nextOpening);
+  expect(JSON.stringify(nextBody.heldOut)).toContain("The contract id of an instrument in Financial Instrument Information is not a number");
+  expect(JSON.stringify(nextBody.heldOut)).toContain("The listing exchange of an instrument in Financial Instrument Information is not an exchange code");
+  expect((await route("api/imports/[id]/discard/route.ts", "POST", { params: { id: String(nextBody.id) } })).status).toBe(200);
   // A staged upload discarded (its file goes with it), and a committed one refused.
   const toDiscard = await route("api/imports/preview/route.ts", "POST", { form: uploadForm(STATEMENT, `${CANARY.filename}.discard.csv`) });
   expect(toDiscard.status).toBe(200);
