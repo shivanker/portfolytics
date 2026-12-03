@@ -173,7 +173,13 @@ export async function commitAvivaStatements(prisma: PrismaClient, vault: VaultCo
     const quantity = row.quantity ?? new Decimal(0);
     units.set(isin, (units.get(isin) ?? new Decimal(0)).plus(row.type === TransactionType.BUY ? quantity : quantity.negated()));
   }
-  if (!cash.eq(last.cash.reported)) differences.push(`cash: ledger ${cash.toFixed(2)}, statement ${last.cash.reported.toFixed(2)}`);
+  if (!cash.eq(last.cash.reported)) {
+    differences.push(
+      last.cash.stated
+        ? `cash: ledger ${cash.toFixed(2)}, statement ${last.cash.reported.toFixed(2)}`
+        : `cash: ledger ${cash.toFixed(2)}; the statement states no cash and its holdings make up its closing value`
+    );
+  }
   const held = new Map(last.holdings.map((holding) => [holding.isin, holding.units]));
   for (const isin of [...new Set([...units.keys(), ...held.keys()])].sort()) {
     const ledger = units.get(isin) ?? new Decimal(0);

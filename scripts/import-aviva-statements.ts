@@ -87,7 +87,7 @@ async function main() {
   const last = statements.at(-1)?.parsed;
   if (last) {
     console.log(`Ending ${last.statement.to}: value ${last.closing.toFixed(2)}`);
-    console.log(`  cash           ${last.cash.reported.toFixed(2)}`);
+    console.log(`  cash           ${last.cash.reported.toFixed(2)}${last.cash.stated ? "" : " (no cash line; the holdings make up the closing value)"}`);
     for (const holding of last.holdings) {
       console.log(`  ${holding.isin}   ${holding.units.toFixed(4).padStart(12)} units  ${holding.value.toFixed(2).padStart(11)}  ${profile.funds[holding.isin]?.name ?? holding.name}`);
     }

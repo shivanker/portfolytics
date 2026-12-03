@@ -31,10 +31,12 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  *
  * The statement then checks itself: the rows as they will be written must add up to its
  * summary (payments in, charges, interest); each trade must have its own cash row of the same
- * side and amount (and units, where the row states them) posted within days of the day it was
- * priced; the older layout's running balance must follow from each row; units times price must
- * give the value within what the printed precision allows; and the holdings table must add up
- * to the closing value. A statement lists no opening holdings, so units and cash are checked
+ * side and amount (and units and fund, where the row's description tells them) posted within
+ * days of the day it was priced, trades and cash rows paired one to one; the older layout's
+ * running balance must follow from each row; units times price must give the value within what
+ * the printed precision allows; and the holdings table, with its cash line, must add up to the
+ * closing value (the newer layout prints no cash line when the plan holds no cash; two cash lines
+ * that disagree are refused). A statement lists no opening holdings, so units and cash are checked
  * across statements by `checkAvivaStatementChain`. Anything this reader does not recognise (a
  * line with figures inside a transaction table included), and any identifier or figure the
  * ledger's boundary rules would not accept (an ISIN whose check digit disagrees, a name that is
@@ -85,8 +87,13 @@ export type AvivaStatementResult = {
   unitMovements: Array<{ isin: string; name: string; units: Decimal }>;
   /** The holdings table at the end of the period. */
   holdings: Array<{ isin: string; name: string; units: Decimal; price: Decimal; value: Decimal }>;
-  /** Cash in less cash out over the period's rows, and the cash the holdings table reports. */
-  cash: { movement: Decimal; reported: Decimal };
+  /**
+   * Cash in less cash out over the period's rows, and the closing cash. `stated` says whether the
+   * holdings table prints a cash line; the newer layout prints none when the plan holds no cash,
+   * and then `reported` is zero, which the holdings adding up to the closing value confirms (a
+   * figure taken from the statement's totals, not a printed one).
+   */
+  cash: { movement: Decimal; reported: Decimal; stated: boolean };
   /** Rows read but not turned into ledger rows, by reason. */
   ignored: Record<string, number>;
   /** Anything that stops the statement from being trusted as a complete record. */
@@ -240,6 +247,61 @@ export function avivaIdPrefix(planNumber: string): string {
   return `aviva:${planNumber}:`;
 }
 
+/** The fund name a trade's cash row prints after its amount ("Buying GBP 200.00 Av MyM Fund One"), squashed; "" when it prints none. */
+function cashFund(description: string): string {
+  const match = new RegExp(String.raw`^(?:Buying GBP ${QUANTITY}|(?:Buy|Sell) ${QUANTITY} @ GBP${QUANTITY})\s*(.*)$`).exec(description);
+  return squash(match?.[1] ?? "");
+}
+
+/**
+ * The funds a cash row's printed name can be, by ISIN: those with a name (as the trade table
+ * prints it, as the profile gives it, or a statement name from the profile) that the row's name
+ * starts with or that starts with the row's name, since either can be cut short where the PDF
+ * wraps it. Null, which rules no fund out, when the row prints no name or a name that is none of
+ * these: the row's name is then no evidence either way.
+ */
+function fundNamer(trades: Array<{ isin: string; name: string }>, funds: AvivaStatementOptions["funds"]): (name: string) => Set<string> | null {
+  const names: Array<{ name: string; isin: string }> = [];
+  for (const trade of trades) names.push({ name: squash(trade.name), isin: trade.isin });
+  for (const [isin, hint] of Object.entries(funds ?? {})) {
+    for (const name of [hint.name ?? "", ...(hint.statementNames ?? [])]) names.push({ name: squash(name), isin });
+  }
+  return (name) => {
+    if (!name) return null;
+    const isins = new Set(names.filter((entry) => entry.name && (name.startsWith(entry.name) || entry.name.startsWith(name))).map((entry) => entry.isin));
+    return isins.size ? isins : null;
+  };
+}
+
+/**
+ * A one-to-one pairing of trades with cash rows in which each pair `fits`, pairing as many trades
+ * as any pairing can (augmenting paths). Each trade tries its rows nearest in date first, so the
+ * pairing is the nearest one wherever there is a choice. Which row answers for which trade does
+ * not reach the ledger (cash rows of trades write no rows); it only decides what is unmatched.
+ */
+function pairTradesWithCash<T extends { date: string }, R extends { date: string }>(trades: T[], rows: R[], fits: (trade: T, row: R) => boolean): Map<T, R> {
+  const options = trades.map((trade) =>
+    rows
+      .filter((row) => fits(trade, row))
+      .sort((a, b) => Math.abs(daysBetween(trade.date, a.date)) - Math.abs(daysBetween(trade.date, b.date)) || a.date.localeCompare(b.date))
+  );
+  const owner = new Map<R, number>();
+  const assign = (index: number, seen: Set<R>): boolean => {
+    for (const row of options[index]) {
+      if (seen.has(row)) continue;
+      seen.add(row);
+      const other = owner.get(row);
+      if (other === undefined || assign(other, seen)) {
+        owner.set(row, index);
+        return true;
+      }
+    }
+    return false;
+  };
+  trades.forEach((_, index) => assign(index, new Set()));
+  return new Map([...owner.entries()].map(([row, index]) => [trades[index], row]));
+}
+
 /**
  * Whether a stored row (by external id and UTC day) is one these statements account for
  * completely: a row of the plan dated within a statement's period. A statement is the whole
@@ -292,7 +354,8 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
   const trades: Trade[] = [];
   const cashRows: CashRow[] = [];
   const holdingRows: Array<{ name: string; units: Decimal; price: Decimal; value: Decimal }> = [];
-  let reportedCash: Decimal | null = null;
+  /** Every cash line of the holdings table; copies must agree. */
+  const cashLines: Array<{ amount: Decimal; line: string }> = [];
   /** The older layout's running balance, in table order: brought forward, each row, carried forward. */
   const running: Array<{ kind: "brought" | "row" | "carried"; amount: Decimal; balance: Decimal; line: string }> = [];
   /** What each line was read as, to find lines inside a transaction table that were not. */
@@ -386,7 +449,7 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
       const [, label, units, pence, value] = holding;
       // The older layout has a "fund range" column between the name and the units.
       const name = label.replace(/\s+(Select|Core) fund\b.*$/i, "").trim();
-      if (/^cash$/i.test(name)) reportedCash = decimal(value);
+      if (/^cash$/i.test(name)) cashLines.push({ amount: decimal(value), line: compact(line) });
       else {
         const row = { name, units: decimal(units), price: decimal(pence).div(100), value: decimal(value) };
         if (!priceGivesValue({ value: row.units, text: units }, { value: decimal(pence), text: pence }, row.value)) {
@@ -397,7 +460,7 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
       return;
     }
     const cashHolding = CASH_HOLDING_WITHOUT_UNITS.exec(line);
-    if (cashHolding) reportedCash = decimal(cashHolding[1]);
+    if (cashHolding) cashLines.push({ amount: decimal(cashHolding[1]), line: compact(line) });
   });
 
   // A transaction table runs from its first heading to its last row. Inside it, a line that is
@@ -448,31 +511,34 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     if (positive ? !row.amount.gt(0) : !row.amount.lt(0)) problems.push(`${row.date} ${row.description}: ${row.amount.toFixed(2)} has the wrong sign`);
   }
 
-  // Each trade has its own cash row: the same side and amount (and units, where the row states
-  // them), posted within days of the day it was priced. Annual totals alone would let a trade
-  // move to another month while its cash stayed put.
-  const unmatched = new Set(periodRows.filter((row) => row.kind === "BUY_CASH" || row.kind === "SELL_CASH"));
-  for (const trade of [...trades].sort((a, b) => a.date.localeCompare(b.date))) {
-    const kind = trade.side === "BUY" ? "BUY_CASH" : "SELL_CASH";
-    const candidates = [...unmatched].filter((row) => {
-      const days = daysBetween(trade.date, row.date);
-      return (
-        row.kind === kind &&
-        row.amount.abs().eq(trade.value) &&
-        (row.units === null || row.units.eq(trade.units)) &&
-        days <= SETTLEMENT_DAYS_AFTER &&
-        days >= -SETTLEMENT_DAYS_BEFORE
-      );
-    });
-    candidates.sort((a, b) => Math.abs(daysBetween(trade.date, a.date)) - Math.abs(daysBetween(trade.date, b.date)) || a.date.localeCompare(b.date));
-    if (candidates.length) unmatched.delete(candidates[0]);
-    else {
-      problems.push(
-        `${trade.date} ${trade.side} ${trade.isin} ${trade.value.toFixed(2)}: no cash row of that amount within ${SETTLEMENT_DAYS_BEFORE} days before or ${SETTLEMENT_DAYS_AFTER} after`
-      );
-    }
+  // Each trade has its own cash row: the same side and amount, the same units where the row
+  // states them, the same fund where the row's name tells funds apart, posted within days of the
+  // day it was priced. Annual totals alone would let a trade move to another month while its cash
+  // stayed put. Trades and cash rows are paired one to one (`pairTradesWithCash`), so a trade is
+  // reported unmatched only when no pairing of all of them gives it a row.
+  const cashSide = periodRows.filter((row) => row.kind === "BUY_CASH" || row.kind === "SELL_CASH");
+  const fundsOfName = fundNamer(trades, options.funds);
+  const orderedTrades = [...trades].sort((a, b) => a.date.localeCompare(b.date));
+  const pairing = pairTradesWithCash(orderedTrades, cashSide, (trade, row) => {
+    const days = daysBetween(trade.date, row.date);
+    const named = fundsOfName(cashFund(row.description));
+    return (
+      row.kind === (trade.side === "BUY" ? "BUY_CASH" : "SELL_CASH") &&
+      row.amount.abs().eq(trade.value) &&
+      (row.units === null || row.units.eq(trade.units)) &&
+      (named === null || named.has(trade.isin)) &&
+      days <= SETTLEMENT_DAYS_AFTER &&
+      days >= -SETTLEMENT_DAYS_BEFORE
+    );
+  });
+  for (const trade of orderedTrades) {
+    if (pairing.has(trade)) continue;
+    problems.push(
+      `${trade.date} ${trade.side} ${trade.isin} ${trade.value.toFixed(2)}: no cash row of that amount and fund within ${SETTLEMENT_DAYS_BEFORE} days before or ${SETTLEMENT_DAYS_AFTER} after`
+    );
   }
-  for (const row of unmatched) problems.push(`${row.date} ${row.description} ${row.amount.toFixed(2)}: no trade of that amount within days of it`);
+  const paired = new Set(pairing.values());
+  for (const row of cashSide) if (!paired.has(row)) problems.push(`${row.date} ${row.description} ${row.amount.toFixed(2)}: no trade of that amount within days of it`);
 
   // Holdings: the table names funds without an ISIN, so match each to a traded fund's name.
   const traded = new Map<string, string>();
@@ -493,10 +559,20 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     if (holdings.some((holding) => holding.isin === isins[0])) problems.push(`holding "${row.name}" is listed twice`);
     holdings.push({ isin: isins[0], ...row });
   }
-  const cashReported = reportedCash ?? ZERO;
+  // The closing cash: a printed figure, or, where the table prints no cash line (the newer
+  // layout's way of showing none), zero, which only the holdings adding up to the closing value
+  // can confirm. Two cash lines that disagree leave the cash unknown.
+  const cashStated = cashLines.length > 0;
+  const cashFigures = [...new Set(cashLines.map((entry) => entry.amount.toFixed(2)))];
+  if (cashFigures.length > 1) problems.push(`the holdings table states the cash ${cashLines.length} times, as ${cashFigures.join(", ")}; which one holds is unknown`);
+  const cashReported = cashStated ? cashLines[0].amount : ZERO;
   const holdingsValue = holdings.reduce((sum, holding) => sum.plus(holding.value), cashReported);
   if (!holdingsValue.eq(closing)) {
-    problems.push(`the holdings add up to ${holdingsValue.toFixed(2)}, the closing value is ${closing.toFixed(2)}`);
+    problems.push(
+      cashStated
+        ? `the holdings add up to ${holdingsValue.toFixed(2)}, the closing value is ${closing.toFixed(2)}`
+        : `the holdings add up to ${holdingsValue.toFixed(2)} and the statement states no cash, yet the closing value is ${closing.toFixed(2)}`
+    );
   }
 
   const fundName = (isin: string) =>
@@ -571,6 +647,12 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     });
   }
 
+  // Rows with the same facts are numbered in the order they reach here: by day and kind, then as
+  // the statement lists them. A trade's facts leave out its price, so two trades of one day, side,
+  // fund, units, and value at prices that differ within the printed precision would exchange
+  // numbers (and so identities and times) if a statement listed them the other way round; their
+  // stored rows would then conflict on price. Breaking the tie by price would change the number
+  // of such a row already stored, so the numbering stays as it is (docs/importers/aviva-pension.md).
   const order = new Map(pending.map((row, index) => [row, index]));
   pending.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order || (order.get(a) as number) - (order.get(b) as number)));
   const occurrences = new Map<string, number>();
@@ -608,7 +690,7 @@ export function parseAvivaStatement(text: string, options: AvivaStatementOptions
     unitMovements: [...movements.entries()].map(([isin, units]) => ({ isin, name: fundName(isin), units })),
     holdings,
     // The cash the written rows move, which the chain carries from statement to statement.
-    cash: { movement: transactions.reduce((sum, tx) => sum.plus(String(tx.amount)), ZERO), reported: cashReported },
+    cash: { movement: transactions.reduce((sum, tx) => sum.plus(String(tx.amount)), ZERO), reported: cashReported, stated: cashStated },
     ignored,
     problems
   };
@@ -660,7 +742,11 @@ export function checkAvivaStatementChain(statements: AvivaStatementResult[]): st
       }
     }
     if (!cash.eq(current.cash.reported)) {
-      problems.push(`${current.statement.to}: cash comes to ${cash.toFixed(2)} from the rows, the statement holds ${current.cash.reported.toFixed(2)}`);
+      problems.push(
+        current.cash.stated
+          ? `${current.statement.to}: cash comes to ${cash.toFixed(2)} from the rows, the statement holds ${current.cash.reported.toFixed(2)}`
+          : `${current.statement.to}: cash comes to ${cash.toFixed(2)} from the rows; the statement states no cash and its holdings make up its closing value`
+      );
     }
   }
   return problems;
