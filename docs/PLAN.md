@@ -30,6 +30,9 @@ migrating data from the predecessor.
 | Valuation cache | One encrypted snapshot per user, rebuilt in-request, read in memory. |
 | Order of work | Refactor to in-memory analytics first (WP3), encrypt second (WP5), so each step is checked against unchanged tests. |
 | History | No deployed database exists. Packages add migrations; WP7 squashes them to one `init` before the first deploy. |
+| Sign-up at launch | Invite code (`SIGNUP_MODE=invite`). Owner, 2026-12-03. |
+| Publication | Open source on the owner's GitHub, built by the owner for their own use and open to others. The remote starts private; the owner makes it public. Commits keep the owner's own author address (owner's choice). |
+| Statement importers | Written first for the brokers and file layouts the owner has. Other brokers and layouts come as contributions. A contributed format follows the same rules: it never guesses, and it holds out what it cannot read. |
 
 ## Principles every package preserves
 
@@ -72,6 +75,7 @@ an unlocked script, never by an operator alone.
 | WP8 | Security review | two passes done; reports in `docs/reviews/` |
 | WP9 | Fixes from the security review | done |
 | WP10 | Fixes from the second review pass | done |
+| Next | Catch up with the predecessor, then publish and deploy | proposed 2026-12-03, not started; see "Status review, 2026-12-03" |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1041,9 +1045,75 @@ lives in the sealed payload). Commits `db18b6d` to `b97f644`.
   rule keeps every catalogue broker's alias (above); the candidate-order unit tests were rewritten
   because the ruling removes the file symbol when an identifier candidate exists.
 
+## Status review, 2026-12-03
+
+Nothing in this repository changed between 2026-11-28 and this review. On `main` that day:
+typecheck and lint clean, 1,103 unit tests and 335 Postgres integration tests pass. `main` was
+pushed to the owner's private GitHub repository the same day.
+
+**What blocks a deployment**
+
+- **Dependencies.** `npm audit --omit=dev` reports twelve advisories, one critical in Next.js
+  (installed 16.2.6; fixed from 16.4.5). The others are in zod 3, csv-parse 5, and transitive
+  packages. The fix is the upgrade the predecessor already made: Next.js 16.5, zod 4,
+  csv-parse 7, Prisma 6.19 (keep `prisma` and `@prisma/client` on one version). zod 4 is a
+  breaking change for the payload codec's types and every schema.
+
+**What the predecessor gained after the import that this repository lacks**
+
+- **Time-weighted return times a withdrawal at the end of its day.** Taken out at the start, a
+  full sale at a fraction below the previous close reads as a return of -100% and zeroes every
+  chain through that day. This is a correctness fault here today.
+- **A fund's price listing found by its ISIN.** An unlisted (mutual) fund has no ticker a price
+  provider knows; the provider files it under its own code, which only a search for the ISIN
+  finds. Instruments here already carry an ISIN and OpenFIGI is asked by ISIN, but the price
+  provider's ISIN search is missing, so such a fund gets no price.
+- **Interactive Brokers statements: every kind of row.** Renames and other corporate actions,
+  mutual funds, options, stamp tax, and the check that one statement follows from the last.
+- **Importers for other sources:** Charles Schwab (brokerage and equity award exports read
+  together), Hargreaves Lansdown transaction history, Aviva pension statements (PDF) and trade
+  confirmations, and the Snowball importer's cutoff and switch rules. They are scripts driven by
+  a per-account profile (what the files lack: fund names, an opening position, and the closing
+  units and cash the files must add up to).
+- **Switches and charge sales in an account that pays nothing out** (no deposit or withdrawal
+  for a switch; a charge sale is a fee).
+- **Transfers between the user's own accounts.** A recorded link between a withdrawal and a
+  deposit; analytics leave the pair out of money in and out when both accounts are in scope.
+- **Broker positions and cash recorded as evidence from a file,** keyed by ISIN, FIGI, or symbol.
+
+**Checked against real exports** (kept outside the repository, read offline; no figure is
+recorded here):
+
+- Trading 212 history exports: every file is recognised and read. The rows held out, each with
+  its reason, are transfers in, a result adjustment, and stock splits. They need correction
+  batches. The export states no balances, so it has no self-check.
+- Interactive Brokers activity statements: a statement with only stock and ETF trades passes its
+  self-check. The format does not yet read option trades, mutual-fund positions, the
+  "Collateral for Customer Borrowing" section, or corporate actions; it holds those rows out,
+  and a statement that has any of them then fails its self-check. Nothing was read wrongly.
+
+**Proposed order of work** (not started; the owner decides):
+
+1. Dependency upgrade.
+2. The time-weighted return fix and the ISIN price search.
+3. Interactive Brokers: the predecessor's row coverage, merged with this repository's
+   no-guessing rules.
+4. The other importers as vault scripts (`unlockScriptVault`), with internal cash and transfer
+   links. Scripts first because a statement set needs several files and a profile, which the
+   upload form does not take yet; a PDF statement also needs a text extractor that runs on the
+   host platform.
+5. Load the owner's statements into a local instance and compare every account's holdings, cash,
+   money in and out, and returns with the predecessor's. This is the acceptance test of both the
+   importers and the encrypted ledger.
+6. Publication: a licence, a contributing guide (how to add a format, synthetic data only), a
+   security-report address, and continuous integration.
+7. Deployment (WP7), with invite sign-up.
+
 ## Open questions for the owner
 
-- Sign-up at launch: closed with a bootstrap account, invite code, or open?
+- The licence for the public repository.
 - Vercel Hobby is for non-commercial use. If other people will use this, when does it move
   to Pro?
-- The predecessor's data: re-import from statements, or a one-off migration script?
+- The Vercel and Neon region (a Neon project's region cannot be changed later), and the domain.
+- The predecessor's data: the review proposes re-importing from statements (step 5 above), not
+  a one-off migration script. Not yet confirmed by the owner.
