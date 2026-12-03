@@ -455,6 +455,28 @@ describe.sequential("Aviva trade confirmations loaded through the vault", () => 
     await expect(rollbackImportBatch(prisma, vault, statement.id)).resolves.toMatchObject({ status: "ROLLED_BACK" });
   });
 
+  it("refuses a match whose statement row was replaced between its check and its commit, so the record never names a row that is gone (review finding 5)", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "aviva-notes-match-replaced@example.com" });
+    await loadFirstStatement(vault);
+    const [original] = (await listImportBatches(prisma, vault)).filter((batch) => batch.status === "COMMITTED");
+    // Between the check and the commit, the statement is rolled back and loaded again: the row
+    // that answers for the order has the same import identity and a new id.
+    const racing = racingClient(prisma);
+    racing.beforeNextCommit(async () => {
+      await rollbackImportBatch(prisma, vault, original.id);
+      await loadFirstStatement(vault);
+    });
+    await expect(commitAvivaTrades(racing.client, vault, checkAvivaContractNotes([KNOWN], profile()))).rejects.toBeInstanceOf(LoaderCommitRefused);
+    expect(racing.fired).toBe(1);
+    expect((await listImportBatches(prisma, vault)).filter((batch) => batch.filename?.startsWith("aviva-contract-notes") && batch.status === "COMMITTED")).toEqual([]);
+
+    // A run staged again records the replacement row, whose batch it then holds.
+    const [replacement] = (await listImportBatches(prisma, vault)).filter((batch) => batch.status === "COMMITTED");
+    const match = await commitAvivaTrades(prisma, vault, checkAvivaContractNotes([KNOWN], profile()));
+    expect(match.batchId).not.toBeNull();
+    await expect(rollbackImportBatch(prisma, vault, replacement.id)).rejects.toMatchObject({ status: 409, code: "MATCH_RECORDED" });
+  });
+
   it("lets a confirmation batch be rolled back though a later run's record names its rows, which name their own order", async () => {
     const { vault } = await createVaultUser(prisma, { email: "aviva-notes-own-rollback@example.com" });
     await loadFirstStatement(vault);
