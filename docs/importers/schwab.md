@@ -125,8 +125,14 @@ The import goes no further while any of these is a problem:
   twelve decimal places. An action the parser has not seen is reported,
   never guessed.
 - **Against the ledger** (with `--user`). The stored account must have the profile's name,
-  currency, and type; each instrument must resolve to one catalogue instrument or none; and no
-  row may differ from a ledger row with its identity (a `CONFLICT`).
+  currency, and type; each instrument must resolve to one catalogue instrument or none; no row
+  may differ from a ledger row with its identity (a `CONFLICT`); and every Schwab row the account
+  holds of an export given here, dated within that export's period (its first to its last row),
+  or the profile's opening cash, must be one this run writes. Each export is the whole record of
+  its period, and a row's identity includes facts such as its amount, so a corrected export
+  writes its corrected row as a new one; the earlier row would stay beside it and the event would
+  count twice. The run is refused and names the batch to roll back
+  (`scripts/rollback-import-batch.ts`); roll it back, then load the corrected export.
 - **After a commit.** The ledger's holdings and cash for the account at the end of
   `expected.asOf` are compared with `expected`; a difference fails the run (the batches stand; inspect, then roll back if needed).
 
@@ -198,6 +204,6 @@ cash held before the export begins; shares held before it are not handled yet.
 Each commit is one import batch per file, and both commit in one transaction: the ledger check
 runs again inside it and every row must still be new or an exact duplicate of a stored row, or
 nothing is written and the staged batches are discarded. A file is "nothing new", and stores
-nothing, only when every one of its rows is already in the ledger exactly. Undo one with
+nothing, only when every one of its rows is already in the ledger exactly. The batches a run stages belong to that run: the Imports page cannot commit one on its own (it says so), only discard it, so a run stopped between staging and commit never leaves one file committed without the others. Undo one with
 `npx tsx scripts/rollback-import-batch.ts --user <email> --batch <id> --commit`; the engine
 refuses while a later batch confirms its rows as duplicates, so roll back the latest batch first.

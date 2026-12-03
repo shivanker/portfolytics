@@ -116,9 +116,14 @@ when every one of its rows is already in the ledger exactly. A re-run with the s
 imports nothing; adding next year's statement imports only its rows. A row's identity is the
 plan number (without its suffix), its date, kind, fund, units, and value, and its place among
 identical rows; its time is noon on its date, its kind's block of minutes, and that same place
-in seconds. Neither depends on the statement's other rows or their order. Undo with
-`scripts/rollback-import-batch.ts`, newest batch
-first.
+in seconds. Neither depends on the statement's other rows or their order, with one exception:
+two trades of one day, side, fund, units, and value whose printed prices differ (possible only
+within the printed precision) are numbered in the order the statement lists them, so a statement
+that listed them the other way round would give each the other's identity, and the commit would
+refuse them as conflicts on price. Numbering them by price instead would renumber any such pair
+already loaded, so the numbering is kept. Undo with `scripts/rollback-import-batch.ts`, newest
+batch first. The batches a run stages belong to that run: the Imports page cannot commit one on its own (it says so), only discard it, so a run stopped between staging and commit never leaves one file committed without the others. A difference found after the commit fails the run (the script exits
+non-zero; the batches stand).
 
 ## What is checked
 
@@ -126,13 +131,18 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
 
 - **Each statement adds up.** The rows as they will be written equal its summary (payments in,
   charges, interest), read to every place it prints. Each trade has its own cash row of the same
-  side and amount (and units, where the cash row states them) posted between three days before
-  and seven days after the day it was priced, and each cash row of a trade has its trade; one
-  without the other is a problem. In the older layout each row's running balance must follow
+  side and amount (and units, where the cash row states them, and fund, where the cash row's
+  name is one the reader knows from the trade table or the profile) posted between three days
+  before and seven days after the day it was priced, and each cash row of a trade has its trade;
+  one without the other is a problem. Trades and cash rows are paired one to one, and a trade is
+  reported unmatched only when no such pairing of them all gives it a row. In the older layout each row's running balance must follow
   from the one before it, from the balance brought forward to the balance carried forward.
   Units times price gives each trade's and holding's value within what the printed figures'
   precision explains (a unit in the last place of the units and of the price, and a penny). The
-  holdings table adds up to the closing value. Payments out, adjustments, and trade charges are
+  holdings table, with its cash line, adds up to the closing value. The newer layout prints no
+  cash line when the plan holds no cash; then the holdings alone must add up to the closing value,
+  and the cash is taken as zero (the loader says the statement states none). Two cash lines with
+  different figures are a problem. Payments out, adjustments, and trade charges are
   not handled and stop the import. A row the reader does not recognise is a problem, never
   skipped, and so is a line with figures inside a contribution or transaction table that is not
   a row it reads, a heading, or a page footer.
@@ -149,7 +159,11 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
 - **The ledger agrees** (with `--user`). The stored account matches the profile, the account has
   no rows from another source dated up to the last statement's end (they would be counted on top
   of the statements' rows), every fund resolves to one catalogue instrument or none, and no row
-  conflicts with a stored one.
+  conflicts with a stored one. Every row of the plan the account holds dated within a given
+  statement's period must be one this run writes: a statement is the whole record of its year, and
+  a row's identity includes its date, units, and value, so a corrected statement writes its
+  corrected row as a new one beside the earlier row. The run is refused and names the batch to
+  roll back; roll it back, then load the corrected statement.
 
 ## What is stored
 

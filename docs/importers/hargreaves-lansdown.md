@@ -136,6 +136,12 @@ npx tsx scripts/import-hargreaves.ts --profile profile.json --file first.csv --f
 - the account is stored with another name, currency, or wrapper type than the profile's;
 - the account already has rows of another source (any row whose external id this importer did
   not write) dated on or before the closing date; roll their batch back first;
+- the account holds a row this importer wrote for the client, dated within a file's period (its
+  first to its last trade date) or belonging to the opening, that this run does not write. A
+  file lists every movement of its period, and a cash row's identity includes its value, so a
+  corrected export (or a changed opening) writes its corrected row as a new one, and the earlier
+  row would stay beside it. The script names the batch to roll back; roll it back, then load the
+  corrected file;
 - a fund's identity contradicts the instrument catalogue;
 - a row conflicts with the ledger (the same identity with different economic fields).
 
@@ -146,8 +152,8 @@ check runs again inside it, and every row must still be new or an exact duplicat
 changed since the check, nothing is written (no file's rows, not even the opening), the staged
 batches and stored files are discarded, and the script says so. A batch is skipped, storing
 nothing, only when every one of its rows is already in the ledger exactly. It then compares the ledger's units and cash for the account, up to the
-closing date, with the closing, and fails loudly if they differ. The valuation is rebuilt after
-a commit.
+closing date, with the closing, and fails loudly if they differ (the script exits non-zero; the
+batches stand). The valuation is rebuilt after a commit. The batches a run stages belong to that run: the Imports page cannot commit one on its own (it says so), only discard it, so a run stopped between staging and commit never leaves one file committed without the others.
 
 Undo with `scripts/rollback-import-batch.ts --user <email> --batch <id> --commit`, newest batch
 first.
