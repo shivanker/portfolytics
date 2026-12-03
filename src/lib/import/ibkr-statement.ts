@@ -1303,9 +1303,14 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
   let openNote: string | undefined = sections.has("Open Positions") ? undefined : "The statement has no Open Positions section, so it states no positions to store as evidence.";
   let unreadCategory = 0;
   const open = new Map<string, Decimal>();
+  /** The instruments (category and symbol) that lots name, and those whose Summary row was read. */
+  const lotInstruments = new Map<string, string>();
+  const summariesRead = new Set<string>();
+  const instrumentOf = (row: Row) => `${row["Asset Category"] ?? ""}|${row.Symbol ?? ""}`;
   const openHeldOut = unreadableRows("Open Positions", () =>
     eachRow("Open Positions", (row, index) => {
       if (POSITION_DETAIL_DISCRIMINATORS.has(row.DataDiscriminator)) {
+        lotInstruments.set(instrumentOf(row), row.Symbol ?? "");
         ignore(`Open Positions ${row.DataDiscriminator} rows (detail of a Summary row)`);
         return;
       }
@@ -1334,11 +1339,20 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
       const key = newest(id);
       open.set(key, (open.get(key) ?? ZERO).plus(quantity));
       openRows.push({ symbol: labelOf(key), key, currency, quantity, value, instrument });
+      summariesRead.add(instrumentOf(row));
     })
   );
   const openUnreadable = openHeldOut - unreadCategory;
   if (openUnreadable) openNote = "A position row could not be read, so the position list is not stored as complete evidence.";
-  const openComplete = sections.has("Open Positions") && openHeldOut === 0;
+  // A lot is part of a position its Summary row states; lots with no Summary row read for their
+  // instrument are a position the list would leave out.
+  const lotsWithoutSummary = [...lotInstruments].filter(([instrument]) => !summariesRead.has(instrument)).map(([, symbol]) => symbol);
+  if (lotsWithoutSummary.length && !openUnreadable) {
+    openNote =
+      `Open Positions lists lots of ${lotsWithoutSummary.map((symbol) => symbol.slice(0, 40)).join(", ")} without a Summary row of the position that could be read, ` +
+      "so the position list is not stored as complete evidence; download the statement again with Open Positions in full.";
+  }
+  const openComplete = sections.has("Open Positions") && openHeldOut === 0 && lotsWithoutSummary.length === 0;
   // A row the self-check depends on that could not be read means the check cannot vouch for the statement.
   for (const [section, count] of [["Cash Report", cashUnreadable], ["Mark-to-Market Performance Summary", priorUnreadable], ["Open Positions", openUnreadable]] as const) {
     if (count) problems.push(`${count} ${count === 1 ? "row" : "rows"} of ${section} could not be read, so the figures it states are not complete`);

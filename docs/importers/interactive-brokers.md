@@ -79,7 +79,9 @@ Nothing the statement does not state is read as zero:
   summary and is noted).
 - The ending positions are stored as complete evidence only when the statement has an Open
   Positions section and every row of it was read (a position in an asset category the importer
-  does not read also makes the list incomplete). The ending cash is stored only when every
+  does not read also makes the list incomplete), and every `Lot` row's instrument (asset category
+  and symbol) has a `Summary` row that was read; lots with no summary are a position the list
+  would leave out. The ending cash is stored only when every
   currency's `Ending Cash` was read.
 - The opening the consecutive-statement warning compares is complete only when the
   Mark-to-Market section is there, every row of it was read, and it opens with no holding of a

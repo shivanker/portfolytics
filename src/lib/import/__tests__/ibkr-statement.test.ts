@@ -1072,6 +1072,17 @@ describe("Interactive Brokers evidence and self-check when rows cannot be read",
     expect(lots.ignored["Open Positions Lot rows (detail of a Summary row)"]).toBe(1);
   });
 
+  it("does not store positions as complete when a lot's instrument has no Summary row", () => {
+    const orphan = parse([...LINES, "Open Positions,Data,Lot,Stocks,USD,XYZ,4,1"]);
+    expect(orphan.heldOut).toEqual([]);
+    expect(orphan.openPositions).toMatchObject({
+      complete: false,
+      note: "Open Positions lists lots of XYZ without a Summary row of the position that could be read, so the position list is not stored as complete evidence; download the statement again with Open Positions in full."
+    });
+    // A lot of the same symbol in another category is another instrument.
+    expect(parse([...LINES, "Open Positions,Data,Lot,Options,USD,ABC,4,1"]).openPositions.complete).toBe(false);
+  });
+
   it("reports that the self-check could not be made when the statement states no cash and no positions", () => {
     const empty = parse([
       "Statement,Header,Field Name,Field Value",
