@@ -132,6 +132,28 @@ describe("transfers between the scope's own accounts", () => {
     expect(scopeMwr(linked, START, END).value).toBeCloseTo(0.01, 6);
   });
 
+  it("feeds dayFactor's timing: unlinked, the legs are a withdrawal at the day's end and a deposit at its start; linked, neither is a flow", () => {
+    const plain = buildScopeSeries(scopeRows());
+    // Day 3: (1,300 + 700) / 2,000; day 5: 2,020 / (1,300 + 720). The pound's fall is lost in the flows.
+    expect(scopeTwr(plain, START, END).value).toBeCloseTo(0, 10);
+    // When a broker dates the arrival first the linked series still holds one deposit growing by the FX effect.
+    const rows = scopeRows();
+    rows[2] = { ...rows[2], total: "2720", cash: "2720", flow: "720", gross_in: "720" };
+    rows[3] = { ...rows[3], total: "2020", cash: "2020" };
+    rows[4] = { ...rows[4], total: "2020", cash: "2020" };
+    rows[5] = { ...rows[5], flow: "0", gross_in: "0" };
+    const early = buildScopeSeries(rows, new Map(), [{ ...TRANSFER, inDate: day(2) }]);
+    expect(scopeTwr(early, START, END).value).toBeCloseTo(0.01, 10);
+  });
+
+  it("an account emptied by a transfer out is not a total loss on the day it leaves", () => {
+    // Account A alone sends everything it holds; the money is out at the end of the day.
+    const emptied: Day[] = Array.from({ length: DAYS }, (_, i) => ({ total: i < 3 ? 2000 : 0, flow: i === 0 ? 2000 : i === 3 ? -2000 : 0 }));
+    const alone = combineAccountSeries([account("a", emptied, [{ ...TRANSFER, outValue: D(2000), inValue: D(2000) }])]);
+    expect(numbers(alone.flow)).toEqual([2000, 0, 0, -2000, 0, 0, 0, 0, 0, 0]);
+    expect(scopeTwr(alone, START, END).value).toBeCloseTo(0, 10);
+  });
+
   it("names the transfer in a window that holds only one of its ends", () => {
     const s = buildScopeSeries(scopeRows(), new Map(), [TRANSFER]);
     // It left on day 3 and landed on day 5.

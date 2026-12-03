@@ -27,6 +27,9 @@
  * - `brokerEvidence`: every snapshot set with its positions and cash balances.
  * - `reconciliationRuns`: the stored runs (the newest 20), each item naming its evidence set.
  * - `classificationOverrides`: the user's per-instrument overrides.
+ * - `transferDecisions`: the user's decisions about transfers between their own accounts, in the
+ *   order made: each link or dismissal with both rows' account id and dedupe key, and the trade
+ *   date, currency, and amount each row had when the decision was made.
  * - `instruments` and `aliases`: the shared catalogue rows the above refer to.
  *
  * Not included: the valuation snapshot (a derived cache, rebuilt from the above and shared
@@ -44,6 +47,7 @@ import { listImportBatches, pageImportRows } from "@/lib/vault/repos/import-batc
 import { getRawPayloadWithContent, listRawPayloadIds } from "@/lib/vault/repos/raw-payloads";
 import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { pageLedger, type LedgerCursor } from "@/lib/vault/repos/transactions";
+import { listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 
 export const USER_EXPORT_FORMAT = "portfolytics.export/v1";
 
@@ -153,6 +157,8 @@ export function streamUserExport(prisma: PrismaClient, vault: VaultContext, opti
     const classifications = await listClassifications(prisma, vault);
     for (const override of classifications) instrumentIds.add(override.instrumentId);
     yield ["classificationOverrides", classifications];
+    // One small record per decision, at most one link per ledger row, so they are read whole.
+    yield ["transferDecisions", (await listTransferDecisions(prisma, vault)).map(withoutOwner)];
     const ids = [...instrumentIds];
     yield ["instruments", ids.length ? await prisma.instrument.findMany({ where: { id: { in: ids } }, orderBy: { id: "asc" } }) : []];
     yield ["aliases", ids.length ? await prisma.instrumentAlias.findMany({ where: { instrumentId: { in: ids } }, orderBy: { id: "asc" } }) : []];
