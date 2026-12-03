@@ -16,7 +16,7 @@
 import { MarketDataFetchOutcome, MarketLinkStatus, MarketSymbolStatus, Prisma, type MarketSymbol, type PrismaClient } from "@prisma/client";
 import { addDays, fromDbDate, todayIn } from "@/lib/analytics/dates";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
-import { earliestNeededFrom } from "@/lib/market-data/needs";
+import { earlierNeed, earliestNeededFrom } from "@/lib/market-data/needs";
 import type { LocalDate } from "@/lib/analytics/types";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { BACKFILL_LEAD_DAYS, refreshFx, type FxRefreshReport } from "@/lib/market-data/fx";
@@ -75,7 +75,10 @@ async function planListings(
   const listings = await prisma.marketSymbol.findMany({
     where: { provider: YAHOO },
     include: {
-      links: { where: { status: { in: USABLE_LINKS } }, select: { instrumentId: true, neededFrom: true } },
+      links: {
+        where: { status: { in: USABLE_LINKS } },
+        select: { instrumentId: true, neededFrom: true, instrument: { select: { marketNeed: { select: { neededFrom: true } } } } }
+      },
       benchmarks: { select: { id: true } }
     },
     orderBy: { symbol: "asc" }
@@ -93,7 +96,8 @@ async function planListings(
       skipped += 1;
       continue;
     }
-    const starts = listing.links.map((link) => link.neededFrom).filter((value): value is Date => !!value);
+    // Each linked instrument's need: the earlier of its link's and the one imports recorded for it.
+    const starts = listing.links.map((link) => earlierNeed(link.neededFrom, link.instrument.marketNeed?.neededFrom)).filter((value): value is Date => !!value);
     if (isBenchmark && earliestNeed) starts.push(earliestNeed);
     if (starts.length === 0) {
       skipped += 1;
@@ -260,6 +264,8 @@ export async function refreshMarketData(p: {
    */
   resolveFor?: Map<string, InstrumentFacts>;
   fx?: boolean;
+  /** False: fetch no listing (prepare's FX-only step). */
+  listings?: boolean;
   /** Only listings that still need a backfill (the post-import new-instruments refresh). */
   newOnly?: boolean;
   /** Stop starting new work once this budget is spent (request-scoped callers). */
@@ -287,10 +293,11 @@ export async function refreshMarketData(p: {
   if (p.resolveFor) {
     resolution = await resolveInstrumentLinks({ prisma, providers, now, facts: p.resolveFor, budget: p.budget });
     const { results, ...summary } = resolution;
-    void results;
     report.resolution = summary;
-    report.linksResolved = resolution.resolved + resolution.unverified;
-    report.linksUnresolved = resolution.unresolved + resolution.priceCheckFailed;
+    // Decisions published to links, not what a resolver found and then could not publish.
+    const published = results.filter((result) => result.written);
+    report.linksResolved = published.filter((result) => result.status === MarketLinkStatus.RESOLVED || result.status === MarketLinkStatus.RESOLVED_UNVERIFIED).length;
+    report.linksUnresolved = published.length - report.linksResolved;
     report.rateLimited = resolution.rateLimited;
     report.budgetExhausted = resolution.budgetExhausted;
   }
@@ -301,7 +308,7 @@ export async function refreshMarketData(p: {
   }
 
   const state: RunState = { prisma, providers, now, report, changed: new Set(resolution?.changedMarketSymbolIds ?? []) };
-  if (!report.rateLimited) {
+  if (!report.rateLimited && p.listings !== false) {
     const { plans, skipped } = await planListings(prisma, now, {
       full: p.full === true,
       symbols: p.symbols?.length ? p.symbols : null,

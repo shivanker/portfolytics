@@ -210,6 +210,7 @@ model Instrument {
   createdAt  DateTime              @default(dbgenerated("CURRENT_DATE")) @db.Date
   aliases    InstrumentAlias[]
   marketLink InstrumentMarketLink?
+  marketNeed InstrumentMarketNeed?
 
   @@index([symbol, exchange])
   @@index([isin])
@@ -563,11 +564,26 @@ model InstrumentMarketLink {
   neededFrom       DateTime?        @db.Date
   /// Day-granular (see Instrument.createdAt).
   createdAt        DateTime         @default(dbgenerated("CURRENT_DATE")) @db.Date
+  /// Incremented by every write of the link's decision (a resolution, a kept link's new retry
+  /// day, a manual link, a link made due by a learned identifier); a resolution publishes only
+  /// over the revision it read with the user's facts. Not a time, so two decisions on one day
+  /// are told apart. 0 on a row no build with this column has written.
+  revision         Int              @default(0)
   instrument       Instrument       @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
   marketSymbol     MarketSymbol?    @relation(fields: [marketSymbolId], references: [id], onDelete: SetNull)
 
   @@index([status, nextAttemptAt])
   @@index([marketSymbolId])
+}
+
+/// How far back some user's ledger needs an instrument's prices (1 January of the earliest
+/// year), recorded by import commits whether or not the instrument has a market link yet, so an
+/// earlier year survives a resolution made from a later one. Readers take the earlier of this
+/// and the link's own `neededFrom`.
+model InstrumentMarketNeed {
+  instrumentId String     @id
+  neededFrom   DateTime   @db.Date
+  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
 }
 
 /// A currency some user's ledger needs ECB rates for, and from when (1 January of the

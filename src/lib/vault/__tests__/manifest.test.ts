@@ -147,6 +147,7 @@ describe("vault manifest", () => {
       "Instrument",
       "InstrumentAlias",
       "InstrumentMarketLink",
+      "InstrumentMarketNeed",
       "MarketDataFetch",
       "MarketPrice",
       "MarketSplit",

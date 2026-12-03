@@ -164,7 +164,7 @@ describe("candidate order", () => {
   // is not a candidate at all (before WP10 it came second, so a failing price check could pick it).
   it("tries only OpenFIGI's listings for the FIGI when it gives any, never the ledger symbol or its suffix", () => {
     const candidates = candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", figi: "BBG000000001" }), listings);
-    expect(candidates).toEqual([{ symbol: "ROG.SW", method: "openfigi_figi" }]);
+    expect(candidates).toMatchObject([{ symbol: "ROG.SW", method: "openfigi_figi" }]);
   });
 
   it("tries nothing for an identifier OpenFIGI could not answer for, rather than fall back to the file's symbol", () => {
@@ -174,7 +174,7 @@ describe("candidate order", () => {
 
   it("without OpenFIGI listings, tries the ledger symbol, then the exchange suffix", () => {
     const candidates = candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", figi: "BBG000000001" }), []);
-    expect(candidates).toEqual([
+    expect(candidates).toMatchObject([
       { symbol: "ROP.SE", method: "ledger_symbol" },
       { symbol: "ROP.SW", method: "exchange_suffix" }
     ]);
@@ -182,7 +182,7 @@ describe("candidate order", () => {
 
   it("uses OpenFIGI by ISIN only when there is no FIGI, and then not the file's symbol", () => {
     const withIsin = candidateSymbols(instrument({ symbol: "FUND", currency: "CHF", isin: "CH0000000001" }), listings);
-    expect(withIsin).toEqual([{ symbol: "ROG.SW", method: "openfigi_isin" }]);
+    expect(withIsin).toMatchObject([{ symbol: "ROG.SW", method: "openfigi_isin" }]);
     expect(figiJobFor(instrument({ figi: "BBG000BBJQV0", isin: "X" }))).toEqual({ idType: "ID_BB_GLOBAL", idValue: "BBG000BBJQV0" });
     expect(figiJobFor(instrument({ isin: "IE00BK5BQT80" }))).toEqual({ idType: "ID_ISIN", idValue: "IE00BK5BQT80" });
     expect(figiJobFor(instrument({}))).toBeNull();
@@ -201,8 +201,8 @@ describe("candidate order", () => {
     const listed = { symbol: "ROG.VX", fund: false };
 
     it("tries a fund match before any ticker, and the file's symbol not at all", () => {
-      expect(candidateSymbols(instrument({ symbol: "SYNFZ", currency: "USD", isin: "LU9999000011" }), [], [fund])).toEqual([{ symbol: "0P0000ZZZ1", method: "yahoo_isin" }]);
-      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [listed, fund])).toEqual([
+      expect(candidateSymbols(instrument({ symbol: "SYNFZ", currency: "USD", isin: "LU9999000011" }), [], [fund])).toMatchObject([{ symbol: "0P0000ZZZ1", method: "yahoo_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [listed, fund])).toMatchObject([
         { symbol: "0P0000ZZZ1", method: "yahoo_isin" },
         { symbol: "ROG.SW", method: "openfigi_isin" },
         { symbol: "ROG.VX", method: "yahoo_isin" }
@@ -210,11 +210,11 @@ describe("candidate order", () => {
     });
 
     it("tries a listed match after OpenFIGI's listings, and in place of the file's symbol when OpenFIGI has none", () => {
-      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [listed, { symbol: "ROG.SW", fund: false }])).toEqual([
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [listed, { symbol: "ROG.SW", fund: false }])).toMatchObject([
         { symbol: "ROG.SW", method: "openfigi_isin" },
         { symbol: "ROG.VX", method: "yahoo_isin" }
       ]);
-      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], [listed])).toEqual([{ symbol: "ROG.VX", method: "yahoo_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], [listed])).toMatchObject([{ symbol: "ROG.VX", method: "yahoo_isin" }]);
     });
 
     it("falls back to the file's symbol only when the search and OpenFIGI both answered with nothing", () => {
@@ -222,12 +222,12 @@ describe("candidate order", () => {
     });
 
     it("after an OpenFIGI failure tries only the fund matches, which precede its listings", () => {
-      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), null, [listed, fund])).toEqual([{ symbol: "0P0000ZZZ1", method: "yahoo_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), null, [listed, fund])).toMatchObject([{ symbol: "0P0000ZZZ1", method: "yahoo_isin" }]);
       expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), null, [listed])).toEqual([]);
     });
 
     it("after a failed search tries OpenFIGI's listings but never the file's symbol in place of what it would have found", () => {
-      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, null)).toEqual([{ symbol: "ROG.SW", method: "openfigi_isin" }]);
+      expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, null)).toMatchObject([{ symbol: "ROG.SW", method: "openfigi_isin" }]);
       expect(candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), [], null)).toEqual([]);
     });
 
@@ -260,16 +260,19 @@ describe("candidate order", () => {
       { ticker: "SYNQ", exchCode: "US", name: "SYNTHETIC Q INC", securityType: "x".repeat(80), marketSector: "Equity <script>" }
     ];
     const subject = instrument({ symbol: "SYNQ", currency: "USD", figi: "BBG00TESTSYQ" });
-    expect(candidateSymbols(subject, odd)).toEqual([{ symbol: "SYNQ", method: "openfigi_figi" }]);
+    expect(candidateSymbols(subject, odd)).toMatchObject([{ symbol: "SYNQ", method: "openfigi_figi" }]);
     expect(figiHints(odd, subject)).toEqual({ figiSecurityType: null, figiMarketSector: null, figiExchCode: "US", figiName: "SYNTHETIC Q INC" });
     expect(figiHints([{ ...odd[0], ticker: "SYNQ" }], subject)).toMatchObject({ figiSecurityType: "Common Stock", figiMarketSector: "Equity", figiName: null });
   });
 
-  it("skips duplicate candidates (the identifier's method wins)", () => {
+  it("skips duplicate candidates (the first method names it) and keeps every source that gave it", () => {
     const candidates = candidateSymbols(instrument({ symbol: "NVDA", exchange: "XNAS", figi: "BBG000BBJQV0" }), [
       { ticker: "NVDA", exchCode: "US", name: null, securityType: null, marketSector: null }
     ]);
-    expect(candidates).toEqual([{ symbol: "NVDA", method: "openfigi_figi" }]);
+    expect(candidates).toEqual([{ symbol: "NVDA", method: "openfigi_figi", sources: ["openfigi_figi"] }]);
+    // A fund match OpenFIGI also lists is tried once, as both.
+    const both = candidateSymbols(instrument({ symbol: "ROP.SE", exchange: "EBS", currency: "CHF", isin: "GB00ZZ998879" }), listings, [{ symbol: "ROG.SW", fund: true }]);
+    expect(both).toEqual([{ symbol: "ROG.SW", method: "yahoo_isin", sources: ["yahoo_isin", "openfigi_isin"] }]);
   });
 });
 
@@ -287,11 +290,11 @@ describe("choosing among candidates", () => {
   });
   const evaluation = (symbol: string, method: "openfigi_isin" | "yahoo_isin", priceCheck: PriceCheck): CandidateEvaluation => {
     const record = { symbol, method, outcome: priceCheck.passed ? ("passed" as const) : ("unverified" as const), detail: null };
-    return { accepted: true, status: priceCheck.passed ? "RESOLVED" : "RESOLVED_UNVERIFIED", record, sharedRecord: record, priceCheck } as unknown as CandidateEvaluation;
+    return { accepted: true, status: priceCheck.passed ? "RESOLVED" : "RESOLVED_UNVERIFIED", record, sources: [method], sharedRecord: record, priceCheck, fxSkips: [] } as unknown as CandidateEvaluation;
   };
   const failed = (symbol: string): CandidateEvaluation => {
     const record = { symbol, method: "openfigi_isin" as const, outcome: "not_found" as const, detail: null };
-    return { accepted: false, failure: "not_found", priceCheck: null, record, sharedRecord: record };
+    return { accepted: false, failure: "not_found", priceCheck: null, record, sources: [record.method], sharedRecord: record, fxSkips: [] };
   };
   const chosen = (list: CandidateEvaluation[]) => chooseCandidate(list)?.record.symbol ?? null;
 
@@ -311,6 +314,18 @@ describe("choosing among candidates", () => {
     expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), evaluation("ABCDF", "openfigi_isin", unverified)])).toBe("ABCDF");
     expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), failed("ABCD.L")])).toBeNull();
     expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", check("0.01", "0.01"))])).toBe("0P0000ZZZ1");
+  });
+
+  it("judges a candidate by every source that gave it, not only the first", () => {
+    const unverified = check(null, null, null);
+    const merged = (symbol: string, priceCheck: PriceCheck) => ({ ...evaluation(symbol, "yahoo_isin", priceCheck), sources: ["yahoo_isin", "openfigi_isin"] }) as CandidateEvaluation;
+    // An unverified listing the search and OpenFIGI both gave is a fallback; the search's alone is not.
+    expect(chosen([merged("ROG.SW", unverified)])).toBe("ROG.SW");
+    expect(chosen([evaluation("ROG.SW", "yahoo_isin", unverified)])).toBeNull();
+    // The own listing that OpenFIGI also gave is kept over a slightly closer one.
+    const own = ownListingTest({ symbol: "ROG", exchange: "SIX" })!;
+    expect(chooseCandidate([evaluation("ROG.VX", "openfigi_isin", check("0", "0.001")), merged("ROG.SW", check("0", "0.003"))], own)?.record.symbol).toBe("ROG.SW");
+    expect(chooseCandidate([evaluation("ROG.VX", "openfigi_isin", check("0", "0.001")), evaluation("ROG.SW", "yahoo_isin", check("0", "0.003"))], own)?.record.symbol).toBe("ROG.VX");
   });
 
   it("keeps the instrument's own listing over one that is closer by less than half a point", () => {

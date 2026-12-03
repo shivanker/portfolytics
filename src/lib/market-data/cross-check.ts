@@ -102,6 +102,11 @@ export function crossCheckTrades(params: {
   quoteCurrency: string;
   timeZone: string;
   fx?: EcbLookup | null;
+  /**
+   * Receives each conversion skipped for want of a rate: the two major currencies and the trade's
+   * exchange-local date. For the caller to tell why the rate was missing; never stored.
+   */
+  missingFx?: Array<{ from: string; to: string; date: LocalDate }>;
 }): PriceCheck {
   const closeByDate = new Map(params.closes.map((row) => [row.date, row.close]));
   const rangeByDate = new Map((params.ranges ?? []).map((row) => [row.date, row]));
@@ -121,6 +126,7 @@ export function crossCheckTrades(params: {
     const converted = convertTradePrice(D(trade.price), trade.currency, params.quoteCurrency, date, params.fx);
     if (!converted) {
       skipped.noFx += 1;
+      params.missingFx?.push({ from: majorCurrency(normalizeQuoteCurrency(trade.currency) ?? trade.currency), to: majorCurrency(normalizeQuoteCurrency(params.quoteCurrency) ?? params.quoteCurrency), date });
       continue;
     }
     paths.add(converted.path);

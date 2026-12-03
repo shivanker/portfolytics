@@ -87,6 +87,11 @@ export type FxResult =
       raw: RawExchange;
       /** Requested quotes that appear on no date (Frankfurter omits unpublished currencies). */
       missingQuotes?: string[];
+      /**
+       * Entries of the body that were not a rate of a requested currency on a date (a malformed
+       * date, value, or currency): the answer is incomplete, and no coverage is credited from it.
+       */
+      malformed?: number;
     }
   | { kind: "error"; retryable: boolean; rateLimited?: boolean; message: string; raw: RawExchange | null };
 

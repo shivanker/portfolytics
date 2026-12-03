@@ -153,12 +153,12 @@ export async function writeListingFetch(
     now: Date;
     isFullHistory: boolean;
     /**
-     * From resolution, when the provider reports no currency: one user's trades' currency. Kept
-     * only on a listing that records no currency yet; it never replaces one the provider gave or
-     * an earlier inference (the listing is shared, and one user's trades must not change the unit
-     * every holder's closes are read in).
+     * From a manual link, when the provider states no currency: the currency the admin stated.
+     * Written only while the provider states none (`currencyInferred` then true). A currency
+     * inferred from a user's trades is never stored: the listing is shared, and one user's
+     * trades must not set the unit every holder's closes are read in.
      */
-    inferredCurrency?: string | null;
+    statedCurrency?: string | null;
   }
 ): Promise<ListingWriteResult> {
   const { listing, processed, fetchId, now } = params;
@@ -212,30 +212,22 @@ export async function writeListingFetch(
 
   const meta = params.result.meta;
   const reported = normalizeQuoteCurrency(meta.currencyRaw);
-  let quoteCurrency = listing.quoteCurrency;
-  let providerCurrencyRaw = listing.providerCurrencyRaw;
-  let currencyInferred = listing.currencyInferred;
-  if (reported) {
-    quoteCurrency = reported;
-    providerCurrencyRaw = meta.currencyRaw;
-    currencyInferred = false;
-  } else if (params.inferredCurrency && listing.quoteCurrency === null) {
-    quoteCurrency = params.inferredCurrency;
-    providerCurrencyRaw = null;
-    currencyInferred = true;
-  }
+  // A response that states no currency leaves every currency field as the row has it when this
+  // write lands: the listing passed in may have been read before another request stored a
+  // provider's answer, and writing its fields back would restore an older currency.
+  let currency: { quoteCurrency: string; providerCurrencyRaw: string | null; currencyInferred: boolean } | null = null;
+  if (reported) currency = { quoteCurrency: reported, providerCurrencyRaw: meta.currencyRaw, currencyInferred: false };
+  else if (params.statedCurrency) currency = { quoteCurrency: params.statedCurrency, providerCurrencyRaw: null, currencyInferred: true };
   const currencyChange =
-    listing.quoteCurrency !== null && quoteCurrency !== listing.quoteCurrency ? { from: listing.quoteCurrency, to: quoteCurrency } : null;
+    currency !== null && listing.quoteCurrency !== null && currency.quoteCurrency !== listing.quoteCurrency ? { from: listing.quoteCurrency, to: currency.quoteCurrency } : null;
 
-  const listingChanged = inserted + changed + splitsInserted + splitsChanged > 0 || currencyChange !== null || (listing.quoteCurrency === null && quoteCurrency !== null);
+  const listingChanged = inserted + changed + splitsInserted + splitsChanged > 0 || currencyChange !== null || (currency !== null && listing.quoteCurrency === null);
   const range = await db.marketPrice.aggregate({ where: { marketSymbolId }, _min: { date: true }, _max: { date: true } });
 
   await db.marketSymbol.update({
     where: { id: marketSymbolId },
     data: {
-      quoteCurrency,
-      providerCurrencyRaw,
-      currencyInferred,
+      ...(currency ?? {}),
       exchangeName: meta.exchangeName ?? undefined,
       exchangeTimezone: meta.exchangeTimezone ?? undefined,
       instrumentType: meta.instrumentType ?? undefined,

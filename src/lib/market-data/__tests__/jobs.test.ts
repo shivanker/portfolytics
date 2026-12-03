@@ -81,9 +81,9 @@ describe("scheduled market data", () => {
 
 describe("post-import backfill", () => {
   it("makes no request when every instrument in the user's ledger is linked", async () => {
-    findMany.mockResolvedValue([{ instrumentId: "ins-1", status: "RESOLVED", nextAttemptAt: null }]);
+    findMany.mockResolvedValue([{ instrumentId: "ins-1", status: "RESOLVED", nextAttemptAt: null, revision: 1 }]);
     expect(await backfillNewInstruments({ prisma, providers, now: () => now }, facts)).toEqual({ status: "NOTHING_TO_DO" });
-    expect(findMany).toHaveBeenCalledWith({ where: { instrumentId: { in: ["ins-1"] } }, select: { instrumentId: true, status: true, nextAttemptAt: true } });
+    expect(findMany).toHaveBeenCalledWith({ where: { instrumentId: { in: ["ins-1"] } }, select: { instrumentId: true, status: true, nextAttemptAt: true, revision: true } });
     expect(await backfillNewInstruments({ prisma, providers, now: () => now }, new Map())).toEqual({ status: "NOTHING_TO_DO" });
     expect(mocks.refreshMarketData).not.toHaveBeenCalled();
   });

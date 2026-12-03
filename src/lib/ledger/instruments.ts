@@ -11,15 +11,23 @@ type InstrumentAliasInput = {
   aliasValue: string;
 };
 
+/**
+ * A broker's own ticker the identity carries that another instrument already holds: the ISIN or
+ * contract id decided the instrument, and the ticker was left unattached (`findInstrumentByIdentity`).
+ */
+export type UnattachedTicker = { source: string; aliasType: string; aliasValue: string; reason: "HELD_BY_ANOTHER_INSTRUMENT" };
+
 type ResolvedInstrumentLookup = {
   status: "RESOLVED";
   instrumentId: string;
   aliasesToAttach: InstrumentAliasInput[];
+  /** Present when a broker's ticker was left unattached because another instrument holds it. */
+  unattached?: UnattachedTicker[];
 };
 
 export type InstrumentLookup =
   /** No instrument has this identity. `aliasesToAttach`: the identity's aliases no other instrument holds, for a new instrument. */
-  | { status: "UNRESOLVED"; aliasesToAttach: InstrumentAliasInput[] }
+  | { status: "UNRESOLVED"; aliasesToAttach: InstrumentAliasInput[]; unattached?: UnattachedTicker[] }
   | ResolvedInstrumentLookup
   | { status: "AMBIGUOUS"; instrumentIds: string[] }
   | { status: "CONTRADICTORY"; fields: string[] };
@@ -135,17 +143,21 @@ function knownStrongValues(
  *   the catalogue does not know is attached when that instrument has none, and left off when it
  *   has another (an identifier change the broker's contract spans; the catalogue is not changed).
  * - A strong identifier nothing names, with no contract id that names anything, makes a new
- *   instrument, unless a catalogue broker's own alias belongs to one (CONTRADICTORY).
+ *   instrument, without the aliases other instruments hold.
  * - Without strong identifiers, the weak aliases (symbol, broker ticker) name the instrument, unless
  *   the identity carries a contract id and that instrument already holds a different contract id of
  *   the same broker: then it is another security that reuses the ticker, and a new instrument
  *   (WP22, review finding 2).
  * - Strong identifiers that disagree with what the instrument already holds are CONTRADICTORY,
  *   except on an instrument found by a contract id alone, where they are left off (above).
- * - A catalogue broker's own alias (its ticker) that belongs to another instrument than the one
- *   found is CONTRADICTORY, however the instrument was found: the broker says it is a different
- *   security. A canonical symbol another instrument holds is no conflict (two listings may share
- *   a bare ticker); it is only left unattached. A contract id is covered by the rules above.
+ * - A catalogue broker's own ticker (a broker-scoped alias that is not a contract id) that belongs
+ *   to another instrument than the one the strong identifier or contract id found is left
+ *   unattached and reported (`unattached`): the identifier decides the instrument, and one user's
+ *   file never refuses another's honest file for a ticker the broker reused or a file paired with
+ *   another security. A canonical symbol another instrument holds is no conflict either (two
+ *   listings may share a bare ticker); it is only left unattached, silently. A contract id is
+ *   covered by the rules above. An identity that made a new instrument on its first pass finds it
+ *   again on the next, by the identifier the new instrument holds.
  *
  * The identity is looked up in its normalised form (`normalizeInstrumentIdentity`), the form
  * `resolveInstrument` stores.
@@ -223,19 +235,13 @@ export async function findInstrumentByIdentity(
     instrumentId = strongMatch ?? contractMatch;
     byContractOnly = !strongMatch && Boolean(contractMatch);
     if (!instrumentId) {
-      // A strong identifier the catalogue does not know. A bare symbol held by another instrument
-      // is no reason to refuse it: two instruments may share a ticker (two exchanges), and one
-      // user's file must not decide what another user can import (review 2, finding 2). The new
-      // instrument is created without the aliases another instrument holds, so a symbol-only file
-      // still resolves to one row. A broker's own alias for another instrument (a catalogue broker's
-      // ticker) still contradicts the identifier: that is the broker saying it is a different
-      // instrument, and it stays a conflict to review.
-      const brokerOwned = aliasMatches.some((match) => !strongKeys.has(aliasKey(match)) && match.source !== "canonical");
-      if (!brokerOwned) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
-      return {
-        status: "CONTRADICTORY",
-        fields: strongAliases.map((alias) => alias.aliasType),
-      };
+      // A strong identifier the catalogue does not know. A symbol held by another instrument is
+      // no reason to refuse it: two instruments may share a ticker (two exchanges, or a broker that
+      // reused its ticker), and one user's file must not decide what another user can import. The
+      // new instrument is created without the aliases another instrument holds, so a symbol-only
+      // file still resolves to one row; a broker's ticker left off is reported.
+      const unattached = brokerTickersHeldElsewhere(aliasMatches, strongKeys, contractKeys, undefined);
+      return { status: "UNRESOLVED", aliasesToAttach: unowned(), ...(unattached.length ? { unattached } : {}) };
     }
   } else if (contractMatch) {
     instrumentId = contractMatch;
@@ -261,14 +267,9 @@ export async function findInstrumentByIdentity(
     }
   }
 
-  // A catalogue broker's ticker is that broker's own name for one security: when another
-  // instrument holds it, the identity names two securities, whichever identifier found this one.
-  const brokerConflicts = aliasMatches.filter(
-    (match) => match.source !== "canonical" && !strongKeys.has(aliasKey(match)) && !contractKeys.has(aliasKey(match)) && match.instrumentId !== instrumentId,
-  );
-  if (brokerConflicts.length) {
-    return { status: "CONTRADICTORY", fields: [...new Set(brokerConflicts.map((match) => match.aliasType))] };
-  }
+  // A catalogue broker's ticker another instrument holds: the identifier that found this one
+  // decides, and the ticker is left off and reported.
+  const unattached = brokerTickersHeldElsewhere(aliasMatches, strongKeys, contractKeys, instrumentId);
 
   const instrument = await prisma.instrument.findUniqueOrThrow({
     where: { id: instrumentId },
@@ -301,7 +302,23 @@ export async function findInstrumentByIdentity(
   const leftOff = new Set(disagreeing.map(aliasKey));
 
   const aliasesToAttach = aliases.filter((alias) => !aliasOwner.has(aliasKey(alias)) && !leftOff.has(aliasKey(alias)));
-  return { status: "RESOLVED", instrumentId, aliasesToAttach };
+  return { status: "RESOLVED", instrumentId, aliasesToAttach, ...(unattached.length ? { unattached } : {}) };
+}
+
+/** The identity's broker tickers (not strong identifiers, not contract ids) that an instrument other than `instrumentId` holds. */
+function brokerTickersHeldElsewhere(
+  aliasMatches: Array<InstrumentAliasInput & { instrumentId: string }>,
+  strongKeys: Set<string>,
+  contractKeys: Set<string>,
+  instrumentId: string | undefined,
+): UnattachedTicker[] {
+  const out = new Map<string, UnattachedTicker>();
+  for (const match of aliasMatches) {
+    const key = aliasKey(match);
+    if (match.source === "canonical" || strongKeys.has(key) || contractKeys.has(key) || match.instrumentId === instrumentId) continue;
+    out.set(key, { source: match.source, aliasType: match.aliasType, aliasValue: match.aliasValue, reason: "HELD_BY_ANOTHER_INSTRUMENT" });
+  }
+  return [...out.values()];
 }
 
 function ambiguousInstrumentError() {
@@ -384,14 +401,24 @@ async function newMarketIdentifiers(prisma: Prisma.TransactionClient, instrument
  * improved: a link resolved before the catalogue knew an ISIN or FIGI was found without it, and a
  * RESOLVED link is otherwise never looked at again. The retry day becomes the day the link was
  * last checked, which is already past for any later run and tells no one anything new; a MANUAL
- * or NO_MARKET_DATA decision is left alone.
+ * or NO_MARKET_DATA decision is left alone. The link's revision is incremented, so a resolution
+ * whose facts were read before the identifier does not publish over it.
+ *
+ * Locks are taken in the order every market link writer uses: the instrument's row first (written
+ * without change), then the link. A resolution publishing for the instrument meanwhile writes the
+ * instrument's row too, so this serializable transaction either waits for it and then fails and
+ * is retried (seeing its link), or makes that resolution, which rereads the identifiers after the
+ * lock, step back (`resolveInstrumentLinks`).
  */
 async function markMarketLinkDue(prisma: Prisma.TransactionClient, instrumentId: string) {
+  // Through the client, not raw SQL: a serialization failure then surfaces as the error the
+  // import's retry recognises (P2034).
+  const { name } = await prisma.instrument.findUniqueOrThrow({ where: { id: instrumentId }, select: { name: true } });
+  await prisma.instrument.update({ where: { id: instrumentId }, data: { name } });
   await prisma.$executeRaw`
-    UPDATE "InstrumentMarketLink" SET "nextAttemptAt" = "checkedAt"
+    UPDATE "InstrumentMarketLink" SET "nextAttemptAt" = "checkedAt", "revision" = "revision" + 1
     WHERE "instrumentId" = ${instrumentId}
-      AND "status" NOT IN ('MANUAL', 'NO_MARKET_DATA')
-      AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" > "checkedAt")`;
+      AND "status" NOT IN ('MANUAL', 'NO_MARKET_DATA')`;
 }
 
 function unfindableInstrumentError() {
@@ -407,7 +434,20 @@ export async function resolveInstrument(
   prisma: Prisma.TransactionClient,
   given: InstrumentIdentity | undefined,
 ): Promise<Instrument | null> {
-  if (!given) return null;
+  return (await resolveInstrumentWithNotes(prisma, given)).instrument;
+}
+
+/**
+ * `resolveInstrument`, with what the catalogue left off that the caller may want to show: each
+ * broker ticker the identity carries that another instrument holds (`UnattachedTicker`). The
+ * instrument is still resolved by its ISIN or contract id; the ticker is only not attached. For a
+ * preview or loader that has a channel for notes; `resolveInstrument` drops them.
+ */
+export async function resolveInstrumentWithNotes(
+  prisma: Prisma.TransactionClient,
+  given: InstrumentIdentity | undefined,
+): Promise<{ instrument: Instrument | null; unattached: UnattachedTicker[] }> {
+  if (!given) return { instrument: null, unattached: [] };
   // Everything below uses the identity that passed the check, in the form it was checked in.
   const identity = assertCatalogueIdentity(given);
 
@@ -427,9 +467,10 @@ export async function resolveInstrument(
       throw retryInstrumentResolution();
     }
     if (improved.length) await markMarketLinkDue(prisma, initial.instrumentId);
-    return prisma.instrument.findUniqueOrThrow({
+    const instrument = await prisma.instrument.findUniqueOrThrow({
       where: { id: initial.instrumentId },
     });
+    return { instrument, unattached: initial.unattached ?? [] };
   }
 
   // An instrument is only ever found again by a strong identifier column or an alias; without one,
@@ -454,11 +495,11 @@ export async function resolveInstrument(
       assetType: identity.assetType,
     },
   });
-  if (!fresh.length) return candidate;
+  if (!fresh.length) return { instrument: candidate, unattached: initial.unattached ?? [] };
 
   const inserted = await attachAliases(prisma, candidate.id, fresh);
   if (inserted.length !== fresh.length) {
     throw retryInstrumentResolution();
   }
-  return candidate;
+  return { instrument: candidate, unattached: initial.unattached ?? [] };
 }

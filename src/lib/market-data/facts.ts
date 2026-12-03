@@ -27,6 +27,15 @@ export type InstrumentFacts = {
   neededFrom: Date;
   trades: PricedTrade[];
   held: boolean;
+  /**
+   * The instrument's market link revision, read before its identifiers
+   * (`loadUserInstrumentFacts`): null when it had no link. A resolution publishes only over this
+   * revision, so facts read before an identifier was learned (which makes the link due and
+   * increments it) are never published after it. Absent: the revision the resolution reads.
+   */
+  linkRevision?: number | null;
+  /** The market identifiers the catalogue knows only as canonical aliases, not as its columns (`withCanonicalIdentifiers`). */
+  identifiersFromAliases?: Array<"isin" | "figi">;
 };
 
 export type FactsTransaction = {
@@ -91,6 +100,14 @@ export type CanonicalIdentifierAlias = { instrumentId: string; aliasType: string
  * characters), as resolution would send nothing else.
  */
 export function withCanonicalIdentifiers(instrument: InstrumentFacts["instrument"], aliases: CanonicalIdentifierAlias[]): InstrumentFacts["instrument"] {
+  return canonicalIdentifiers(instrument, aliases).instrument;
+}
+
+/** `withCanonicalIdentifiers`, and which identifiers came from an alias rather than the column. */
+export function canonicalIdentifiers(
+  instrument: InstrumentFacts["instrument"],
+  aliases: CanonicalIdentifierAlias[]
+): { instrument: InstrumentFacts["instrument"]; fromAliases: Array<"isin" | "figi"> } {
   const pick = (field: "isin" | "figi", shape: (value: string) => boolean): string | null => {
     const column = instrument[field];
     if (column?.trim()) return column;
@@ -104,5 +121,6 @@ export function withCanonicalIdentifiers(instrument: InstrumentFacts["instrument
   };
   const isin = pick("isin", isIsin);
   const figi = pick("figi", isFigi);
-  return isin === instrument.isin && figi === instrument.figi ? instrument : { ...instrument, isin, figi };
+  const fromAliases = (["isin", "figi"] as const).filter((field) => !instrument[field]?.trim() && Boolean((field === "isin" ? isin : figi)?.trim()));
+  return { instrument: isin === instrument.isin && figi === instrument.figi ? instrument : { ...instrument, isin, figi }, fromAliases };
 }

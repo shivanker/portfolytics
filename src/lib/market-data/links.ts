@@ -6,20 +6,32 @@
  * either way. The figures go back in the response only; the shared link stores none of them.
  * Without such trades the symbol is fetched from the link's recorded need and linked
  * unverified.
+ *
+ * A listing whose provider states no quote currency is linked only with a currency the admin
+ * states (`currency`): the listing then records it as the admin's statement (`currencyInferred`,
+ * no provider currency), and no automatic resolution relies on it. A stated currency that
+ * contradicts the provider's is refused.
+ *
+ * Every write takes the locks in the order every link writer uses (`lockInstrumentForLink`): the
+ * instrument, the link, the listing; and increments the link's revision, so a resolution made
+ * meanwhile does not publish over it.
  */
 import { MarketLinkStatus, Prisma, UserRole, type PrismaClient, type User } from "@prisma/client";
 import type { ProviderHints } from "@/lib/analytics/types";
 import { RateLimitedAbort } from "@/lib/market-data/http";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
+import { normalizeQuoteCurrency } from "@/lib/market-data/currency";
 import {
   createResolutionContext,
   evaluateCandidate,
+  lockInstrumentForLink,
+  lockLink,
   storeAcceptedListing,
   type CandidateRecord,
   type PriceCheck
 } from "@/lib/market-data/resolution";
-import { lowerInstrumentNeed } from "@/lib/market-data/needs";
+import { instrumentNeeds, lowerInstrumentNeed } from "@/lib/market-data/needs";
 import { TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 
 /** Carries an HTTP status for the API route (`jsonError` reads `status`). */
@@ -37,7 +49,11 @@ export class MarketLinkError extends Error {
 
 export const YAHOO_SYMBOL_PATTERN = /^[A-Za-z0-9^=][A-Za-z0-9.\-=^]{0,31}$/;
 
-export type ManualLinkInput = { symbol: string; force?: boolean } | { noMarketData: true };
+/**
+ * `currency`: the quote currency the admin states for a listing whose provider states none (an
+ * ISO code, or `GBp` for pence).
+ */
+export type ManualLinkInput = { symbol: string; force?: boolean; currency?: string } | { noMarketData: true };
 
 export type ManualLinkResult = {
   status: MarketLinkStatus;
@@ -81,18 +97,27 @@ export async function setManualMarketLink(p: {
       checkedAt: now,
       nextAttemptAt: null
     };
-    await prisma.instrumentMarketLink.upsert({
-      where: { instrumentId: instrument.id },
-      update: data,
-      create: { instrumentId: instrument.id, candidates: [], ...data }
-    });
+    await prisma.$transaction(async (tx) => {
+      await lockInstrumentForLink(tx, instrument.id);
+      await lockLink(tx, instrument.id);
+      await tx.instrumentMarketLink.upsert({
+        where: { instrumentId: instrument.id },
+        update: { ...data, revision: { increment: 1 } },
+        create: { instrumentId: instrument.id, candidates: [], ...data, revision: 1 }
+      });
+    }, TRANSACTION_OPTIONS);
     return { status: MarketLinkStatus.NO_MARKET_DATA, priceCheck: null, symbol: null, candidate: null, forced: false };
   }
 
   const symbol = p.input.symbol.trim();
   if (!YAHOO_SYMBOL_PATTERN.test(symbol)) throw new MarketLinkError("Not a valid provider symbol", 400);
+  let statedCurrency: string | null = null;
+  if (p.input.currency !== undefined) {
+    statedCurrency = normalizeQuoteCurrency(p.input.currency.trim());
+    if (!statedCurrency) throw new MarketLinkError("Not a currency code", 400);
+  }
   if (!p.providers) throw new MarketLinkError("Market data is not available", 503);
-  const recorded = existing?.neededFrom ?? null;
+  const recorded = (await instrumentNeeds(prisma, [instrument.id])).get(instrument.id) ?? null;
   let facts: InstrumentFacts;
   if (p.facts && p.facts.instrument.id === instrument.id) {
     facts = recorded && recorded < p.facts.neededFrom ? { ...p.facts, neededFrom: recorded } : p.facts;
@@ -105,20 +130,25 @@ export async function setManualMarketLink(p: {
   const ctx = createResolutionContext({ prisma, providers: p.providers, now });
   let evaluation;
   try {
-    evaluation = await evaluateCandidate(ctx, facts, symbol, "manual");
+    evaluation = await evaluateCandidate(ctx, facts, symbol, "manual", { statedCurrency });
   } catch (error) {
     if (error instanceof RateLimitedAbort) throw new MarketLinkError("The price provider is rate limiting; try again later", 503);
     throw error;
   }
 
   const force = p.input.force === true;
+  // A stated currency must agree with whatever currency the closes were read in.
+  const readIn = evaluation.accepted ? evaluation.quoteCurrency : evaluation.fetched?.quoteCurrency ?? null;
+  if (statedCurrency && readIn && readIn !== statedCurrency) {
+    throw new MarketLinkError(`Refusing to link ${symbol}: the provider states its currency as ${readIn}, not ${statedCurrency}`, 422, null, evaluation.record);
+  }
   let accepted: {
     result: Extract<typeof evaluation, { accepted: true }>["result"];
     processed: Extract<typeof evaluation, { accepted: true }>["processed"];
     range: { from: string; to: string };
     fetchId: string | null;
     quoteCurrency: string;
-    currencyInferred: boolean;
+    currencySource: "provider" | "stored" | "admin";
   };
   if (evaluation.accepted) {
     accepted = evaluation;
@@ -128,10 +158,14 @@ export async function setManualMarketLink(p: {
     throw new MarketLinkError(`Fetching ${symbol} failed: ${evaluation.record.detail ?? "unknown error"}`, 502, null, evaluation.record);
   } else if (!force || !evaluation.fetched || !evaluation.fetched.quoteCurrency) {
     const reason = evaluation.failure === "price_check" ? "its prices disagree with the ledger's trade prices" : evaluation.record.detail ?? "it failed validation";
-    const hint = evaluation.fetched?.quoteCurrency ? " (pass force to link anyway)" : "";
+    const hint = evaluation.fetched?.quoteCurrency
+      ? " (pass force to link anyway)"
+      : evaluation.record.outcome === "no_currency"
+        ? " (state the listing's currency to link it)"
+        : "";
     throw new MarketLinkError(`Refusing to link ${symbol}: ${reason}${hint}`, 422, evaluation.priceCheck, evaluation.record);
   } else {
-    accepted = { ...evaluation.fetched, quoteCurrency: evaluation.fetched.quoteCurrency };
+    accepted = { ...evaluation.fetched, quoteCurrency: evaluation.fetched.quoteCurrency, currencySource: evaluation.fetched.currencySource ?? "provider" };
   }
 
   const candidate = evaluation.record;
@@ -142,7 +176,18 @@ export async function setManualMarketLink(p: {
   };
   const previousCandidates = Array.isArray(existing?.candidates) ? (existing!.candidates as unknown as CandidateRecord[]) : [];
   await prisma.$transaction(async (tx) => {
-    const stored = await storeAcceptedListing(tx, { symbol, ...accepted, now });
+    // The order every link writer takes its locks in: the instrument, the link, the listing.
+    await lockInstrumentForLink(tx, instrument.id);
+    await lockLink(tx, instrument.id);
+    const stored = await storeAcceptedListing(tx, {
+      symbol,
+      result: accepted.result,
+      processed: accepted.processed,
+      range: accepted.range,
+      fetchId: accepted.fetchId,
+      statedCurrency: accepted.currencySource === "admin" ? accepted.quoteCurrency : null,
+      now
+    });
     const data = {
       marketSymbolId: stored.marketSymbolId,
       status: MarketLinkStatus.MANUAL,
@@ -155,7 +200,11 @@ export async function setManualMarketLink(p: {
       checkedAt: now,
       nextAttemptAt: null
     };
-    await tx.instrumentMarketLink.upsert({ where: { instrumentId: instrument.id }, update: data, create: { instrumentId: instrument.id, ...data, neededFrom: facts.neededFrom } });
+    await tx.instrumentMarketLink.upsert({
+      where: { instrumentId: instrument.id },
+      update: { ...data, revision: { increment: 1 } },
+      create: { instrumentId: instrument.id, ...data, neededFrom: facts.neededFrom, revision: 1 }
+    });
     // The need only ever moves earlier: an import may have lowered it since it was read.
     await lowerInstrumentNeed(tx, instrument.id, facts.neededFrom);
   }, TRANSACTION_OPTIONS);

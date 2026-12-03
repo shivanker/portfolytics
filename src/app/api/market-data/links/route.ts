@@ -34,6 +34,8 @@ const bodySchema = z.union([
       instrumentId,
       symbol: z.string().trim().regex(YAHOO_SYMBOL_PATTERN, "Not a valid provider symbol"),
       force: z.boolean().optional(),
+      /** The quote currency the admin states for a listing whose provider states none. */
+      currency: z.string().trim().regex(/^[A-Za-z]{3}$/, "Not a currency code").optional(),
       note: z.string().max(500).optional()
     })
     .strict(),
@@ -45,9 +47,10 @@ function badRequest(message: string) {
 }
 
 /**
- * Sets an instrument's market link (ADMIN only): `{ instrumentId, symbol, force? }` links a
- * provider symbol after the trade-price cross-check against the admin's own trades in the
- * instrument (a failing check is refused unless forced), and `{ instrumentId, noMarketData: true }`
+ * Sets an instrument's market link (ADMIN only): `{ instrumentId, symbol, force?, currency? }`
+ * links a provider symbol after the trade-price cross-check against the admin's own trades in the
+ * instrument (a failing check is refused unless forced; a listing whose provider states no quote
+ * currency needs the admin to state `currency`), and `{ instrumentId, noMarketData: true }`
  * stops price lookups so valuation uses fallback prices. No other user's ledger is read. The
  * instrument is named in the body: a catalogue id in a path would reach the platform's access log.
  */

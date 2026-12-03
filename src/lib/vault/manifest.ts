@@ -323,6 +323,8 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
     id: "system", instrumentId: "system", source: "system", aliasType: "system", aliasValue: "statement", createdAt: null
   }),
   MarketSymbol: sharedModel("provider listings", {
+    // The currency the provider states, or for a listing whose provider states none, the one an
+    // admin stated when linking it (`currencyInferred` then true); never a user's trade currency.
     id: "system", provider: "system", symbol: "provider", quoteCurrency: "provider", providerCurrencyRaw: "provider", currencyInferred: null,
     exchangeName: "provider", exchangeTimezone: "provider", instrumentType: "provider", status: null, historyFrom: null, historyTo: null,
     lastFetchedAt: null, lastSuccessAt: null, lastFullFetchAt: null, consecutiveFailures: null, nextAttemptAt: null, lastError: "provider",
@@ -338,7 +340,12 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
     // Fixed text or what the provider said (resolution.ts `sharedCandidateRecord`).
     candidates: "system",
     priceCheckPassed: null, providerHints: "provider", manualByUserId: "operator", note: "operator", checkedAt: null, nextAttemptAt: null,
-    neededFrom: null, createdAt: null
+    neededFrom: null, createdAt: null,
+    // A counter every decision write increments (resolution.ts publishes over the one it read).
+    revision: null
+  }),
+  InstrumentMarketNeed: sharedModel("instruments some ledger needs prices for, by year, recorded at import before any link exists", {
+    instrumentId: "system", neededFrom: null
   }),
   FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", { currency: "need", neededFrom: null }),
   Benchmark: sharedModel("benchmark catalogue", {

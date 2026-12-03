@@ -32,7 +32,7 @@ if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !==
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 
 /** Shared reference data: the only models the cron may touch. */
-const SHARED_MODELS = new Set(["Institution", "Instrument", "InstrumentAlias", "MarketSymbol", "MarketPrice", "MarketSplit", "FxRate", "FxCurrencyNeed", "InstrumentMarketLink", "Benchmark", "MarketDataFetch"]);
+const SHARED_MODELS = new Set(["Institution", "Instrument", "InstrumentAlias", "MarketSymbol", "MarketPrice", "MarketSplit", "FxRate", "FxCurrencyNeed", "InstrumentMarketLink", "InstrumentMarketNeed", "Benchmark", "MarketDataFetch"]);
 /** Every other table, from the vault manifest: a user's rows or a user's preferences. */
 const PRIVATE_TABLES = Object.keys(VAULT_MANIFEST).filter((model) => !SHARED_MODELS.has(model));
 

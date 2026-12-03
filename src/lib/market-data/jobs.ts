@@ -20,7 +20,8 @@ import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
-import { linkIsDue } from "@/lib/market-data/resolution";
+import { fxFillPending } from "@/lib/market-data/fx";
+import { dueForResolution } from "@/lib/market-data/resolution";
 
 /**
  * The cron route's budget. The platform runs the cron once a day (Vercel Hobby) and lets it run
@@ -171,16 +172,16 @@ export async function backfillNewInstruments(
   return outcome(report);
 }
 
-/** How many of the user's instruments have no link, or a link that is due (`linkIsDue`). */
+/** How many of the user's instruments have no link, or a link that is due (`dueForResolution`, the resolver's own rule). */
 export async function pendingInstruments(prisma: PrismaClient, facts: Map<string, InstrumentFacts>, now: Date): Promise<number> {
   const ids = [...facts.keys()];
   if (ids.length === 0) return 0;
-  const links = await prisma.instrumentMarketLink.findMany({ where: { instrumentId: { in: ids } }, select: { instrumentId: true, status: true, nextAttemptAt: true } });
+  const links = await prisma.instrumentMarketLink.findMany({
+    where: { instrumentId: { in: ids } },
+    select: { instrumentId: true, status: true, nextAttemptAt: true, revision: true }
+  });
   const byId = new Map(links.map((link) => [link.instrumentId, link]));
-  return ids.filter((id) => {
-    const link = byId.get(id);
-    return !link || linkIsDue(link, now);
-  }).length;
+  return ids.filter((id) => dueForResolution(byId.get(id), facts.get(id)!, now)).length;
 }
 
 export type PrepareProgress = {
@@ -190,16 +191,19 @@ export type PrepareProgress = {
   instrumentsPending: number;
   /** Listings whose history does not yet reach back far enough. */
   listingsPending: number;
+  /** FX rates still need a fill (`fxFillPending`). */
+  fxPending: boolean;
   run: MarketDataRunSummary | null;
 };
 
 /**
  * One short step of preparing market data for a signed-in user's newly imported portfolio,
  * for `POST /api/market-data/prepare`: resolve the user's pending instruments against the
- * user's trades (with the FX fill), else backfill listings that still need their history
- * (without FX, so repeated calls make no needless request), within `budgetMs`. Returns what is
- * left; the client calls again until DONE. A listing that keeps failing backs off and stops
- * counting, so the loop ends.
+ * user's trades (with the FX fill), else backfill listings that still need their history (with
+ * FX only when rates still need a fill, so repeated calls make no needless request), else fill
+ * FX alone, within `budgetMs`. Returns what is left; the client calls again until DONE. A listing
+ * that keeps failing backs off and stops counting, and an FX request that fails or is rate
+ * limited ends the loop (the scheduled run fills it later), so the loop ends.
  */
 export async function prepareMarketData(
   deps: MarketDataJobDeps,
@@ -208,22 +212,29 @@ export async function prepareMarketData(
 ): Promise<PrepareProgress> {
   const now = deps.now?.() ?? new Date();
   const providers = interactiveProviders(deps);
-  if (!providers) return { status: "DISABLED", instrumentsPending: 0, listingsPending: 0, run: null };
+  if (!providers) return { status: "DISABLED", instrumentsPending: 0, listingsPending: 0, fxPending: false, run: null };
   const budget = timeBudget(options.budgetMs ?? PREPARE_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS, now: deps.clock });
   let run: MarketDataRunResult | null = null;
   if ((await pendingInstruments(deps.prisma, facts, now)) > 0) {
     run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts }));
   } else if ((await countListingsNeedingHistory(deps.prisma, now)) > 0) {
-    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, fx: false }));
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, fx: await fxFillPending(deps.prisma, now) }));
+  } else if (await fxFillPending(deps.prisma, now)) {
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, listings: false }));
   }
   const after = deps.now?.() ?? new Date();
   const instrumentsPending = await pendingInstruments(deps.prisma, facts, after);
   const listingsPending = await countListingsNeedingHistory(deps.prisma, after);
-  const stalled = run?.status === "PARTIAL" && "report" in run && run.report.rateLimited;
+  const fxPending = await fxFillPending(deps.prisma, after);
+  const report = run && "report" in run ? run.report : null;
+  // A rate limit, or an FX fill this call made that failed or came back incomplete, ends the loop.
+  const fxStalled = fxPending && report?.fx != null && (report.fx.error !== null || report.fx.incomplete);
+  const stalled = (run?.status === "PARTIAL" && report?.rateLimited === true) || fxStalled;
   return {
-    status: (instrumentsPending > 0 || listingsPending > 0) && !stalled ? "WORKING" : "DONE",
+    status: (instrumentsPending > 0 || listingsPending > 0 || fxPending) && !stalled ? "WORKING" : "DONE",
     instrumentsPending,
     listingsPending,
+    fxPending,
     run: run ? summarizeRun(run) : null
   };
 }

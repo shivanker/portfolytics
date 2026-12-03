@@ -12,7 +12,7 @@ import { importSchwabExports } from "@/lib/import/schwab-import";
 import type { SchwabProfile } from "@/lib/import/schwab";
 import { previewStatementUpload } from "@/lib/import/statements";
 import { commitImportBatch } from "@/lib/ledger/ingestion";
-import { findInstrumentByIdentity, resolveInstrument } from "@/lib/ledger/instruments";
+import { findInstrumentByIdentity, resolveInstrument, resolveInstrumentWithNotes } from "@/lib/ledger/instruments";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
 import { listLedger } from "@/lib/vault/repos/transactions";
@@ -385,7 +385,7 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     ).resolves.toMatchObject({ status: "RESOLVED", instrumentId: first });
   });
 
-  it("refuses an ISIN that names one instrument with a broker's ticker that another holds, and keeps two brokers' tickers for one share", async () => {
+  it("lets the ISIN decide when a broker's ticker belongs to another instrument, leaving the ticker off with a note, and keeps two brokers' tickers for one share", async () => {
     // Trading 212 already names two shares by its own tickers: WPXA for one, WPOT for the other.
     await importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-xa"));
     await importT212(t212(RT.isin, "WPOT", "WP22 Other Corp", "wp22-ot"));
@@ -393,19 +393,55 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     const [other] = await instrumentsWithIsin(RT.isin);
     expect(xa.id).not.toBe(other.id);
 
-    // A row naming the first by its ISIN under the broker's ticker for the second: the broker says it is another security.
-    const identity: InstrumentIdentity = { symbol: "WPOT", isin: XA.isin, aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "WPOT" }] };
-    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toEqual({ status: "CONTRADICTORY", fields: ["symbol"] });
-    await expect(prisma.$transaction((tx) => resolveInstrument(tx, identity))).rejects.toMatchObject({ status: 409 });
+    // A row naming the first by its ISIN under the broker's ticker for the second (a reused ticker,
+    // or a file that pairs them wrongly): the ISIN decides, and the ticker is reported, not attached.
+    const held = { source: "trading212", aliasType: "symbol", aliasValue: "WPOT" };
+    const note = [{ ...held, reason: "HELD_BY_ANOTHER_INSTRUMENT" }];
+    const identity: InstrumentIdentity = { symbol: "WPOT", isin: XA.isin, aliases: [held] };
+    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [], unattached: note });
+    const resolved = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
+    expect(resolved.instrument?.id).toBe(xa.id);
+    expect(resolved.unattached).toEqual(note);
+    await expect(prisma.$transaction((tx) => resolveInstrument(tx, identity))).resolves.toMatchObject({ id: xa.id });
     expect(await aliasesOf(other.id)).toContain("trading212/symbol/WPOT");
+    expect(await aliasesOf(xa.id)).not.toContain("trading212/symbol/WPOT");
     expect(await aliasesOf(xa.id)).not.toContain("canonical/symbol/WPOT");
 
-    // A bare ticker another instrument holds is still no conflict: it is only left unattached.
+    // A bare ticker another instrument holds is no conflict either, and is left off silently.
     await expect(findInstrumentByIdentity(prisma, { symbol: "WPOT", isin: XA.isin })).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [] });
     // Another catalogue broker's own ticker for the same share resolves to it and is attached.
     await expect(
       findInstrumentByIdentity(prisma, { symbol: "WPXA", isin: XA.isin, aliases: [{ source: "schwab", aliasType: "symbol", aliasValue: "WPXA" }] })
     ).resolves.toMatchObject({ status: "RESOLVED", instrumentId: xa.id });
+  });
+
+  it("makes a new instrument for an unknown ISIN or contract id whose broker ticker another holds, and finds it again on a replay", async () => {
+    await importT212(t212(RT.isin, "WPOT", "WP22 Other Corp", "wp22-ot"));
+    const [byTicker] = await instrumentsWithIsin(RT.isin);
+    // An earlier security the broker listed as WPRU under another contract id.
+    const byContract = await prisma.$transaction((tx) =>
+      resolveInstrument(tx, { symbol: "WPRU", name: "WP22 Earlier Corp", aliases: [{ source: "ibkr", aliasType: "symbol", aliasValue: "WPRU" }, { source: "ibkr", aliasType: "conid", aliasValue: RU.second }] })
+    );
+
+    for (const [identity, owner, held] of [
+      [{ symbol: "WPOT", isin: AB.isin, aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "WPOT" }] }, byTicker.id, { source: "trading212", aliasType: "symbol", aliasValue: "WPOT" }],
+      [
+        { symbol: "WPRU", name: "WP22 Later Corp", aliases: [{ source: "ibkr", aliasType: "symbol", aliasValue: "WPRU" }, { source: "ibkr", aliasType: "conid", aliasValue: RU.first }] },
+        byContract!.id,
+        { source: "ibkr", aliasType: "symbol", aliasValue: "WPRU" }
+      ]
+    ] satisfies Array<[InstrumentIdentity, string, { source: string; aliasType: string; aliasValue: string }]>) {
+      const note = [{ ...held, reason: "HELD_BY_ANOTHER_INSTRUMENT" }];
+      const first = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
+      expect(first.instrument!.id).not.toBe(owner);
+      expect(first.unattached).toEqual(note);
+      expect(await aliasesOf(first.instrument!.id)).not.toContain(`${held.source}/${held.aliasType}/${held.aliasValue}`);
+      // The replay finds the instrument the first pass made, by the identifier it holds, and reports the ticker.
+      const second = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
+      expect(second).toEqual({ instrument: expect.objectContaining({ id: first.instrument!.id }), unattached: note });
+      // The ticker's owner keeps it.
+      expect(await aliasesOf(owner)).toContain(`${held.source}/${held.aliasType}/${held.aliasValue}`);
+    }
   });
 
   it("looks up, attaches, and stores the text its check passed, not the text as given", async () => {

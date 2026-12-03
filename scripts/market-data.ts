@@ -4,7 +4,7 @@
  *   npx tsx scripts/market-data.ts status [--all] [--user <email>]
  *   npx tsx scripts/market-data.ts resolve --user <email> [--dry-run] [--all] [--instrument <id|symbol>]...
  *   npx tsx scripts/market-data.ts refresh [--full] [--symbol <yahooSymbol>]... [--user <email>]
- *   npx tsx scripts/market-data.ts link <instrumentId|symbol> <yahooSymbol> [--note <text>] [--force] [--as <adminEmail>]
+ *   npx tsx scripts/market-data.ts link <instrumentId|symbol> <yahooSymbol> [--currency <code>] [--note <text>] [--force] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts no-market-data <instrumentId|symbol>... [--note <text>] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts no-market-data --unresolved-closed --user <email> [--dry-run] [--note <text>] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts prune
@@ -19,7 +19,13 @@
  * user's rows, unlocked with that user's password (PORTFOLYTICS_PASSWORD or a prompt) or, with
  * `--recovery-code`, their recovery code: `resolve` and `refresh --user`
  * resolve that user's instruments, `status --user` marks that user's open positions, and
- * `link` cross-checks against the acting admin's own trades.
+ * `link` cross-checks against the acting admin's own trades. A listing whose provider states no
+ * quote currency is linked only with `--currency`, which records that currency as the admin's
+ * statement (marked `*` in the CCY column); automatic resolution never takes such a listing.
+ *
+ * `resolve` prints, per instrument, what happened to its link (WRITTEN): `published`, `kept` (the
+ * existing usable link stays, its retry day moved), or `skipped` (another decision was recorded,
+ * or the facts or the listing's currency changed, while this one was made: nothing written).
  */
 import { MarketLinkStatus, UserRole } from "@prisma/client";
 import { env } from "@/lib/env";
@@ -35,7 +41,7 @@ import { unlockScriptVault } from "@/lib/vault/context";
 
 type Args = { positional: string[]; flags: Set<string>; values: Map<string, string[]> };
 
-const VALUE_FLAGS = new Set(["note", "as", "instrument", "symbol", "user"]);
+const VALUE_FLAGS = new Set(["note", "as", "instrument", "symbol", "user", "currency"]);
 
 function parseArgs(argv: string[]): Args {
   const args: Args = { positional: [], flags: new Set(), values: new Map() };
@@ -114,12 +120,13 @@ function checkText(check: PriceCheck | null | undefined): string {
 }
 
 function printResolution(results: LinkResolutionResult[]) {
-  const rows = [["SYMBOL", "HELD", "STATUS", "LISTING", "METHOD", "CCY", "CROSS-CHECK", "CANDIDATES TRIED"]];
+  const rows = [["SYMBOL", "HELD", "STATUS", "WRITTEN", "LISTING", "METHOD", "CCY", "CROSS-CHECK", "CANDIDATES TRIED"]];
   for (const result of results) {
     rows.push([
       result.ledgerSymbol ?? result.name,
       result.held ? "open" : "closed",
       result.status,
+      result.publication,
       result.symbol ?? "-",
       result.method ?? "-",
       result.quoteCurrency ? `${result.quoteCurrency}${result.currencyInferred ? "*" : ""}` : "-",
@@ -128,6 +135,11 @@ function printResolution(results: LinkResolutionResult[]) {
     ]);
   }
   console.log(table(rows));
+  const skipped = results.filter((result) => result.publication === "skipped");
+  if (skipped.length) {
+    console.log("\nNot published (the link, the catalogue's identifiers, or the listing's currency changed while it was resolved; it stays as it was):");
+    for (const result of skipped) console.log(`  ${result.ledgerSymbol ?? result.name}: found ${result.status}${result.symbol ? ` ${result.symbol}` : ""}, not written`);
+  }
   const failed = results.filter((result) => result.status !== MarketLinkStatus.RESOLVED && result.status !== MarketLinkStatus.RESOLVED_UNVERIFIED);
   if (failed.length) {
     console.log("\nNot resolved:");
@@ -217,7 +229,8 @@ async function commandResolve(args: Args) {
   printResolution(report.results);
   console.log(
     `\n${dryRun ? "DRY RUN (nothing written): " : ""}considered ${report.considered}; resolved ${report.resolved}; unverified ${report.unverified}; ` +
-      `price check failed ${report.priceCheckFailed}; unresolved ${report.unresolved}; requests yahoo ${report.requests.yahoo}, ` +
+      `price check failed ${report.priceCheckFailed}; unresolved ${report.unresolved}; ` +
+      `published ${report.published}, kept ${report.kept}, not published ${report.publicationSkipped}; requests yahoo ${report.requests.yahoo}, ` +
       `openfigi ${report.requests.openfigi}, frankfurter ${report.requests.frankfurter}; ${((Date.now() - started) / 1000).toFixed(1)} s`
   );
   if (report.figiUnavailable) console.log(`OpenFIGI problems: ${report.figiUnavailable}`);
@@ -246,7 +259,8 @@ async function commandRefresh(args: Args) {
 
 async function commandLink(args: Args) {
   const [reference, symbol] = args.positional;
-  if (!reference || !symbol) throw new Error("Usage: link <instrumentId|symbol> <yahooSymbol> [--note <text>] [--force]");
+  if (!reference || !symbol) throw new Error("Usage: link <instrumentId|symbol> <yahooSymbol> [--currency <code>] [--note <text>] [--force]");
+  const currency = args.values.get("currency")?.[0];
   const instrumentId = await oneInstrument(reference);
   const actor = await adminActor(args.values.get("as")?.[0]);
   try {
@@ -255,7 +269,7 @@ async function commandLink(args: Args) {
       providers: providers(),
       actor,
       instrumentId,
-      input: { symbol, force: args.flags.has("force") },
+      input: { symbol, force: args.flags.has("force"), ...(currency !== undefined ? { currency } : {}) },
       note: args.values.get("note")?.[0],
       // The cross-check uses the acting admin's own trades in the instrument, if any.
       facts: (await loadUserInstrumentFacts(prisma, await unlockAs(actor.email, args))).get(instrumentId)

@@ -36,18 +36,33 @@ export function parseFrankfurterRange(body: string, requested: string[], raw: Ra
   }
   const rates: Array<{ date: LocalDate; quote: string; rate: string }> = [];
   const seen = new Set<string>();
+  const wanted = new Set(requested);
+  // An entry that is not a positive rate of a requested currency on a date is counted, not
+  // dropped silently: the answer is then incomplete (`malformed`), and callers credit no coverage
+  // from it.
+  let malformed = 0;
   for (const [date, perQuote] of Object.entries(root.rates as Record<string, unknown>)) {
-    if (!isLocalDate(date) || perQuote === null || typeof perQuote !== "object") continue;
-    for (const [quote, value] of Object.entries(perQuote as Record<string, unknown>)) {
-      if (typeof value !== "string" || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) continue;
+    if (!isLocalDate(date) || perQuote === null || typeof perQuote !== "object") {
+      malformed += 1;
+      continue;
+    }
+    for (const [key, value] of Object.entries(perQuote as Record<string, unknown>)) {
+      const quote = key.toUpperCase();
+      if (!wanted.has(quote) || typeof value !== "string" || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) {
+        malformed += 1;
+        continue;
+      }
       const rate = D(value);
-      if (!rate.isFinite() || rate.lte(0)) continue;
-      rates.push({ date, quote: quote.toUpperCase(), rate: rate.toFixed() });
-      seen.add(quote.toUpperCase());
+      if (!rate.isFinite() || rate.lte(0)) {
+        malformed += 1;
+        continue;
+      }
+      rates.push({ date, quote, rate: rate.toFixed() });
+      seen.add(quote);
     }
   }
   rates.sort((a, b) => a.date.localeCompare(b.date) || a.quote.localeCompare(b.quote));
-  return { kind: "ok", base: "EUR", rates, raw, missingQuotes: requested.filter((quote) => !seen.has(quote)) };
+  return { kind: "ok", base: "EUR", rates, raw, missingQuotes: requested.filter((quote) => !seen.has(quote)), malformed };
 }
 
 export function createFrankfurterProvider(options: FrankfurterProviderOptions): FxProvider {
