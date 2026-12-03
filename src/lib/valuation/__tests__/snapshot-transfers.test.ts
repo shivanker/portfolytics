@@ -85,6 +85,9 @@ describe("transfers in the snapshot", () => {
         { out: row("t7", "acc-a", "2024-01-02", "-40"), in: row("t8", "acc-b", "2024-01-03", "40"), daysApart: 1, preferred: true, alternatives: 1 },
         { out: row("t7", "acc-a", "2024-01-02", "-40"), in: row("t9", "acc-c", "2024-01-03", "40"), daysApart: 1, preferred: false, alternatives: 1 }
       ],
+      // The review lists only the first suggestions; its counts are whole.
+      suggestionTotal: 1200,
+      toReview: 640,
       dismissed: 0
     };
     // link-3 matched in the ledger but the engine could not apply it.
@@ -96,7 +99,7 @@ describe("transfers in the snapshot", () => {
         { linkId: "link-2", problem: "OUT_ROW_MISSING" },
         { linkId: "link-3", problem: "NOT_VALUED" }
       ],
-      toReview: 1
+      toReview: 640
     });
     expect(out!.suggestions.map((s) => [s.inTransactionId, s.amount, s.preferred])).toEqual([
       ["t8", "40", true],

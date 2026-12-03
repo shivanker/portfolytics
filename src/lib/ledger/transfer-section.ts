@@ -8,7 +8,7 @@ import type { PrismaClient } from "@prisma/client";
 import { toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { loadTransferDecisions, type LoadedTransaction } from "@/lib/ledger/loader";
-import { cashRowsOf, reviewTransfers, suggestionCount, TRANSFER_PROBLEM_TEXT, type CashRow } from "@/lib/ledger/transfer-links";
+import { cashRowsOf, reviewTransfers, TRANSFER_PROBLEM_TEXT, type CashRow } from "@/lib/ledger/transfer-links";
 import { log, safeError } from "@/lib/log";
 import { loadValuationSettings } from "@/lib/valuation/inputs";
 import { readStoredTransferSummary } from "@/lib/valuation/snapshot-store";
@@ -99,8 +99,8 @@ export async function loadTransferSection(
       preferred: s.preferred,
       alternatives: s.alternatives
     })),
-    toReview: suggestionCount(review.suggestions),
-    suggestionCount: review.suggestions.length,
+    toReview: review.toReview,
+    suggestionCount: review.suggestionTotal,
     // Links that do not apply first, so they are seen.
     links: [...links.filter((l) => l.problem), ...links.filter((l) => !l.problem)].slice(0, TRANSFER_SECTION_MAX_ROWS),
     linkCount: links.length,

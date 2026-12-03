@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import { D } from "@/lib/decimal";
 import {
   applicableLinks,
+  findTransferPairs,
   reviewTransfers,
-  suggestionCount,
   suggestTransferPairs,
   transferPairProblem,
   type CashRow
@@ -48,7 +48,7 @@ describe("suggestTransferPairs", () => {
     const suggestions = suggestTransferPairs([arrived, out]);
     expect(suggestions.map(label)).toEqual([`${out.id}>${arrived.id}+2`]);
     expect(suggestions[0]).toMatchObject({ preferred: true, alternatives: 0 });
-    expect(suggestionCount(suggestions)).toBe(1);
+    expect(findTransferPairs([arrived, out]).toReview).toBe(1);
   });
 
   it("leaves out a deposit that is earlier, too late, in the same account, another currency, or another amount", () => {
@@ -81,7 +81,7 @@ describe("suggestTransferPairs", () => {
       `${third.id}>${inTwo.id}+1`
     ]);
     const suggestions = suggestTransferPairs(rows);
-    expect(suggestionCount(suggestions)).toBe(2);
+    expect(findTransferPairs(rows)).toMatchObject({ total: 5, toReview: 2 });
     // first>inOne shares `first` with first>inTwo and `inOne` with second>inOne.
     expect(suggestions[0].alternatives).toBe(2);
   });
@@ -104,6 +104,85 @@ describe("suggestTransferPairs", () => {
     expect(review.suggestions[0]).toMatchObject({ preferred: true, alternatives: 0 });
     expect(review.dismissed).toBe(1);
     expect(review.links).toEqual([]);
+  });
+});
+
+describe("findTransferPairs at scale", () => {
+  /** The quadratic definition: every candidate, the greedy matching, and the counts. */
+  function reference(rows: CashRow[], maxDays: number, dismissed: Array<[CashRow, CashRow]>) {
+    const order = (a: CashRow, b: CashRow) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const skip = new Set(dismissed.map(([o, i]) => `${o.id}>${i.id}`));
+    const outs = rows.filter((r) => r.type === "WITHDRAWAL").sort(order);
+    const ins = rows.filter((r) => r.type === "DEPOSIT").sort(order);
+    const pairs: Array<[CashRow, CashRow]> = [];
+    for (const o of outs) {
+      const latest = new Date(`${o.date}T00:00:00Z`);
+      latest.setUTCDate(latest.getUTCDate() + maxDays);
+      for (const i of ins) {
+        if (i.date < o.date || i.date > latest.toISOString().slice(0, 10)) continue;
+        if (i.accountId === o.accountId || i.currency !== o.currency || !i.amount.eq(o.amount.negated()) || skip.has(`${o.id}>${i.id}`)) continue;
+        pairs.push([o, i]);
+      }
+    }
+    const taken = new Set<string>();
+    const preferred = new Set<string>();
+    const matched = new Set<string>();
+    for (const [o, i] of pairs) {
+      if (matched.has(o.id) || taken.has(i.id)) continue;
+      matched.add(o.id);
+      taken.add(i.id);
+      preferred.add(`${o.id}>${i.id}`);
+    }
+    const uses = new Map<string, number>();
+    for (const [o, i] of pairs) for (const id of [o.id, i.id]) uses.set(id, (uses.get(id) ?? 0) + 1);
+    return pairs.map(([o, i]) => ({ label: `${o.id}>${i.id}`, preferred: preferred.has(`${o.id}>${i.id}`), alternatives: uses.get(o.id)! - 1 + uses.get(i.id)! - 1 }));
+  }
+
+  it("agrees with the quadratic definition on random ledgers, dismissals included", () => {
+    let seed = 7;
+    const random = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    for (let round = 0; round < 40; round++) {
+      const rows: CashRow[] = [];
+      for (let k = 0; k < 40; k++) {
+        const amount = ["100.00", "100", "250.50", "75"][random(4)];
+        const date = `2025-03-${String(1 + random(12)).padStart(2, "0")}`;
+        rows.push(row(["a", "b", "c"][random(3)], date, random(2) ? `-${amount}` : amount, random(5) ? "GBP" : "USD"));
+      }
+      const outs = rows.filter((r) => r.type === "WITHDRAWAL");
+      const ins = rows.filter((r) => r.type === "DEPOSIT");
+      const dismissed: Array<[CashRow, CashRow]> = outs.length && ins.length ? Array.from({ length: 6 }, () => [outs[random(outs.length)], ins[random(ins.length)]]) : [];
+      const maxDays = random(5);
+      const expected = reference(rows, maxDays, dismissed);
+      const found = findTransferPairs(rows, { maxDays, dismissed });
+      expect(found.listed.map((p) => ({ label: `${p.out.id}>${p.in.id}`, preferred: p.preferred, alternatives: p.alternatives }))).toEqual(expected);
+      expect(found.total).toBe(expected.length);
+      expect(found.toReview).toBe(expected.filter((p) => p.preferred).length);
+      // A limit keeps the first suggestions and the whole counts; preferredOnly lists every preferred pair.
+      const limited = findTransferPairs(rows, { maxDays, dismissed, limit: 3 });
+      expect(limited.listed.map((p) => `${p.out.id}>${p.in.id}`)).toEqual(expected.slice(0, 3).map((p) => p.label));
+      expect(limited).toMatchObject({ total: found.total, toReview: found.toReview });
+      expect(findTransferPairs(rows, { maxDays, dismissed, preferredOnly: true }).listed.map((p) => `${p.out.id}>${p.in.id}`)).toEqual(expected.filter((p) => p.preferred).map((p) => p.label));
+    }
+  });
+
+  it("counts millions of candidates without building them, and keeps at most the limit", () => {
+    // 3,000 equal withdrawals from one account and 3,000 equal deposits into another, one day:
+    // every withdrawal is a candidate for every deposit (nine million pairs).
+    const rows: CashRow[] = [];
+    for (let k = 0; k < 3000; k++) rows.push(row("a", "2025-03-03", "-50.00", "GBP"), row("b", "2025-03-03", "50.00", "GBP"));
+    const started = Date.now();
+    const found = findTransferPairs(rows, { limit: 500 });
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(found.total).toBe(9_000_000);
+    expect(found.toReview).toBe(3000);
+    expect(found.listed).toHaveLength(500);
+    expect(found.listed[0].alternatives).toBe(2 * 2999);
+    const review = reviewTransfers(rows, []);
+    expect(review.suggestions).toHaveLength(500);
+    expect(review).toMatchObject({ suggestionTotal: 9_000_000, toReview: 3000 });
   });
 });
 

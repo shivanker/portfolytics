@@ -28,7 +28,7 @@ import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity
 import { PRICE_SOURCES, VALUATION_ISSUE_KINDS } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
 import type { PortfolioDayRow, PositionDayRow, ValuationResult, ValuationStats, ValuationTransferRow } from "@/lib/valuation/engine";
-import { suggestionCount, type TransferProblem, type TransferReview } from "@/lib/ledger/transfer-links";
+import type { TransferProblem, TransferReview } from "@/lib/ledger/transfer-links";
 import { PRICE_DECIMALS } from "@/lib/valuation/fallback";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
 import { definePayloadCodec } from "@/lib/vault/codec";
@@ -373,7 +373,7 @@ export function transferSummaryOf(review: TransferReview | undefined, result: Pi
     recorded: review.links.length,
     applied: applied.size,
     notApplied,
-    toReview: suggestionCount(review.suggestions),
+    toReview: review.toReview,
     suggestions: review.suggestions.slice(0, SNAPSHOT_MAX_TRANSFER_SUGGESTIONS).map((s) => ({
       outTransactionId: s.out.id,
       inTransactionId: s.in.id,

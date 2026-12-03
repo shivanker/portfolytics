@@ -142,62 +142,202 @@ export type TransferSuggestion = {
   alternatives: number;
 };
 
+/** At most this many suggestions are kept by default; the counts are always whole. */
+export const TRANSFER_SUGGESTION_LIMIT = 500;
+
+/** Suggestions with their exact counts: `listed` holds at most the limit asked for. */
+export type TransferSuggestions = {
+  listed: TransferSuggestion[];
+  /** Every candidate pair. */
+  total: number;
+  /** The pairs the one-to-one matching chooses: the count to review. */
+  toReview: number;
+};
+
+export type SuggestionOptions = {
+  maxDays?: number;
+  /** Row names (`rowKey`) that are an end of a recorded link. */
+  linked?: ReadonlySet<string>;
+  /** Dismissed pairs, each as the withdrawal's and the deposit's names. */
+  dismissed?: ReadonlyArray<readonly [TransferRowName, TransferRowName]>;
+  /** At most this many suggestions are listed (default: all). */
+  limit?: number;
+  /** List only the preferred pairs. */
+  preferredOnly?: boolean;
+};
+
 const byDateThenId = (a: CashRow, b: CashRow) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** Same currency and the same magnitude: the rows that can be two ends of one transfer. */
+const amountKey = (row: CashRow) => `${row.currency}|${row.amount.abs().toFixed()}`;
+
+/** One side's rows of one currency and magnitude, by date then id, with each account's dates. */
+type Side = { rows: CashRow[]; dates: LocalDate[]; byAccount: Map<string, LocalDate[]> };
+
+function sides(rows: CashRow[]): Map<string, Side> {
+  const out = new Map<string, Side>();
+  for (const row of [...rows].sort(byDateThenId)) {
+    const key = amountKey(row);
+    let side = out.get(key);
+    if (!side) out.set(key, (side = { rows: [], dates: [], byAccount: new Map() }));
+    side.rows.push(row);
+    side.dates.push(row.date);
+    const own = side.byAccount.get(row.accountId);
+    if (own) own.push(row.date);
+    else side.byAccount.set(row.accountId, [row.date]);
+  }
+  return out;
+}
+
+/** The first index whose date is on or after `date` (`after`: strictly after). */
+function bound(dates: readonly LocalDate[], date: LocalDate, after = false): number {
+  let lo = 0;
+  let hi = dates.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (dates[mid] < date || (after && dates[mid] === date)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const countBetween = (dates: readonly LocalDate[] | undefined, from: LocalDate, to: LocalDate) => (dates ? bound(dates, to, true) - bound(dates, from) : 0);
 
 /**
  * Pairs that look like one movement of money: a withdrawal, and a deposit of the same amount in
  * the same currency into a different account, dated from the withdrawal's day to `maxDays`
  * after it. Rows that are already an end of a recorded link are left out, and so is every pair
- * the user dismissed (each row may still pair with another). Every candidate is listed, ordered
- * by the withdrawal (date, then id) and then the deposit.
+ * the user dismissed (each row may still pair with another). Listed in order of the withdrawal
+ * (date, then id) and then the deposit, at most `limit` of them.
+ *
+ * The candidates are never all built: deposits are indexed by currency, amount, and date, each
+ * row's number of candidates is counted from the index (less those in its own account and those
+ * dismissed), and the one-to-one matching walks each withdrawal's window skipping deposits
+ * already taken. Memory is linear in the rows plus the limit, however many rows share an amount.
  */
-export function suggestTransferPairs(
-  rows: readonly CashRow[],
-  opts: { maxDays?: number; linked?: ReadonlySet<string>; dismissed?: ReadonlySet<string> } = {}
-): TransferSuggestion[] {
+export function findTransferPairs(rows: readonly CashRow[], opts: SuggestionOptions = {}): TransferSuggestions {
   const maxDays = opts.maxDays ?? TRANSFER_SUGGESTION_MAX_DAYS;
+  const limit = opts.limit ?? Number.POSITIVE_INFINITY;
   const free = rows.filter((row) => !opts.linked?.has(rowKey(row)));
-  const deposits = free.filter((row) => row.type === "DEPOSIT" && row.amount.gt(0)).sort(byDateThenId);
   const withdrawals = free.filter((row) => row.type === "WITHDRAWAL" && row.amount.lt(0)).sort(byDateThenId);
-  const candidates: Array<{ out: CashRow; in: CashRow }> = [];
-  for (const out of withdrawals) {
-    const latest = addDays(out.date, maxDays);
-    for (const row of deposits) {
-      if (row.date < out.date || row.date > latest) continue;
-      if (row.accountId === out.accountId || row.currency !== out.currency || !row.amount.eq(out.amount.negated())) continue;
-      if (opts.dismissed?.has(pairKey(out, row))) continue;
-      candidates.push({ out, in: row });
+  const depositRows = free.filter((row) => row.type === "DEPOSIT" && row.amount.gt(0));
+  const deposits = sides(depositRows);
+  const withdrawalSides = sides(withdrawals);
+
+  // Dismissed pairs that would otherwise be candidates, counted against each of their rows.
+  const dismissedOf = new Map<string, Set<string>>();
+  const dismissedCount = new Map<string, number>();
+  if (opts.dismissed?.length) {
+    const depositByKey = new Map(depositRows.map((row) => [rowKey(row), row]));
+    const withdrawalByKey = new Map(withdrawals.map((row) => [rowKey(row), row]));
+    for (const [outName, inName] of opts.dismissed) {
+      const out = withdrawalByKey.get(rowKey(outName));
+      const arrived = depositByKey.get(rowKey(inName));
+      if (!out || !arrived || !isCandidate(out, arrived, maxDays)) continue;
+      if (dismissedOf.get(out.id)?.has(arrived.id)) continue;
+      const set = dismissedOf.get(out.id) ?? new Set<string>();
+      set.add(arrived.id);
+      dismissedOf.set(out.id, set);
+      for (const id of [out.id, arrived.id]) dismissedCount.set(id, (dismissedCount.get(id) ?? 0) + 1);
     }
   }
-  // The default choice: each withdrawal, oldest first, takes the oldest deposit still free.
-  const taken = new Set<string>();
-  const preferred = new Set<number>();
-  let previousOut: string | null = null;
-  let outMatched = false;
-  candidates.forEach((candidate, index) => {
-    if (candidate.out.id !== previousOut) {
-      previousOut = candidate.out.id;
-      outMatched = false;
-    }
-    if (outMatched || taken.has(candidate.in.id)) return;
-    taken.add(candidate.in.id);
-    outMatched = true;
-    preferred.add(index);
-  });
+  const isDismissed = (out: CashRow, arrived: CashRow) => dismissedOf.get(out.id)?.has(arrived.id) ?? false;
+
+  // Each row's number of candidates, from the index.
   const uses = new Map<string, number>();
-  for (const c of candidates) for (const id of [c.out.id, c.in.id]) uses.set(id, (uses.get(id) ?? 0) + 1);
-  return candidates.map((c, index) => ({
-    out: c.out,
-    in: c.in,
-    daysApart: daysBetween(c.out.date, c.in.date),
-    preferred: preferred.has(index),
-    alternatives: (uses.get(c.out.id) ?? 1) - 1 + (uses.get(c.in.id) ?? 1) - 1
-  }));
+  let total = 0;
+  const windows = new Map<string, { side: Side; lo: number; hi: number }>();
+  for (const out of withdrawals) {
+    const side = deposits.get(amountKey(out));
+    if (!side) continue;
+    const latest = addDays(out.date, maxDays);
+    const lo = bound(side.dates, out.date);
+    const hi = bound(side.dates, latest, true);
+    const count = hi - lo - countBetween(side.byAccount.get(out.accountId), out.date, latest) - (dismissedCount.get(out.id) ?? 0);
+    if (count <= 0) continue;
+    uses.set(out.id, count);
+    total += count;
+    windows.set(out.id, { side, lo, hi });
+  }
+  for (const [key, side] of deposits) {
+    const senders = withdrawalSides.get(key);
+    if (!senders) continue;
+    for (const arrived of side.rows) {
+      const earliest = addDays(arrived.date, -maxDays);
+      const count = countBetween(senders.dates, earliest, arrived.date) - countBetween(senders.byAccount.get(arrived.accountId), earliest, arrived.date) - (dismissedCount.get(arrived.id) ?? 0);
+      if (count > 0) uses.set(arrived.id, count);
+    }
+  }
+
+  // The default choice: each withdrawal, oldest first, takes the oldest deposit still free.
+  // `next` skips taken deposits (union-find with path halving), per side.
+  const nextFree = new Map<Side, Int32Array>();
+  const find = (next: Int32Array, i: number) => {
+    while (next[i] !== i) {
+      next[i] = next[next[i]];
+      i = next[i];
+    }
+    return i;
+  };
+  const preferredOf = new Map<string, string>();
+  for (const out of withdrawals) {
+    const window = windows.get(out.id);
+    if (!window) continue;
+    const { side, lo, hi } = window;
+    let next = nextFree.get(side);
+    if (!next) {
+      next = Int32Array.from({ length: side.rows.length + 1 }, (_, i) => i);
+      nextFree.set(side, next);
+    }
+    for (let i = find(next, lo); i < hi; i = find(next, i + 1)) {
+      const arrived = side.rows[i];
+      if (arrived.accountId === out.accountId || isDismissed(out, arrived)) continue;
+      preferredOf.set(out.id, arrived.id);
+      next[i] = i + 1;
+      break;
+    }
+  }
+
+  const listed: TransferSuggestion[] = [];
+  const suggestion = (out: CashRow, arrived: CashRow): TransferSuggestion => ({
+    out,
+    in: arrived,
+    daysApart: daysBetween(out.date, arrived.date),
+    preferred: preferredOf.get(out.id) === arrived.id,
+    alternatives: (uses.get(out.id) ?? 1) - 1 + (uses.get(arrived.id) ?? 1) - 1
+  });
+  for (const out of withdrawals) {
+    if (listed.length >= limit) break;
+    const window = windows.get(out.id);
+    if (!window) continue;
+    if (opts.preferredOnly) {
+      const id = preferredOf.get(out.id);
+      const arrived = id === undefined ? undefined : window.side.rows.slice(window.lo, window.hi).find((row) => row.id === id);
+      if (arrived) listed.push(suggestion(out, arrived));
+      continue;
+    }
+    for (let i = window.lo; i < window.hi && listed.length < limit; i++) {
+      const arrived = window.side.rows[i];
+      if (arrived.accountId === out.accountId || isDismissed(out, arrived)) continue;
+      listed.push(suggestion(out, arrived));
+    }
+  }
+  return { listed, total, toReview: preferredOf.size };
 }
 
-/** The number of possible transfers to review: the suggestions a one-to-one matching would choose. */
-export function suggestionCount(suggestions: readonly TransferSuggestion[]): number {
-  return suggestions.filter((s) => s.preferred).length;
+/** Whether a withdrawal and a deposit are a candidate pair (before dismissals and links). */
+function isCandidate(out: CashRow, arrived: CashRow, maxDays: number): boolean {
+  return (
+    arrived.accountId !== out.accountId &&
+    amountKey(arrived) === amountKey(out) &&
+    arrived.date >= out.date &&
+    arrived.date <= addDays(out.date, maxDays)
+  );
+}
+
+/** Every suggestion, as `findTransferPairs` lists them (for small inputs and tests). */
+export function suggestTransferPairs(rows: readonly CashRow[], opts: Omit<SuggestionOptions, "limit" | "preferredOnly"> = {}): TransferSuggestion[] {
+  return findTransferPairs(rows, opts).listed;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +358,12 @@ export type LinkReview = {
 export type TransferReview = {
   /** Every recorded link, in the order recorded, with its rows and whether it can apply. */
   links: LinkReview[];
+  /** At most the limit asked for (`TRANSFER_SUGGESTION_LIMIT` by default). */
   suggestions: TransferSuggestion[];
+  /** Every candidate pair, listed or not. */
+  suggestionTotal: number;
+  /** The preferred pairs: the count to review. */
+  toReview: number;
   dismissed: number;
 };
 
@@ -228,14 +373,18 @@ export type TransferReview = {
  * still one movement (`transferPairProblem`); otherwise it is ignored, and the pair counts as
  * money out and in again until it is fixed or unlinked.
  */
-export function reviewTransfers(rows: readonly CashRow[], decisions: readonly DecisionLike[], opts: { maxDays?: number } = {}): TransferReview {
+export function reviewTransfers(
+  rows: readonly CashRow[],
+  decisions: readonly DecisionLike[],
+  opts: { maxDays?: number; limit?: number; preferredOnly?: boolean } = {}
+): TransferReview {
   const byKey = new Map(rows.map((row) => [rowKey(row), row]));
   const linked = new Set<string>();
-  const dismissed = new Set<string>();
+  const dismissed = new Map<string, readonly [TransferRowName, TransferRowName]>();
   const links: LinkReview[] = [];
   for (const decision of decisions) {
     if (decision.kind === TransferDecisionKind.DISMISSAL) {
-      dismissed.add(pairKey(decision.out, decision.in));
+      dismissed.set(pairKey(decision.out, decision.in), [decision.out, decision.in]);
       continue;
     }
     const out = byKey.get(rowKey(decision.out)) ?? null;
@@ -247,7 +396,8 @@ export function reviewTransfers(rows: readonly CashRow[], decisions: readonly De
     linked.add(rowKey(decision.in));
     links.push({ decision, out, in: arrived, problem });
   }
-  return { links, suggestions: suggestTransferPairs(rows, { maxDays: opts.maxDays, linked, dismissed }), dismissed: dismissed.size };
+  const found = findTransferPairs(rows, { maxDays: opts.maxDays, linked, dismissed: [...dismissed.values()], limit: opts.limit ?? TRANSFER_SUGGESTION_LIMIT, preferredOnly: opts.preferredOnly });
+  return { links, suggestions: found.listed, suggestionTotal: found.total, toReview: found.toReview, dismissed: dismissed.size };
 }
 
 /** The links the valuation may apply, by transaction id (the engine's input). */
