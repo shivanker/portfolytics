@@ -52,6 +52,13 @@ source with no cash rows) are recorded as a `DEPOSIT` plus an immediate `BUY` at
 market value, per the rule in `AGENTS.md`. A zero-amount `TRANSFER_IN` or `VEST`
 would add shares at zero cost, so importers must not emit one.
 
+A position that goes below zero (an option sold to open) carries no cost. An acquisition while
+short first closes the short: only the part that opens a long holding becomes book cost, in
+proportion to the quantity (`LedgerEffect.covered` names the part that covered), and the
+valuation counts the covering part as a realised result rather than adding it to the cost pool.
+A position that is closed or short has a book cost of zero, so no cost carries into a later
+holding, and a sale that adds to a short removes nothing from a holding.
+
 `src/lib/import/snowball.ts` is the importer for such sources (Snowball Analytics exports
 of accounts without a cash position). It is script-only (`scripts/import-snowball.ts`, unlocked
 through the vault), beside the upload registry rather than in it, as are correction batches
@@ -186,7 +193,7 @@ subset of its rows, or null when the file states no totals.
 
 | Format | Detection | Account | Mapping | Held out | Self-check and evidence |
 |---|---|---|---|---|---|
-| `ibkr-activity-statement` (`ibkr-activity.ts` over `src/lib/import/ibkr-statement.ts`) | first record `Statement,Header,Field Name,Field Value` and `Title` = `Activity Statement` | named by the file: `ibkr:num:<account>`, base currency | trades in stocks and ETFs (commission inside the amount, trade currency), currency conversions as both legs plus a commission fee, deposits and withdrawals, dividends gross with withholding tax as `TAX` rows, interest, fees, and Cash Report `Sales Tax` as a period total | unknown sections (each row), corporate actions, other asset categories, unknown trade row kinds, a symbol or description not of its shape, a row whose cell count differs from its section's header, unreadable cells or more than twelve decimal places; a statement with an `Account` column (several accounts) is refused | opening cash plus the staged rows against ending cash per currency, opening quantities plus staged trades against Open Positions; evidence: Open Positions (complete only when every row is a stock) and Cash Report ending cash, as of 23:59:59 on the last day in the statement's zone |
+| `ibkr-activity-statement` (`ibkr-activity.ts` over `src/lib/import/ibkr-statement.ts`) | first record `Statement,Header,Field Name,Field Value` and `Title` = `Activity Statement` | named by the file: `ibkr:num:<account>`, base currency | trades in stocks and ETFs (commission inside the amount, trade currency), currency conversions as both legs plus a commission fee, deposits and withdrawals, dividends gross with withholding tax as `TAX` rows, interest, fees, and Cash Report `Sales Tax` as a period total | unknown sections (each row), corporate actions other than verified splits and identifier changes, option expiry, exercise, and assignment, other asset categories, unknown trade row kinds, a trade with a missing figure, proceeds of the wrong sign or not quantity times price, or a commission that pays the account, every row of an instrument whose contract id, exchange, symbol, ISIN, or name is not of its shape (an option also without a contract id or readable underlying, expiry, strike, and right), a row whose cell count differs from its section's header, unreadable cells, misplaced thousands separators, impossible dates and times, or more than twelve decimal places; a statement with an `Account` column (several accounts) is refused | opening cash plus the staged rows against ending cash per currency, opening quantities plus staged trades against Open Positions; a currency without stated starting or ending cash, or an unreadable row of the sections the check reads, fails it; evidence: Open Positions (complete only when the section is there and every row of it was read) and Cash Report ending cash (only when every currency's was read), as of 23:59:59 on the last day in the statement's zone |
 | `trading212-csv` (`trading212.ts`) | header has `Action`, `Time` or `Time (UTC)`, `No. of shares`, `Price / share` | chosen by the user; Trading 212 accounts only | `Total` in `Currency (Total)` is the net amount: deposits, sales, and purchases written positive (a purchase's is the amount paid, recorded as cash out), withdrawals negative (positive only in an export that writes none negative), interest and dividends with their own sign; fee and tax columns are the breakdown when in the same currency; `Price / share` is the price in that currency (pence of a pounds total divided by 100); a price quoted in another currency is kept with it (`priceCurrency`, below); `Exchange rate` stays in metadata | stock splits, currency conversions, card spending, tax or return-of-capital or negative dividends, a Total whose sign contradicts its action, other actions, a symbol, ISIN, or name not of its shape, a row with the wrong number of cells, unreadable cells or more than twelve decimal places | none (the export states no balances) |
 | `generic-csv` (`generic-csv.ts`) | header has a date, an action, and an amount column (names in `fieldAliases`) | chosen by the user; any institution | action words decide the type; an amount keeps its sign when it agrees with the action, interest keeps its own, and outflows written positive are cash out only when the file writes every outflow that way (noted); currency from the amount-currency column, else the account's (never the price's); `GBp` is pence; dates `YYYY-MM-DD` (optional UTC time) or `DD/MM/YYYY` | transfers, vests, splits, refunds and reversals, unknown actions, a sign that contradicts the action, a price in another currency with no amount currency, trades without a positive quantity or instrument, a symbol, ISIN, or name not of its shape, a row with the wrong number of cells, unreadable cells or more than twelve decimal places; a file with a month-first slash date or two columns for one field is refused | none |
 
@@ -195,7 +202,9 @@ subset of its rows, or null when the file states no totals.
   import identity hashes exactly the same facts (`identityFacts` in `src/lib/ledger/dedup.ts`:
   the trade day, not the instant), never its position, so two equal movements on one day are
   occurrences 1 and 2 and an overlapping later file adds only new rows (`numberOccurrences`).
-  Interactive Brokers ids are built from the row's facts (`ibkr:<account>:<kind>:...`).
+  Interactive Brokers ids are built from the row's facts (`ibkr:<account>:<kind>:...`); a trade's
+  from the contract id it was in at the time, its wall-clock time, quantity, and price, with
+  executions alike in those numbered by proceeds and commission (`docs/importers/interactive-brokers.md`).
 - **Instrument text.** A symbol must have a ticker's shape, an ISIN a check digit that agrees, and
   a name at most 120 printable characters (`src/lib/ledger/identifiers.ts`); a row that fails is
   held out, and no format reads a description column as a name. These strings reach the shared
@@ -265,8 +274,10 @@ summary, so a commit at the row cap cannot exceed the platform's 4.5 MB response
   memory (refusals write nothing), then the file is sealed as a raw payload before anything is
   staged. A file that fails to parse is still stored, `FAILED` with the reason, and listed for
   deletion. A Trading 212 or generic file is refused (409) for an account holding a committed
-  import staged under summary version 1 (before WP10's identity rules) until that import is rolled
-  back.
+  import staged under summary version 1 (before WP10's identity rules), and an Interactive
+  Brokers statement for an account holding one staged under version 1 or 2 (before trades were
+  identified by contract id), until that import is rolled back (`ROW_IDENTITY_SINCE`). A file
+  that names its own account is checked once read, still before anything is stored.
 - **Period totals.** A statement total for its whole period (Interactive Brokers `Sales Tax`)
   is held out when another committed statement of the same format and account covers an
   overlapping but different period: a total cannot be split by date, and importing both would

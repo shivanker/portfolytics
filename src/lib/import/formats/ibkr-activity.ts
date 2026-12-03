@@ -11,15 +11,18 @@
  *   currency, and opening quantities plus the staged trades against Open Positions.
  * - Evidence: the Open Positions summary rows (stocks, funds, and options, an option in contracts
  *   times its multiplier) and the Cash Report's ending cash, as of the end of the statement's last
- *   day in the statement's zone.
+ *   day in the statement's zone; each only when the statement states it whole (every row read).
+ * - Opening balances: the Cash Report's starting cash and the Mark-to-Market prior quantities,
+ *   each complete only when the statement states it whole.
  * - Instruments: known by Interactive Brokers' contract id (the `ibkr` conid alias), which survives
- *   a ticker rename; a fund also by its ISIN; an option by its conid and its description only (its
- *   statement symbol is not a ticker and is never sent to a price provider). See
+ *   a ticker rename; a fund also by its ISIN; an option by its conid, named from its underlying,
+ *   expiry, strike, and right (its statement symbol is not a ticker and is never sent to a price
+ *   provider, and its description never reaches the catalogue). See
  *   `docs/importers/interactive-brokers.md`.
  * - Time zone: the statement writes trade times on a wall clock without naming the zone. They are
  *   read in `options.timeZone`, by default US Eastern (Interactive Brokers' default); the user can
- *   choose another, the preview states the zone used, and the batch records it. A trade's id is
- *   built from the statement's own text, so a different zone changes its instant, not its identity.
+ *   choose another, the preview states the zone used, and the batch records it. A trade's id uses
+ *   the wall-clock time as written, so a different zone changes its instant, not its identity.
  */
 import { decimalString } from "@/lib/import/formats/values";
 import { IBKR_DEFAULT_TIME_ZONE, IBKR_STATEMENT_PROVIDER, isTimeZone, parseIbkrStatement } from "@/lib/import/ibkr-statement";

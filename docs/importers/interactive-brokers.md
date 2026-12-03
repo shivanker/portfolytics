@@ -51,11 +51,30 @@ Every cash-moving row becomes one ledger row in the currency Interactive Brokers
 | Fees | `FEE` |
 | Cash Report "Sales Tax" | One `TAX` for the period, dated on its last day (the statement gives a total only) |
 
+A trade is read only when its figures agree with each other: the quantity, price, proceeds, and
+commission must all be stated (an empty cell or `--` is never read as zero), a purchase must pay
+and a sale receive, the proceeds must be the quantity (in the ledger's units) times the price to
+within half a unit of the price's last printed place per unit plus a cent, and a commission must
+not pay the account. A currency conversion is checked the same way on its two currencies.
+
 The statement then checks itself: opening cash plus the rows must equal the Cash Report's ending
 cash in every currency, and the opening quantities plus the trades and splits must equal Open
 Positions. The preview shows every figure that disagrees, and such a file is committed only when
 the user confirms. The ending positions (stocks, funds, and options) and the ending cash are
 stored as broker evidence for Reconciliation.
+
+Nothing the statement does not state is read as zero:
+
+- A currency whose Cash Report block has no `Starting Cash` or no `Ending Cash` line fails the
+  self-check ("does not state its Ending Cash"), and so does a Cash Report, Mark-to-Market, or
+  Open Positions row that could not be read.
+- The ending positions are stored as complete evidence only when the statement has an Open
+  Positions section and every row of it was read (a position in an asset category the importer
+  does not read also makes the list incomplete). The ending cash is stored only when every
+  currency's `Ending Cash` was read.
+- The opening the consecutive-statement warning compares is complete only when the
+  Mark-to-Market section is there, every row of it was read, and it opens with no holding of a
+  kind the importer does not read; its cash only when every currency states `Starting Cash`.
 
 Trade times are wall-clock times in a zone the statement does not name: US Eastern unless the
 user chooses another on the upload form.
@@ -73,6 +92,11 @@ user chooses another on the upload form.
   two contracts are one instrument to the ledger (both contract ids become its aliases), so no
   row is written, and positions are compared on the newest contract. A change with one side
   missing, or with different quantities on the two sides, is held out.
+- **Shapes.** The contract id, ticker, exchange, ISIN, and name reach the shared, plaintext
+  instrument catalogue, so the importer accepts each only in its shape: a contract id of decimal
+  digits (at most twelve), a listing exchange of capital letters and digits in parts joined by
+  `.` or `-` (`NASDAQ`, `LSEETF`, `BVME.ETF`; at most sixteen characters). An instrument that
+  fails holds out every row naming it, and the reason never quotes the rejected text.
 - **Stocks and ETFs** are identified by ticker, listing exchange, and contract id, and by their
   ISIN when the statement's Security ID is one whose check digit agrees (read upper-cased). The
   ISIN is what lets the same share from another broker (a Trading 212 export, a Schwab profile
@@ -88,15 +112,18 @@ user chooses another on the upload form.
   was catalogued twice before this rule), the commit is refused; an import cannot merge the two.
   A ticker that another stock used earlier, with a different contract id and no ISIN, is a new
   instrument. `docs/ARCHITECTURE.md` "Identity" has the rules.
-- **Row identities do not move.** Every row's identity is built from the row's own text, never
-  from Financial Instrument Information, so a statement imported before stocks carried their ISIN
-  and imported again adds nothing.
+- **Row identities do not depend on the ISIN.** A row's identity names its instrument by the
+  contract id it had at the time, never by its ISIN or ticker, so a statement imported before
+  stocks carried their ISIN and imported again adds nothing.
 - **Mutual funds** are identified by their ISIN (the statement's Security ID) and contract id,
   with asset type `fund`. A Security ID that is not a valid ISIN holds the fund's rows out.
-- **Options** are identified by their contract id and named as the statement names them (for
-  example `ABC 20JUN25 50 C`), with asset type `option` and no ticker. The statement's option
-  symbol (`ABC   250620C00050000`) is not a ticker, so it never reaches the shared catalogue's
-  symbol or a price provider; the description passes the same name check as every instrument.
+- **Options** are identified by their contract id, with asset type `option` and no ticker, and
+  named from the parts Financial Instrument Information states: underlying ticker, expiry,
+  strike, and right (for example `ABC 20JUN25 50 C`). The statement's Description column is used
+  only to match the trade rows that name an option by it; it never reaches the catalogue. The
+  option symbol (`ABC   250620C00050000`) is not a ticker, so it never reaches the catalogue's
+  symbol or a price provider. An option without a contract id, or whose parts cannot be read, is
+  held out: nothing durable would identify it to the next statement.
 
 ## Options
 
@@ -110,8 +137,11 @@ The limits that follow from this:
 
 - **Valued at the trade price.** An option has no ticker a price provider knows, so while it is
   open it is valued from its own trade prices, labelled as an estimate.
-- **Short positions are not modelled.** Selling an option to open gives a negative quantity with
-  no cost; returns on it are not meaningful.
+- **Short positions carry no cost.** Selling an option to open gives a negative quantity with
+  no cost, and the sale's proceeds are a realised result at once. Buying it back closes the
+  short: that part of the purchase is a realised result too, not cost, so no cost carries into a
+  later long position (`LedgerStepper`; a purchase that covers a short and opens a long takes
+  cost only for the long part). Returns while the position is short are not meaningful.
 - **Expiry, exercise, and assignment are held out.** Trades with the code `Ep` (expired), `Ex`
   (exercised), or `A` (assigned), including the stock trade an exercise or assignment produces,
   are held out with a reason and never loaded. Record the outcome as a correction batch; the
@@ -128,6 +158,10 @@ The limits that follow from this:
 | A split whose quantity is not exactly what its ratio does to the holding | For example a fractional share paid out as cash; the quantity is never adjusted |
 | A transaction fee with no trade of the same symbol and time, in another currency, larger than the commission, or shared by two orders at the same time | Whether its cash is already counted cannot be told; the trade's commission is then imported whole |
 | A row whose name two instruments share | Which instrument it means cannot be told |
+| A trade with an empty quantity, price, proceeds, or commission; a zero quantity or price; proceeds of the wrong sign for a purchase or sale, or not the quantity times the price; a commission that pays the account | Its cash or quantity would be a guess (see "What is read"). This includes a currency conversion whose quantity is printed as zero |
+| A transaction fee with a refund among a trade's fees | The tax split out of the commission could exceed the fee it sits in |
+| Every row of an instrument whose contract id or exchange is not of its shape, or of an option without a contract id or whose underlying, expiry, strike, or right cannot be read | That text would reach the shared catalogue (see "Instruments") |
+| A number whose thousands separators are not between groups of three digits (`1,2`), a date the calendar does not have (`2024-02-30`), a time the clock does not show, or a wall-clock time the statement's zone skipped or showed twice at a daylight-saving change | The value cannot be read as written |
 | A row whose cells do not line up with its header, a number with more than twelve decimal places, a symbol that is not a ticker, an ISIN that fails its check digit, a name that is too long | The common rules every format follows (`AGENTS.md`, "Important Invariants") |
 
 ## Keeping an account current
@@ -144,6 +178,11 @@ the new one starts, the preview compares them and warns:
   previous statement's evidence says the account ended with. Positions are matched by the
   instrument's contract id or ISIN, so a ticker renamed in between still matches.
 
+Only evidence the ledger accepted is compared: of the committed statements ending on the latest
+day, the one whose evidence was stored or matched a stored set; evidence that conflicted with a
+stored set was never stored and is ignored. Cash is compared only when the new statement states
+every opening balance, and positions only when both lists are complete (see "What is read").
+
 The offline check compares a whole run of statements before anything is uploaded. It touches
 neither the database nor the network:
 
@@ -154,14 +193,25 @@ npx tsx scripts/check-ibkr-statement.ts --file 2023.csv --file 2024.csv --file 2
 It checks each statement against its own totals, then each account's statements as a chain: no
 gap or overlap between periods, a statement lying inside another's period reported once, and
 every statement's ending cash and positions equal to the next one's opening
-(`checkIbkrStatementChain`). It exits non-zero when anything does not line up.
+(`checkIbkrStatementChain`). A figure a statement does not state is reported as one that cannot
+be compared, never compared as zero. It exits non-zero when anything does not line up or a row
+is held out.
 
 ## Notes for maintainers
 
-- A row's import identity is built from the statement's own text (`ibkr:<account>:<kind>:...`;
-  trades by the ticker the row uses, its time, quantity, and price), so it does not depend on the
-  chosen zone or on later renames. WP13 changed no existing row's identity and not the statement
-  summary's shape, so neither version moved.
+- A row's import identity is `ibkr:<account>:<kind>:...`. A trade's is
+  `trade:<contract id>:<date>T<time>:<quantity>:<price>`: the contract id the instrument had at
+  the trade's time (so a statement that also covers a later identifier change gives the same
+  id), the wall-clock time as written (a date-only fund order at `T00:00:00`), and the quantity
+  and price as exact decimals (`1,000` and `1000.0` are both `1000`). Executions alike in all of
+  those are numbered `#2`, `#3` in the order of their proceeds and commission, never of the
+  file. A currency conversion's legs are `fx:<pair>:<date>T<time>:<quantity>:<price>:<leg>` and a
+  split's `split:<contract id>:<date>T<time>:<quantity>`, numbered the same way. The identity
+  never depends on the printed ticker or the chosen zone, and a corrected commission or proceeds
+  keeps it, so the difference shows as a conflict rather than a second row. Statement summary
+  version 3 dates from this rule (version 2 identified trades by the ticker the row printed, its
+  time as written, quantity, and price, numbered in file order); an account holding an import
+  staged under an earlier version is refused until that import is rolled back.
 - A statement committed before WP13 that has Transaction Fees rows: its trades were stored with
   the whole commission in `fees`. Uploading it again now gives those trades a `taxes` part, which
   shows as a conflict on `fees` and `taxes` for review rather than a silent change.
