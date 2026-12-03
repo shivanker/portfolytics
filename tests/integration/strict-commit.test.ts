@@ -227,6 +227,21 @@ describe.sequential("the loaders' stageAndCommit", () => {
     expect(await ledgerFigures(vault)).toEqual([["a", "100"], ["b", "200"]]);
   });
 
+  it("names an unexpected failure inside the commit by its class only, and stays a refusal the operator can read", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "loader-unexpected@example.com" });
+    const refusal = await stageAndCommit(prisma, vault, {
+      batches: [loaderBatch("only.csv", [deposit("a", "100")])],
+      expect: "NEW_OR_DUPLICATE",
+      recheck: async () => {
+        throw new TypeError("value 1234.56 of a synthetic account");
+      }
+    }).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(LoaderCommitRefused);
+    expect(refusal).toMatchObject({ status: 409, problems: ["the commit failed unexpectedly (TypeError; its message is not shown)"] });
+    expect((refusal as Error).message).not.toContain("1234.56");
+    expect(await ledgerFigures(vault)).toEqual([]);
+  });
+
   it("lets a batch a loader run staged be discarded, after which the run commits nothing", async () => {
     const { vault } = await createVaultUser(prisma, { email: "loader-group-discard@example.com" });
     const racing = racingClient(prisma);

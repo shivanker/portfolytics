@@ -53,6 +53,7 @@ import {
   type CheckedAvivaTrade
 } from "@/lib/import/aviva-contract-note";
 import { readStatementText } from "@/lib/import/pdf-text";
+import { operatorErrorText, readInput, readProfile, ScriptRefusal, UsageError } from "@/lib/script-errors";
 
 function args(name: string): string[] {
   return process.argv.flatMap((value, index) => (value === `--${name}` && process.argv[index + 1] ? [process.argv[index + 1]] : []));
@@ -67,7 +68,7 @@ function tally(values: string[]): string {
 function printProblems(problems: string[]): never {
   console.log(`Problems (${problems.length}):`);
   for (const problem of problems.slice(0, 40)) console.log(`  - ${problem}`);
-  throw new Error("Refusing to go further while there are problems");
+  throw new ScriptRefusal("Refusing to go further while there are problems");
 }
 
 async function main() {
@@ -77,18 +78,18 @@ async function main() {
   const histories = args("history");
   const commit = process.argv.includes("--commit");
   if (!profilePath || (files.length ? histories.length > 0 : histories.length !== 1) || (commit && !email)) {
-    throw new Error(
+    throw new UsageError(
       "Usage: import-aviva-contract-notes.ts --profile <profile.json> (--file <note.pdf> [--file ...] | --history <history.json>) [--user <email> [--commit]]"
     );
   }
 
-  const profile = avivaContractNoteProfileSchema.parse(JSON.parse(fs.readFileSync(profilePath, "utf8")));
-  const checked = histories.length
-    ? checkAvivaTransactionHistory(
-        { filename: path.basename(histories[0]), text: fs.readFileSync(histories[0], "utf8"), extraction: { method: "transcribed by hand from the online transaction history" } },
-        profile
-      )
-    : checkAvivaContractNotes(files.map((filePath) => ({ filename: path.basename(filePath), ...readStatementText(filePath) })), profile);
+  const profile = readProfile(avivaContractNoteProfileSchema, profilePath);
+  const inputs = histories.length
+    ? [{ filename: path.basename(histories[0]), text: readInput(`Reading ${histories[0]}`, () => fs.readFileSync(histories[0], "utf8")), extraction: { method: "transcribed by hand from the online transaction history" } }]
+    : files.map((filePath) => ({ filename: path.basename(filePath), ...readInput(`Reading ${filePath}`, () => readStatementText(filePath)) }));
+  const checked = readInput(histories.length ? "The history" : "The confirmations", () =>
+    histories.length ? checkAvivaTransactionHistory(inputs[0], profile) : checkAvivaContractNotes(inputs, profile)
+  );
   const { trades } = checked;
   const line = (trade: CheckedAvivaTrade) =>
     `${trade.executedOn} ${trade.side.padEnd(4)} ${trade.units.toFixed(4).padStart(11)} at ${trade.price.toFixed(4).padStart(8)} = ${trade.value.toFixed(2).padStart(10)}  ${profile.funds[trade.isin]?.name ?? trade.name}`;
@@ -162,7 +163,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+main().catch((error: unknown) => {
+  // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+  console.error(operatorErrorText(error));
   process.exitCode = 1;
 });

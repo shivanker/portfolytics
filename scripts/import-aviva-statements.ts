@@ -35,6 +35,7 @@ import { TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { avivaProfileSchema, checkAvivaStatements, type AvivaStatementFile } from "@/lib/import/aviva-statement";
 import { readStatementText } from "@/lib/import/pdf-text";
+import { operatorErrorText, readInput, readProfile, ScriptRefusal, UsageError } from "@/lib/script-errors";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 
 function args(name: string): string[] {
@@ -50,7 +51,7 @@ function tally(values: string[]): string {
 function printProblems(problems: string[]): never {
   console.log(`Problems (${problems.length}):`);
   for (const problem of problems.slice(0, 40)) console.log(`  - ${problem}`);
-  throw new Error("Refusing to go further while there are problems");
+  throw new ScriptRefusal("Refusing to go further while there are problems");
 }
 
 async function main() {
@@ -59,12 +60,12 @@ async function main() {
   const paths = args("file");
   const commit = process.argv.includes("--commit");
   if (!profilePath || !paths.length || (commit && !email)) {
-    throw new Error("Usage: import-aviva-statements.ts --profile <profile.json> --file <statement.pdf> [--file ...] [--user <email> [--commit]]");
+    throw new UsageError("Usage: import-aviva-statements.ts --profile <profile.json> --file <statement.pdf> [--file ...] [--user <email> [--commit]]");
   }
 
-  const profile = avivaProfileSchema.parse(JSON.parse(fs.readFileSync(profilePath, "utf8")));
-  const files: AvivaStatementFile[] = paths.map((filePath) => ({ filename: path.basename(filePath), ...readStatementText(filePath) }));
-  const checked = checkAvivaStatements(files, profile);
+  const profile = readProfile(avivaProfileSchema, profilePath);
+  const files: AvivaStatementFile[] = paths.map((filePath) => ({ filename: path.basename(filePath), ...readInput(`Reading ${filePath}`, () => readStatementText(filePath)) }));
+  const checked = readInput("The statements", () => checkAvivaStatements(files, profile));
   const { account, accountKey, statements, transactions } = checked;
 
   const sum = (rows: CanonicalTransaction[], type: TransactionType) =>
@@ -143,7 +144,7 @@ async function main() {
     }
     if (result.differences.length) {
       for (const difference of result.differences) console.log(`  - ${difference}`);
-      throw new Error("The ledger does not match the last statement; inspect before going further");
+      throw new ScriptRefusal("The ledger does not match the last statement; inspect before going further");
     }
     console.log(`On ${last?.statement.to} the ledger's cash (${result.cash.toFixed(2)}) and ${last?.holdings.length} funds for this account match the statement.`);
   } finally {
@@ -151,7 +152,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+main().catch((error: unknown) => {
+  // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+  console.error(operatorErrorText(error));
   process.exitCode = 1;
 });

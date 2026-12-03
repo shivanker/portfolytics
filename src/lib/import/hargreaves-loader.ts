@@ -200,9 +200,9 @@ export async function compareHargreavesClosing(prisma: PrismaClient, vault: Vaul
  * committed or nothing is (`LoaderCommitRefused`, from `./loader-commit.ts`).
  */
 export async function commitHargreavesImport(prisma: PrismaClient, vault: VaultContext, plan: HargreavesPlan): Promise<HargreavesCommitResult> {
-  if (plan.problems.length) throw new Error(`Refusing to commit: the files have ${plan.problems.length} problems`);
+  if (plan.problems.length) throw Object.assign(new Error(`Refusing to commit: the files have ${plan.problems.length} problems`), { status: 409 });
   const check = await checkHargreavesAgainstLedger(prisma, vault, plan);
-  if (check.problems.length) throw new Error(`Refusing to commit: the ledger check has ${check.problems.length} problems`);
+  if (check.problems.length) throw Object.assign(new Error(`Refusing to commit: the ledger check has ${check.problems.length} problems`), { status: 409 });
 
   const planned = hargreavesBatches(plan).map((batch) => ({
     filename: batch.filename,

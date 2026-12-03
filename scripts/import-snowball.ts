@@ -43,6 +43,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { D, Decimal } from "@/lib/decimal";
 import { checkSnowballExport, snowballProfileSchema } from "@/lib/import/snowball";
+import { operatorErrorText, readInput, readProfile, ScriptRefusal, UsageError } from "@/lib/script-errors";
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -61,11 +62,12 @@ async function main() {
   const profilePath = arg("profile");
   const commit = process.argv.includes("--commit");
   if (!filePath || !profilePath || (commit && !email)) {
-    throw new Error("Usage: import-snowball.ts [--user <email>] --file <export.csv> --profile <profile.json> [--commit]\n--commit needs --user.");
+    throw new UsageError("Usage: import-snowball.ts [--user <email>] --file <export.csv> --profile <profile.json> [--commit]\n--commit needs --user.");
   }
 
-  const profile = snowballProfileSchema.parse(JSON.parse(fs.readFileSync(profilePath, "utf8")));
-  const checked = checkSnowballExport({ filename: path.basename(filePath), content: fs.readFileSync(filePath, "utf8") }, profile);
+  const profile = readProfile(snowballProfileSchema, profilePath);
+  const content = readInput(`Reading ${filePath}`, () => fs.readFileSync(filePath, "utf8"));
+  const checked = readInput("The export", () => checkSnowballExport({ filename: path.basename(filePath), content }, profile));
   const transactions = checked.parsed?.transactions ?? [];
   const heldOut = checked.parsed?.heldOut ?? [];
   const sum = (type: string) => transactions.filter((tx) => tx.type === type).reduce((total, tx) => total.plus(D(tx.amount ?? 0)), new Decimal(0));
@@ -80,7 +82,7 @@ async function main() {
     if (checked.problems.length) {
       console.log(`Problems (${checked.problems.length}):`);
       for (const problem of checked.problems.slice(0, 20)) console.log(`  - ${problem}`);
-      throw new Error("The offline check failed");
+      throw new ScriptRefusal("The offline check failed");
     }
     console.log("Offline check passed. Add --user to check against a ledger.");
     return;
@@ -94,7 +96,7 @@ async function main() {
   ]);
   try {
     const { context: vault } = await unlockScriptVault({ prisma }).catch((error: unknown) => {
-      throw new Error(`${error instanceof Error ? error.message : "Unlock failed"}\n${SCRIPT_UNLOCK_USAGE}`);
+      throw new ScriptRefusal(`${operatorErrorText(error)}\n${SCRIPT_UNLOCK_USAGE}`);
     });
     const check = await checkSnowballAgainstLedger(prisma, vault, checked);
 
@@ -122,7 +124,7 @@ async function main() {
     if (check.problems.length) {
       console.log(`Problems (${check.problems.length}):`);
       for (const problem of check.problems.slice(0, 20)) console.log(`  - ${problem}`);
-      throw new Error("Refusing to commit while there are problems");
+      throw new ScriptRefusal("Refusing to commit while there are problems");
     }
     if (!commit) {
       console.log("Check only. Re-run with --commit to apply.");
@@ -142,7 +144,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+main().catch((error: unknown) => {
+  // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+  console.error(operatorErrorText(error));
   process.exitCode = 1;
 });

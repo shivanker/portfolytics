@@ -20,6 +20,7 @@ import path from "node:path";
 import { parseCorrectionFile } from "@/lib/import/corrections";
 import { checkCorrectionAgainstLedger, commitCorrection, CorrectionRefused } from "@/lib/import/corrections-load";
 import { prisma } from "@/lib/prisma";
+import { operatorErrorText, readInput, ScriptRefusal, UsageError } from "@/lib/script-errors";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
@@ -37,7 +38,7 @@ function tally(values: string[]): string {
 function refuse(problems: string[]): never {
   console.log(`Problems (${problems.length}):`);
   for (const problem of problems.slice(0, 20)) console.log(`  - ${problem}`);
-  throw new Error("Refusing to commit while rows are not cleanly new");
+  throw new ScriptRefusal("Refusing to commit while rows are not cleanly new");
 }
 
 async function main() {
@@ -46,11 +47,11 @@ async function main() {
   const commit = process.argv.includes("--commit");
   const newInstruments = process.argv.includes("--new-instruments");
   if (!email || !filePath) {
-    throw new Error(`Usage: import-corrections.ts --user <email> --file <path> [--new-instruments] [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
+    throw new UsageError(`Usage: import-corrections.ts --user <email> --file <path> [--new-instruments] [--commit]\n${SCRIPT_UNLOCK_USAGE}`);
   }
 
-  const content = fs.readFileSync(filePath, "utf8");
-  const parsed = parseCorrectionFile(content);
+  const content = readInput(`Reading ${filePath}`, () => fs.readFileSync(filePath, "utf8"));
+  const parsed = readInput("The correction file", () => parseCorrectionFile(content));
   const { file, transactions } = parsed;
 
   const { context: vault } = await unlockScriptVault({ prisma });
@@ -85,8 +86,9 @@ async function main() {
 }
 
 main()
-  .catch((error) => {
-    console.error(error instanceof Error ? error.message : error);
+  .catch((error: unknown) => {
+    // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+    console.error(operatorErrorText(error));
     process.exitCode = 1;
   })
   .finally(() => prisma.$disconnect());

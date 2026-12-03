@@ -40,6 +40,7 @@ import { TransactionType } from "@prisma/client";
 import { D, Decimal } from "@/lib/decimal";
 import { planHargreavesImport, type HargreavesPlan } from "@/lib/import/hargreaves";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
+import { operatorErrorText, readInput, ScriptRefusal, UsageError } from "@/lib/script-errors";
 import { SCRIPT_UNLOCK_USAGE } from "@/lib/vault/context";
 
 function args(name: string): string[] {
@@ -56,7 +57,7 @@ function fail(problems: string[]): never {
   console.log(`Problems (${problems.length}):`);
   for (const problem of problems.slice(0, 40)) console.log(`  - ${problem}`);
   if (problems.length > 40) console.log(`  ... and ${problems.length - 40} more`);
-  throw new Error("Refusing to go further while there are problems");
+  throw new ScriptRefusal("Refusing to go further while there are problems");
 }
 
 function printPlan(plan: HargreavesPlan) {
@@ -95,17 +96,15 @@ async function main() {
   const filePaths = args("file");
   const commit = process.argv.includes("--commit");
   if (!profilePath || !filePaths.length || (commit && !email)) {
-    throw new Error(
+    throw new UsageError(
       `Usage: import-hargreaves.ts --profile <profile.json> --file <history.csv> [--file ...] [--user <email> [--commit]]\n${SCRIPT_UNLOCK_USAGE}`
     );
   }
 
-  const { plan, problems } = planHargreavesImport({
-    profileName: path.basename(profilePath),
-    profileText: fs.readFileSync(profilePath, "utf8"),
-    // The file is Latin-1: its header has a pound sign that is not valid UTF-8.
-    files: filePaths.map((filePath) => ({ name: path.basename(filePath), text: fs.readFileSync(filePath, "latin1") }))
-  });
+  const profileText = readInput(`Reading ${profilePath}`, () => fs.readFileSync(profilePath, "utf8"));
+  // The file is Latin-1: its header has a pound sign that is not valid UTF-8.
+  const files = filePaths.map((filePath) => ({ name: path.basename(filePath), text: readInput(`Reading ${filePath}`, () => fs.readFileSync(filePath, "latin1")) }));
+  const { plan, problems } = readInput("The files", () => planHargreavesImport({ profileName: path.basename(profilePath), profileText, files }));
   if (plan) printPlan(plan);
   if (!plan || problems.length) fail(problems);
   if (!email) {
@@ -148,7 +147,7 @@ async function main() {
     const { closing } = result;
     if (closing.differences.length) {
       for (const difference of closing.differences) console.log(`  - ${difference}`);
-      throw new Error("The ledger does not match the closing; inspect before going further");
+      throw new ScriptRefusal("The ledger does not match the closing; inspect before going further");
     }
     console.log(`On ${closing.date} the ledger's cash (${closing.cash.toFixed(2)}) and ${closing.units.length} funds for this account match the closing.`);
   } finally {
@@ -156,7 +155,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+main().catch((error: unknown) => {
+  // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+  console.error(operatorErrorText(error));
   process.exitCode = 1;
 });

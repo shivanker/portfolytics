@@ -37,6 +37,7 @@ import {
   type CommittedBatch
 } from "@/lib/ledger/ingestion";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
+import { safeError } from "@/lib/log";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
 import { deleteRawPayloadIfUnreferenced } from "@/lib/vault/repos/raw-payloads";
@@ -65,9 +66,11 @@ export type LoaderCommitted = {
 
 /**
  * Nothing was written to the ledger. When batches had been staged they and their stored inputs
- * were discarded again; `leftover` names any that could not be.
+ * were discarded again; `leftover` names any that could not be. A refusal (409): its message is
+ * written for the operator, and an unexpected failure behind it is named by its class only.
  */
 export class LoaderCommitRefused extends Error {
+  readonly status = 409;
   readonly leftover: string[];
   constructor(
     readonly problems: string[],
@@ -229,9 +232,21 @@ export async function stageAndCommit(
     }));
   } catch (error) {
     const leftover = await discardEverything(prisma, vault, staged, unattached);
-    const problems = error instanceof CommitRefused ? error.problems : [error instanceof Error ? error.message : "the commit failed"];
+    const problems = error instanceof CommitRefused ? error.problems : [refusalText(error)];
     throw new LoaderCommitRefused(problems, { staged: staged.length + unattached.length > 0, leftover, cause: error });
   }
+}
+
+/**
+ * What a failure that is not a `CommitRefused` contributes to the refusal's message: a refusal's
+ * own message (status 400 to 499, written for the reader), or else only the error's class and
+ * code, since an unexpected error's message can carry a value.
+ */
+function refusalText(error: unknown): string {
+  const status = error instanceof Error ? (error as { status?: unknown }).status : undefined;
+  if (error instanceof Error && typeof status === "number" && status >= 400 && status < 500) return error.message;
+  const safe = safeError(error);
+  return `the commit failed unexpectedly (${safe.class}${safe.code ? ` ${safe.code}` : ""}; its message is not shown)`;
 }
 
 /** Discards the staged batches (and their raw payloads) and any raw payload no batch claimed; returns what could not be. */

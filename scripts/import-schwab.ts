@@ -40,6 +40,7 @@ import path from "node:path";
 import { D, Decimal } from "@/lib/decimal";
 import { checkSchwabExports, schwabAccount, schwabProfileSchema, type SchwabFile, type SchwabParseResult, type SchwabProfile } from "@/lib/import/schwab";
 import type { SchwabExportFiles, SchwabLedgerCheck } from "@/lib/import/schwab-import";
+import { operatorErrorText, readInput, readProfile, ScriptRefusal, UsageError } from "@/lib/script-errors";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
 
 function arg(name: string): string | undefined {
@@ -123,7 +124,7 @@ function refuseOnProblems(problems: string[]) {
   console.log(`Problems (${problems.length}):`);
   for (const problem of problems.slice(0, 30)) console.log(`  - ${problem}`);
   if (problems.length > 30) console.log(`  ... and ${problems.length - 30} more`);
-  throw new Error("Refusing to go further while there are problems");
+  throw new ScriptRefusal("Refusing to go further while there are problems");
 }
 
 async function main() {
@@ -132,7 +133,7 @@ async function main() {
   const paths: Record<SchwabFile, string | undefined> = { brokerage: arg("brokerage"), awards: arg("awards") };
   const commit = process.argv.includes("--commit");
   if (!profilePath || (!paths.brokerage && !paths.awards) || (commit && !email)) {
-    throw new Error(
+    throw new UsageError(
       "Usage: import-schwab.ts --profile <profile.json> [--brokerage <csv>] [--awards <csv>] [--user <email> [--commit]]\n" +
         "  without --user: offline check of the files and the profile (no database)\n" +
         "  --user: also check against the user's ledger (read-only); --commit: import\n" +
@@ -140,15 +141,17 @@ async function main() {
     );
   }
 
-  const profile = schwabProfileSchema.parse(JSON.parse(fs.readFileSync(profilePath, "utf8")));
+  const profile = readProfile(schwabProfileSchema, profilePath);
   const files: SchwabExportFiles = {};
   for (const file of ["brokerage", "awards"] as const) {
     const filePath = paths[file];
-    if (filePath) files[file] = { filename: path.basename(filePath), content: fs.readFileSync(filePath, "utf8") };
+    if (filePath) files[file] = { filename: path.basename(filePath), content: readInput(`Reading ${filePath}`, () => fs.readFileSync(filePath, "utf8")) };
   }
+  // The exports are read here in every mode, so a file the reader refuses says why before any database is opened.
+  const offline = readInput("The exports", () => checkSchwabExports({ brokerage: files.brokerage?.content, awards: files.awards?.content }, profile));
 
   if (!email) {
-    const { parsed, problems, rowsAfterExpected } = checkSchwabExports({ brokerage: files.brokerage?.content, awards: files.awards?.content }, profile);
+    const { parsed, problems, rowsAfterExpected } = offline;
     printParse(parsed, files, profile, rowsAfterExpected);
     refuseOnProblems(problems);
     console.log("Offline check passed. Re-run with --user <email> to check against the ledger.");
@@ -185,7 +188,7 @@ async function main() {
     if (outcome.valuation) console.log(`Valuation rebuild: ${outcome.valuation}`);
     if (outcome.status === "LEDGER_DIFFERS") {
       for (const difference of outcome.ledgerDifferences) console.log(`  - the ledger's ${difference}`);
-      throw new Error("The ledger does not match the expected closing state; inspect before going further");
+      throw new ScriptRefusal("The ledger does not match the expected closing state; inspect before going further");
     }
     if (profile.expected) console.log(`The ledger's cash and positions for this account match: ${profile.expected.source}`);
   } finally {
@@ -193,7 +196,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+main().catch((error: unknown) => {
+  // A refusal or a usage mistake prints its fixed message; anything else only its class and location.
+  console.error(operatorErrorText(error));
   process.exitCode = 1;
 });

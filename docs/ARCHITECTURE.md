@@ -173,6 +173,15 @@ refusal nothing is written, the staged batches and their stored inputs are disca
 the first two committed. All of a loader's files share the commit's 30-second transaction, which
 these files (hundreds to a few thousand rows) stay well inside.
 
+The loaders' scripts print a failure through `operatorErrorText` (`src/lib/script-errors.ts`): a
+usage mistake (`UsageError`, including a profile that fails its schema, each field named by
+`readProfile`), a check of the script's own that stopped it (`ScriptRefusal`), a failed unlock,
+and a loader's refusal (`LoaderCommitRefused` and each loader's `...Refused`, status 409) print
+their messages; anything else prints only its class and location. What a pure reader of the
+operator's own input throws is turned into a refusal (`readInput`) before any database is
+opened. Inside `stageAndCommit` an unexpected failure contributes only its class to the
+refusal's message.
+
 Each batch's stored input names its run (`LOADER_GROUP_KEY`), and only `commitImportBatches`
 given that run commits it. The single-batch commit (the Imports page's) also refuses a batch
 whose stored input has a command-line loader's provider (`LOADER_PROVIDERS` in `ingestion.ts`)

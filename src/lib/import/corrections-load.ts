@@ -37,6 +37,8 @@ export type CorrectionCheck = {
 
 /** Thrown by `commitCorrection` when the check finds problems; nothing has been written. */
 export class CorrectionRefused extends Error {
+  /** A refusal: its message is fixed and written for the operator; the problems are printed from `problems`. */
+  readonly status = 409;
   constructor(readonly problems: string[]) {
     super(`Refusing to commit while rows are not cleanly new (${problems.length} problems)`);
     this.name = "CorrectionRefused";

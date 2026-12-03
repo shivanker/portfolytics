@@ -98,6 +98,8 @@ export type AvivaTradesCommitResult = {
 
 /** Thrown by `commitAvivaTrades` when the check finds problems; nothing has been written. */
 export class AvivaTradesImportRefused extends Error {
+  /** A refusal: its message is fixed and written for the operator; the problems are printed from `problems`. */
+  readonly status = 409;
   constructor(readonly problems: string[]) {
     super(`Refusing to import while there are problems (${problems.length})`);
     this.name = "AvivaTradesImportRefused";
