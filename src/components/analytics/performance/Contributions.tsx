@@ -33,7 +33,7 @@ export function bucketSummary(b: ContributionBucket): string {
  * comes from the DTO (yearly for long windows, monthly for a year or less). Flow totals do not
  * depend on prices, so they survive valuation errors.
  */
-export function Contributions({ contributions, error }: { contributions: PerformanceData["contributions"]; error: SectionError | null }) {
+export function Contributions({ contributions, baseCurrency, error }: { contributions: PerformanceData["contributions"]; baseCurrency: string; error: SectionError | null }) {
   const fallback: Granularity = contributions.defaultGranularity === "YEAR" ? "year" : "month";
   const [granularity, setGranularity] = useLocalParam<Granularity>("flows", fallback, FLOW_GRANULARITIES);
   const buckets = granularity === "year" ? contributions.yearly : contributions.monthly;
@@ -72,7 +72,7 @@ export function Contributions({ contributions, error }: { contributions: Perform
       <PanelHeader
         title="Contributions"
         titleId="perf-contributions-title"
-        subtitle={`Cash paid in and taken out.${ownTransfersNote(contributions.ownTransfers)}`}
+        subtitle={`Cash paid in and taken out.${ownTransfersNote(contributions.ownTransfers, baseCurrency)}`}
         actions={error || buckets.length === 0 ? undefined : <SegmentedControl label="Contribution buckets" options={OPTIONS} value={granularity} onChange={setGranularity} />}
       />
       {error ? (

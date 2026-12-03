@@ -395,12 +395,14 @@ export function benchmarkShortName(name: string): string {
 
 /**
  * A sentence, with a leading space, for money moved between two of the selected accounts,
- * which the pages count as neither a deposit nor a withdrawal. Empty when there is none.
+ * which the pages count as neither a deposit nor a withdrawal: the total of the transfers with
+ * a leg in the period (`windowOwnTransfers`), in the user's base currency. Empty when there is
+ * none (tested as a decimal, never a float).
  */
-export function ownTransfersNote(amount: DecimalString | null | undefined): string {
-  const number = toChartNumber(amount);
-  if (number === null || number <= 0 || !amount) return "";
-  return ` ${formatGbp(amount, { decimals: 2 })} moved between these accounts is not counted as a deposit or a withdrawal.`;
+export function ownTransfersNote(amount: DecimalString | null | undefined, baseCurrency: string): string {
+  const d = toDecimal(amount);
+  if (!d || !d.gt(0)) return "";
+  return ` ${formatAmount(d, baseCurrency, { decimals: 2 })} moved between these accounts is not counted as a deposit or a withdrawal.`;
 }
 
 /** "3 possible transfers between your accounts to review" (the notice that links to Reconciliation). */

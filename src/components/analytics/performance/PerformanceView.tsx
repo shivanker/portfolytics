@@ -163,7 +163,7 @@ export function PerformanceView({
       </div>
 
       <div className={ROW_5050}>
-        <Contributions contributions={data.contributions} error={sectionError(errors, "contributions")} />
+        <Contributions contributions={data.contributions} baseCurrency={data.query.baseCurrency} error={sectionError(errors, "contributions")} />
         <Drawdown drawdown={data.drawdown} error={sectionError(errors, "drawdown")} />
       </div>
 

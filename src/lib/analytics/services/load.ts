@@ -605,12 +605,19 @@ export function windowSum(
 }
 
 /**
- * Money moved between two accounts of the scope that is missing from the window's deposits or
- * withdrawals: the larger of what left and what arrived inside it. The two differ when a
- * transfer straddles an end of the window, or by what foreign money gained on the way.
+ * Money moved between two accounts of the scope that is missing from the window's deposits and
+ * withdrawals: the total of the transfers with a leg inside the window, each counted once, at
+ * the value it arrived with when it arrived inside the window and otherwise at the value it
+ * left with. Two different movements in one window add up; one that straddles an end of the
+ * window counts once.
  */
-export function windowOwnTransfers(s: ScopeSeries, start: LocalDate, end: LocalDate): Decimal {
-  return Decimal.max(windowSum(s, "ownTransfers", start, end), windowSum(s, "ownTransfersIn", start, end));
+export function windowOwnTransfers(transfers: readonly ScopeTransfer[], start: LocalDate, end: LocalDate): Decimal {
+  let total = ZERO;
+  for (const t of transfers) {
+    if (t.inDate >= start && t.inDate <= end) total = total.plus(t.inValue);
+    else if (t.outDate >= start && t.outDate <= end) total = total.plus(t.outValue);
+  }
+  return total;
 }
 
 /**

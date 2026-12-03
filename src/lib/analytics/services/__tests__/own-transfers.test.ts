@@ -157,10 +157,14 @@ describe("transfers between the scope's own accounts", () => {
   it("names the transfer in a window that holds only one of its ends", () => {
     const s = buildScopeSeries(scopeRows(), new Map(), [TRANSFER]);
     // It left on day 3 and landed on day 5.
-    expect(num(windowOwnTransfers(s, START, END))).toBe(720);
-    expect(num(windowOwnTransfers(s, START, day(4)))).toBe(700); // left inside, not yet landed
-    expect(num(windowOwnTransfers(s, day(4), END))).toBe(720); // landed inside, left before
-    expect(num(windowOwnTransfers(s, day(6), END))).toBe(0);
+    expect(num(windowOwnTransfers([TRANSFER], START, END))).toBe(720);
+    expect(num(windowOwnTransfers([TRANSFER], START, day(4)))).toBe(700); // left inside, not yet landed
+    expect(num(windowOwnTransfers([TRANSFER], day(4), END))).toBe(720); // landed inside, left before
+    expect(num(windowOwnTransfers([TRANSFER], day(6), END))).toBe(0);
+    // Two different movements in one window add up: one arrives inside it, another leaves inside it.
+    const later: ScopeTransfer = { outAccountId: "b", outDate: day(4), outValue: D(100), inAccountId: "a", inDate: day(8), inValue: D(100) };
+    const earlier: ScopeTransfer = { outAccountId: "a", outDate: day(0), outValue: D(100), inAccountId: "b", inDate: day(2), inValue: D(100) };
+    expect(num(windowOwnTransfers([earlier, later], day(1), day(5)))).toBe(200);
     // A window that ends while the money travels still holds it in its closing value.
     expect(num(s.total[4])).toBe(2000);
     expect(num(windowSum(s, "grossIn", day(4), END))).toBe(0);

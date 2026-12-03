@@ -10,7 +10,7 @@ import { computeWaterfall } from "@/lib/analytics/math/waterfall";
 import { buildBreakdown, loadCashRows, openPositions, SliceReturns, type AllocationContext, type CashRow } from "@/lib/analytics/services/allocation";
 import { benchmarkIndexAt, compareWithBenchmark, loadBenchmarkCloses, type BenchmarkComparison } from "@/lib/analytics/services/benchmark";
 import { loadInstruments } from "@/lib/analytics/services/instruments";
-import { loadAccountCashAt, loadFlowEntries, loadLedger, loadScopeSeries, seriesIndex, valueAt, windowFlagQuality, windowOwnTransfers, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
+import { loadAccountCashAt, loadFlowEntries, loadLedger, loadScopeSeries, loadScopeTransfers, seriesIndex, valueAt, windowFlagQuality, windowOwnTransfers, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
 import { instrumentFigures, loadHoldingPeriodData, type HoldingFigures } from "@/lib/analytics/services/positions";
 import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/query";
 import { flowMarkers, scopeMwr, scopeTwr, scopeTwrIndex } from "@/lib/analytics/services/series-returns";
@@ -150,7 +150,7 @@ async function computeOverview(ctx: AnalyticsContext): Promise<{ data: Omit<Over
   const opening = valueAt(series, openingDate);
   let irr: ReturnFigure = noReturn("MWR");
 
-  await section(errors, "headline", () => null, () => {
+  await section(errors, "headline", () => null, async () => {
     const lifetimeFrom = series.start ?? start;
     const exactNetFlows = windowSum(series, "flow", start, end);
     const exactGain = closing.minus(opening).minus(exactNetFlows);
@@ -170,8 +170,9 @@ async function computeOverview(ctx: AnalyticsContext): Promise<{ data: Omit<Over
     const exactNetInvested = windowSum(series, "flow", lifetimeFrom, end);
     const capital = opening.plus(windowSum(series, "grossIn", start, end));
     // Money moved between two accounts of the scope, named where net invested and gain are explained.
-    const ownTransfersR = pennies(windowOwnTransfers(series, start, end));
-    const lifetimeOwnTransfersR = pennies(windowOwnTransfers(series, lifetimeFrom, end));
+    const transfers = await loadScopeTransfers(ctx);
+    const ownTransfersR = pennies(windowOwnTransfers(transfers, start, end));
+    const lifetimeOwnTransfersR = pennies(windowOwnTransfers(transfers, lifetimeFrom, end));
     data.headline = {
       ...data.headline,
       value: moneyString(valueR),

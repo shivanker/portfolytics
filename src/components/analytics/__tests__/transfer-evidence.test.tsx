@@ -24,9 +24,14 @@ describe("transfers between the user's accounts in the evidence", () => {
   });
 
   it("explains the amount moved and words the notice", () => {
-    expect(ownTransfersNote("0.00")).toBe("");
-    expect(ownTransfersNote(undefined)).toBe("");
-    expect(ownTransfersNote("1250.00")).toMatch(/^ £1,250\.00 moved between these accounts is not counted as a deposit or a withdrawal\.$/);
+    expect(ownTransfersNote("0.00", "GBP")).toBe("");
+    expect(ownTransfersNote(undefined, "GBP")).toBe("");
+    expect(ownTransfersNote("1250.00", "GBP")).toMatch(/^ £1,250\.00 moved between these accounts is not counted as a deposit or a withdrawal\.$/);
+    // In the user's base currency, and positive by the decimal itself.
+    expect(ownTransfersNote("1250.00", "USD")).toMatch(/^ US\$1,250\.00 moved between/);
+    expect(ownTransfersNote("1250.00", "EUR")).toMatch(/^ €1,250\.00 moved between/);
+    expect(ownTransfersNote("0.000000000001", "GBP")).toMatch(/^ £0\.00 moved between/);
+    expect(ownTransfersNote("-5.00", "GBP")).toBe("");
     expect(transfersToReviewText(2)).toBe("2 possible transfers between your accounts to review");
   });
 
