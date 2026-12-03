@@ -21,13 +21,15 @@ named only, often several trades in one PDF). Aviva posts one to the plan's docu
 account after each trade. Each trade block runs from "You have SOLD" or "You have PURCHASED" to its
 consideration, and gives the fund, the plan's account number, the order reference, the execution
 date, the units, the price, and the consideration. Units times price must give the consideration
-within what the printed figures allow. Each printed figure stands for a range of values: one
-rounded to its last printed place lies within half a unit of that place either way, and one
-truncated (confirmations of exchange-traded funds truncate) lies up to a whole unit above it, so
-units and price each stand for [X − δ/2, X + δ], where δ is one unit of the figure's last printed
-place; the consideration stands for anything within a penny of it. Some units and price in their
-ranges must multiply to a value in the consideration's range. Units printed to four places so add
-at most a ten-thousandth of a unit at the price: one unit at £100.00 cannot cost a penny. Units are
+within what the printed figures allow. Each printed figure stands for a range of values, δ being
+one unit of its last printed place: one rounded half-up stands for [X − δ/2, X + δ/2), and one
+truncated (confirmations of exchange-traded funds truncate) for [X, X + δ), so units and price
+each stand for [X − δ/2, X + δ). The consideration may also be rounded up, (X − δ, X], so it
+stands for (X − δ, X + δ), strictly within a penny of it. Some units and price in their ranges
+must multiply to a value in the consideration's range; a bound no rounding or truncation reaches
+does not count (one unit at £100.00 is under £200.02, so it never makes £200.03). Units printed
+to four places so add less than a ten-thousandth of a unit at the price: one unit at £100.00
+cannot cost a penny. Units are
 digits (grouped by commas or not) with a fraction and no `£`; the price carries a `£`; the
 consideration is pounds and pence with a `£`. An order reference is letters and digits, with `-` or
 `_` allowed inside, at most 40 characters; the transcribed history and the loader read the same

@@ -612,6 +612,19 @@ describe("reading a confirmation strictly", () => {
     expect(trade("3.9950", "£5.0000", "£20.00")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 3.995 units at 5 is not 20.00"]);
   });
 
+  it("accepts no consideration that only a bound no rounding or truncation reaches would explain", () => {
+    const trade = (units: string, price: string, consideration: string) =>
+      problemsOf(CONTRACT_NOTE.replace("7.9310", units).replace("£2.5220", price).replace("£20.00", consideration));
+    // Units 1 stand for less than 2 and a price of 100.00 for less than 100.01: always under 200.02,
+    // while 200.03 stands for more than 200.02.
+    expect(trade("1", "£100.00", "£200.03")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 1 units at 100 is not 200.03"]);
+    expect(trade("1", "£100.00", "£200.01")).toEqual([]);
+    // At the low end: units 1 stand for at least 0.5 and a price of 100 for at least 99.5, so never
+    // under 49.75, while 49.74 stands for less than 49.75.
+    expect(trade("1", "£100", "£49.74")).toEqual(["SOLD Example Listed Idx Trst I Acc (order 700000101): 1 units at 100 is not 49.74"]);
+    expect(trade("1", "£100", "£49.75")).toEqual([]);
+  });
+
   it("reads one grammar of order reference, the history's and the loader's too", () => {
     expect(problemsOf(CONTRACT_NOTE.replace("700000101", "AB-700101"))).toEqual([]);
     expect(problemsOf(CONTRACT_NOTE.replace("Order reference:       700000101", "Order reference:       7000 00101"))).toEqual([

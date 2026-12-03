@@ -132,28 +132,32 @@ export const ORDER_REFERENCE_PATTERN = "[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38}[A-Za-z
 const ORDER_REFERENCE = new RegExp(`^${ORDER_REFERENCE_PATTERN}$`);
 
 /**
- * The underlying values a printed figure can stand for: one rounded to its last printed place
- * lies within half a unit of that place either way; one truncated (confirmations of
- * exchange-traded funds truncate) lies up to a whole unit above it. So [X − δ/2, X + δ], where δ
- * is one unit of the figure's last printed place.
+ * The bounds of the underlying values a printed figure can stand for, δ being one unit of its last
+ * printed place. Units and a price, rounded half-up, stand for [X − δ/2, X + δ/2); truncated
+ * (confirmations of exchange-traded funds truncate), for [X, X + δ). Together [X − δ/2, X + δ):
+ * the lower bound can be reached, the upper cannot. A consideration may also be rounded up, which
+ * stands for (X − δ, X]; with the other two that is (X − δ, X + δ), and neither bound is reached.
  */
-function printedRange(figure: Printed, below = 0.5): [Decimal, Decimal] {
+function printedBounds(figure: Printed, below: 0.5 | 1): [Decimal, Decimal] {
   const unit = new Decimal(1).div(new Decimal(10).pow(figure.places));
   return [figure.value.minus(unit.mul(below)), figure.value.plus(unit)];
 }
 
 /**
  * Whether units, price, and consideration as printed can be one trade: some units and price each
- * figure could stand for (`printedRange`) must multiply to a value the consideration could stand
- * for. The consideration is allowed a penny either way, as it may be rounded half-up, truncated,
- * or rounded up. The slack is only what each figure's own printed precision explains: units
- * printed to four places add at most a ten-thousandth of a unit at the price, never a whole unit.
+ * figure could stand for (`printedBounds`) must multiply to a value the consideration could stand
+ * for. The consideration is allowed up to a penny either way, as it may be rounded half-up,
+ * truncated, or rounded up. The slack is only what each figure's own printed precision explains:
+ * units printed to four places add less than a ten-thousandth of a unit at the price, never a
+ * whole unit. Products of positive figures run from the reachable lower bounds' product up to,
+ * not including, the upper bounds' product, and the consideration's values exclude both its
+ * bounds, so both comparisons are strict.
  */
 export function considerationAgrees(units: Printed, price: Printed, value: Printed): boolean {
-  const [unitsLow, unitsHigh] = printedRange(units);
-  const [priceLow, priceHigh] = printedRange(price);
-  const [valueLow, valueHigh] = printedRange(value, 1);
-  return unitsLow.mul(priceLow).lte(valueHigh) && unitsHigh.mul(priceHigh).gte(valueLow);
+  const [unitsLow, unitsHigh] = printedBounds(units, 0.5);
+  const [priceLow, priceHigh] = printedBounds(price, 0.5);
+  const [valueLow, valueHigh] = printedBounds(value, 1);
+  return unitsLow.mul(priceLow).lt(valueHigh) && unitsHigh.mul(priceHigh).gt(valueLow);
 }
 
 export function parseAvivaContractNote(text: string): AvivaNoteResult {
