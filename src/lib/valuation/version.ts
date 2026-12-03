@@ -7,4 +7,6 @@
 //    cross-check (review finding 4).
 // 5: a Trading 212 row's foreign quoted price takes part in the user's cross-check, and a link no
 //    trade of the user's could check raises PRICE_NOT_CHECKED (review 2, remaining gap of finding 4).
-export const VALUATION_ENGINE_VERSION = 5;
+// 6: transfers between the user's own accounts: the build records each applied link's legs, the
+//    links it could not apply, and the suggested pairs (WP14); the snapshot summary is format 2.
+export const VALUATION_ENGINE_VERSION = 6;

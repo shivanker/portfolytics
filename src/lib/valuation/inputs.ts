@@ -2,7 +2,8 @@ import type { AccountType, MarketLinkStatus, PrismaClient } from "@prisma/client
 import type { LocalDate } from "@/lib/analytics/types";
 import { fromDbDate, todayIn, toDbDate, toLocalDate } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
-import { loadAccounts, loadPositionEvidence, loadTransactions } from "@/lib/ledger/loader";
+import { loadAccounts, loadPositionEvidence, loadTransactions, loadTransferDecisions } from "@/lib/ledger/loader";
+import { applicableLinks, cashRowsOf, reviewTransfers, type TransferReview } from "@/lib/ledger/transfer-links";
 import { crossCheckTrades } from "@/lib/market-data/cross-check";
 import type { PricedTrade } from "@/lib/market-data/facts";
 import { createEcbLookup } from "@/lib/market-data/fx";
@@ -65,6 +66,21 @@ export type ValuationInputs = {
   fxRows: Array<{ date: LocalDate; quote: string; rate: Decimal }>;
   /** Broker position evidence used for price only: marketValue / quantity on the set's day. */
   snapshotAnchors: Array<{ instrumentId: string; date: LocalDate; price: Decimal; currency: string }>;
+  /**
+   * Movements of money between two of the user's own accounts, each named by its two ledger
+   * rows: the recorded links whose rows are both in `transactions` and still one movement
+   * (`applicableLinks`). They change no account-day or position-day figure; the engine reports
+   * each leg's day and base-currency value in `ValuationResult.transfers`.
+   */
+  transferLinks?: Array<{ linkId: string; outTransactionId: string; inTransactionId: string }>;
+  /** The user's recorded links, including those whose rows are gone or no longer match. */
+  transferLinksRecorded?: number;
+  /**
+   * The user's transfer decisions checked against this ledger, and the pairs suggested for
+   * review (`reviewTransfers`). Not read by the engine: the build stores it with the snapshot
+   * (`transferSummaryOf` in `src/lib/valuation/snapshot.ts`).
+   */
+  transferReview?: TransferReview;
 };
 
 /** Link statuses whose listing is used for market prices (TECH_PLAN 3.1). */
@@ -106,11 +122,17 @@ export async function loadValuationInputs(
   const valuationDate = opts?.valuationDate ?? todayIn(timeZone);
   const priceCutoff = toDbDate(valuationDate);
 
-  const [rows, accountRows, evidenceRows] = await Promise.all([
+  const [rows, accountRows, evidenceRows, decisions] = await Promise.all([
     loadTransactions(prisma, vault),
     loadAccounts(prisma, vault),
-    loadPositionEvidence(prisma, vault)
+    loadPositionEvidence(prisma, vault),
+    loadTransferDecisions(prisma, vault)
   ]);
+  // A link names its rows by account and dedupe key. One whose row is gone (rolled back and not
+  // re-imported), or whose rows are no longer a withdrawal and a deposit of the same money (a
+  // re-import can correct a row and keep its name), is left out, and the pair counts as money
+  // out and in again.
+  const transferReview = reviewTransfers(cashRowsOf(rows, timeZone), decisions);
   const accountById = new Map(accountRows.map((account) => [account.id, account]));
   const referenced = [...new Set(rows.map((row) => row.instrumentId).filter((id): id is string => id !== null))];
   // The instrument catalogue is shared reference data.
@@ -278,7 +300,10 @@ export async function loadValuationInputs(
     fxRows: fxRowList,
     snapshotAnchors: [...anchorsByKey.values()]
       .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.instrumentId < b.instrumentId ? -1 : 1))
-      .map(({ instrumentId, date, price, currency }) => ({ instrumentId, date, price, currency }))
+      .map(({ instrumentId, date, price, currency }) => ({ instrumentId, date, price, currency })),
+    transferLinks: applicableLinks(transferReview),
+    transferLinksRecorded: transferReview.links.length,
+    transferReview
   };
 }
 

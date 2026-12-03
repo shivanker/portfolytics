@@ -28,7 +28,7 @@ import { buildPricing, computeValuation } from "@/lib/valuation/engine";
 import { majorCurrency } from "@/lib/valuation/fx-resolver";
 import { loadValuationInputs } from "@/lib/valuation/inputs";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
-import { decodeAllRows, decodeSummary, encodeValuationSnapshot, PRICE_ROUNDING, SNAPSHOT_MONEY_DECIMALS } from "@/lib/valuation/snapshot";
+import { decodeAllRows, decodeSummary, encodeValuationSnapshot, PRICE_ROUNDING, SNAPSHOT_MONEY_DECIMALS, transferSummaryOf } from "@/lib/valuation/snapshot";
 import { readSnapshotBlobs } from "@/lib/valuation/snapshot-store";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault, type VaultContext } from "@/lib/vault/context";
 
@@ -206,7 +206,7 @@ async function verify(email: string | undefined) {
     if (!blobs) throw new Error("The stored build changed while it was being read; run verify again");
     // The recomputation, encoded exactly as a build stores it. Encoding is deterministic, so
     // equal bytes mean equal content; a row-by-row comparison names any difference.
-    const fresh = encodeValuationSnapshot(result);
+    const fresh = encodeValuationSnapshot(result, transferSummaryOf(inputs.transferReview, result));
     const sameBytes = (["summary", "accountDays", "positionDays"] as const).filter((blob) => !fresh[blob].equals(blobs[blob]));
     const mismatches: string[] = sameBytes.map((blob) => `${blob} bytes differ`);
     const storedRows = decodeAllRows(blobs);

@@ -23,7 +23,7 @@ import { log, safeError } from "@/lib/log";
 import { computeValuation } from "@/lib/valuation/engine";
 import { computeValuationInputsHash } from "@/lib/valuation/fingerprint";
 import { loadValuationInputs, loadValuationSettings } from "@/lib/valuation/inputs";
-import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
+import { encodeValuationSnapshot, transferSummaryOf } from "@/lib/valuation/snapshot";
 import { claimBuildLease, readSnapshotState, releaseFailedBuild, storeBuild, type SnapshotMeta } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import type { VaultContext } from "@/lib/vault/context";
@@ -65,7 +65,7 @@ export async function rebuildValuation(
     const computeStarted = Date.now();
     const result = computeValuation(inputs);
     const computeMs = Date.now() - computeStarted;
-    const blobs = encodeValuationSnapshot(result);
+    const blobs = encodeValuationSnapshot(result, transferSummaryOf(inputs.transferReview, result));
     await opts?.hooks?.beforeStore?.(buildId);
     const stored = await storeBuild(prisma, vault, {
       buildId,

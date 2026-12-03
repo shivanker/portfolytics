@@ -97,6 +97,9 @@ export type ValuationStats = {
   splitCheck: { matched: number; missingInLedger: number; missingInMarketData: number };
   /** Instruments in the ledger with no `InstrumentMarketLink` row (WP1 has not resolved them). */
   instrumentsWithoutLink: number;
+  /** Transfers between the user's own accounts: links recorded, and links the build could apply.
+   *  Absent when the user has none. */
+  transferLinks?: { recorded: number; applied: number };
   latestDay: {
     date: LocalDate;
     holdingsValue: string;
@@ -109,6 +112,21 @@ export type ValuationStats = {
   } | null;
 };
 
+/**
+ * One applied transfer between two of the user's accounts: a linked withdrawal and deposit, with
+ * the day each leg was applied and its value in base currency (both positive). The two values
+ * differ when the money is not in base currency and the legs fall on different days.
+ */
+export type ValuationTransferRow = {
+  linkId: string;
+  outAccountId: string;
+  outDate: LocalDate;
+  outValue: Decimal;
+  inAccountId: string;
+  inDate: LocalDate;
+  inValue: Decimal;
+};
+
 export type ValuationResult = {
   fromDate: LocalDate | null;
   toDate: LocalDate;
@@ -116,6 +134,8 @@ export type ValuationResult = {
   portfolioDays: PortfolioDayRow[];
   positionDays: PositionDayRow[];
   issues: ValuationIssueRow[];
+  /** Ordered by link id. Changes no figure in `portfolioDays` or `positionDays`. */
+  transfers: ValuationTransferRow[];
   stats: ValuationStats;
   /** The stepper's state after the last transaction, shaped like `computeLedgerHoldings()`'s
    *  non-zero holdings and cash. Not persisted; used by checks and the CLI. */
@@ -230,6 +250,20 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     if (!instrument) return instrumentId;
     return instrument.symbol ? `${instrument.name} (${instrument.symbol})` : instrument.name;
   };
+
+  // Transfers between the user's own accounts: each linked row, with what the day loop finds.
+  type TransferLegFound = { accountId: string; date: LocalDate; value: Decimal };
+  type TransferFound = { out?: TransferLegFound; in?: TransferLegFound };
+  const transferLegs = new Map<string, { side: "out" | "in"; found: TransferFound }>();
+  const transferLinks: Array<{ linkId: string; found: TransferFound }> = [];
+  for (const link of inputs.transferLinks ?? []) {
+    // A row is an end of one transfer only; a link that reuses one is left out.
+    if (link.outTransactionId === link.inTransactionId || transferLegs.has(link.outTransactionId) || transferLegs.has(link.inTransactionId)) continue;
+    const found: TransferFound = {};
+    transferLegs.set(link.outTransactionId, { side: "out", found });
+    transferLegs.set(link.inTransactionId, { side: "in", found });
+    transferLinks.push({ linkId: link.linkId, found });
+  }
 
   const byDate = new Map<LocalDate, ValuationTransaction[]>();
   const accountFirstDay = new Map<string, LocalDate>();
@@ -392,9 +426,15 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
 
         switch (tx.type) {
           case TransactionType.DEPOSIT:
-          case TransactionType.WITHDRAWAL:
+          case TransactionType.WITHDRAWAL: {
             addExternalCash(acc, amount);
+            const leg = transferLegs.get(tx.id);
+            // A leg counts only as money leaving on the out side and arriving on the in side.
+            if (leg && (leg.side === "out" ? amount.lt(0) : amount.gt(0))) {
+              leg.found[leg.side] = { accountId: tx.accountId, date, value: amount.abs() };
+            }
             break;
+          }
           case TransactionType.TRANSFER_IN:
           case TransactionType.TRANSFER_OUT:
           case TransactionType.VEST: {
@@ -913,6 +953,22 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     if (!balance.balance.isZero()) closing.cash.push({ accountId: balance.accountId, currency: balance.currency, balance: balance.balance });
   }
 
+  const transfers: ValuationTransferRow[] = [];
+  for (const { linkId, found } of transferLinks) {
+    if (!found.out || !found.in || found.out.accountId === found.in.accountId) continue;
+    transfers.push({
+      linkId,
+      outAccountId: found.out.accountId,
+      outDate: found.out.date,
+      outValue: found.out.value,
+      inAccountId: found.in.accountId,
+      inDate: found.in.date,
+      inValue: found.in.value
+    });
+  }
+  transfers.sort((a, b) => (a.linkId < b.linkId ? -1 : a.linkId > b.linkId ? 1 : 0));
+  const recordedLinks = inputs.transferLinksRecorded ?? inputs.transferLinks?.length ?? 0;
+
   return {
     fromDate,
     toDate,
@@ -920,6 +976,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     portfolioDays,
     positionDays,
     issues,
+    transfers,
     stats: {
       transactions: transactions.length,
       futureDatedTransactions,
@@ -936,6 +993,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
         missingInMarketData: splitCheck.missingInMarketData.length
       },
       instrumentsWithoutLink,
+      ...(recordedLinks > 0 ? { transferLinks: { recorded: recordedLinks, applied: transfers.length } } : {}),
       latestDay
     },
     closing

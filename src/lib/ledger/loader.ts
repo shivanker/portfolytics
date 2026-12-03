@@ -21,6 +21,7 @@ import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broke
 import { listClassifications } from "@/lib/vault/repos/classifications";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 import { firstTradeDates, hasInstrumentTransaction, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
+import { listTransferDecisions, transferDecisionAggregates, type VaultTransferDecision } from "@/lib/vault/repos/transfer-decisions";
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
@@ -61,6 +62,8 @@ export type LoadedTransaction = {
   taxes: Decimal;
   fxRate: Decimal | null;
   externalId: string | null;
+  /** The row's import identity (with its account, the name a transfer decision gives the row). */
+  dedupKey: string;
 };
 
 /** The user's accounts, oldest first, with their institution's name from the shared catalogue. */
@@ -101,8 +104,14 @@ export async function loadTransactions(db: Db, vault: VaultContext): Promise<Loa
     fees: tx.fees,
     taxes: tx.taxes,
     fxRate: tx.fxRate,
-    externalId: tx.externalId
+    externalId: tx.externalId,
+    dedupKey: tx.dedupKey
   }));
+}
+
+/** The user's transfer decisions (links and dismissals), in the order they were made. */
+export async function loadTransferDecisions(db: Db, vault: VaultContext): Promise<VaultTransferDecision[]> {
+  return listTransferDecisions(db, vault);
 }
 
 /** Broker positions that carry a market value: the valuation's price-only evidence. */
@@ -174,7 +183,8 @@ export async function loadClassificationOverrides(db: Db, vault: VaultContext, i
 /**
  * Cheap aggregates of the user's rows for the valuation fingerprint: counts and newest
  * timestamps only, which stay plaintext metadata under encryption. Any insert, update, or
- * delete of a transaction, account, or broker snapshot set changes one of them. The user's
+ * delete of a transaction, account, broker snapshot set, or transfer decision changes one of
+ * them. The user's
  * base currency and valuation time zone are preferences (metadata) and come along.
  */
 export type LedgerAggregates = {
@@ -183,6 +193,8 @@ export type LedgerAggregates = {
   transactions: string;
   accounts: string;
   evidence: string;
+  /** Count and a digest of the ids of the user's transfer decisions (links and dismissals). */
+  transferDecisions: string;
 };
 
 /**
@@ -191,16 +203,17 @@ export type LedgerAggregates = {
  */
 export async function loadLedgerAggregates(db: Db, owner: { userId: string }): Promise<LedgerAggregates> {
   const userId = owner.userId;
-  const [rows, transactions, accounts, evidence] = await Promise.all([
+  const [rows, transactions, accounts, evidence, transferDecisions] = await Promise.all([
     db.$queryRaw<Array<Pick<LedgerAggregates, "baseCurrency" | "timeZone">>>(Prisma.sql`
     SELECT
       (SELECT "baseCurrency" FROM "User" WHERE id = ${userId}) AS "baseCurrency",
       (SELECT "timeZone" FROM "UserAnalyticsSettings" WHERE "userId" = ${userId}) AS "timeZone"`),
     transactionAggregates(db, owner),
     accountAggregates(db, owner),
-    snapshotSetAggregates(db, owner)
+    snapshotSetAggregates(db, owner),
+    transferDecisionAggregates(db, owner)
   ]);
-  return { ...rows[0], transactions, accounts, evidence };
+  return { ...rows[0], transactions, accounts, evidence, transferDecisions };
 }
 
 /** Each account's first trade date (metadata: trade dates stay plaintext). */

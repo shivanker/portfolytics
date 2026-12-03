@@ -3,7 +3,9 @@
  * result as three blobs, each made of payloads encoded with `definePayloadCodec`
  * (`src/lib/vault/codec.ts`) and compressed with raw DEFLATE. Pure: no I/O.
  *
- * - **summary**: stats and issues, one compressed payload.
+ * - **summary**: stats, issues, and transfers between the user's own accounts (the applied
+ *   links' legs, the links not applied, and the pairs suggested for review), one compressed
+ *   payload.
  * - **accountDays**: one series per account (ascending dates), one compressed payload.
  * - **positionDays**: a small index followed by one compressed payload per position
  *   (account × instrument), so a page that needs one instrument or a few dates inflates and
@@ -25,7 +27,8 @@ import { zInteger } from "@/lib/zod-compat";
 import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
 import { PRICE_SOURCES, VALUATION_ISSUE_KINDS } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
-import type { PortfolioDayRow, PositionDayRow, ValuationResult, ValuationStats } from "@/lib/valuation/engine";
+import type { PortfolioDayRow, PositionDayRow, ValuationResult, ValuationStats, ValuationTransferRow } from "@/lib/valuation/engine";
+import { suggestionCount, type TransferProblem, type TransferReview } from "@/lib/ledger/transfer-links";
 import { PRICE_DECIMALS } from "@/lib/valuation/fallback";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
 import { definePayloadCodec } from "@/lib/vault/codec";
@@ -34,8 +37,16 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 export const SNAPSHOT_MONEY_DECIMALS = 12;
 /** Scale of the price and FX-rate columns (the predecessor's `Decimal(24, 10)`). */
 export const PRICE_ROUNDING = PRICE_DECIMALS;
-/** Format version written into each blob's payloads. */
-export const SNAPSHOT_FORMAT = 1;
+/**
+ * Format version written into each blob's payloads. 2 (WP14): the summary carries transfers
+ * between the user's own accounts. A reader still accepts 1, whose summary has no transfer data
+ * (read as no applied links and no review); such a build is from engine version 5 or earlier, so
+ * its fingerprint never matches and it is shown as stale until rebuilt.
+ */
+export const SNAPSHOT_FORMAT = 2;
+const zFormat = z.union([z.literal(1), z.literal(2)]);
+/** At most this many suggested transfer pairs are kept in a build (the count is kept whole). */
+export const SNAPSHOT_MAX_TRANSFER_SUGGESTIONS = 500;
 
 const SEPARATOR = ",";
 const ZERO = new Decimal(0);
@@ -131,14 +142,53 @@ const zIssue = z
 
 export type SnapshotIssue = z.infer<typeof zIssue>;
 
+const zTransfer = z
+  .object({ linkId: z.string(), outAccountId: z.string(), outDate: zLocalDate, outValue: z.string(), inAccountId: z.string(), inDate: zLocalDate, inValue: z.string() })
+  .strict();
+
+const zSuggestion = z
+  .object({
+    outTransactionId: z.string(),
+    inTransactionId: z.string(),
+    outAccountId: z.string(),
+    inAccountId: z.string(),
+    outDate: zLocalDate,
+    inDate: zLocalDate,
+    currency: z.string(),
+    amount: z.string(),
+    preferred: z.boolean()
+  })
+  .strict();
+
+const zTransferSummary = z
+  .object({
+    recorded: z.number().int().nonnegative(),
+    applied: z.number().int().nonnegative(),
+    notApplied: z.array(z.object({ linkId: z.string(), problem: z.string() }).strict()),
+    toReview: z.number().int().nonnegative(),
+    suggestions: z.array(zSuggestion)
+  })
+  .strict();
+
+/**
+ * What a build keeps about transfers between the user's own accounts besides the applied legs:
+ * the links it could not apply (and why), and the pairs suggested for review with their count
+ * (`toReview`, which the notices read without recomputing). Derived data: never evidence and
+ * never a decision.
+ */
+export type SnapshotTransferSummary = z.infer<typeof zTransferSummary>;
+
 const zSummary = z
   .object({
-    format: z.literal(SNAPSHOT_FORMAT),
+    format: zFormat,
     fromDate: zLocalDate.nullable(),
     toDate: zLocalDate,
     latestPriceDate: zLocalDate.nullable(),
     stats: zJson,
-    issues: z.array(zIssue)
+    issues: z.array(zIssue),
+    // Format 2 only (a format 1 summary has neither).
+    transfers: z.array(zTransfer).optional(),
+    transferSummary: zTransferSummary.nullable().optional()
   })
   .strict();
 
@@ -171,7 +221,7 @@ const zAccountColumns = z
 
 const zAccountSeries = z.object({ accountId: z.string(), rows: zInteger().nonnegative(), columns: zAccountColumns }).strict();
 
-const zAccountDays = z.object({ format: z.literal(SNAPSHOT_FORMAT), accounts: z.array(zAccountSeries) }).strict();
+const zAccountDays = z.object({ format: zFormat, accounts: z.array(zAccountSeries) }).strict();
 
 const POSITION_MONEY_FIELDS = ["quantity", "value", "tradeCash", "income", "fees", "fxEffect", "realisedGain", "costBasis", "inKindFlow"] as const;
 export type PositionMoneyField = (typeof POSITION_MONEY_FIELDS)[number];
@@ -213,7 +263,7 @@ const zPositionIndexEntry = z
 
 export type PositionIndexEntry = z.infer<typeof zPositionIndexEntry>;
 
-const zPositionIndex = z.object({ format: z.literal(SNAPSHOT_FORMAT), positions: z.array(zPositionIndexEntry) }).strict();
+const zPositionIndex = z.object({ format: zFormat, positions: z.array(zPositionIndexEntry) }).strict();
 
 const summaryCodec = definePayloadCodec("valuation.summary", zSummary);
 const accountDaysCodec = definePayloadCodec("valuation.accountDays", zAccountDays);
@@ -297,15 +347,63 @@ function issueOf(issue: ValuationIssueRow): SnapshotIssue {
   };
 }
 
+/**
+ * What a build stores about transfers besides the legs: the review the inputs carried (null when
+ * none was made) and the links the engine could not apply although their rows matched.
+ */
+export function transferSummaryOf(review: TransferReview | undefined, result: Pick<ValuationResult, "transfers">): SnapshotTransferSummary | null {
+  if (!review) return null;
+  const applied = new Set(result.transfers.map((t) => t.linkId));
+  const notApplied: Array<{ linkId: string; problem: TransferProblem }> = [];
+  for (const link of review.links) {
+    if (applied.has(link.decision.id)) continue;
+    notApplied.push({ linkId: link.decision.id, problem: link.problem ?? "NOT_VALUED" });
+  }
+  return {
+    recorded: review.links.length,
+    applied: applied.size,
+    notApplied,
+    toReview: suggestionCount(review.suggestions),
+    suggestions: review.suggestions.slice(0, SNAPSHOT_MAX_TRANSFER_SUGGESTIONS).map((s) => ({
+      outTransactionId: s.out.id,
+      inTransactionId: s.in.id,
+      outAccountId: s.out.accountId,
+      inAccountId: s.in.accountId,
+      outDate: s.out.date,
+      inDate: s.in.date,
+      currency: s.out.currency,
+      amount: decimalText(s.in.amount, SNAPSHOT_MONEY_DECIMALS),
+      preferred: s.preferred
+    }))
+  };
+}
+
+function transferOf(t: ValuationTransferRow): z.infer<typeof zTransfer> {
+  return {
+    linkId: t.linkId,
+    outAccountId: t.outAccountId,
+    outDate: t.outDate,
+    outValue: decimalText(t.outValue, SNAPSHOT_MONEY_DECIMALS),
+    inAccountId: t.inAccountId,
+    inDate: t.inDate,
+    inValue: decimalText(t.inValue, SNAPSHOT_MONEY_DECIMALS)
+  };
+}
+
 /** Encodes one build. The same result always encodes to the same bytes. */
-export function encodeValuationSnapshot(result: Pick<ValuationResult, "fromDate" | "toDate" | "latestPriceDate" | "portfolioDays" | "positionDays" | "issues" | "stats">): EncodedSnapshot {
+export function encodeValuationSnapshot(
+  result: Pick<ValuationResult, "fromDate" | "toDate" | "latestPriceDate" | "portfolioDays" | "positionDays" | "issues" | "stats"> & { transfers?: ValuationTransferRow[] },
+  transferSummary: SnapshotTransferSummary | null = null
+): EncodedSnapshot {
   const summary = summaryCodec.encode({
     format: SNAPSHOT_FORMAT,
     fromDate: result.fromDate,
     toDate: result.toDate,
     latestPriceDate: result.latestPriceDate,
     stats: toJsonValue(result.stats),
-    issues: result.issues.map(issueOf)
+    issues: result.issues.map(issueOf),
+    transfers: (result.transfers ?? []).map(transferOf),
+    transferSummary
   });
 
   const accountDays = accountDaysCodec.encode({
@@ -685,9 +783,26 @@ function binarySearch(dates: LocalDate[], date: LocalDate): number {
 
 export type DecodedIssue = ValuationIssueRow & { detail: JsonValue };
 
-export function decodeSummary(bytes: Uint8Array): { fromDate: LocalDate | null; toDate: LocalDate; latestPriceDate: LocalDate | null; stats: ValuationStats; issues: DecodedIssue[] } {
+/** An applied transfer between two of the user's accounts as a build stored it. */
+export type SnapshotTransfer = Omit<ValuationTransferRow, "outValue" | "inValue"> & { outValue: Decimal; inValue: Decimal };
+
+export function decodeSummary(bytes: Uint8Array): {
+  fromDate: LocalDate | null;
+  toDate: LocalDate;
+  latestPriceDate: LocalDate | null;
+  stats: ValuationStats;
+  issues: DecodedIssue[];
+  transfers: SnapshotTransfer[];
+  /** Null for a build made without a transfer review (format 1, or a build seeded without one). */
+  transferSummary: SnapshotTransferSummary | null;
+} {
   const summary = summaryCodec.decode(inflate(bytes));
+  if (summary.format === 2 && (summary.transfers === undefined || summary.transferSummary === undefined)) {
+    throw new SnapshotFormatError("A snapshot summary lacks its transfers");
+  }
   return {
+    transfers: (summary.transfers ?? []).map((t) => ({ ...t, outValue: D(t.outValue), inValue: D(t.inValue) })),
+    transferSummary: summary.transferSummary ?? null,
     fromDate: summary.fromDate,
     toDate: summary.toDate,
     latestPriceDate: summary.latestPriceDate,

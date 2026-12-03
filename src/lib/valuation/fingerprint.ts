@@ -45,8 +45,10 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
  * - the engine version and the valuation date;
  * - the user's preferences (base currency, valuation time zone);
  * - the user's rows: count and newest `updatedAt` of transactions and accounts, count and
- *   newest `createdAt` of broker snapshot sets (the ledger loader's `loadLedgerAggregates`);
- *   an insert, update, or delete of any of them changes one of these;
+ *   newest `createdAt` of broker snapshot sets, count and a digest of the ids of transfer
+ *   decisions (the ledger loader's `loadLedgerAggregates`); an insert, update, or delete of any
+ *   of them changes one of these. Transfer decisions change which links the valuation applies
+ *   and which pairs it suggests;
  * - the global market-data version above.
  *
  * Wherever the previous per-row fingerprint changed, this one changes too. It also changes
@@ -63,6 +65,7 @@ export async function computeValuationInputsHash(prisma: PrismaClient, userId: s
     transactions: ledger.transactions,
     accounts: ledger.accounts,
     evidence: ledger.evidence,
+    transferDecisions: ledger.transferDecisions,
     marketData
   });
   return createHash("sha256").update(payload).digest("hex");
