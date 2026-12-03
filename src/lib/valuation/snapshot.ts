@@ -38,13 +38,22 @@ export const SNAPSHOT_MONEY_DECIMALS = 12;
 /** Scale of the price and FX-rate columns (the predecessor's `Decimal(24, 10)`). */
 export const PRICE_ROUNDING = PRICE_DECIMALS;
 /**
- * Format version written into each blob's payloads. 2 (WP14): the summary carries transfers
- * between the user's own accounts. A reader still accepts 1, whose summary has no transfer data
- * (read as no applied links and no review); such a build is from engine version 5 or earlier, so
- * its fingerprint never matches and it is shown as stale until rebuilt.
+ * Format version written into the summary blob's payload. 2 (WP14): the summary carries
+ * transfers between the user's own accounts. 3: each applied transfer also carries `legs`, the
+ * exact digest of the two rows it was applied to (`transferLegsDigest`), which the review
+ * compares with the ledger. A reader still accepts 1, whose summary has no transfer data (read as
+ * no applied links and no review), and 2, whose transfers have no digest (their links read as not
+ * yet applied as shown); such builds are from engine version 9 or earlier, so their fingerprint
+ * never matches and they are rebuilt.
  */
-export const SNAPSHOT_FORMAT = 2;
-const zFormat = z.union([z.literal(1), z.literal(2)]);
+export const SNAPSHOT_FORMAT = 3;
+/**
+ * Format version written into the account and position blobs. Their content has not changed
+ * since format 2, so they stay at 2: code of an earlier release still reads them after an
+ * application rollback.
+ */
+export const SERIES_FORMAT = 2;
+const zFormat = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 /** At most this many suggested transfer pairs are kept in a build (the count is kept whole). */
 export const SNAPSHOT_MAX_TRANSFER_SUGGESTIONS = 500;
 
@@ -155,7 +164,9 @@ const zTransfer = z
     // between the legs (absent otherwise).
     currency: z.string().optional(),
     amount: z.string().optional(),
-    transit: z.array(z.string()).optional()
+    transit: z.array(z.string()).optional(),
+    // Format 3: the digest of the legs as the ledger held them (`transferLegsDigest`).
+    legs: z.string().optional()
   })
   .strict();
 
@@ -199,7 +210,7 @@ const zSummary = z
     latestPriceDate: zLocalDate.nullable(),
     stats: zJson,
     issues: z.array(zIssue),
-    // Format 2 only (a format 1 summary has neither).
+    // Format 2 and later (a format 1 summary has neither).
     transfers: z.array(zTransfer).optional(),
     transferSummary: zTransferSummary.nullable().optional()
   })
@@ -403,7 +414,8 @@ function transferOf(t: ValuationTransferRow): z.infer<typeof zTransfer> {
     inValue: decimalText(t.inValue, SNAPSHOT_MONEY_DECIMALS),
     currency: t.currency,
     amount: decimalText(t.amount, SNAPSHOT_MONEY_DECIMALS),
-    ...(t.transit ? { transit: t.transit.map((v) => decimalText(v, SNAPSHOT_MONEY_DECIMALS)) } : {})
+    ...(t.transit ? { transit: t.transit.map((v) => decimalText(v, SNAPSHOT_MONEY_DECIMALS)) } : {}),
+    legs: t.legs
   };
 }
 
@@ -424,7 +436,7 @@ export function encodeValuationSnapshot(
   });
 
   const accountDays = accountDaysCodec.encode({
-    format: SNAPSHOT_FORMAT,
+    format: SERIES_FORMAT,
     accounts: groupSorted(result.portfolioDays, (row) => row.accountId).map(([accountId, rows]) => encodeAccountSeries(accountId, rows))
   });
 
@@ -438,7 +450,7 @@ export function encodeValuationSnapshot(
     segments.push(segment);
     offset += segment.length;
   }
-  const index = compress(positionIndexCodec.encode({ format: SNAPSHOT_FORMAT, positions }));
+  const index = compress(positionIndexCodec.encode({ format: SERIES_FORMAT, positions }));
   const header = Buffer.alloc(4);
   header.writeUInt32BE(index.length, 0);
 
@@ -800,9 +812,12 @@ function binarySearch(dates: LocalDate[], date: LocalDate): number {
 
 export type DecodedIssue = ValuationIssueRow & { detail: JsonValue };
 
-/** An applied transfer between two of the user's accounts as a build stored it. */
-/** Builds of engine version 6 have no currency or amount (they are stale and rebuilt). */
-export type SnapshotTransfer = Omit<ValuationTransferRow, "currency" | "amount"> & { currency?: string; amount?: Decimal };
+/**
+ * An applied transfer between two of the user's accounts as a build stored it. Builds of engine
+ * version 6 have no currency or amount, and builds of format 2 no `legs` (they are stale and
+ * rebuilt).
+ */
+export type SnapshotTransfer = Omit<ValuationTransferRow, "currency" | "amount" | "legs"> & { currency?: string; amount?: Decimal; legs?: string };
 
 export function decodeSummary(bytes: Uint8Array): {
   fromDate: LocalDate | null;
@@ -815,8 +830,11 @@ export function decodeSummary(bytes: Uint8Array): {
   transferSummary: SnapshotTransferSummary | null;
 } {
   const summary = summaryCodec.decode(inflate(bytes));
-  if (summary.format === 2 && (summary.transfers === undefined || summary.transferSummary === undefined)) {
+  if (summary.format >= 2 && (summary.transfers === undefined || summary.transferSummary === undefined)) {
     throw new SnapshotFormatError("A snapshot summary lacks its transfers");
+  }
+  if (summary.format >= 3 && summary.transfers!.some((t) => t.legs === undefined)) {
+    throw new SnapshotFormatError("A snapshot transfer lacks its legs");
   }
   return {
     transfers: (summary.transfers ?? []).map(({ transit, amount, ...t }): SnapshotTransfer => ({

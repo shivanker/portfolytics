@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { checkDailyIdentity } from "@/lib/valuation/checks";
 import { computeValuation, type ValuationResult } from "@/lib/valuation/engine";
 import type { ValuationInputs } from "@/lib/valuation/inputs";
+import { D } from "@/lib/decimal";
+import { transferLegsDigest } from "@/lib/valuation/transfer-legs";
 import { buildInputs, fxRows, IBKR_ACCOUNT, plain, tx } from "./builders";
 
 // EUR→GBP fixed at 1, so the USD figure is USD per GBP: 1.25 while the money leaves, 1.40 when it lands.
@@ -17,6 +19,13 @@ const ledger = () => [
   tx({ id: "sent", date: "2025-03-04", type: "WITHDRAWAL", currency: "USD", amount: "-700", account: IBKR_ACCOUNT, accountId: "acct-from" }),
   tx({ id: "arrived", date: "2025-03-06", type: "DEPOSIT", currency: "USD", amount: "700", account: IBKR_ACCOUNT, accountId: "acct-to" })
 ];
+
+/** The digest of two legs: account, own ledger day, and the cash each settled (signed). */
+const legs = (out: [string, string, string, string], arrived: [string, string, string, string]) =>
+  transferLegsDigest(
+    { accountId: out[0], date: out[1], settled: { currency: out[2], amount: D(out[3]) } },
+    { accountId: arrived[0], date: arrived[1], settled: { currency: arrived[2], amount: D(arrived[3]) } }
+  );
 
 const transferRows = (result: ValuationResult) => result.transfers.map((t) => ({ ...plain(t), ...(t.transit ? { transit: t.transit.map((v) => v.toFixed()) } : {}) }));
 const stripped = (result: ValuationResult) => ({ portfolioDays: result.portfolioDays.map(plain), positionDays: result.positionDays.map(plain) });
@@ -41,7 +50,19 @@ describe("computeValuation: transfers between the user's own accounts", () => {
     expect(transferRows(linked)).toEqual([
       // USD 700 at 1.25 when it left, at 1.40 when it landed.
       // In transit on the 4th and 5th, valued at those days' rate.
-      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-04", outValue: "560", inAccountId: "acct-to", inDate: "2025-03-06", inValue: "500", currency: "USD", amount: "700", transit: ["560", "560"] }
+      {
+        linkId: "link-1",
+        outAccountId: "acct-from",
+        outDate: "2025-03-04",
+        outValue: "560",
+        inAccountId: "acct-to",
+        inDate: "2025-03-06",
+        inValue: "500",
+        currency: "USD",
+        amount: "700",
+        legs: legs(["acct-from", "2025-03-04", "USD", "-700"], ["acct-to", "2025-03-06", "USD", "700"]),
+        transit: ["560", "560"]
+      }
     ]);
     expect(linked.stats.transferLinks).toEqual({ recorded: 1, applied: 1 });
     expect(stripped(linked)).toEqual(stripped(without));
@@ -61,8 +82,34 @@ describe("computeValuation: transfers between the user's own accounts", () => {
       buildInputs({ transactions, valuationDate: "2025-03-06", fxRows: FX, transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }] })
     );
     expect(transferRows(linked)).toEqual([
-      { linkId: "link-1", outAccountId: "acct-from", outDate: "2025-03-06", outValue: "500", inAccountId: "acct-to", inDate: "2025-03-04", inValue: "560", currency: "USD", amount: "700", transit: ["560", "560"] }
+      {
+        linkId: "link-1",
+        outAccountId: "acct-from",
+        outDate: "2025-03-06",
+        outValue: "500",
+        inAccountId: "acct-to",
+        inDate: "2025-03-04",
+        inValue: "560",
+        currency: "USD",
+        amount: "700",
+        legs: legs(["acct-from", "2025-03-06", "USD", "-700"], ["acct-to", "2025-03-04", "USD", "700"]),
+        transit: ["560", "560"]
+      }
     ]);
+  });
+
+  it("digests a leg dated after the valuation day by its own day, though it is applied on the valuation day", () => {
+    const transactions = [
+      tx({ id: "paid-in", date: "2025-03-03", type: "DEPOSIT", currency: "USD", amount: "1500", account: IBKR_ACCOUNT, accountId: "acct-from" }),
+      tx({ id: "sent", date: "2025-03-05", type: "WITHDRAWAL", currency: "USD", amount: "-700", account: IBKR_ACCOUNT, accountId: "acct-from" }),
+      tx({ id: "arrived", date: "2025-03-09", type: "DEPOSIT", currency: "USD", amount: "700", account: IBKR_ACCOUNT, accountId: "acct-to" })
+    ];
+    const linked = computeValuation(
+      buildInputs({ transactions, valuationDate: "2025-03-06", fxRows: FX, transferLinks: [{ linkId: "link-1", outTransactionId: "sent", inTransactionId: "arrived" }] })
+    );
+    expect(linked.transfers).toHaveLength(1);
+    expect(linked.transfers[0].inDate).toBe("2025-03-06");
+    expect(linked.transfers[0].legs).toBe(legs(["acct-from", "2025-03-05", "USD", "-700"], ["acct-to", "2025-03-09", "USD", "700"]));
   });
 
   it("values the money in transit at each day's rate, as an account holding it is valued, in both directions", () => {

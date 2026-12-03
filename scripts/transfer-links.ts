@@ -32,7 +32,7 @@ import {
   type TransferDecisionOutcome,
   type TransferDecisionRequest
 } from "@/lib/ledger/transfer-links";
-import { loadTransferSection, TRANSFER_SECTION_MAX_ROWS, type TransferLinkView, type TransferSuggestionView } from "@/lib/ledger/transfer-section";
+import { loadTransferSection, TRANSFER_SECTION_MAX_ROWS, type TransferLeg, type TransferLinkView, type TransferSuggestionView } from "@/lib/ledger/transfer-section";
 import { prisma } from "@/lib/prisma";
 import { operatorErrorText, UsageError } from "@/lib/script-errors";
 import { loadValuationSettings } from "@/lib/valuation/inputs";
@@ -58,8 +58,14 @@ function required(name: string): string {
   return value;
 }
 
+/** A leg's settled cash, and what the row states when that differs; a row that is gone shows what it stated. */
+const legAmount = (leg: TransferLeg) => {
+  if (!leg.settled) return `${leg.amount} ${leg.currency}`;
+  const differs = leg.settled.amount !== leg.amount || leg.settled.currency !== leg.currency;
+  return `${leg.settled.amount} ${leg.settled.currency}${differs ? ` (stated ${leg.amount} ${leg.currency})` : ""}`;
+};
 const amountOf = (row: TransferSuggestionView | TransferLinkView) =>
-  row.amount !== null && row.currency !== null ? `${row.amount} ${row.currency}` : `${row.out.amount} ${row.out.currency} out, ${row.in.amount} ${row.in.currency} in`;
+  row.amount !== null && row.currency !== null ? `${row.amount} ${row.currency}` : `${legAmount(row.out)} out, ${legAmount(row.in)} in`;
 const leg = (row: TransferSuggestionView | TransferLinkView) => `${row.out.date} ${row.out.account} -> ${row.in.date} ${row.in.account}  ${amountOf(row)}`;
 
 const STATUS_TEXT = { APPLIED: "applied", PENDING: "recorded, valuation pending", UNAVAILABLE: "recorded, valuation unavailable" } as const;

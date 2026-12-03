@@ -19,8 +19,8 @@ function suggestion(i: number, amount = "100.00"): TransferSuggestionView {
   return {
     outTransactionId: `out-${i}`,
     inTransactionId: `in-${i}`,
-    out: { date: "2025-03-03", account: "Account A", amount, currency: "USD" },
-    in: { date: "2025-03-05", account: "Account B", amount, currency: "USD" },
+    out: { date: "2025-03-03", account: "Account A", amount, currency: "USD", settled: { amount, currency: "USD" } },
+    in: { date: "2025-03-05", account: "Account B", amount, currency: "USD", settled: { amount, currency: "USD" } },
     currency: "USD",
     amount,
     daysApart: 2,
@@ -32,8 +32,8 @@ function suggestion(i: number, amount = "100.00"): TransferSuggestionView {
 function link(over: Partial<TransferLinkView> = {}): TransferLinkView {
   return {
     id: "link-1",
-    out: { date: "2025-03-03", account: "Account A", amount: "640.00", currency: "USD" },
-    in: { date: "2025-03-05", account: "Account B", amount: "640.00", currency: "USD" },
+    out: { date: "2025-03-03", account: "Account A", amount: "640.00", currency: "USD", settled: { amount: "640.00", currency: "USD" } },
+    in: { date: "2025-03-05", account: "Account B", amount: "640.00", currency: "USD", settled: { amount: "640.00", currency: "USD" } },
     currency: "USD",
     amount: "640.00",
     status: "APPLIED",
@@ -73,7 +73,7 @@ describe("TransferReview", () => {
   it("shows each side's own amount and currency when a link's rows disagree, and each link's status", () => {
     const changed = link({
       id: "link-2",
-      in: { date: "2025-03-05", account: "Account B", amount: "604.00", currency: "USD" },
+      in: { date: "2025-03-05", account: "Account B", amount: "604.00", currency: "USD", settled: { amount: "604.00", currency: "USD" } },
       currency: null,
       amount: null,
       status: "NOT_APPLIED",
@@ -87,6 +87,25 @@ describe("TransferReview", () => {
     expect(within(rows[1]!).getByText("Recorded, valuation pending")).toBeInTheDocument();
     expect(within(rows[2]!).getByText("Applied")).toBeInTheDocument();
     expect(screen.getByText(/1 recorded transfer is not in the figures yet/)).toBeInTheDocument();
+  });
+
+  it("shows each leg's settled cash, with what the row states, when the rows settled differently", () => {
+    // Both rows state USD 640; the deposit was converted at a broker's rate and settled GBP 512.
+    const converted = link({
+      id: "link-4",
+      in: { date: "2025-03-05", account: "Account B", amount: "640.00", currency: "USD", settled: { amount: "512.00", currency: "GBP" } },
+      currency: null,
+      amount: null,
+      status: "NOT_APPLIED",
+      problem: "The two rows state the same amount, but one was converted at a broker's rate."
+    });
+    render(<TransferReview section={section({ links: [converted], linkCount: 1, notApplied: 1 })} />);
+    const [row] = screen.getAllByRole("row").slice(-1);
+    expect(within(row!).getByText(/US\$640\.00 out/)).toBeInTheDocument();
+    expect(within(row!).getByText(/£512\.00 in/)).toBeInTheDocument();
+    expect(within(row!).getByText("stated as US$640.00")).toBeInTheDocument();
+    // A leg that settled what it states shows no second figure.
+    expect(within(row!).getAllByText(/stated as/)).toHaveLength(1);
   });
 
   it("says so when the decisions are recorded but the valuation was not rebuilt", async () => {

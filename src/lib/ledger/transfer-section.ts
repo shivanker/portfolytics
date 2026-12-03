@@ -13,6 +13,7 @@ import { cashRowsOf, reviewTransfers, TRANSFER_PROBLEM_TEXT, type CashRow, type 
 import { log, safeError } from "@/lib/log";
 import { loadValuationSettings } from "@/lib/valuation/inputs";
 import { readStoredTransfers, type AppliedTransfer, type StoredTransfers } from "@/lib/valuation/snapshot-store";
+import { transferLegsDigest } from "@/lib/valuation/transfer-legs";
 import type { VaultContext } from "@/lib/vault/context";
 import type { TransferEnd } from "@/lib/vault/repos/transfer-decisions";
 
@@ -22,8 +23,14 @@ export const TRANSFER_SECTION_MAX_ROWS = 500;
 /** The accounts the section names and settles rows with. */
 export type TransferSectionAccount = TransferAccount & { id: string; name: string };
 
-/** One end of a pair: its day, its account, and its own amount (positive, exact decimal text) and currency. */
-type Leg = { date: LocalDate; account: string; amount: string; currency: string };
+/**
+ * One end of a pair: its day, its account, the amount and currency the row states (positive,
+ * exact decimal text), and the cash it settled (`settled`: what two ends of a transfer must agree
+ * on; it differs from the stated figures when a broker converted the row at its own rate). A row
+ * that is gone shows what it stated when the link was recorded, and no settled cash.
+ */
+export type TransferLeg = { date: LocalDate; account: string; amount: string; currency: string; settled: { amount: string; currency: string } | null };
+type Leg = TransferLeg;
 
 export type TransferSuggestionView = {
   outTransactionId: string;
@@ -57,8 +64,9 @@ export type TransferLinkView = {
   out: Leg;
   in: Leg;
   /**
-   * The link's amount and currency when both rows agree on them; otherwise null, and each leg
-   * shows its own (a row that is gone shows what it was when the link was recorded).
+   * The link's amount and currency when both rows settled the same cash (or, with a row gone,
+   * both legs as shown agree); otherwise null, and each leg shows its own settled cash beside
+   * what it states (a row that is gone shows what it was when the link was recorded).
    */
   currency: string | null;
   amount: string | null;
@@ -85,17 +93,16 @@ export function exactAmount(amount: Decimal): string {
   return value.toFixed(Math.max(2, value.decimalPlaces()));
 }
 
-/** Whether the stored build applied a link to exactly these rows as they are now. */
+/**
+ * Whether the stored build applied a link to exactly these rows as they are now: the digest the
+ * build stored of both legs (each one's account, own ledger day, and exact settled cash) equals
+ * the digest of the rows now. The rounded figures and the days the legs were applied on are not
+ * compared: neither survives the snapshot as the ledger holds it. A build without the digest
+ * (engine version 9 or earlier) never shows a link as applied: it may have checked only one leg.
+ */
 function appliedAsShown(applied: AppliedTransfer, out: CashRow | null, arrived: CashRow | null): boolean {
-  if (!out || !arrived || applied.currency === undefined || applied.amount === undefined) return false;
-  return (
-    applied.outAccountId === out.accountId &&
-    applied.inAccountId === arrived.accountId &&
-    applied.outDate === out.date &&
-    applied.inDate === arrived.date &&
-    applied.currency === out.settled.currency &&
-    applied.amount.eq(out.settled.amount.abs())
-  );
+  if (!out || !arrived || applied.legs === undefined) return false;
+  return applied.legs === transferLegsDigest(out, arrived);
 }
 
 /** A link's status from the fresh review and from what the stored build applied. */
@@ -140,8 +147,14 @@ export async function loadTransferSection(
   ]);
   const review = reviewTransfers(cashRowsOf(ledger, timeZone, accounts), decisions, { limit: suggestionLimit });
   const account = (id: string) => accounts.get(id)?.name ?? "Unknown account";
-  const legOfRow = (row: CashRow): Leg => ({ date: row.date, account: account(row.accountId), amount: exactAmount(row.amount), currency: row.currency });
-  const legOfEnd = (end: TransferEnd): Leg => ({ date: toLocalDate(end.tradeDate, timeZone), account: account(end.accountId), amount: exactAmount(end.amount), currency: end.currency });
+  const legOfRow = (row: CashRow): Leg => ({
+    date: row.date,
+    account: account(row.accountId),
+    amount: exactAmount(row.amount),
+    currency: row.currency,
+    settled: { amount: exactAmount(row.settled.amount), currency: row.settled.currency }
+  });
+  const legOfEnd = (end: TransferEnd): Leg => ({ date: toLocalDate(end.tradeDate, timeZone), account: account(end.accountId), amount: exactAmount(end.amount), currency: end.currency, settled: null });
 
   const links: TransferLinkView[] = review.links.map((link) => {
     const out = link.out ? legOfRow(link.out) : legOfEnd(link.decision.out);

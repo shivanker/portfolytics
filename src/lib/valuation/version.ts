@@ -15,4 +15,7 @@
 //    daily value between them (`transit`), so the analytics hold it once at each day's rate.
 // 9: a row that leaves a position closed or short (a negative adjustment through zero as much
 //    as a sale) clears its cost pool at that row, so no cost carries into a later holding.
-export const VALUATION_ENGINE_VERSION = 9;
+// 10: each applied transfer stores the exact digest of both legs it was applied to (snapshot
+//    format 3), so the review can say a link is applied only when the figures apply it to the
+//    rows as they are now; older builds are rebuilt.
+export const VALUATION_ENGINE_VERSION = 10;

@@ -99,10 +99,13 @@ export async function snapshotHasInstrument(db: Db, vault: VaultContext, instrum
 }
 
 /**
- * One link as the stored build applied it: its two accounts, the legs' days, and the money's
- * settled currency and amount (positive; absent in builds older than engine version 7).
+ * One link as the stored build applied it: its two accounts, the days the legs were applied on,
+ * the money's settled currency and amount (positive, rounded as the snapshot stores money;
+ * absent in builds older than engine version 7), and the exact digest of both legs as the ledger
+ * held them (`legs`, `transferLegsDigest`; absent in builds older than engine version 10). Only
+ * the digest says which rows the figures apply the link to.
  */
-export type AppliedTransfer = Pick<SnapshotTransfer, "outAccountId" | "inAccountId" | "outDate" | "inDate" | "currency" | "amount">;
+export type AppliedTransfer = Pick<SnapshotTransfer, "outAccountId" | "inAccountId" | "outDate" | "inDate" | "currency" | "amount" | "legs">;
 
 /** What the stored build says about transfers: its id, the links it applied (by id, as applied), and its transfer summary. */
 export type StoredTransfers = { buildId: string; applied: ReadonlyMap<string, AppliedTransfer>; summary: SnapshotTransferSummary | null };
@@ -117,7 +120,7 @@ export async function readStoredTransfers(db: Db, vault: VaultContext): Promise<
   const summary = decodeSummary(openBlob(vault, stored.buildId, "summary", stored.sealed));
   const applied = new Map<string, AppliedTransfer>();
   for (const t of summary.transfers) {
-    applied.set(t.linkId, { outAccountId: t.outAccountId, inAccountId: t.inAccountId, outDate: t.outDate, inDate: t.inDate, currency: t.currency, amount: t.amount });
+    applied.set(t.linkId, { outAccountId: t.outAccountId, inAccountId: t.inAccountId, outDate: t.outDate, inDate: t.inDate, currency: t.currency, amount: t.amount, legs: t.legs });
   }
   return { buildId: stored.buildId, applied, summary: summary.transferSummary };
 }

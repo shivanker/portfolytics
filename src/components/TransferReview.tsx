@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import type { TransferLinkStatus, TransferLinkView, TransferSection, TransferSuggestionView } from "@/lib/ledger/transfer-section";
+import type { TransferLeg, TransferLinkStatus, TransferLinkView, TransferSection, TransferSuggestionView } from "@/lib/ledger/transfer-section";
 import { formatExactAmount, formatLocalDate, plural } from "@/lib/ui/format";
 
 type Body = { approve?: Array<{ outTransactionId: string; inTransactionId: string }>; dismiss?: Array<{ outTransactionId: string; inTransactionId: string }>; unlink?: string[] };
@@ -30,13 +30,29 @@ const STATUS_TEXT: Record<Exclude<TransferLinkStatus, "NOT_APPLIED">, { text: st
 const keyOf = (s: Pick<TransferSuggestionView, "outTransactionId" | "inTransactionId">) => `${s.outTransactionId}>${s.inTransactionId}`;
 const pairOf = (s: TransferSuggestionView) => ({ outTransactionId: s.outTransactionId, inTransactionId: s.inTransactionId });
 
-/** The amount: one figure when both rows agree, otherwise each row's own amount and currency. */
+/**
+ * One leg's money: the cash it settled (what the two ends must agree on), and what the row
+ * states when that differs (a broker converted it at its own rate). A row that is gone shows
+ * what it stated.
+ */
+function LegAmount({ leg, direction }: { leg: TransferLeg; direction: "out" | "in" }) {
+  const shown = leg.settled ?? { amount: leg.amount, currency: leg.currency };
+  const stated = leg.settled !== null && (leg.settled.amount !== leg.amount || leg.settled.currency !== leg.currency);
+  return (
+    <span className="block">
+      {formatExactAmount(shown.amount, shown.currency)} {direction}
+      {stated ? <span className="block text-xs text-slate-600">stated as {formatExactAmount(leg.amount, leg.currency)}</span> : null}
+    </span>
+  );
+}
+
+/** The amount: one figure when both rows settled the same cash, otherwise each leg's own. */
 function Amount({ row }: { row: Pick<TransferLinkView, "out" | "in" | "amount" | "currency"> }) {
   if (row.amount !== null && row.currency !== null) return <>{formatExactAmount(row.amount, row.currency)}</>;
   return (
     <>
-      {formatExactAmount(row.out.amount, row.out.currency)} out
-      <span className="block">{formatExactAmount(row.in.amount, row.in.currency)} in</span>
+      <LegAmount direction="out" leg={row.out} />
+      <LegAmount direction="in" leg={row.in} />
     </>
   );
 }

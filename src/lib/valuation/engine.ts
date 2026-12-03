@@ -21,6 +21,7 @@ import { isMarketLink, type ValuationInputs, type ValuationTransaction } from "@
 import { countIssues, issueDate, issueMoney, issueRange, IssueSpells, type ValuationIssueRow } from "@/lib/valuation/issues";
 import { createPriceResolver, type ResolvedPrice } from "@/lib/valuation/price-resolver";
 import { checkSplits, type SplitCheckResult } from "@/lib/valuation/splits-check";
+import { transferLegsDigest } from "@/lib/valuation/transfer-legs";
 
 /** Money columns are `Decimal(36, 12)`: every persisted money figure is rounded here first,
  *  so sums of persisted rows reproduce the engine's totals exactly. */
@@ -128,6 +129,12 @@ export type ValuationTransferRow = {
   /** The money's currency as the rows settle it, and its amount there (positive). */
   currency: string;
   amount: Decimal;
+  /**
+   * `transferLegsDigest` of the two rows this link was applied to: each leg's account, its own
+   * ledger day (not the day it was applied on), and the exact cash it settled. For comparison
+   * with the ledger only; the figures above are what the analytics read.
+   */
+  legs: string;
   /**
    * Only for money not in base currency whose legs fall on different days: the money's value in
    * base currency on each day from the earlier leg's day to the day before the later leg's, at
@@ -263,7 +270,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
   };
 
   // Transfers between the user's own accounts: each linked row, with what the day loop finds.
-  type TransferLegFound = { accountId: string; date: LocalDate; value: Decimal; currency: string; amount: Decimal };
+  type TransferLegFound = { accountId: string; date: LocalDate; ledgerDate: LocalDate; value: Decimal; currency: string; amount: Decimal; settled: SettledCash };
   type TransferFound = { out?: TransferLegFound; in?: TransferLegFound };
   const transferLegs = new Map<string, { side: "out" | "in"; found: TransferFound }>();
   const transferLinks: Array<{ linkId: string; found: TransferFound }> = [];
@@ -445,7 +452,15 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
             const leg = transferLegs.get(tx.id);
             // A leg counts only as money leaving on the out side and arriving on the in side.
             if (leg && (leg.side === "out" ? amount.lt(0) : amount.gt(0))) {
-              leg.found[leg.side] = { accountId: tx.accountId, date, value: amount.abs(), currency: effect.settled.currency, amount: effect.settled.amount.abs() };
+              leg.found[leg.side] = {
+                accountId: tx.accountId,
+                date,
+                ledgerDate: tx.localDate,
+                value: amount.abs(),
+                currency: effect.settled.currency,
+                amount: effect.settled.amount.abs(),
+                settled: effect.settled
+              };
             }
             break;
           }
@@ -999,6 +1014,10 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
       inValue: found.in.value,
       currency: found.out.currency,
       amount: found.out.amount,
+      legs: transferLegsDigest(
+        { accountId: found.out.accountId, date: found.out.ledgerDate, settled: found.out.settled },
+        { accountId: found.in.accountId, date: found.in.ledgerDate, settled: found.in.settled }
+      ),
       ...(transit ? { transit } : {})
     });
   }

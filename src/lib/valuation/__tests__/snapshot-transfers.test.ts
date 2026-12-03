@@ -17,7 +17,7 @@ function result() {
 }
 
 describe("transfers in the snapshot", () => {
-  const transfer = { linkId: "link-1", outAccountId: "acc-a", outDate: "2024-01-01", outValue: D("560.5"), inAccountId: "acc-b", inDate: "2024-01-03", inValue: D("500"), currency: "USD", amount: D("700") };
+  const transfer = { linkId: "link-1", outAccountId: "acc-a", outDate: "2024-01-01", outValue: D("560.5"), inAccountId: "acc-b", inDate: "2024-01-03", inValue: D("500"), currency: "USD", amount: D("700"), legs: "f".repeat(64) };
   const summary = {
     recorded: 2,
     applied: 1,
@@ -61,6 +61,23 @@ describe("transfers in the snapshot", () => {
     expect(old.transferSummary).toBeNull();
     expect(old.toDate).toBe("2024-01-03");
     expect(() => decodeSummary(rewrite((value) => void delete value.transfers))).toThrow(SnapshotFormatError);
+  });
+
+  it("reads a format 2 summary's transfers without their digest, and refuses a format 3 transfer without it", () => {
+    const rewrite = (edit: (value: { format: number; transfers: Array<Record<string, unknown>> }) => void) => {
+      const value = JSON.parse(inflateRawSync(encodeValuationSnapshot({ ...result(), transfers: [transfer] }, summary).summary).toString("utf8")) as { format: number; transfers: Array<Record<string, unknown>> };
+      edit(value);
+      return deflateRawSync(Buffer.from(JSON.stringify(value), "utf8"));
+    };
+    const older = decodeSummary(
+      rewrite((value) => {
+        value.format = 2;
+        delete value.transfers[0].legs;
+      })
+    );
+    expect(older.transfers[0].linkId).toBe("link-1");
+    expect(older.transfers[0].legs).toBeUndefined();
+    expect(() => decodeSummary(rewrite((value) => void delete value.transfers[0].legs))).toThrow(SnapshotFormatError);
   });
 
   it("summarises a review: the links not applied and why, and the suggestions to review", () => {

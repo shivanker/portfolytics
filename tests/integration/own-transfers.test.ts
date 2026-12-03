@@ -782,6 +782,60 @@ describe.sequential("transfer decisions under change and concurrency, against Po
     expect(await listTransferDecisions(prisma, vault)).toEqual([]);
     expect(await prisma.transferLinkEnd.count({ where: { userId: vault.userId } })).toBe(0);
   });
+
+  it("shows a correctly applied link as applied when its settled amount has more places than the snapshot keeps, or a leg is dated after the valuation day", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "transfers-exact@example.test" });
+    // Trading 212 settles a foreign row in the account's currency at the row's rate.
+    const [a, b] = await brokerAccounts(vault, "trading212", ["Exact A", "Exact B"], "GBP");
+    const ids = await seedCash(vault, [
+      [a, "2024-01-02", "1000", "GBP", null],
+      // One dollar at 3 dollars to the pound: a third of a pound leaves and arrives.
+      [a, "2024-01-03", "-1", "USD", "3"],
+      [b, "2024-01-04", "1", "USD", "3"],
+      // Ten pounds leave on the 9th and arrive on the 12th, after the valuation day (the 10th).
+      [a, "2024-01-09", "-10", "GBP", null],
+      [b, "2024-01-12", "10", "GBP", null]
+    ]);
+    await recordTransferDecisions(prisma, vault, {
+      approve: [
+        { outTransactionId: ids[1], inTransactionId: ids[2] },
+        { outTransactionId: ids[3], inTransactionId: ids[4] }
+      ],
+      dismiss: [],
+      unlink: []
+    });
+    expect((await rebuild(vault)).status).toBe("BUILT");
+    const stored = await storedTransfers(vault);
+    expect(stored.transfers).toHaveLength(2);
+    // The snapshot keeps twelve places; the ledger's third has more.
+    expect(stored.transfers.find((t) => t.outValue.lt(1))!.amount!.toFixed()).toBe("0.333333333333");
+    expect(stored.transfers.find((t) => t.outValue.eq(10))!.inDate).toBe("2024-01-10");
+    const view = await section(vault);
+    expect(view.links.map((l) => l.status)).toEqual(["APPLIED", "APPLIED"]);
+    expect(view.pending).toBe(0);
+  });
+
+  it("shows each leg's settled cash beside what the rows state when a link's rows settled differently", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "transfers-settled@example.test" });
+    const [a, b] = await brokerAccounts(vault, "trading212", ["Settled A", "Settled B"], "GBP");
+    // Both rows state USD 640; the deposit was converted at 1.25 dollars to the pound.
+    const ids = await seedCash(vault, [
+      [a, "2024-01-03", "-640", "USD", null],
+      [b, "2024-01-04", "640", "USD", "1.25"]
+    ]);
+    const rows = await loadTransactions(prisma, vault);
+    const endOf = (id: string) => {
+      const r = rows.find((row) => row.id === id)!;
+      return { accountId: r.accountId, dedupKey: r.dedupKey, tradeDate: r.tradeDate, currency: r.currency, amount: r.amount };
+    };
+    // Recorded as a code without the settlement check might have recorded it.
+    await insertTransferLinks(prisma, vault, [{ out: endOf(ids[0]), in: endOf(ids[1]) }]);
+    const [link] = (await section(vault)).links;
+    expect(link).toMatchObject({ status: "NOT_APPLIED", amount: null, currency: null });
+    expect(link.problem).toMatch(/converted at a broker's rate/);
+    expect(link.out).toMatchObject({ amount: "640.00", currency: "USD", settled: { amount: "640.00", currency: "USD" } });
+    expect(link.in).toMatchObject({ amount: "640.00", currency: "USD", settled: { amount: "512.00", currency: "GBP" } });
+  });
 });
 
 /** Accounts at one institution (created if missing), in the order named. */
