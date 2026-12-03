@@ -18,7 +18,7 @@ const AWARD_HEADER =
 const account = { institutionSlug: "schwab", durableKey: "brokerage", name: "Schwab", currency: "USD" };
 const options: SchwabImportOptions = {
   account,
-  instruments: { ACME: { exchange: "NASDAQ", figi: "BBG00TEST001" }, WIDG: { exchange: "NYSE" } },
+  instruments: { ACME: { exchange: "NASDAQ", figi: "BBG000TST004" }, WIDG: { exchange: "NYSE" } },
   brokerageRef: "...111",
   awardsRef: "...222"
 };
@@ -326,7 +326,12 @@ describe("Schwab equity award export", () => {
     const buy = result.transactions[1];
     expect(buy.quantity).toBe("20");
     expect(buy.price).toBe("90");
-    expect(buy.instrument).toEqual({ symbol: "ACME", exchange: "NASDAQ", figi: "BBG00TEST001", name: undefined, currency: "USD" });
+    expect(buy.instrument).toEqual({ symbol: "ACME", exchange: "NASDAQ", figi: "BBG000TST004", name: undefined, currency: "USD" });
+    const withIsin = parseSchwabExports({ awards: awardFile }, { ...options, instruments: { ...options.instruments, ACME: { ...options.instruments.ACME, isin: "US00000ABC09" } } });
+    expect(withIsin.problems).toEqual([]);
+    expect(withIsin.transactions[1].instrument).toEqual({ symbol: "ACME", exchange: "NASDAQ", figi: "BBG000TST004", isin: "US00000ABC09", currency: "USD" });
+    // The ISIN joins the instrument's identity, never the row's: every row keeps its id.
+    expect(withIsin.transactions.map((tx) => tx.externalId)).toEqual(result.transactions.map((tx) => tx.externalId));
     expect(buy.externalId).toBe("schwab:schwab:brokerage:awards:2013-03-25:Deposit:ACME:20:A1:1:buy");
     expect(result.awards).toMatchObject({ from: "2013-03-28", to: "2013-06-17" });
   });
@@ -509,15 +514,20 @@ describe("Schwab exports are never repaired", () => {
         instruments: {
           "NOT A TICKER!": { exchange: "NYSE" },
           GOOD: { exchange: "NYSE", figi: "bbg00test002" },
+          SUMS: { exchange: "NYSE", figi: "BBG000TST005", isin: "US00000ABC08" },
           ODD: { exchange: "NYSE; drop" },
+          LOWER: { exchange: "nyse" },
           LONG: { exchange: "NYSE", name: "x".repeat(121) }
         }
       }
     );
     expect(result.problems).toEqual([
       'instruments "NOT A TICKER!": The symbol "NOT A TICKER!" is not a ticker (letters and digits, at most 24 characters)',
-      'instruments "GOOD": the FIGI "bbg00test002" is not twelve upper-case letters and digits',
-      'instruments "ODD": the exchange "NYSE; drop" is not an exchange code (letters and digits)',
+      'instruments "GOOD": the FIGI "bbg00test002" is not a FIGI (twelve upper-case letters and digits ending in a check digit that agrees)',
+      'instruments "SUMS": the FIGI "BBG000TST005" is not a FIGI (twelve upper-case letters and digits ending in a check digit that agrees)',
+      'instruments "SUMS": the ISIN "US00000ABC08" is not a valid ISIN (12 upper-case characters ending in a check digit that agrees)',
+      'instruments "ODD": the exchange "NYSE; drop" is not an exchange code (upper-case letters and digits)',
+      'instruments "LOWER": the exchange "nyse" is not an exchange code (upper-case letters and digits)',
       'instruments "LONG": The instrument name is longer than 120 characters or contains control characters'
     ]);
   });
@@ -544,6 +554,17 @@ describe("Schwab profile and offline check", () => {
     expect(schwabProfileSchema.safeParse({ ...profile, account: { ...profile.account, institutionSlug: "my-broker" } }).success).toBe(false);
     expect(schwabProfileSchema.safeParse({ ...profile, openingCash: { date: "2013-01-01", amount: "1.0000000000001", evidence: "x" } }).success).toBe(false);
     expect(schwabProfileSchema.safeParse({ ...profile, unknown: true }).success).toBe(false);
+  });
+
+  it("reads an instrument's optional ISIN and checks it like every other identifier", () => {
+    const withIsin = { ...profile, instruments: { WIDG: { exchange: "NYSE", isin: "US00000XYZ08" } } };
+    expect(schwabProfileSchema.parse(withIsin).instruments.WIDG.isin).toBe("US00000XYZ08");
+    expect(checkSchwabExports({ brokerage: file }, withIsin).problems).toEqual([]);
+    const badIsin = { ...profile, instruments: { WIDG: { exchange: "NYSE", isin: "US00000XYZ07" } } };
+    expect(checkSchwabExports({ brokerage: file }, badIsin).problems).toContain(
+      'instruments "WIDG": the ISIN "US00000XYZ07" is not a valid ISIN (12 upper-case characters ending in a check digit that agrees)'
+    );
+    expect(schwabProfileSchema.safeParse({ ...profile, instruments: { WIDG: { exchange: "NYSE", isin: "" } } }).success).toBe(false);
   });
 
   it("passes when the exports end where the profile expects", () => {

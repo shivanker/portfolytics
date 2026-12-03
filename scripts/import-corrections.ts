@@ -10,7 +10,7 @@
  * A correction normally names instruments the catalogue already has, so that a mistyped symbol
  * cannot make a second copy of one. --new-instruments lets a row add an instrument the catalogue
  * lacks (shares that arrived by an in-kind transfer and were never traded in a statement), but
- * only one the row names by ISIN or FIGI and gives a name.
+ * only one the row names by a valid ISIN or FIGI (check digits that agree) and gives a name.
  *
  * Run on the host with DATABASE_URL and DIRECT_DATABASE_URL pointing at localhost. Unlocks the
  * user's vault with their password (PORTFOLYTICS_PASSWORD or a prompt) or `--recovery-code`.
@@ -20,6 +20,7 @@ import path from "node:path";
 import { RawPayloadKind, TransactionSource } from "@prisma/client";
 import { CORRECTION_PROVIDER, parseCorrectionFile } from "@/lib/import/corrections";
 import { classifyCanonicalTransaction, commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
+import { isIsin, isValidFigi } from "@/lib/ledger/identifiers";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { prisma } from "@/lib/prisma";
 import { SCRIPT_UNLOCK_USAGE, unlockScriptVault } from "@/lib/vault/context";
@@ -75,12 +76,16 @@ async function main() {
     if (tx.instrument) {
       // Corrections attach to instruments the ledger already knows; never mint a twin.
       const lookup = await findInstrumentByIdentity(prisma, tx.instrument);
-      if (lookup.status === "UNRESOLVED" && newInstruments && (tx.instrument.isin || tx.instrument.figi) && tx.instrument.name) {
+      // A new instrument must be named by an identifier that is valid (the file's identity was already
+      // checked whole by parseCorrectionFile), not merely present.
+      const upper = (value: string | undefined) => value?.trim().toUpperCase() ?? "";
+      const namedByIdentifier = isIsin(upper(tx.instrument.isin)) || isValidFigi(upper(tx.instrument.figi));
+      if (lookup.status === "UNRESOLVED" && newInstruments && namedByIdentifier && tx.instrument.name) {
         added.add(tx.instrument.isin ?? tx.instrument.figi ?? "");
       } else if (lookup.status !== "RESOLVED") {
         problems.push(
           `${tx.externalId}: instrument ${tx.instrument.symbol} is ${lookup.status}` +
-            (lookup.status === "UNRESOLVED" ? " (--new-instruments adds one named by ISIN or FIGI with a name)" : "")
+            (lookup.status === "UNRESOLVED" ? " (--new-instruments adds one named by a valid ISIN or FIGI with a name)" : "")
         );
       } else if (lookup.aliasesToAttach.length) {
         problems.push(

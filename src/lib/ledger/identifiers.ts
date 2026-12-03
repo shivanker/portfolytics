@@ -1,3 +1,5 @@
+import { isCatalogueInstitution } from "@/lib/ledger/institutions";
+
 /**
  * Shapes an instrument's identifiers and name must have before they leave a statement format
  * (review 2, finding 3). An instrument row is shared: its symbol, ISIN, and name come from the
@@ -73,4 +75,148 @@ export function checkInstrumentText(input: { symbol?: string; isin?: string; nam
     return { ok: false, reason: `The instrument name is longer than ${MAX_INSTRUMENT_NAME_LENGTH} characters or contains control characters` };
   }
   return { ok: true, symbol, isin, name };
+}
+
+/**
+ * The modulus 10 "double add double" check digit CUSIP and FIGI share: each character's value
+ * (a digit itself, `A` 10 to `Z` 35, then `*` 36, `@` 37, `#` 38), every second one doubled, the
+ * digits of the results summed.
+ */
+function doubleAddDoubleCheckDigit(body: string): number {
+  let sum = 0;
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index];
+    let value = char >= "0" && char <= "9" ? char.charCodeAt(0) - 48 : char >= "A" && char <= "Z" ? char.charCodeAt(0) - 55 : 36 + "*@#".indexOf(char);
+    if (index % 2 === 1) value *= 2;
+    sum += Math.floor(value / 10) + (value % 10);
+  }
+  return (10 - (sum % 10)) % 10;
+}
+
+/** Whether `value` is a CUSIP: eight letters, digits, `*`, `@`, or `#`, and a check digit that agrees. */
+export function isCusip(value: string): boolean {
+  return /^[0-9A-Z*@#]{8}\d$/.test(value) && doubleAddDoubleCheckDigit(value.slice(0, 8)) === Number(value[8]);
+}
+
+/** FIGI prefixes the standard reserves because they would read as an ISIN's country code. */
+const RESERVED_FIGI_PREFIXES = new Set(["BS", "BM", "GG", "GB", "GH", "KY", "VG"]);
+
+/**
+ * Whether `value` is a FIGI the catalogue may hold: two consonants (not a reserved pair), `G`,
+ * eight consonants or digits, and a check digit that agrees. `isFigi` is the looser shape the
+ * market-data request rule uses; a FIGI is written to the shared catalogue only when it passes
+ * this one.
+ */
+export function isValidFigi(value: string): boolean {
+  if (!/^[B-DF-HJ-NP-TV-Z]{2}G[B-DF-HJ-NP-TV-Z0-9]{8}\d$/.test(value)) return false;
+  if (RESERVED_FIGI_PREFIXES.has(value.slice(0, 2))) return false;
+  return doubleAddDoubleCheckDigit(value.slice(0, 11)) === Number(value[11]);
+}
+
+/** Whether `value` is an exchange code: upper-case letters and digits in parts joined by `.`, `-`, or `_`, at most 24 characters. */
+export function isExchangeCode(value: string): boolean {
+  return value.length <= 24 && /^[A-Z0-9]+(?:[._-][A-Z0-9]+)*$/.test(value);
+}
+
+/** Whether `value` is a currency code as the ledger records one: three upper-case letters (pence is `GBX`). */
+export function isCurrencyCode(value: string): boolean {
+  return /^[A-Z]{3}$/.test(value);
+}
+
+/** Whether `value` is an asset type: lower-case words joined by `_`, at most 24 characters (`fund`, `option`). */
+export function isAssetType(value: string): boolean {
+  return value.length <= 24 && /^[a-z]+(?:_[a-z]+)*$/.test(value);
+}
+
+/** Whether `value` is an Interactive Brokers contract id: decimal digits, at most twelve. */
+export function isContractId(value: string): boolean {
+  return /^\d{1,12}$/.test(value);
+}
+
+type AliasText = { source: string; aliasType: string; aliasValue: string };
+
+/** A canonical symbol alias: a ticker, or a ticker and its exchange joined by `:`. */
+function isSymbolAliasValue(value: string): boolean {
+  const [symbol, exchange, ...rest] = value.split(":");
+  return rest.length === 0 && isTickerSymbol(symbol) && (exchange === undefined || isExchangeCode(exchange));
+}
+
+/**
+ * The aliases the importers write, by source: the canonical identifiers, a catalogue broker's own
+ * ticker (Trading 212, the legacy CSV), and an Interactive Brokers contract id. Each value is
+ * checked by its type's shape.
+ */
+const CANONICAL_ALIAS_VALUES: Record<string, (value: string) => boolean> = {
+  symbol: isSymbolAliasValue,
+  isin: isIsin,
+  cusip: isCusip,
+  figi: isValidFigi
+};
+const BROKER_ALIAS_VALUES: Record<string, (value: string) => boolean> = { symbol: isTickerSymbol };
+const BROKER_ALIAS_VALUES_BY_SOURCE: Record<string, Record<string, (value: string) => boolean>> = {
+  ibkr: { conid: isContractId }
+};
+
+/**
+ * Why an alias may not reach the shared catalogue, or null when it may: its source must be
+ * `canonical` or a catalogue broker, its type one that source's importers write, and its value of
+ * that type's shape.
+ */
+export function aliasProblem(alias: AliasText): string | null {
+  const label = `The alias ${alias.source.slice(0, 40)}/${alias.aliasType.slice(0, 40)}`;
+  const rules =
+    alias.source === "canonical"
+      ? CANONICAL_ALIAS_VALUES
+      : isCatalogueInstitution(alias.source)
+        ? { ...BROKER_ALIAS_VALUES, ...BROKER_ALIAS_VALUES_BY_SOURCE[alias.source] }
+        : null;
+  if (!rules) return `${label} does not name the canonical identifiers or a catalogue broker`;
+  const check = Object.hasOwn(rules, alias.aliasType) ? rules[alias.aliasType] : undefined;
+  if (!check) return `${label} is not a kind of alias that source has`;
+  if (!check(alias.aliasValue)) return `${label} has a value "${alias.aliasValue.slice(0, 40)}" not of its shape`;
+  return null;
+}
+
+type IdentityText = {
+  symbol?: string;
+  isin?: string;
+  cusip?: string;
+  figi?: string;
+  name?: string;
+  exchange?: string;
+  currency?: string;
+  assetType?: string;
+  aliases?: AliasText[];
+};
+
+/**
+ * Checks every field of an instrument identity that can reach the shared catalogue: symbol, ISIN,
+ * and name (`checkInstrumentText`), CUSIP and FIGI by shape and check digit (compared upper-cased,
+ * as resolution stores them), exchange, currency, and asset type by their code shapes, and every
+ * alias that names the canonical identifiers or a catalogue broker (`aliasProblem`). An alias of
+ * a broker outside the catalogue never reaches a shared row (resolution drops it), so it is not
+ * checked here; a caller that must refuse it checks `aliasProblem` itself.
+ */
+export function checkInstrumentIdentity(identity: IdentityText): { ok: true } | { ok: false; reason: string } {
+  const text = checkInstrumentText({ symbol: identity.symbol, isin: identity.isin, name: identity.name });
+  if (!text.ok) return text;
+  const cusip = identity.cusip?.trim().toUpperCase() || undefined;
+  if (cusip !== undefined && !isCusip(cusip)) return { ok: false, reason: `The CUSIP "${cusip.slice(0, 40)}" is not a valid CUSIP (9 characters ending in a check digit that agrees)` };
+  const figi = identity.figi?.trim().toUpperCase() || undefined;
+  if (figi !== undefined && !isValidFigi(figi)) return { ok: false, reason: `The FIGI "${figi.slice(0, 40)}" is not a valid FIGI (12 characters ending in a check digit that agrees)` };
+  if (identity.exchange !== undefined && identity.exchange !== "" && !isExchangeCode(identity.exchange)) {
+    return { ok: false, reason: `The exchange "${identity.exchange.slice(0, 40)}" is not an exchange code (upper-case letters and digits)` };
+  }
+  if (identity.currency !== undefined && identity.currency !== "" && !isCurrencyCode(identity.currency)) {
+    return { ok: false, reason: `The currency "${identity.currency.slice(0, 40)}" is not a currency code (three upper-case letters)` };
+  }
+  if (identity.assetType !== undefined && identity.assetType !== "" && !isAssetType(identity.assetType)) {
+    return { ok: false, reason: `The asset type "${identity.assetType.slice(0, 40)}" is not an asset type (lower-case words)` };
+  }
+  for (const alias of identity.aliases ?? []) {
+    if (alias.source !== "canonical" && !isCatalogueInstitution(alias.source)) continue;
+    const problem = aliasProblem(alias);
+    if (problem) return { ok: false, reason: problem };
+  }
+  return { ok: true };
 }

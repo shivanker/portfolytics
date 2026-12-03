@@ -3,7 +3,7 @@ import { parse } from "csv-parse/sync";
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { Decimal } from "@/lib/decimal";
 import { MAX_FILE_LINES } from "@/lib/import/limits";
-import { checkInstrumentText, isInstrumentName, isTickerSymbol, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
+import { checkInstrumentText, isInstrumentName, isIsin, isTickerSymbol, MAX_INSTRUMENT_NAME_LENGTH } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -585,8 +585,15 @@ export function parseIbkrStatement(content: string, options: IbkrStatementOption
         aliases: aliasesOf(hint)
       };
     }
+    // A stock's or ETF's Security ID is its ISIN when it is one whose check digit agrees (WP22), so
+    // the catalogue can tell it is the share another broker's file names. A CUSIP or an empty cell
+    // leaves it known by its conid, as before; neither holds the row out. After an identifier change
+    // this is the newest conid's ISIN; the catalogue finds the instrument by its conid (see
+    // `findInstrumentByIdentity`).
+    const securityId = info?.isin?.trim().toUpperCase();
     return {
       symbol,
+      ...(securityId && isIsin(securityId) ? { isin: securityId } : {}),
       name: info?.description,
       exchange: info?.listingExchange,
       currency,

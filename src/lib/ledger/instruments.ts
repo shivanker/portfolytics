@@ -1,5 +1,5 @@
 import type { Instrument, Prisma, PrismaClient } from "@prisma/client";
-import { checkInstrumentText } from "@/lib/ledger/identifiers";
+import { checkInstrumentIdentity } from "@/lib/ledger/identifiers";
 import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 
@@ -26,6 +26,19 @@ export type InstrumentLookup =
 
 const strongIdentifierFields = ["isin", "cusip", "figi"] as const;
 type StrongIdentifierField = (typeof strongIdentifierFields)[number];
+
+/**
+ * Alias types that are a broker's own permanent id for one contract, never reused for another
+ * security: an Interactive Brokers contract id. Within its broker such an alias is authoritative
+ * (WP22): it names its instrument even when the identity's ISIN is new to the catalogue, it
+ * contradicts an ISIN or FIGI that names another instrument, and an instrument found only by a
+ * symbol that already holds a different one of these is a different security.
+ */
+const CONTRACT_ID_ALIAS_TYPES: ReadonlySet<string> = new Set(["conid"]);
+
+function isContractIdAlias(alias: InstrumentAliasInput) {
+  return alias.source !== "canonical" && CONTRACT_ID_ALIAS_TYPES.has(alias.aliasType);
+}
 
 function aliasKey(alias: InstrumentAliasInput) {
   return `${alias.source}\u0000${alias.aliasType}\u0000${alias.aliasValue}`;
@@ -111,6 +124,28 @@ function knownStrongValues(
   return values;
 }
 
+/**
+ * Finds the catalogue instrument an identity names, without writing. In order:
+ *
+ * - Two instruments named by the identity's strong identifiers (ISIN, CUSIP, FIGI), or by its
+ *   contract ids, are AMBIGUOUS.
+ * - A strong identifier and a contract id that name two different instruments are CONTRADICTORY:
+ *   the broker's own id says it is another instrument (WP22, review finding 1).
+ * - A strong identifier names the instrument. Failing that, a contract id names it (WP22): an ISIN
+ *   the catalogue does not know is attached when that instrument has none, and left off when it
+ *   has another (an identifier change the broker's contract spans; the catalogue is not changed).
+ * - A strong identifier nothing names, with no contract id that names anything, makes a new
+ *   instrument, unless a catalogue broker's own alias belongs to one (CONTRADICTORY).
+ * - Without strong identifiers, the weak aliases (symbol, broker ticker) name the instrument, unless
+ *   the identity carries a contract id and that instrument already holds a different contract id of
+ *   the same broker: then it is another security that reuses the ticker, and a new instrument
+ *   (WP22, review finding 2).
+ * - Strong identifiers that disagree with what the instrument already holds are CONTRADICTORY,
+ *   except on an instrument found by a contract id alone, where they are left off (above).
+ *
+ * `aliasesToAttach` on RESOLVED is every alias of the identity no instrument holds yet, less those
+ * left off.
+ */
 export async function findInstrumentByIdentity(
   prisma: DbClient,
   identity: InstrumentIdentity,
@@ -119,6 +154,8 @@ export async function findInstrumentByIdentity(
   const strongKeys = new Set(strongAliases.map(aliasKey));
   const aliases = instrumentAliases(identity);
   if (!aliases.length) return { status: "UNRESOLVED", aliasesToAttach: [] };
+  const contractAliases = aliases.filter(isContractIdAlias);
+  const contractKeys = new Set(contractAliases.map(aliasKey));
 
   const aliasMatches = await prisma.instrumentAlias.findMany({
     where: {
@@ -147,6 +184,9 @@ export async function findInstrumentByIdentity(
       .map((match) => match.instrumentId),
     ...scalarMatches.map((match) => match.id),
   ]);
+  const contractMatchedIds = new Set(
+    aliasMatches.filter((match) => contractKeys.has(aliasKey(match))).map((match) => match.instrumentId),
+  );
   const weakMatchedIds = new Set(
     aliasMatches
       .filter((match) => !strongKeys.has(aliasKey(match)))
@@ -156,21 +196,32 @@ export async function findInstrumentByIdentity(
   if (strongMatchedIds.size > 1) {
     return { status: "AMBIGUOUS", instrumentIds: [...strongMatchedIds] };
   }
+  if (contractMatchedIds.size > 1) {
+    return { status: "AMBIGUOUS", instrumentIds: [...contractMatchedIds] };
+  }
+  const strongMatch = [...strongMatchedIds][0];
+  const contractMatch = [...contractMatchedIds][0];
+  if (strongMatch && contractMatch && strongMatch !== contractMatch) {
+    return { status: "CONTRADICTORY", fields: [...new Set(contractAliases.map((alias) => alias.aliasType))] };
+  }
 
   const owned = new Set(aliasMatches.map(aliasKey));
   const unowned = () => aliases.filter((alias) => !owned.has(aliasKey(alias)));
 
   let instrumentId: string | undefined;
+  /** Found by a contract id alone: strong identifiers it already holds otherwise are left off, not a contradiction. */
+  let byContractOnly = false;
   if (strongAliases.length) {
-    instrumentId = [...strongMatchedIds][0];
+    instrumentId = strongMatch ?? contractMatch;
+    byContractOnly = !strongMatch && Boolean(contractMatch);
     if (!instrumentId) {
       // A strong identifier the catalogue does not know. A bare symbol held by another instrument
       // is no reason to refuse it: two instruments may share a ticker (two exchanges), and one
       // user's file must not decide what another user can import (review 2, finding 2). The new
       // instrument is created without the aliases another instrument holds, so a symbol-only file
       // still resolves to one row. A broker's own alias for another instrument (a catalogue broker's
-      // ticker or instrument id) still contradicts the identifier: that is the broker saying it is
-      // a different instrument, and it stays a conflict to review.
+      // ticker) still contradicts the identifier: that is the broker saying it is a different
+      // instrument, and it stays a conflict to review.
       const brokerOwned = aliasMatches.some((match) => !strongKeys.has(aliasKey(match)) && match.source !== "canonical");
       if (!brokerOwned) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
       return {
@@ -178,12 +229,28 @@ export async function findInstrumentByIdentity(
         fields: strongAliases.map((alias) => alias.aliasType),
       };
     }
+  } else if (contractMatch) {
+    instrumentId = contractMatch;
   } else {
     if (weakMatchedIds.size > 1) {
       return { status: "AMBIGUOUS", instrumentIds: [...weakMatchedIds] };
     }
     instrumentId = [...weakMatchedIds][0];
     if (!instrumentId) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
+    if (contractAliases.length) {
+      // None of the identity's contract ids belongs to any instrument (else `contractMatch`), so a
+      // contract id of the same broker on the instrument the symbol found is a different contract.
+      const otherContract = await prisma.instrumentAlias.findFirst({
+        where: {
+          instrumentId,
+          OR: [...new Map(contractAliases.map((alias) => [`${alias.source}\u0000${alias.aliasType}`, alias])).values()].map(
+            (alias) => ({ source: alias.source, aliasType: alias.aliasType }),
+          ),
+        },
+        select: { id: true },
+      });
+      if (otherContract) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
+    }
   }
 
   const instrument = await prisma.instrument.findUniqueOrThrow({
@@ -204,25 +271,19 @@ export async function findInstrumentByIdentity(
   const aliasOwner = new Map(
     aliasMatches.map((match) => [aliasKey(match), match.instrumentId]),
   );
-  const contradictoryFields = strongAliases.flatMap((alias) => {
+  const disagreeing = strongAliases.filter((alias) => {
     const field = alias.aliasType as StrongIdentifierField;
     const owner = aliasOwner.get(aliasKey(alias));
-    if (owner === instrumentId) return [];
-    const known = knownStrongValues(instrument, field);
-    return known.size && !known.has(normalizeStrongIdentifier(alias.aliasValue))
-      ? [field]
-      : [];
-  });
-  if (contradictoryFields.length) {
-    return { status: "CONTRADICTORY", fields: contradictoryFields };
-  }
-
-  const aliasesToAttach = aliases.filter((alias) => {
-    const owner = aliasOwner.get(aliasKey(alias));
     if (owner === instrumentId) return false;
-    if (owner) return false;
-    return strongKeys.has(aliasKey(alias)) || !strongAliases.length || strongMatchedIds.size === 1;
+    const known = knownStrongValues(instrument, field);
+    return known.size > 0 && !known.has(normalizeStrongIdentifier(alias.aliasValue));
   });
+  if (disagreeing.length && !byContractOnly) {
+    return { status: "CONTRADICTORY", fields: disagreeing.map((alias) => alias.aliasType) };
+  }
+  const leftOff = new Set(disagreeing.map(aliasKey));
+
+  const aliasesToAttach = aliases.filter((alias) => !aliasOwner.has(aliasKey(alias)) && !leftOff.has(aliasKey(alias)));
   return { status: "RESOLVED", instrumentId, aliasesToAttach };
 }
 
@@ -269,12 +330,22 @@ export function isRetryableInstrumentResolutionError(error: unknown) {
 }
 
 /**
- * The last check before anything reaches the shared catalogue: a symbol, ISIN, or name not of
- * its shape is refused (formats already hold such rows out; this covers every other caller).
+ * The last check before anything reaches the shared catalogue: every field of the identity that
+ * can be written there, and every alias, must be of its shape (`checkInstrumentIdentity`; formats
+ * already hold such rows out; this covers every other caller, and corrections and profiles).
  */
-function assertCatalogueText(identity: InstrumentIdentity) {
-  const checked = checkInstrumentText({ symbol: identity.symbol, isin: identity.isin, name: identity.name });
+function assertCatalogueIdentity(identity: InstrumentIdentity) {
+  const checked = checkInstrumentIdentity(identity);
   if (!checked.ok) throw Object.assign(new Error(`${checked.reason}, so it is not added to the instrument catalogue.`), { status: 400 });
+}
+
+function unfindableInstrumentError() {
+  return Object.assign(
+    new Error(
+      "The instrument names no identifier the catalogue could find it by again (a symbol, an ISIN, CUSIP, or FIGI, or a broker's alias), so it is not added to the instrument catalogue.",
+    ),
+    { status: 400 },
+  );
 }
 
 export async function resolveInstrument(
@@ -282,7 +353,7 @@ export async function resolveInstrument(
   identity: InstrumentIdentity | undefined,
 ): Promise<Instrument | null> {
   if (!identity) return null;
-  assertCatalogueText(identity);
+  assertCatalogueIdentity(identity);
 
   const initial = await findInstrumentByIdentity(prisma, identity);
   if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError();
@@ -303,6 +374,12 @@ export async function resolveInstrument(
     });
   }
 
+  // An instrument is only ever found again by a strong identifier column or an alias; without one,
+  // every later lookup would miss it and create it again (review finding 3).
+  const fresh = initial.aliasesToAttach;
+  const strongColumns = [identity.isin, identity.cusip, identity.figi].some((value) => normalizedStrongIdentifier(value));
+  if (!strongColumns && !fresh.length) throw unfindableInstrumentError();
+
   const candidate = await prisma.instrument.create({
     data: {
       name:
@@ -319,7 +396,6 @@ export async function resolveInstrument(
       assetType: identity.assetType,
     },
   });
-  const fresh = initial.aliasesToAttach;
   if (!fresh.length) return candidate;
 
   const inserted = await attachAliases(prisma, candidate.id, fresh);

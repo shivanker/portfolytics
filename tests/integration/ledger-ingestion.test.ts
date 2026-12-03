@@ -513,17 +513,17 @@ describe.sequential("ledger ingestion against Postgres", () => {
       ...fixtureTransaction,
       instrument: {
         ...fixtureTransaction.instrument!,
-        cusip: "123456789",
-        figi: "BBG000ORIGINAL"
+        cusip: "123456782",
+        figi: "BBG000RGNL02"
       }
     };
     const first = await stageImport({ vault: user.vault, canonical: [original] });
     await commitImportBatch(prisma, user.vault, first.id);
 
     for (const [field, value] of [
-      ["isin", "IE00DIFFERENT1"],
-      ["cusip", "987654321"],
-      ["figi", "BBG000DIFFERENT"]
+      ["isin", "IE00DIFFRNT8"],
+      ["cusip", "987654324"],
+      ["figi", "BBG000DFFRN0"]
     ] as const) {
       const contradictory = await stageImport({
         vault: user.vault,
@@ -550,9 +550,9 @@ describe.sequential("ledger ingestion against Postgres", () => {
       await prisma.instrumentAlias.count({
         where: {
           OR: [
-            { aliasType: "isin", aliasValue: "IE00DIFFERENT1" },
-            { aliasType: "cusip", aliasValue: "987654321" },
-            { aliasType: "figi", aliasValue: "BBG000DIFFERENT" }
+            { aliasType: "isin", aliasValue: "IE00DIFFRNT8" },
+            { aliasType: "cusip", aliasValue: "987654324" },
+            { aliasType: "figi", aliasValue: "BBG000DFFRN0" }
           ]
         }
       })
@@ -640,7 +640,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
         {
           ...fixtureTransaction,
           externalId: "anchored-enrichment",
-          instrument: { ...anchoredIdentity, figi: "BBG00ENRICHED" }
+          instrument: { ...anchoredIdentity, figi: "BBG000NRCHD9" }
         }
       ]
     });
@@ -650,7 +650,7 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(enrichedTransaction.instrumentId).not.toBe(weakTransaction.instrumentId);
     expect(
       await prisma.instrumentAlias.count({
-        where: { aliasType: "figi", aliasValue: "BBG00ENRICHED" }
+        where: { aliasType: "figi", aliasValue: "BBG000NRCHD9" }
       })
     ).toBe(1);
   });

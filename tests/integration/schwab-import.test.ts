@@ -76,7 +76,7 @@ const PROFILE: SchwabProfile = {
   account: { institutionSlug: "schwab", institutionName: "Charles Schwab", durableKey: "brokerage", name: "Schwab (synthetic)", accountType: "GIA", currency: "USD" },
   brokerageRef: "...111",
   awardsRef: "...222",
-  instruments: { ACME: { exchange: "NASDAQ", figi: "BBG00TEST001" }, WIDG: { exchange: "NYSE", name: "Widget Co" } },
+  instruments: { ACME: { exchange: "NASDAQ", figi: "BBG000TST004" }, WIDG: { exchange: "NYSE", name: "Widget Co" } },
   vestFairMarketValues: { "2013-06-25": "100.00" },
   // Award cash 4 - 0.60; brokerage 1000 - 500 + 510 + 10 - 1.50 + 1099.93 - 700 tax. ACME: 25.5
   // vested in the award account, 10 sold there, 5 sold in the brokerage account, 20 delivered.

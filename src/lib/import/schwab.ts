@@ -2,7 +2,7 @@ import { parse } from "csv-parse/sync";
 import { AccountType, TransactionSource, TransactionType } from "@prisma/client";
 import { z } from "zod";
 import { D, Decimal } from "@/lib/decimal";
-import { checkInstrumentText, isFigi } from "@/lib/ledger/identifiers";
+import { checkInstrumentText, isExchangeCode, isIsin, isValidFigi } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -53,7 +53,7 @@ export const SCHWAB_PROVIDER = "schwab-export";
 
 export type SchwabFile = "brokerage" | "awards";
 
-export type SchwabInstrumentHint = { exchange: string; figi?: string; name?: string };
+export type SchwabInstrumentHint = { exchange: string; figi?: string; isin?: string; name?: string };
 
 export type SchwabImportOptions = {
   account: CanonicalAccount;
@@ -206,8 +206,6 @@ function number(text: string | undefined, what: string): Decimal | null {
   return value;
 }
 
-/** An exchange code as it joins the symbol in a shared alias: letters and digits, at most 24 characters. */
-const EXCHANGE = /^(?=.{1,24}$)[A-Za-z0-9]+(?:[ ._-][A-Za-z0-9]+)*$/;
 
 /** Problems with the profile's instrument identities: they become shared catalogue rows and provider requests. */
 function identityProblems(instruments: Record<string, SchwabInstrumentHint>): string[] {
@@ -217,8 +215,9 @@ function identityProblems(instruments: Record<string, SchwabInstrumentHint>): st
     const checked = checkInstrumentText({ symbol, name: hint.name });
     if (!checked.ok) problems.push(`${label}: ${checked.reason}`);
     else if (checked.symbol !== symbol || checked.name !== hint.name) problems.push(`${label}: the symbol and name must not start or end with spaces`);
-    if (hint.figi !== undefined && !isFigi(hint.figi)) problems.push(`${label}: the FIGI "${hint.figi.slice(0, 40)}" is not twelve upper-case letters and digits`);
-    if (!EXCHANGE.test(hint.exchange)) problems.push(`${label}: the exchange "${hint.exchange.slice(0, 40)}" is not an exchange code (letters and digits)`);
+    if (hint.figi !== undefined && !isValidFigi(hint.figi)) problems.push(`${label}: the FIGI "${hint.figi.slice(0, 40)}" is not a FIGI (twelve upper-case letters and digits ending in a check digit that agrees)`);
+    if (hint.isin !== undefined && !isIsin(hint.isin)) problems.push(`${label}: the ISIN "${hint.isin.slice(0, 40)}" is not a valid ISIN (12 upper-case characters ending in a check digit that agrees)`);
+    if (!isExchangeCode(hint.exchange)) problems.push(`${label}: the exchange "${hint.exchange.slice(0, 40)}" is not an exchange code (upper-case letters and digits)`);
   }
   return problems;
 }
@@ -318,7 +317,7 @@ export function parseSchwabExports(files: { brokerage?: string; awards?: string 
       problems.push(`${what}: ${symbol || "(no symbol)"} has no identity in the profile`);
       return undefined;
     }
-    return { symbol, exchange: hint.exchange, figi: hint.figi, name: hint.name, currency };
+    return { symbol, exchange: hint.exchange, figi: hint.figi, isin: hint.isin, name: hint.name, currency };
   }
 
   function emitter(file: SchwabFile, hour: string) {
@@ -900,7 +899,9 @@ export const schwabProfileSchema = z
     awardsRef: z.string().min(1).optional(),
     instruments: z.record(
       z.string(),
-      z.object({ exchange: z.string().min(1), figi: z.string().min(1).optional(), name: z.string().min(1).optional() }).strict()
+      z
+        .object({ exchange: z.string().min(1), figi: z.string().min(1).optional(), isin: z.string().min(1).optional(), name: z.string().min(1).optional() })
+        .strict()
     ),
     vestFairMarketValues: z.record(day, amount).optional(),
     externalJournals: z.record(z.string(), z.string().min(1)).optional(),

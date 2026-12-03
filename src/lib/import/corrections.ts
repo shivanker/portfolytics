@@ -1,6 +1,7 @@
 import { TransactionSource, TransactionType } from "@prisma/client";
 import { z } from "zod";
 import { zIsoDateTime } from "@/lib/zod-compat";
+import { aliasProblem, checkInstrumentIdentity } from "@/lib/ledger/identifiers";
 import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
 
 /**
@@ -75,6 +76,17 @@ export const correctionFileSchema = z
 
 export type CorrectionFile = z.infer<typeof correctionFileSchema>;
 
+/** Why a correction's instrument identity cannot reach the catalogue, or null. */
+function instrumentProblem(instrument: NonNullable<CorrectionFile["rows"][number]["instrument"]>): string | null {
+  const checked = checkInstrumentIdentity(instrument);
+  if (!checked.ok) return checked.reason;
+  for (const alias of instrument.aliases ?? []) {
+    const problem = aliasProblem(alias);
+    if (problem) return problem;
+  }
+  return null;
+}
+
 export function parseCorrectionFile(content: string): {
   file: CorrectionFile;
   transactions: CanonicalTransaction[];
@@ -87,6 +99,14 @@ export function parseCorrectionFile(content: string): {
       throw new Error(`Duplicate correction externalId: ${row.externalId}`);
     }
     seen.add(row.externalId);
+    if (row.instrument) {
+      // The whole identity is checked before any row is classified, so a check run and a commit
+      // refuse the same file: every field the catalogue would store, and every alias, which must
+      // name a catalogue broker (a correction is written by hand; an alias the catalogue would
+      // drop is a mistake, not something to ignore).
+      const problem = instrumentProblem(row.instrument);
+      if (problem) throw new Error(`Correction ${row.externalId}: ${problem}`);
+    }
   }
 
   const account: CanonicalAccount = {
