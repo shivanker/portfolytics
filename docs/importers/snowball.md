@@ -36,6 +36,10 @@ It is weaker evidence than a broker statement, and the importer is built around 
   converted or taken as pounds. A blank `FeeCurrency` is the trade's currency, as Snowball's
   import format defines it ([help.snowball-analytics.com/import-custom](https://help.snowball-analytics.com/import-custom));
   a fee in any other currency is refused.
+- **Fees stated, if only as 0.** The same format marks `FeeTax` as required and gives a blank no
+  meaning, so a `BUY`, `SELL`, or `DIVIDEND` with a blank `FeeTax` stops the file rather than being
+  read as zero. Rows whose fee writes nothing (cash rows, custom prices and settings) may leave it
+  blank.
 - **Dividends on shares it never bought.** A dividend on a listing the file has no purchase of
   on an earlier day is held out (`DIVIDEND_WITHOUT_HOLDING`) unless the profile keeps them. A
   purchase on the dividend's own day does not count, whichever the file lists first: the shares
@@ -190,16 +194,23 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
   real, and `internalCash` is only on a pension.
 - **The file reads.** Known events only; `YYYY-MM-DD HH:MM:SS` dates that are real days and
   times; currency codes, with pence refused; plain decimals of at most twelve places; a positive
-  price and quantity on every trade and a positive ratio on every split; fees that are not
-  negative and are in the trade's currency; a sale whose proceeds after fees are positive; an
-  exchange that is an exchange code (upper-case letters and digits, at most 24 characters); and
-  instrument identities of the shapes `src/lib/ledger/identifiers.ts` requires (an ISIN's check
-  digit must agree, a symbol must be a ticker, a name a security name). The values checked are
+  price and quantity on every trade and a positive ratio on every split; fees that are stated, not
+  negative, and in the trade's currency; a purchase whose cost, rounded to the penny, is more than
+  nothing, and a sale whose proceeds after fees are; and instrument identities as the shared
+  catalogue's own write check (`checkInstrumentIdentity` in `src/lib/ledger/identifiers.ts`)
+  accepts them: an ISIN's check digit must agree, a symbol must be a ticker, a name a security
+  name, and an exchange an exchange code (upper-case letters and digits in parts joined by `.`,
+  `-`, or `_`, at most 24 characters). An exchange with a space, such as `NYSE ARCA`, is refused
+  here, offline, rather than when the commit would create the instrument: write it as the
+  catalogue does (`NYSEARCA`) in the export. The exchange is part of a row's identity, so keep the
+  spelling once rows are loaded. The values checked are
   the values passed on, trimmed as checked. Line numbers in messages are the file's physical
   lines, counting blank lines and notes that span lines. Nothing is repaired.
 - **Every figure can be stored exactly.** Each amount, quantity, price, fee, and tax the rows
   would carry, including a split's added shares, has at most twelve decimal places and fewer than
   twenty-five integer digits (`src/lib/import/storable.ts`), checked before anything is stored.
+  Products (a purchase's cost, a sale's proceeds, a split's added shares) are computed exactly,
+  at enough precision for both cells, before they are checked or rounded to the penny.
 - **The internal cash fits.** Every switch balances and every named trade is in the file; no sale
   above `chargeSalesUpTo` is outside a switch.
 - **No cash is left** in any currency: the rows' amounts sum to zero per currency.
@@ -207,6 +218,24 @@ The loader refuses to go further (and with `--commit` writes nothing) unless all
   the period agree with the account's other sources; no Snowball row of an earlier run would be
   left standing; every instrument resolves to one catalogue instrument or none; and no row
   conflicts with a stored one.
+
+## Known limits
+
+- **A day that gains a row can move its other rows' times.** A row's slot is its place among all
+  the rows of its day in the fixed order above, held-out rows included. A newer export that adds a
+  row to a day already loaded, sorting before some of that day's rows (an earlier printed time, an
+  event ranked earlier, or smaller facts), moves those rows' slots: their ids stay the same, but
+  their times differ from the stored ones, and the run reports them as conflicts and writes
+  nothing. Roll back the batch that loaded that day and load the newer export whole. Deriving a
+  row's time from its own event alone would give loaded rows new times, so it waits for a
+  deliberate re-load.
+- **One export per account.** The loader refuses a second Snowball export into an account that
+  already holds Snowball rows of another export: every Snowball row of the account that this run
+  would not write is taken to be stale (a moved cutoff, a changed cash rule, a corrected export).
+  The rows carry no mark of which export they came from, and a row's identity is the account and
+  the row's own facts, so two exports with an identical trade on the same day would give it one
+  identity and load it once. Splitting the exports into two accounts (two `durableKey`s) works
+  today; loading two into one account needs export-scoped identities.
 
 ## What is stored
 
