@@ -49,6 +49,16 @@ describe("correction files", () => {
     expect(() => parseCorrectionFile(withRow({ note: "typo field" }))).toThrow();
   });
 
+  it("refuses a figure the ledger would round on storing it, before anything is stored", () => {
+    const withRow = (row: Record<string, unknown>) => JSON.stringify({ ...base, rows: [{ ...base.rows[0], ...row }] });
+    // Twelve decimal places are stored exactly; a thirteenth would be rounded away.
+    expect(parseCorrectionFile(withRow({ amount: "0.000000000001" })).transactions[0].amount).toBe("0.000000000001");
+    expect(() => parseCorrectionFile(withRow({ amount: "0.0000000000001" }))).toThrow(
+      "Correction figures the ledger cannot store exactly: correction:split:NVDA:2024-06-10: its amount has more than 12 decimal places, which the ledger cannot store exactly"
+    );
+    expect(() => parseCorrectionFile(withRow({ quantity: "1000000000000000000000000" }))).toThrow(/its quantity has more than 24 integer digits/);
+  });
+
   it("rejects a file that repeats a correction id", () => {
     const doubled = JSON.stringify({ ...base, rows: [base.rows[0], base.rows[0]] });
     expect(() => parseCorrectionFile(doubled)).toThrow(/Duplicate correction externalId/);
