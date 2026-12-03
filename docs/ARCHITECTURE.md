@@ -99,15 +99,24 @@ found as the importers' identity lookup finds it (the instrument's field or a ca
 among the instruments the user has traded or evidenced. A broker snapshot file
 (`src/lib/ledger/broker-snapshot-file.ts`, `scripts/record-broker-snapshot.ts`) is checked
 offline against the same size limit and schema, and compared with the account's holdings and
-cash from its rows traded up to the file's `asOf`. Reconciliation itself still compares the
-newest complete sets with the ledger's present holdings. Parse and validation failures remain auditable `FAILED` raw
+cash from its rows traded up to the end of the `asOf` day (UTC). Reconciliation compares each
+set the same way (below). Parse and validation failures remain auditable `FAILED` raw
 occurrences; normalized sets are written only after validation. The reconciliation form
 exposes independent completeness controls, including explicit empty domains.
 
 Reconciliation chooses the newest complete position set and newest complete cash set
-independently for each account. Keys omitted from a selected complete set compare against
-broker zero; a ledger domain with no complete broker set is `STALE`, not implicitly empty
-or matched. Each reconciliation item stores the exact set that supplied its evidence.
+independently for each account. Each set is compared with the ledger as the broker saw it: the
+account replayed through its rows dated up to the end of the set's `asOf` day (UTC), per domain,
+since positions and cash can come from sets of different dates. The day, not the instant: a row
+from a source that gives only a date carries a nominal time of day, and the broker's report
+already shows it. So a row dated after the evidence is not a difference, and a later row cannot
+hide a difference on the evidence's day. Evidence without a usable date (not a real instant, or
+a day after today's in UTC) is compared with the present ledger. Each evidence item records
+which ledger it was compared with (`ledgerThrough`: the UTC day, or null for the present
+ledger), and the page shows it. Keys omitted from a selected complete set compare against
+broker zero; a ledger domain with no complete broker set is `STALE` (against the present
+ledger), not implicitly empty or matched. Each reconciliation item stores the exact set that
+supplied its evidence.
 
 ## Ingestion Flow
 
@@ -474,7 +483,7 @@ client or transaction; callers never see ciphertext.
 | `ImportRow` (`import-batches.ts`) | id, batch id, row number, disposition, transaction link, createdAt | canonical row, errors, dedupe key (`payload`; bound to the batch owner) | | batch id, row number, disposition |
 | `Transaction` (`transactions.ts`) | id, userId, accountId, batch and payload ids, source, type, tradeDate, timestamps | instrument id, currency, quantity, price, the price's currency (only when not the row's), amount, fees, taxes, FX rate, settle date, external id, description, metadata, dedupe key (`payload`) | `importIdentity` (unique per user and account), `instrumentIndex` | accountId, type, tradeDate, source; both indexes recomputed |
 | `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
-| `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence (`payload`) | | status, asOf |
+| `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence and the day the ledger was taken as of (`payload`) | | status, asOf |
 | `UserInstrumentClassification` (`classifications.ts`) | id, userId, updatedAt (the editor's version) | instrument id and the five override fields (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
 | `TransferDecision` (`transfer-decisions.ts`) | id, userId, kind (`LINK` or `DISMISSAL`), createdAt | for each end, the row's account id and dedupe key and the trade date, currency, and amount it had when the decision was made; a copy of the kind (`payload`) | a link: `outEndIndex` and `inEndIndex` (each unique per user); a dismissal: `pairIndex` (unique per user) | kind; every index is recomputed from the sealed names |
 | `ValuationSnapshot` (`valuation-snapshots.ts`) | userId, buildId, engineVersion, build and compute times, the build lease, lastFailedAt | base currency, time zone, date range (`meta`); the three blobs (`summary`, `accountDays`, `positionDays`), each its own column, bound to the build id | `inputsHash`: the keyed inputs fingerprint | engineVersion and inputsHash (in `meta`; a build without the inputsHash copy reads as stale) |
@@ -985,7 +994,11 @@ compares stored and fresh builds byte for byte. The request's view opens each bl
 use.
 
 **Building.** The fingerprint is checked first (`SKIPPED_UNCHANGED` when it matches, unless
-forced). The build then takes the user's lease in one statement (an insert or a conditional
+forced). Its read also gives the settings (base currency and time zone) and so the valuation
+date: the engine computes under exactly those settings and the build stores them as its
+metadata (`readValuationFingerprint`), so a settings change while a build runs, even one changed
+back before it ends, never leaves one currency's figures under another's metadata with a
+matching fingerprint; at worst the stored build is stale and is rebuilt. The build then takes the user's lease in one statement (an insert or a conditional
 update of the row); a concurrent build answers `BUSY`, and a lease older than 15 minutes is
 taken over. Inputs are loaded, computed, and encoded outside any transaction, and the new build
 is stored and the lease released in one statement that checks the lease is still held, so
@@ -1062,19 +1075,28 @@ Moving money from one of the user's accounts to another is a `WITHDRAWAL` in one
 accounts are shown together. The ledger rows are never changed; the user links the pair, and the
 analytics leave a linked pair out of money in and out when both accounts are in scope.
 
-**Detection** (`src/lib/ledger/transfer-links.ts`, pure). A suggested pair is a withdrawal and a
-deposit of the same amount in the same currency in two different accounts, the deposit dated
+**Detection** (`src/lib/ledger/transfer-links.ts`, pure). Two rows are compared by the cash each
+moved as its account settles it (`settledCash` with the row's account, as the ledger stepper and
+the valuation count it: `CashRow.settled`), not by the amount and currency the row states, since a
+row carrying a broker's rate can settle in its account's currency. A suggested pair is a
+withdrawal and a deposit that settled the same amount in the same currency in two different
+accounts, the deposit dated
 from the withdrawal's day to `TRANSFER_SUGGESTION_MAX_DAYS` (4) days after it, in the user's
 time zone. Every candidate is counted; when a row has several, each is shown with how many others
 share a row, and one is marked preferred by a one-to-one matching (withdrawals oldest first,
 each taking the oldest free deposit), so equal amounts sent in a row pair up in order. The count
 to review is the number of preferred pairs. Rows that are an end of a recorded link are not
 suggested, and neither is a pair the user dismissed (either of its rows may pair with another).
-`findTransferPairs` indexes deposits by currency, amount, and day, so each withdrawal finds its
-candidates by lookup; it counts the candidates by binary search without building them, keeps at
-most `limit` of them (`TRANSFER_SUGGESTION_LIMIT`, 500, by default), and can keep only the
-preferred ones. A unit test holds 3,000 withdrawals and 3,000 deposits of one amount (nine
-million candidates) to under five seconds.
+`findTransferPairs` indexes deposits by settled currency, amount, and day, so each withdrawal finds
+its candidates by lookup; it counts the candidates by binary search without building them, keeps
+at most `limit` of them (`TRANSFER_SUGGESTION_LIMIT`, 500, by default), and can keep only the
+preferred ones. The matching finds each withdrawal's deposit in a segment tree of the free
+deposits that skips taken ones and those in the withdrawal's own account together
+(`FreeDeposits`), and listing skips each run of same-account deposits at once, so no step rescans
+an account's deposits per withdrawal. Unit tests hold 3,000 withdrawals and 3,000 deposits of one
+amount (nine million candidates) to under five seconds, and 30,000 withdrawals from an account
+beside 30,000 deposits into it to under ten (a walk of the window took about a minute); a randomised test compares every result with the
+quadratic definition.
 
 **Decisions** (`TransferDecision`, `src/lib/vault/repos/transfer-decisions.ts`). A `LINK` says the
 two rows are one movement; a `DISMISSAL` says a suggested pair is not one. A row is named by its
@@ -1090,9 +1112,22 @@ re-imports. The database enforces:
 - a pair is dismissed once (a unique `pairIndex`); a check constraint ties the indexes to the
   kind.
 
+The end rows are not trusted to be whole: the migration that added them backfilled them once,
+but it ran before the code that writes them went live, so the release it replaced could still
+record a link without them, and where two existing links shared a row only one could hold it.
+So every writer first brings them up to date inside its transaction, after the account lock and
+its unlinks and before its inserts (`ensureTransferLinkEnds`, one statement over plaintext
+indexes): every row a link names is reserved for the oldest link naming it, in either role. A
+link stored without end rows gets them; where two stored links share a row the older holds it,
+exactly as the review treats them (the newer is not applied, `ROW_IN_ANOTHER_LINK`, until one is
+unlinked); and when the link holding a row is unlinked the next oldest link naming it takes it.
+A pair that holds both a link and a dismissal (stored before one decision per pair was kept) is
+reported on the link and not applied (`LINK_AND_DISMISSAL`); unlinking it leaves the dismissal,
+and unlinking and approving it in one request leaves the link.
+
 `recordTransferDecisions` takes row ids only. It reads each row for the user, locks the rows'
 accounts (`lockTransferAccounts`: `FOR NO KEY UPDATE`, in id order), reads the rows again, checks
-each pair (`transferPairProblem`), and records the request's unlinks, links, and dismissals in one
+each pair (`transferPairProblem`, on the settled legs), and records the request's unlinks, links, and dismissals in one
 transaction, all or none. A refused pair is 409; another user's row, or an account deleted while
 the request ran, is 404. The lock conflicts with deleting the account, so a decision is never
 recorded for an account being deleted, and it serialises two requests about the same pair. There
@@ -1104,7 +1139,9 @@ found by decrypting); deleting the user cascades.
 **At every build** (`loadValuationInputs`), the user's decisions are checked against the ledger
 (`reviewTransfers`): a link applies only when both rows are present and still one movement;
 otherwise it is ignored and its reason kept (a row rolled back, a row corrected to another type
-or amount, a row in another link). The decisions are a fingerprint input (their count and a
+or amount, a row in another link, a pair also dismissed, or rows that state the same money but
+settled different cash, `SETTLEMENT_DIFFERS`: a conversion the transfer model cannot represent,
+since the engine removes each leg's own settled cash and carries the out leg's in transit). The decisions are a fingerprint input (their count and a
 digest of their ids, `transferDecisionDigest`). The build stores the fingerprint with the digest
 of the decisions it actually loaded, not of those it saw when it began, so a decision recorded or
 deleted while the build ran leaves the stored build stale and the next rebuild picks it up.
@@ -1115,7 +1152,7 @@ legs fall on different days, the money's value in base currency on each day it t
 day's rate (`transit`). A leg the engine could not value leaves the link not applied
 (`NOT_VALUED`). The snapshot summary stores the applied legs and the transfer summary: the links
 not applied and why, the suggested pairs (at most 500), and the count to review. Format 2 of the
-snapshot carries them; a format 1 summary reads as having none, and the engine version (8) makes
+snapshot carries them; a format 1 summary reads as having none, and the engine version (9) makes
 an older build stale so it is rebuilt rather than misread.
 
 **In the analytics** (`applyOwnTransfers` in `src/lib/analytics/services/load.ts`), a link
@@ -1149,13 +1186,18 @@ is computed fresh from the ledger and the decisions in the request
 (`src/lib/ledger/transfer-section.ts`), and the stored build says which links its figures apply
 (`readStoredTransfers`):
 
-- **Applied**: its rows are still one movement and the stored build applied it.
+- **Applied**: its rows are still one movement and the stored build applied it to these very legs
+  (the same accounts, days, and settled currency and amount). A build that applied the link to
+  other money (a rollback and re-import that kept the rows' names and changed both amounts) does
+  not make it applied: it shows as pending until a build includes the legs as they are.
 - **Not applied**, with the reason: its rows are no longer one movement, or the build could not
   value it.
-- **Recorded, valuation pending**: its rows match, but the stored build was made without it.
+- **Recorded, valuation pending**: its rows match, but the stored build was made without it, or
+  applied it to other legs.
 - **Recorded; the valuation is unavailable**: there is no stored build, or it could not be read.
 
-A link whose rows now disagree shows each row's own amount and currency. Lists stop at 500 rows
+A link whose rows now disagree shows each row's own amount and currency. Links and suggestions
+have separate limits (`linkLimit`, `suggestionLimit`), each 500 on the page
 (`TRANSFER_SECTION_MAX_ROWS`); the counts stay exact.
 
 `POST /api/transfers` records `{ approve, dismiss, unlink }` (at most 100 of each, a 64 KiB body)
@@ -1169,7 +1211,8 @@ accounts to review", linking to the section; the count is read from the stored b
 travels in a URL.
 
 `scripts/transfer-links.ts` does the same from the host (checks only, unless `--commit`): `list`
-prints every link with its status; `suggest` prints the first 500 suggestions and the counts, and
+prints every link with its status and lists no suggestion (their counts are still printed, from
+the index); `suggest` prints the first 500 suggestions and the counts, and
 with `--commit` links every preferred pair, a hundred per transaction
 (`linkPreferredTransfers`), then rebuilds once; `unlink` finds the link by id for the user
 (`getTransferLink`). A usage mistake, a failed unlock, or a refusal with a 4xx status prints its
