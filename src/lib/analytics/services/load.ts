@@ -289,7 +289,7 @@ export type ScopeTransfer = {
 
 /**
  * Removes transfers between accounts that are both in a combined series from its money in and
- * out (owner's ruling, 2026-12-03). Each account's own rows keep the withdrawal and the
+ * out. Each account's own rows keep the withdrawal and the
  * deposit: for one account alone the money did leave or arrive. In the combined rows:
  *
  * - the out leg comes off `grossOut` and the in leg off `grossIn`, and `flow` loses both, so

@@ -4,7 +4,7 @@
  *
  * Moving money from one of the user's accounts to another is a WITHDRAWAL in the first and a
  * DEPOSIT in the second, and each is right for its own account. With both accounts in view it is
- * neither money in nor money out (owner's ruling, 2026-12-03). The user records that two ledger
+ * neither money in nor money out. The user records that two ledger
  * rows are the two ends of one movement (a link, `src/lib/vault/repos/transfer-decisions.ts`);
  * no ledger row changes. The valuation reports each applied link's legs and the analytics leave
  * the pair out of deposits and withdrawals when both accounts are in scope
