@@ -68,7 +68,7 @@ describe("Snowball exports for accounts without a cash record", () => {
 
   it("holds out a dividend on an instrument the file never recorded buying", () => {
     const result = parse(
-      '"DIVIDEND","2021-12-28 00:00:00","VOO","0","130.66","USD","0","NYSE ARCA","","False",""',
+      '"DIVIDEND","2021-12-28 00:00:00","VOO","0","130.66","USD","0","NYSEARCA","","False",""',
       '"BUY","2023-05-03 00:00:00","AAPL","165.1","30","USD","0","NASDAQ","","False",""',
       '"SELL","2025-09-05 00:00:00","AAPL","240","30","USD","0","NASDAQ","","False",""',
       '"DIVIDEND","2025-11-13 00:00:00","AAPL","0","7.8","USD","0","NASDAQ","","False",""'
@@ -83,7 +83,7 @@ describe("Snowball exports for accounts without a cash record", () => {
 
   it("keeps such a dividend when the profile says to, without changing any other row", () => {
     const rows = [
-      '"DIVIDEND","2021-03-30 00:00:00","SYNA","0","41.20","USD","0","NYSE ARCA","","False",""',
+      '"DIVIDEND","2021-03-30 00:00:00","SYNA","0","41.20","USD","0","NYSEARCA","","False",""',
       '"DIVIDEND","2023-04-12 00:00:00","SYNB","0","12.34","USD","0","NASDAQ","","False",""',
       '"BUY","2023-04-12 00:00:00","SYNC","50.5","20","USD","0","NASDAQ","","False",""',
       '"DIVIDEND","2025-10-20 00:00:00","SYNC","0","3.3","USD","0","NASDAQ","","False",""'
@@ -419,7 +419,7 @@ describe("Snowball exports for accounts without a cash record", () => {
     });
 
     it("refuses an exchange cell that is not an exchange code, and passes on a profile name exactly as checked", () => {
-      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "1", "1", "USD", "0", "bought in the app"))).toThrow(/Line 2: Exchange "bought in the app" is not an exchange code/);
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "1", "1", "USD", "0", "bought in the app"))).toThrow(/Line 2: The exchange "bought in the app" is not an exchange code/);
       const named = parseSnowballExport(csv(row("BUY", "2024-01-02", "MSFT", "1", "1")), { account, instruments: { MSFT: { name: " Synthetic Software Corp \t" } } });
       expect(named.transactions[1].instrument).toMatchObject({ symbol: "MSFT", name: "Synthetic Software Corp", exchange: "NASDAQ" });
     });
@@ -435,6 +435,40 @@ describe("Snowball exports for accounts without a cash record", () => {
         /Line 3: SELL leaves no positive proceeds after its fee \(-2\)/
       );
       expect(() => parse(row("BUY", "2024-01-02", "MSFT", "10", "1"), row("SELL", "2024-01-03", "MSFT", "0.001", "1", "USD", "0"))).toThrow(/no positive proceeds/);
+    });
+
+    it("refuses a purchase whose cost rounds to nothing, as it refuses such a sale", () => {
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "1", "0.001"))).toThrow(
+        /Line 2: BUY costs 0\.00 once rounded to the penny; a purchase that costs nothing would add a holding with no cost/
+      );
+      // Half a penny rounds up to a penny, which is a cost.
+      expect(parse(row("BUY", "2024-01-02", "MSFT", "1", "0.005")).transactions.map((tx) => tx.amount)).toEqual(["0.01", "-0.01"]);
+    });
+
+    it("refuses a trade or dividend with a blank FeeTax, which the format requires, and still reads 0", () => {
+      const blank = (event: string, date: string, price: string, quantity: string) => `"${event}","${date} 00:00:00","MSFT","${price}","${quantity}","USD","","NASDAQ","","False",""`;
+      expect(() => parse(blank("BUY", "2024-01-02", "10", "1"))).toThrow(/Line 2: BUY has a blank FeeTax; Snowball's format requires it/);
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "10", "1"), blank("SELL", "2024-01-03", "10", "1"))).toThrow(/Line 3: SELL has a blank FeeTax/);
+      expect(() => parse(row("BUY", "2024-01-02", "MSFT", "10", "1"), blank("DIVIDEND", "2024-02-01", "0", "1.5"))).toThrow(/Line 3: DIVIDEND has a blank FeeTax/);
+      // Rows whose fee writes nothing may leave it blank.
+      const cash = `"CASH_IN","2024-01-02 00:00:00","USD","1","100","USD","","","","False",""`;
+      expect(parse(cash).heldOut.map((held) => held.reason)).toEqual(["CASH_ROW"]);
+    });
+
+    it("refuses, offline, an exchange the instrument catalogue would refuse at commit", () => {
+      expect(() => parse(row("BUY", "2024-01-02", "SYNV", "10", "1", "USD", "0", "NYSE ARCA"))).toThrow(/Line 2: The exchange "NYSE ARCA" is not an exchange code/);
+      const offline = checkSnowballExport({ filename: "arca.csv", content: csv(row("BUY", "2024-01-02", "SYNV", "10", "1", "USD", "0", "NYSE ARCA")) }, snowballProfileSchema.parse({ account: { ...account, institutionName: "Schwab", accountType: "GIA" } }));
+      expect(offline.problems).toEqual([expect.stringMatching(/^arca\.csv: Line 2: The exchange "NYSE ARCA" is not an exchange code/)]);
+      expect(parse(row("BUY", "2024-01-02", "SYNV", "10", "1", "USD", "0", "NYSEARCA")).transactions[1].instrument).toMatchObject({ exchange: "NYSEARCA" });
+    });
+
+    it("computes a split's added shares exactly before checking that the ledger can store them", () => {
+      // 10^23 + 10^-12 shares, then a ratio of 2 + 10^-12: the shares added have a digit in the
+      // twenty-fourth decimal place, which forty significant digits would round away.
+      const held = "100000000000000000000000.000000000001";
+      expect(() =>
+        parse(row("BUY", "2024-01-02", "SYNX", "0.000000000001", held), `"SPLIT","2024-02-01 03:00:00","SYNX","2.000000000001","0","USD","0","NASDAQ","","",""`)
+      ).toThrow(/Line 3: the split of SYNX adds 100000000000100000000000\.000000000001000000000001 shares, which has more than 12 decimal places/);
     });
 
     it("refuses a figure, or a split's shares, that the ledger cannot store exactly", () => {
