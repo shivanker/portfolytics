@@ -14,7 +14,7 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { accountIdentityIndex } from "@/lib/vault/indexes";
 import { reconciliationItemCounts, removeAccountFromRuns } from "@/lib/vault/repos/reconciliation-runs";
-import { deleteTransferDecisionsOfAccount } from "@/lib/vault/repos/transfer-decisions";
+import { deleteTransferDecisionsOfAccount, lockUserTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 import { checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
 
 export type VaultAccount = {
@@ -171,6 +171,9 @@ export async function upsertImportedAccount(db: Prisma.TransactionClient, vault:
  */
 export async function setAccountType(db: Db, vault: VaultContext, id: string, accountType: AccountType): Promise<boolean> {
   const run = async (tx: Prisma.TransactionClient) => {
+    // The user's decision lock before the account's, in the order every decision writer takes
+    // them: the cleanup below deletes decisions and their end rows.
+    await lockUserTransferDecisions(tx, vault);
     const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT id FROM "Account" WHERE id = ${id} AND "userId" = ${vault.userId} FOR UPDATE`);
     if (locked.length !== 1) return false;
     const current = await getAccount(tx, vault, id);
@@ -201,6 +204,9 @@ export async function accountAggregates(db: Db, owner: { userId: string }): Prom
  */
 export async function deleteAccountIfEmpty(db: Db, vault: VaultContext, id: string): Promise<boolean> {
   const run = async (tx: Prisma.TransactionClient) => {
+    // The user's decision lock before the account's, in the order every decision writer takes
+    // them: the cleanup below deletes decisions and their end rows.
+    await lockUserTransferDecisions(tx, vault);
     const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT id FROM "Account" WHERE id = ${id} AND "userId" = ${vault.userId} FOR UPDATE`);
     if (locked.length !== 1) return false;
     if ((await reconciliationItemCounts(tx, vault, id)).evidenced > 0) return false;

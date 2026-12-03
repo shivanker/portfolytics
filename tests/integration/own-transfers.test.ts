@@ -743,4 +743,82 @@ describe.sequential("transfer decisions under change and concurrency, against Po
     const other = await seed();
     expect(await getTransferLink(prisma, other.vault, all.links[0].id)).toBeNull();
   }, 120_000);
+
+  it("runs two unlink-only requests of one user one after the other, never into a deadlock", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "transfers-unlink@example.test" });
+    const [a, b] = await brokerAccounts(vault, "transfer-broker", ["Unlink A", "Unlink B"], "GBP");
+    const ids = await seedCash(vault, [
+      [a, "2024-01-03", "-100", "GBP", null],
+      [b, "2024-01-04", "100", "GBP", null],
+      [a, "2024-01-05", "-200", "GBP", null],
+      [b, "2024-01-06", "200", "GBP", null]
+    ]);
+    await recordTransferDecisions(prisma, vault, {
+      approve: [
+        { outTransactionId: ids[0], inTransactionId: ids[1] },
+        { outTransactionId: ids[2], inTransactionId: ids[3] }
+      ],
+      dismiss: [],
+      unlink: []
+    });
+    const [first, second] = (await listTransferDecisions(prisma, vault)).map((d) => d.id);
+    expect(await prisma.transferLinkEnd.count({ where: { userId: vault.userId } })).toBe(4);
+
+    // The first request has deleted its link and not yet repaired the end rows when the second
+    // starts; the first goes on only once the second waits on a lock.
+    let other: Promise<unknown> | null = null;
+    const one = recordTransferDecisions(prisma, vault, { approve: [], dismiss: [], unlink: [first] }, {
+      afterUnlink: async () => {
+        other = recordTransferDecisions(prisma, vault, { approve: [], dismiss: [], unlink: [second] });
+        other.catch(() => undefined);
+        await waitForLockWait();
+      }
+    });
+    const settled = await Promise.allSettled([one, (async () => {
+      while (!other) await new Promise((resolve) => setTimeout(resolve, 10));
+      return other;
+    })()]);
+    expect(settled.map((r) => (r.status === "rejected" ? String((r.reason as Error).message).slice(0, 200) : r.status))).toEqual(["fulfilled", "fulfilled"]);
+    expect(await listTransferDecisions(prisma, vault)).toEqual([]);
+    expect(await prisma.transferLinkEnd.count({ where: { userId: vault.userId } })).toBe(0);
+  });
 });
+
+/** Accounts at one institution (created if missing), in the order named. */
+async function brokerAccounts(vault: VaultContext, slug: string, names: string[], currency: string) {
+  await prisma.institution.upsert({ where: { slug }, create: { slug, name: `Institution ${slug}` }, update: {} });
+  const accounts = [];
+  for (const name of names) accounts.push((await seedAccount(prisma, vault, { institutionSlug: slug, name, currency, accountType: AccountType.GIA, durableKey: `${slug}:${name}` })).id);
+  return accounts;
+}
+
+let cashSeeds = 0;
+/** Cash rows (account, day, signed amount, currency, broker's rate or null); returns their ids. */
+async function seedCash(vault: VaultContext, rows: Array<[string, string, string, string, string | null]>) {
+  const ids: string[] = [];
+  for (const [accountId, day, amount, currency, fxRate] of rows) {
+    cashSeeds += 1;
+    const created = await seedTransaction(prisma, vault, {
+      accountId,
+      source: TransactionSource.MANUAL,
+      type: amount.startsWith("-") ? TransactionType.WITHDRAWAL : TransactionType.DEPOSIT,
+      tradeDate: new Date(`${day}T12:00:00.000Z`),
+      currency,
+      amount,
+      fxRate,
+      dedupKey: `cash-${cashSeeds}`
+    });
+    ids.push(created.id);
+  }
+  return ids;
+}
+
+/** Waits until a session of this database waits on a lock (or gives up after ten seconds). */
+async function waitForLockWait() {
+  for (let i = 0; i < 200; i++) {
+    const [row] = await prisma.$queryRaw<Array<{ waiting: number }>>`
+      SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    if (row.waiting > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}

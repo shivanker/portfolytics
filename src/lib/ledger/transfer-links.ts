@@ -31,6 +31,7 @@ import {
   insertTransferDismissals,
   insertTransferLinks,
   lockTransferAccounts,
+  lockUserTransferDecisions,
   type TransferEnd,
   type TransferRowName,
   type VaultTransferDecision
@@ -523,8 +524,11 @@ export type TransferDecisionRequest = { approve: TransferPairRequest[]; dismiss:
 /** What was recorded; `undismissed` counts approved pairs whose earlier dismissal the link replaced. */
 export type TransferDecisionOutcome = { linked: number; dismissed: number; unlinked: number; undismissed: number };
 
-/** Test seams: `afterRead` runs once the named rows are read, `afterLock` once their accounts are locked. */
-export type TransferRecordHooks = { afterRead?: () => Promise<void> | void; afterLock?: () => Promise<void> | void };
+/**
+ * Test seams: `afterRead` runs once the named rows are read, `afterLock` once their accounts are
+ * locked, `afterUnlink` once the links to unlink are deleted and before the end rows are repaired.
+ */
+export type TransferRecordHooks = { afterRead?: () => Promise<void> | void; afterLock?: () => Promise<void> | void; afterUnlink?: () => Promise<void> | void };
 
 function statusError(message: string, status: number) {
   return Object.assign(new Error(message), { status });
@@ -547,10 +551,13 @@ function endOf(row: VaultTransaction): TransferEnd {
  * recorded link is refused (409): a linked pair is never offered for review, so such a request
  * comes from a page that is out of date, and it must not silently undo a link. Unlink it first.
  *
- * The rows' accounts are locked before the rows are read again and anything is written
- * (`lockTransferAccounts`), so this never interleaves with deleting one of those accounts, nor
- * with another request deciding about the same pair. The caller rebuilds the valuation
- * afterwards (`rebuildAfterLedgerChange`).
+ * The user's decision lock is taken before anything is written or any other lock is taken, on
+ * every request whatever it holds (`lockUserTransferDecisions`): the unlinks and the repair of the end rows rewrite reservations
+ * across all the user's links, so two requests (two unlinks as much as two approvals) or a
+ * request and an account's deletion run one after the other instead of waiting on each other's
+ * rows. The rows' accounts are then locked before the rows are read again and anything is
+ * written (`lockTransferAccounts`), so this never interleaves with deleting one of those
+ * accounts. The caller rebuilds the valuation afterwards (`rebuildAfterLedgerChange`).
  */
 export async function recordTransferDecisions(
   prisma: PrismaClient,
@@ -574,8 +581,10 @@ export async function recordTransferDecisions(
     const first = await getTransactions(tx, vault, named);
     if (named.some((id) => !first.has(id))) throw notFound();
     await hooks.afterRead?.();
-    // Lock the accounts, then read the rows again: a rollback or an account deletion that
-    // committed meanwhile is seen, and none can commit until this transaction does.
+    // The user's decision lock, then the accounts, then read the rows again: a rollback or an
+    // account deletion that committed meanwhile is seen, and none can commit until this
+    // transaction does. Nothing is written before both locks are held.
+    await lockUserTransferDecisions(tx, vault);
     const accountIds = [...new Set([...first.values()].map((row) => row.accountId))];
     const locked = await lockTransferAccounts(tx, vault, accountIds);
     if (accountIds.some((id) => !locked.has(id))) throw notFound();
@@ -597,6 +606,7 @@ export async function recordTransferDecisions(
     const dismissals = checked(request.dismiss);
     const unlinked = await deleteTransferDecisions(tx, vault, TransferDecisionKind.LINK, request.unlink);
     if (unlinked !== new Set(request.unlink).size) throw statusError("A recorded transfer to unlink was not found", 404);
+    await hooks.afterUnlink?.();
     // The end rows the inserts below rely on, brought up to date: every stored link's rows
     // reserved (also links written without them), and the ends just unlinked passed on.
     await ensureTransferLinkEnds(tx, vault);

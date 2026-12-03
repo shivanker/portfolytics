@@ -25,11 +25,14 @@
  * amount it had when the decision was made (so a decision whose row is gone can still be shown).
  * On every read the kind copy is compared and every index is recomputed from the decrypted names.
  *
- * Writers serialise on the accounts the decision names (`lockTransferAccounts`), as deleting an
- * account does, so a decision is never recorded for an account being deleted and two requests
- * never decide the same pair at once. Before relying on the end rows a writer brings them up to
- * date (`ensureTransferLinkEnds`): links recorded before the end rows existed, or by code that
- * did not write them, and an end freed by an unlink are reserved again there.
+ * Writers first take the user's decision lock (`lockUserTransferDecisions`), which deleting an
+ * account takes too, so one user's writers run one at a time: an unlink, the repair of the end
+ * rows, and an account's cleanup never interleave with another's (each rewrites end rows across
+ * the user's links). They then lock the accounts the decision names (`lockTransferAccounts`), as
+ * deleting an account does, so a decision is never recorded for an account being deleted. Before
+ * relying on the end rows a writer brings them up to date (`ensureTransferLinkEnds`): links
+ * recorded before the end rows existed, or by code that did not write them, and an end freed by
+ * an unlink are reserved again there.
  */
 import { createHash } from "node:crypto";
 import { Prisma, TransferDecisionKind } from "@prisma/client";
@@ -175,6 +178,21 @@ export async function ensureTransferLinkEnds(db: Db, vault: VaultContext): Promi
       WHERE "TransferLinkEnd"."decisionId" IS DISTINCT FROM EXCLUDED."decisionId"`);
 }
 
+/** The first key of the user's decision lock (an advisory lock's namespace: "trns"). */
+const TRANSFER_DECISION_LOCK_SPACE = 0x74726e73;
+
+/**
+ * Takes the user's transfer-decision lock until the transaction ends: a transaction-scoped
+ * advisory lock keyed by the user. Every writer of the user's decisions takes it first, before
+ * any other lock (`recordTransferDecisions`, and `deleteAccountIfEmpty`, which deletes the
+ * decisions naming its account), so two of them never wait on each other's rows in a cycle: the
+ * second waits here until the first commits. The key is a hash of the user's id; two users
+ * whose hashes collide only wait for each other, never see each other's rows.
+ */
+export async function lockUserTransferDecisions(db: Db, vault: VaultContext): Promise<void> {
+  await db.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(${TRANSFER_DECISION_LOCK_SPACE}::int4, hashtext(${vault.userId}))`);
+}
+
 /**
  * Locks the user's accounts with these ids until the transaction ends (in id order, so two
  * writers never wait on each other in a cycle) and returns the ids that exist. Recording a
@@ -243,8 +261,9 @@ export async function deleteTransferDecisionsOfAccount(db: Db, vault: VaultConte
 /**
  * The fingerprint form of a set of decisions: their number and an MD5 digest of their ids in
  * code-unit order. Decisions are never updated, so any insert or delete changes it. A valuation
- * build computes it from the very decisions it applied (`loadValuationInputs`), so the
- * fingerprint it stores describes them, whatever was recorded or deleted while it ran.
+ * build reads it in the same database snapshot as the decisions it applies
+ * (`readLedgerSnapshot`), so the fingerprint it stores describes them, whatever was recorded or
+ * deleted while it ran.
  */
 export function transferDecisionDigest(ids: readonly string[]): string {
   const sorted = [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
