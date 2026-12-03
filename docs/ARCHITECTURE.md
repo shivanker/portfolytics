@@ -387,6 +387,7 @@ client or transaction; callers never see ciphertext.
 | `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
 | `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence (`payload`) | | status, asOf |
 | `UserInstrumentClassification` (`classifications.ts`) | id, userId, updatedAt (the editor's version) | instrument id and the five override fields (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
+| `TransferDecision` (`transfer-decisions.ts`) | id, userId, kind (`LINK` or `DISMISSAL`), createdAt | for each end, the row's account id and dedupe key and the trade date, currency, and amount it had when the decision was made; a copy of the kind (`payload`) | a link: `outEndIndex` and `inEndIndex` (each unique per user); a dismissal: `pairIndex` (unique per user) | kind; every index is recomputed from the sealed names |
 | `ValuationSnapshot` (`valuation-snapshots.ts`) | userId, buildId, engineVersion, build and compute times, the build lease, lastFailedAt | base currency, time zone, date range (`meta`); the three blobs (`summary`, `accountDays`, `positionDays`), each its own column, bound to the build id | `inputsHash`: the keyed inputs fingerprint | engineVersion and inputsHash (in `meta`; a build without the inputsHash copy reads as stale) |
 
 - **Conventions** (`src/lib/vault/rows.ts`). Row ids are monotonic UUID v7s made in code before
@@ -401,7 +402,8 @@ client or transaction; callers never see ciphertext.
 - **Blind indexes** (`src/lib/vault/indexes.ts`), each derived in one place: instrument (the
   catalogue id), import identity (today's dedupe key, so the same file twice by one user still
   collides and two users never correlate), account identity (`<institution slug>:<durable
-  key>`), content identity (the SHA-256 hex of the upload).
+  key>`), content identity (the SHA-256 hex of the upload), transfer end (a ledger row's
+  account id and dedupe key) and transfer pair (both rows' names, in order).
 - **Queries on encrypted fields.** Filters, ordering, and paging run in the database on
   plaintext metadata and blind indexes wherever they can (the transactions register pages on
   trade date and id, filters on account and the instrument index (or an instrument token), and decrypts
@@ -655,7 +657,8 @@ own, decrypted for them, read only through the vault repositories and sent with
 `Cache-Control: private, no-store`. Its shape is `format: "portfolytics.export/v1"`: the user,
 analytics settings, accounts, the whole ledger, every raw payload with its content exactly as
 uploaded, import batches with their rows, broker evidence, the stored reconciliation runs,
-classification overrides, and the catalogue instruments and aliases they refer to. Money and
+classification overrides, the decisions about transfers between their own accounts, and the
+catalogue instruments and aliases they refer to. Money and
 quantities are exact decimal strings. The derived valuation snapshot, key material, and
 sign-in throttling state are left out.
 
@@ -838,7 +841,7 @@ vault codec's `definePayloadCodec` (`valuation.summary`, `valuation.accountDays`
 
 | Blob | Content | Decoded |
 |---|---|---|
-| `summary` | format, date range, stats (counts, coverage by source, split check, issue counts, latest day), and the issues in the engine's order | whole, when a page shows issues |
+| `summary` | format, date range, stats (counts, coverage by source, split check, issue counts, latest day, recorded and applied transfer links), the issues in the engine's order, the applied transfers between the user's accounts, and the transfer summary (links not applied and why, the suggested pairs, at most 500, and the count to review) | whole, when a page shows issues or transfers |
 | `accountDays` | one series per account, ascending dates | whole (small: about 0.3 MB compressed for 19,500 account-days) |
 | `positionDays` | a 4-byte length, a compressed index (account, instrument, first and last date, row count, offset, length per position), then one separately compressed series per position | the index at once; each series on first use |
 
@@ -927,6 +930,82 @@ Classification (asset class, vehicle, sector, region) resolves per field from th
 override, then a curated seed, then provider hints, then heuristics; an instrument with none
 is a real `Unclassified` bucket. A fund is classified as a whole. `wholeInstrumentExposure()`
 is the seam where v2 look-through weights will replace that.
+
+### Transfers Between The User's Own Accounts
+
+Moving money from one of the user's accounts to another is a `WITHDRAWAL` in one and a
+`DEPOSIT` in the other. Counted as both, it inflates money in and money out wherever the two
+accounts are shown together. The ledger rows are never changed; the user links the pair, and the
+analytics leave a linked pair out of money in and out when both accounts are in scope.
+
+**Detection** (`src/lib/ledger/transfer-links.ts`, pure). A suggested pair is a withdrawal and a
+deposit of the same amount in the same currency in two different accounts, the deposit dated
+from the withdrawal's day to `TRANSFER_SUGGESTION_MAX_DAYS` (4) days after it, in the user's
+time zone. Every candidate is listed; when a row has several, each is shown with how many others
+share a row, and one is marked preferred by a one-to-one matching (withdrawals oldest first,
+each taking the oldest free deposit), so equal amounts sent in a row pair up in order. The count
+to review is the number of preferred pairs. Rows that are an end of a recorded link are not
+suggested, and neither is a pair the user dismissed (either of its rows may pair with another).
+
+**Decisions** (`TransferDecision`, `src/lib/vault/repos/transfer-decisions.ts`). A `LINK` says the
+two rows are one movement; a `DISMISSAL` says a suggested pair is not one. A row is named by its
+account id and dedupe key, never by its row id: a rollback deletes the row and a re-import makes
+a new row with a new id and the same name, so a decision survives rebuilds, rollbacks, and
+re-imports. The database enforces "a row is an end of at most one link" with per-user unique
+blind indexes on each end's name (`outEndIndex`, `inEndIndex`, both in the `transfer-end`
+domain), and "a pair is dismissed once" with a unique `pairIndex`; a check constraint ties the
+indexes to the kind. A row cannot be the out end of one link and the in end of another because
+the out end must be a withdrawal and the in end a deposit; the database does not check that
+cross-column case. `recordTransferDecisions` takes row ids only, reads each row back for the user,
+checks the pair (`transferPairProblem`), and records a request's unlinks, links, and dismissals
+in one transaction, all or none (a refused pair is 409, another user's row 404). Deleting an
+account deletes the decisions that name it (its id is sealed, so they are found by decrypting);
+deleting the user cascades.
+
+**At every build** (`loadValuationInputs`), the user's decisions are checked against the ledger
+(`reviewTransfers`): a link applies only when both rows are present and still one movement;
+otherwise it is ignored and its reason kept (a row rolled back, the amounts no longer matching,
+a row in another link). The decisions are a fingerprint input (count and a digest of their ids),
+so recording or deleting one makes the valuation stale. The engine changes no account's
+figures: it records, for each applied link, each leg's day and its value in base currency (they
+differ when the money is not in base currency and the legs fall on different days); a leg the
+engine could not value leaves the link not applied (`NOT_VALUED`). The snapshot summary stores
+the applied legs and the transfer summary: the links not applied and why, the suggested pairs
+(at most 500), and the count to review. Format 2 of the snapshot carries them; a format 1
+summary reads as having none, and the engine version (6) makes such a build stale so it is
+rebuilt rather than misread.
+
+**In the analytics** (`applyOwnTransfers` in `src/lib/analytics/services/load.ts`), a link
+applies when both of its accounts are in the scope, or both are in a group a breakdown combines
+(`combineAccountSeries`):
+
+- the out leg comes off gross withdrawals and the in leg off gross deposits, and net flow loses
+  both, so the day's return (`dayFactor`) sees no flow for them;
+- while the money is in transit it stays in value and cash; when the broker dates the arrival
+  first, the value that arrived comes off for the days until the money leaves;
+- the base-currency difference between the legs is an FX effect on the later day;
+- flow markers and entry counts lose both legs.
+
+The amount moved is shown where net invested and gain are explained (Overview's summary strip,
+Performance's contributions), as the larger of what left and what arrived in the window; the
+field is present only when positive.
+
+**Known limit.** Per-account cash rows and per-account breakdowns have no row for money in
+transit, so for a period that ends while money travels between two accounts they can differ
+from the summaries, which hold it in value.
+
+**Where the user decides.** The Reconciliation page's "Transfers between your accounts" section
+(`#transfers`) lists the suggestions (dates, the two accounts, amount, currency) with Approve and
+Not a transfer, several at once (one request, one rebuild); the recorded links with Unlink; and
+links recorded but not applied, with the reason. It is computed fresh from the ledger and the
+decisions in the request (`src/lib/ledger/transfer-section.ts`); only "could not be valued"
+comes from the stored build. `POST /api/transfers` records `{ approve, dismiss, unlink }` (at
+most 100 of each, a 64 KiB body) and rebuilds through `rebuildAfterLedgerChange`; its answer is
+counts, the rebuild's status, and the count to review. The Overview evidence strip and the
+import result after a commit show "N possible transfers between your accounts to review",
+linking to the section; the count is read from the stored build and never travels in a URL.
+`scripts/transfer-links.ts` lists, suggests, links, unlinks, and dismisses from the host (checks
+only, unless `--commit`). Undoing a dismissal is not built.
 
 ### Analytics Access
 
