@@ -136,4 +136,13 @@ describe("PUT /api/market-data/links", () => {
     expect(response.status).toBe(404);
     await expect(response.json()).resolves.toEqual({ error: "Instrument not found" });
   });
+
+  it("answers 409 when the link or the listing's currency changed while the request was made", async () => {
+    mocks.requireApiUser.mockResolvedValue(admin);
+    const message = "The instrument's market link changed while this request was made; run it again";
+    mocks.setManualMarketLink.mockRejectedValue(new MarketLinkError(message, 409));
+    const response = await PUT(put(JSON.stringify({ symbol: "X" })), params);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: message });
+  });
 });

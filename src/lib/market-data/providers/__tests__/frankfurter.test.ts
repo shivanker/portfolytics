@@ -60,8 +60,26 @@ describe("Frankfurter adapter", () => {
     // A missing rate, a negative rate, an unrequested quote, a non-object day, and a bad date key.
     expect(result.malformed).toBe(5);
 
+    // An entry that names no requested currency (a bad day, an unrequested quote) may be any of them.
+    expect(result.malformedQuotes).toEqual(["GBP", "USD"]);
+
     const clean = provider([{ status: 200, body: fixture("frankfurter/range.json") }]);
-    expect(await clean.fx.fetchRange({ from: "2024-06-03", to: "2024-06-14" }, ["GBP", "USD", "CHF"])).toMatchObject({ kind: "ok", malformed: 0 });
+    expect(await clean.fx.fetchRange({ from: "2024-06-03", to: "2024-06-14" }, ["GBP", "USD", "CHF"])).toMatchObject({ kind: "ok", malformed: 0, malformedQuotes: [] });
+  });
+
+  it("names the currency a malformed rate belongs to, so only that currency's answer is distrusted", async () => {
+    const body = JSON.stringify({
+      amount: 1,
+      base: "EUR",
+      rates: {
+        "2024-06-03": { GBP: 0.85175, USD: 1.0842 },
+        "2024-06-04": { GBP: 0.8517, USD: "n/a" },
+        "2024-06-05": { GBP: 0.8516, USD: 1.0851 }
+      }
+    });
+    const { fx } = provider([{ status: 200, body }]);
+    const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "USD"]);
+    expect(result).toMatchObject({ kind: "ok", malformed: 1, malformedQuotes: ["USD"] });
   });
 
   it("reports currencies the ECB does not publish", async () => {
