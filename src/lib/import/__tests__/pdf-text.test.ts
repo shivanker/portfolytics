@@ -141,7 +141,8 @@ describe("readStatementText", () => {
     const readSpy = vi.spyOn(fs, "readSync");
     try {
       expect(() => readStatementText(large)).toThrow(/grew past \d+ bytes while it was read/);
-      const requested = readSpy.mock.calls.reduce((total, call) => total + Number(call[3]), 0);
+      // readSync(fd, buffer, offset, length, position): the fourth argument is the length asked for.
+      const requested = readSpy.mock.calls.reduce((total, call) => total + Number((call as unknown[])[3]), 0);
       expect(requested).toBeLessThanOrEqual(MAX_STATEMENT_TEXT_BYTES + 1);
     } finally {
       statSpy.mockRestore();
