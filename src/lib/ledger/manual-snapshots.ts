@@ -58,11 +58,15 @@ function exactDecimal(label: string) {
     });
 }
 
+/**
+ * An upper-case ISO 4217 code, taken as written: never upper-cased, since `GBp` (pence) would
+ * become `GBP` and every figure a hundred times too large. Pence are given as pounds.
+ */
 const currency = z
   .string()
-  .transform((value) => value.trim().toUpperCase())
+  .transform((value) => value.trim())
   .refine((value) => /^[A-Z]{3}$/.test(value), {
-    message: "Currency must be a three-letter code",
+    message: "Currency must be an upper-case three-letter ISO code such as GBP (give pence as pounds: 1.25 GBP, not 125 GBp)",
   });
 
 const manualSnapshotSchema = z
@@ -168,10 +172,14 @@ function statusError(message: string, status: number) {
 
 /**
  * Reads a manual snapshot document: the JSON the form posts or a file the user writes. Pure;
- * throws an error with `status` 400 naming the first problem. Positions keep how they name
+ * throws an error with `status` 413 for a document over `MAX_MANUAL_SNAPSHOT_BYTES`, otherwise
+ * `status` 400 naming the first problem. Positions keep how they name
  * their instrument (`ref`); `resolveSnapshotInstruments` finds the catalogue ids.
  */
 export function parseManualSnapshot(content: string, now = new Date()) {
+  if (Buffer.byteLength(content, "utf8") > MAX_MANUAL_SNAPSHOT_BYTES) {
+    throw statusError("Manual snapshot body is too large", 413);
+  }
   const document = parseDocument(content);
   if (document.asOf.getTime() > now.getTime() + MAX_MANUAL_SNAPSHOT_FUTURE_MS) {
     throw statusError(

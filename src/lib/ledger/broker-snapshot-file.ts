@@ -4,10 +4,12 @@
  * `scripts/record-broker-snapshot.ts` drives these:
  *
  * - `readBrokerSnapshotFile` checks the file offline (no database): the manual snapshot
- *   document's own schema (`parseManualSnapshot`), so the file is exactly what the app's
- *   manual evidence path accepts.
+ *   document's own size limit and schema (`parseManualSnapshot`), so the file is exactly what
+ *   the app's manual evidence path accepts.
  * - `compareBrokerSnapshotFile` resolves each position to the user's instrument and sets the
- *   broker's figures beside the ledger's for the account, as reconciliation will. Reads only.
+ *   broker's figures beside the ledger's for the account as of the file's `asOf`: holdings and
+ *   cash from the account's rows traded up to that instant, so a trade after the broker's
+ *   reading is not a difference. Reads only.
  * - `recordBrokerSnapshotFile` refuses while that comparison has a problem, then hands the
  *   file's exact text to `ingestManualSnapshot`, the path the app's form and route use: the
  *   text is stored as a raw payload first, then one complete set per domain the file gives is
@@ -15,7 +17,7 @@
  */
 import type { PrismaClient } from "@prisma/client";
 import { D, Decimal } from "@/lib/decimal";
-import { getLedgerHoldings } from "@/lib/ledger/holdings";
+import { computeLedgerHoldings, loadLedgerInputs } from "@/lib/ledger/holdings";
 import { ingestManualSnapshot, parseManualSnapshot, resolveSnapshotInstruments, type ManualSnapshotDocument } from "@/lib/ledger/manual-snapshots";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
@@ -49,7 +51,7 @@ export function readBrokerSnapshotFile(content: string, now = new Date()): { doc
   return { document, summary: { asOf: document.asOf, positions, cashBalances: document.cashBalances?.length ?? null, notes } };
 }
 
-/** The broker's figures beside the ledger's for one account (`<institution slug>:<durable key>`). */
+/** The broker's figures beside the ledger's as of the file's `asOf`, for one account (`<institution slug>:<durable key>`). */
 export async function compareBrokerSnapshotFile(
   prisma: PrismaClient,
   vault: VaultContext,
@@ -82,7 +84,9 @@ export async function compareBrokerSnapshotFile(
     reported.set(result.instrumentId, D(positions[index].quantity));
   });
 
-  const ledger = await getLedgerHoldings(prisma, vault);
+  // The ledger as the broker saw it: the rows traded up to the file's instant.
+  const { transactions, inputs } = await loadLedgerInputs(prisma, vault);
+  const ledger = computeLedgerHoldings(inputs.filter((_, index) => transactions[index].tradeDate.getTime() <= document.asOf.getTime()));
   const rows: BrokerSnapshotComparison["rows"] = [];
   const zero = new Decimal(0);
   if (document.positions) {

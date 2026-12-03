@@ -124,10 +124,10 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
             instrumentId: instrument.id,
             quantity: "8.125000000001",
             marketValue: "812.50",
-            currency: "gbp",
+            currency: "GBP",
           },
         ],
-        cashBalances: [{ currency: "gbp", balance: "290.25" }],
+        cashBalances: [{ currency: "GBP", balance: "290.25" }],
       },
       null,
       2,
@@ -368,7 +368,7 @@ describe.sequential("manual broker snapshot ingestion against Postgres", () => {
       {
         asOf: "2026-08-13T12:00:00.000Z",
         cashBalances: [
-          { currency: "gbp", balance: "1" },
+          { currency: " GBP", balance: "1" },
           { currency: "GBP", balance: "2" },
         ],
       },

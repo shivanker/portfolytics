@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readBrokerSnapshotFile } from "@/lib/ledger/broker-snapshot-file";
-import { parseManualSnapshot } from "@/lib/ledger/manual-snapshots";
+import { MAX_MANUAL_SNAPSHOT_BYTES, parseManualSnapshot } from "@/lib/ledger/manual-snapshots";
 
 const NOW = new Date("2026-01-15T12:00:00Z");
 const FILE = {
@@ -53,5 +53,23 @@ describe("readBrokerSnapshotFile", () => {
     expect(reason(text({ asOf: FILE.asOf }))?.message).toBe("At least one snapshot domain is required");
     expect(reason(text({ ...FILE, asOf: "2026-01-15T12:06:00Z" }))?.message).toBe("Snapshot date cannot be more than five minutes in the future");
     expect(reason("{")?.message).toBe("Request body must be valid JSON");
+  });
+
+  it("refuses a currency that is not an upper-case ISO code, so pence are never read as pounds", () => {
+    const message = "Currency must be an upper-case three-letter ISO code such as GBP (give pence as pounds: 1.25 GBP, not 125 GBp)";
+    for (const written of ["GBp", "gbp", "Gbp"]) {
+      expect(reason(text({ ...FILE, cashBalances: [{ currency: written, balance: "125" }] }))).toEqual({ status: 400, message: `cashBalances.0.currency: ${message}` });
+      expect(reason(text({ ...FILE, positions: [{ ...FILE.positions[0], currency: written }] }))?.message).toBe(`positions.0.currency: ${message}`);
+    }
+    expect(readBrokerSnapshotFile(text({ ...FILE, cashBalances: [{ currency: " GBP ", balance: "1.25" }] }), NOW).document.cashBalances).toEqual([{ currency: "GBP", balance: "1.25" }]);
+  });
+
+  it("applies the evidence path's size limit offline", () => {
+    const padded = (size: number) => {
+      const base = text(FILE);
+      return `${base}${" ".repeat(size - Buffer.byteLength(base, "utf8"))}`;
+    };
+    expect(readBrokerSnapshotFile(padded(MAX_MANUAL_SNAPSHOT_BYTES), NOW).summary.cashBalances).toBe(1);
+    expect(() => readBrokerSnapshotFile(padded(MAX_MANUAL_SNAPSHOT_BYTES + 1), NOW)).toThrow(expect.objectContaining({ status: 413, message: "Manual snapshot body is too large" }));
   });
 });

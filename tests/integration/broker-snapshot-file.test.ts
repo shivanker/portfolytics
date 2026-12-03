@@ -150,6 +150,34 @@ describe.sequential("a broker snapshot file against Postgres", () => {
     expect(comparison.problems).toEqual(["symbol EXMPL: names more than one of your instruments; name it by its ISIN or FIGI"]);
   });
 
+  it("compares with the ledger as of the file's instant, so a trade after the broker's reading is no difference", async () => {
+    const { vault, account, share } = await seed("snapshot-as-of@example.com");
+    // The whole share holding is sold the day after the broker's figures were read.
+    await seedTransaction(prisma, vault, {
+      accountId: account.id,
+      instrumentId: share.id,
+      source: TransactionSource.CSV,
+      type: TransactionType.SELL,
+      tradeDate: new Date("2025-12-02T12:00:00Z"),
+      currency: "GBP",
+      quantity: "5",
+      price: "52",
+      amount: "260.00",
+      dedupKey: "sell-share"
+    });
+    const content = snapshot([
+      { isin: "GB00AAAAAAA6", quantity: "10" },
+      { figi: "BBG000000AB1", quantity: "5" }
+    ]);
+    const comparison = await compareBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content });
+    expect(comparison.problems).toEqual([]);
+    expect(comparison.rows.map((row) => [row.label, row.ledger.toFixed(), row.broker.toFixed(), row.differs])).toEqual([
+      ["Alpha Index Fund", "10", "10", false],
+      ["Example Corp", "5", "5", false],
+      ["Cash GBP", "250", "250", false]
+    ]);
+  });
+
   it("finds an ISIN or FIGI the catalogue holds only as an alias, still only among the user's instruments", async () => {
     const { vault, account } = await seed("snapshot-alias@example.com");
     // The catalogue learned these identifiers as aliases; the instruments' own fields are empty.

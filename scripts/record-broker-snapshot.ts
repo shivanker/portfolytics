@@ -16,7 +16,9 @@
  *     "cashBalances": [ { "currency": "GBP", "balance": "10.00" } ] }
  *
  * Each list given is taken as complete: a holding the ledger has and the file lacks is compared
- * against zero. A position names its instrument by exactly one of "isin", "figi", or "symbol"
+ * against zero. The ledger side is the account as of "asOf": its rows traded up to that instant.
+ * A currency is an upper-case ISO code; give pence as pounds ("GBp" is refused). The file may be
+ * at most 1,000,000 bytes, as in the app. A position names its instrument by exactly one of "isin", "figi", or "symbol"
  * (or "instrumentId", as the app's form does), and it must be an instrument the user has traded
  * or recorded evidence for. The notes are kept with the file's text, sealed, and not shown
  * anywhere else.
@@ -32,6 +34,7 @@
  */
 import fs from "node:fs";
 import { readBrokerSnapshotFile } from "@/lib/ledger/broker-snapshot-file";
+import { MAX_MANUAL_SNAPSHOT_BYTES } from "@/lib/ledger/manual-snapshots";
 import { SCRIPT_UNLOCK_USAGE } from "@/lib/vault/context";
 
 function arg(name: string): string | undefined {
@@ -48,6 +51,10 @@ async function main() {
     throw new Error(
       `Usage: record-broker-snapshot.ts --file <snapshot.json> [--user <email> --account <institution slug>:<durable key> [--commit]]\n${SCRIPT_UNLOCK_USAGE}`
     );
+  }
+  // The size limit the evidence path applies, before the file is read at all.
+  if (fs.statSync(filePath).size > MAX_MANUAL_SNAPSHOT_BYTES) {
+    throw new Error(`The file is larger than ${MAX_MANUAL_SNAPSHOT_BYTES} bytes, the most a snapshot may be`);
   }
   const content = fs.readFileSync(filePath, "utf8");
   const { summary } = readBrokerSnapshotFile(content);
