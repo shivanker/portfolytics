@@ -33,6 +33,10 @@ migrating data from the predecessor.
 | Sign-up at launch | Invite code (`SIGNUP_MODE=invite`). Owner, 2026-12-03. |
 | Publication | Open source on the owner's GitHub, built by the owner for their own use and open to others. The remote starts private; the owner makes it public. Commits keep the owner's own author address (owner's choice). |
 | Statement importers | Written first for the brokers and file layouts the owner has. Other brokers and layouts come as contributions. A contributed format follows the same rules: it never guesses, and it holds out what it cannot read. |
+| Licence | MIT (owner, 2026-12-03). |
+| Hosting | Vercel Hobby with Neon through Vercel, in the UK region, at the free `vercel.app` address. Not commercial for now, so Hobby's terms fit (owner, 2026-12-03). |
+| Own-account transfers | Likely transfers are detected when the ledger changes and offered for the user's approval on the Reconciliation page, with a notice elsewhere in the app; nothing is linked without approval (owner, 2026-12-03). |
+| Options | Until the ledger has an option contract, an option trade is a purchase or sale of contracts times the multiplier at the per-share price in the option's own instrument, so cash is exact. Expiry, exercise, and assignment are held out. |
 
 ## Principles every package preserves
 
@@ -75,7 +79,17 @@ an unlocked script, never by an operator alone.
 | WP8 | Security review | two passes done; reports in `docs/reviews/` |
 | WP9 | Fixes from the security review | done |
 | WP10 | Fixes from the second review pass | done |
-| Next | Catch up with the predecessor, then publish and deploy | proposed 2026-12-03, not started; see "Status review, 2026-12-03" |
+| WP11 | Dependency upgrade: no production advisory left | done |
+| WP12 | Time-weighted return timing; a fund's price listing by ISIN | in progress |
+| WP13 | Interactive Brokers statements: every kind of row | in progress |
+| WP14 | Transfers between own accounts, suggested and approved in the app | in progress |
+| WP15 | Charles Schwab importer | queued |
+| WP16 | Hargreaves Lansdown importer; broker positions and cash from a file | queued |
+| WP17 | Aviva pension statements importer | queued |
+| WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | queued |
+| WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | queued |
+| WP20 | Security review of WP12 to WP18, and fixes | queued |
+| WP21 | Publication: contributing guide, security contact, continuous integration | queued |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1092,7 +1106,7 @@ recorded here):
   "Collateral for Customer Borrowing" section, or corporate actions; it holds those rows out,
   and a statement that has any of them then fails its self-check. Nothing was read wrongly.
 
-**Proposed order of work** (not started; the owner decides):
+**Order of work** (approved by the owner on 2026-12-03; packages WP11 to WP21 in the status table):
 
 1. Dependency upgrade.
 2. The time-weighted return fix and the ISIN price search.
@@ -1111,9 +1125,25 @@ recorded here):
 
 ## Open questions for the owner
 
-- The licence for the public repository.
-- Vercel Hobby is for non-commercial use. If other people will use this, when does it move
-  to Pro?
-- The Vercel and Neon region (a Neon project's region cannot be changed later), and the domain.
-- The predecessor's data: the review proposes re-importing from statements (step 5 above), not
-  a one-off migration script. Not yet confirmed by the owner.
+None at present. Making the repository public and the first deployment are the owner's
+steps to confirm when the packages above are done.
+
+## WP11: dependency upgrade (done 2026-12-03)
+
+`npm audit --omit=dev` reports no advisory (twelve before, one critical). Next.js 16.5.0, zod
+4.6.7, csv-parse 7.0.3, `prisma` and `@prisma/client` 6.19.3, with `effect` and `deepmerge-ts`
+overridden to patched versions for Prisma's config loader. 1,103 unit and 335 Postgres tests
+pass; one test changed (zod 4's name for an issue code); no expected figure moved.
+
+- Where zod 4 accepts or rejects differently from zod 3, `src/lib/zod-compat.ts` keeps zod 3's
+  behaviour (`zInteger`, `zIsoDateTime`, `zUrlString`), checked by running both versions over
+  the same inputs. The valuation snapshot's JSON schema still accepts infinities.
+- One deliberate difference: a class instance inside a JSON record is now refused (zod 3 copied
+  its enumerable properties). No caller passes one.
+- zod's default English messages changed; `readJsonBody` returns the first to the client, so a
+  malformed request reads differently. What is accepted is unchanged.
+- csv-parse 5 and 7 gave identical output and errors on the option sets the code uses.
+- Three advisories remain in development dependencies only (under vitest 3; the fix is vitest 4).
+- Not checked: whether the three Edge Runtime build warnings about `process` predate the
+  upgrade; decoding a payload actually stored by the old build (the codec's byte tests and the
+  crypto vectors pass unchanged).

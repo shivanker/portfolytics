@@ -242,6 +242,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/vault/crypto.ts`: the key hierarchy and ciphertext formats (scrypt, HKDF,
   AES-256-GCM envelopes bound by `payloadAad`, blind indexes, X25519 sealed boxes). Formats
   are pinned by regression vectors; changing one breaks stored data.
+- `src/lib/zod-compat.ts`: `zInteger`, `zIsoDateTime`, and `zUrlString`, which accept exactly what
+  zod 3's `.int()`, `.datetime()`, and `.url()` accepted. Use them wherever stored data or input
+  written earlier must keep reading the same (zod 4's own versions differ).
 - `src/lib/vault/codec.ts`: the lossless payload codec; one
   `definePayloadCodec(name, zodSchema, { accept? })` per private payload type (`accept` is a
   hand-written decode check for hot payloads that must agree with the schema).
