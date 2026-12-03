@@ -400,10 +400,10 @@ model TransferDecision {
   id          String               @id
   userId      String
   kind        TransferDecisionKind
-  /// LINK only: blind index ("transfer-end") of the withdrawal's name. Unique per user, so the
-  /// database refuses a row as the out end of two links.
+  /// LINK only: blind index ("transfer-end") of the withdrawal's name. Each link also holds one
+  /// `TransferLinkEnd` per end, whose key refuses a row as an end of two links in either role.
   outEndIndex String?
-  /// LINK only: blind index ("transfer-end") of the deposit's name, unique per user likewise.
+  /// LINK only: blind index ("transfer-end") of the deposit's name.
   inEndIndex  String?
   /// DISMISSAL only: blind index ("transfer-pair") of the two names; one dismissal per pair.
   pairIndex   String?
@@ -412,10 +412,27 @@ model TransferDecision {
   payload     Bytes
   createdAt   DateTime             @default(now())
   user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ends        TransferLinkEnd[]
 
   @@unique([userId, outEndIndex])
   @@unique([userId, inEndIndex])
   @@unique([userId, pairIndex])
+}
+
+/// One end of a recorded link: the row named by `endIndex` is an end of `decisionId`. The key
+/// (user, end) makes a row an end of at most one link, whether as its withdrawal or its deposit.
+/// Blind indexes and ids only; written and deleted with the link
+/// (`src/lib/vault/repos/transfer-decisions.ts`).
+model TransferLinkEnd {
+  userId     String
+  /// Blind index ("transfer-end") of the row's name, the same value as the link's
+  /// `outEndIndex` or `inEndIndex`.
+  endIndex   String
+  decisionId String
+  decision   TransferDecision @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+
+  @@id([userId, endIndex])
+  @@index([decisionId])
 }
 
 // ---------------------------------------------------------------------------

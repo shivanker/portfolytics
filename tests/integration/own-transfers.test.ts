@@ -33,7 +33,7 @@ import { loadTransferSection } from "@/lib/ledger/transfer-section";
 import { loadTransactions } from "@/lib/ledger/loader";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import { computeValuationInputsHash } from "@/lib/valuation/fingerprint";
-import { rebuildValuation } from "@/lib/valuation/persist";
+import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
 import { decodeSummary } from "@/lib/valuation/snapshot";
 import { readSnapshotBlobs, readSnapshotState, readStoredTransferSummary } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
@@ -140,7 +140,7 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     const hashBefore = await computeValuationInputsHash(prisma, s.vault.userId, "2024-01-10");
     const daysBefore = (await readSnapshotBlobs(prisma, s.vault, first.runId!))!.accountDays;
 
-    expect(await approveSuggested(s.vault)).toEqual({ linked: 1, dismissed: 0, unlinked: 0 });
+    expect(await approveSuggested(s.vault)).toEqual({ linked: 1, dismissed: 0, unlinked: 0, undismissed: 0 });
     expect(await computeValuationInputsHash(prisma, s.vault.userId, "2024-01-10")).not.toBe(hashBefore);
     const second = await rebuild(s.vault);
     expect(second.status).toBe("BUILT");
@@ -157,7 +157,7 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     expect((await getTrustSummary(s.vault)).transfers).toBeUndefined();
 
     // Unlinking restores the fingerprint.
-    expect(await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [link.id] })).toEqual({ linked: 0, dismissed: 0, unlinked: 1 });
+    expect(await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [link.id] })).toEqual({ linked: 0, dismissed: 0, unlinked: 1, undismissed: 0 });
     expect(await computeValuationInputsHash(prisma, s.vault.userId, "2024-01-10")).toBe(hashBefore);
   });
 
@@ -323,7 +323,7 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     await rebuild(s.vault);
     expect((await section(s.vault)).suggestions.map((x) => [x.in.account, x.preferred])).toEqual([["Third", true]]);
     // Dismissing again is a no-op; dismissing does not stop the rows being linked elsewhere.
-    expect(await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [toPair], unlink: [] })).toEqual({ linked: 0, dismissed: 0, unlinked: 0 });
+    expect(await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [toPair], unlink: [] })).toEqual({ linked: 0, dismissed: 0, unlinked: 0, undismissed: 0 });
     await recordTransferDecisions(prisma, s.vault, { approve: [thirdPair], dismiss: [], unlink: [] });
     await rebuild(s.vault);
     const after = await section(s.vault);
@@ -400,5 +400,139 @@ describe.sequential("transfers between the user's own accounts, against Postgres
     await rollbackImportBatch(prisma, s.vault, s.toBatch);
     expect(await deleteAccountIfEmpty(prisma, s.vault, s.to)).toBe(true);
     expect(await listTransferDecisions(prisma, s.vault)).toEqual([]);
+  });
+});
+
+describe.sequential("transfer decisions under change and concurrency, against Postgres", () => {
+  const pairIds = async (vault: VaultContext, to: string) => {
+    const ledger = await loadTransactions(prisma, vault);
+    return { outTransactionId: ledger.find((t) => t.type === "WITHDRAWAL")!.id, inTransactionId: ledger.find((t) => t.accountId === to)!.id };
+  };
+
+  it("a build stores the fingerprint of the decisions it applied, so one recorded and deleted while it ran leaves it stale", async () => {
+    const s = await seed();
+    const pair = await pairIds(s.vault, s.to);
+    await rebuild(s.vault);
+    let linkId = "";
+    const built = await rebuildValuation(prisma, s.vault, {
+      now: NOW,
+      force: true,
+      hooks: {
+        // Recorded after the fingerprint is read and before the inputs are: the build applies it.
+        afterFingerprint: async () => {
+          await recordTransferDecisions(prisma, s.vault, { approve: [pair], dismiss: [], unlink: [] });
+          linkId = (await listTransferDecisions(prisma, s.vault, TransferDecisionKind.LINK))[0].id;
+        },
+        // Deleted before the build is stored: the decisions are back where the fingerprint began.
+        beforeStore: async () => {
+          await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [], unlink: [linkId] });
+        }
+      }
+    });
+    expect(built.status).toBe("BUILT");
+    expect((await storedTransfers(s.vault)).transfers.map((t) => t.linkId)).toEqual([linkId]);
+    // The stored build applied a link that no longer exists: it is not current, and an ordinary
+    // rebuild makes it again rather than skipping.
+    expect((await getValuationState(prisma, s.vault, { now: NOW })).isCurrent).toBe(false);
+    expect((await rebuild(s.vault)).status).toBe("BUILT");
+    expect((await storedTransfers(s.vault)).transfers).toEqual([]);
+    expect((await getValuationState(prisma, s.vault, { now: NOW })).isCurrent).toBe(true);
+    expect((await rebuild(s.vault)).status).toBe("SKIPPED_UNCHANGED");
+  });
+
+  it("refuses a row as the withdrawal of one link and the deposit of another (an identity re-imported with the other sign)", async () => {
+    const email = "transfers-roles@example.test";
+    const { vault } = await createVaultUser(prisma, { email });
+    await prisma.institution.upsert({ where: { slug: BROKER }, create: { slug: BROKER, name: "Transfer Broker" }, update: {} });
+    const fromBatch = await importCsv(vault, { name: "From", key: `${email}:from` }, FROM_CSV);
+    await importCsv(vault, { name: "To", key: `${email}:to` }, TO_CSV);
+    await importCsv(vault, { name: "Third", key: `${email}:third` }, [HEADER, row("Withdrawal", "2024-01-02", "400", "tr-third-out")].join("\n"));
+    const accounts = new Map((await listAccounts(prisma, vault)).map((a) => [a.name, a.id]));
+    const first = await loadTransactions(prisma, vault);
+    await recordTransferDecisions(prisma, vault, {
+      approve: [{ outTransactionId: first.find((t) => t.accountId === accounts.get("From") && t.type === "WITHDRAWAL")!.id, inTransactionId: first.find((t) => t.accountId === accounts.get("To"))!.id }],
+      dismiss: [],
+      unlink: []
+    });
+    // The withdrawal's file is rolled back and corrected: the same file id, now a deposit.
+    await rollbackImportBatch(prisma, vault, fromBatch.id);
+    await importCsv(vault, { name: "From", key: `${email}:from` }, [HEADER, row("Deposit", "2024-01-02", "1000", "tr-paid-in"), row("Deposit", "2024-01-03", "400", "tr-sent")].join("\n"));
+    const second = await loadTransactions(prisma, vault);
+    const corrected = second.find((t) => t.accountId === accounts.get("From") && t.amount.eq(400))!;
+    expect(corrected.dedupKey).toBe(first.find((t) => t.accountId === accounts.get("From") && t.type === "WITHDRAWAL")!.dedupKey);
+    const thirdOut = second.find((t) => t.accountId === accounts.get("Third"))!;
+    // The corrected deposit is still the out end of the first link, so it cannot be the in end of another.
+    await expect(
+      recordTransferDecisions(prisma, vault, { approve: [{ outTransactionId: thirdOut.id, inTransactionId: corrected.id }], dismiss: [], unlink: [] })
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await listTransferDecisions(prisma, vault, TransferDecisionKind.LINK)).toHaveLength(1);
+    expect(await prisma.transferLinkEnd.count({ where: { userId: vault.userId } })).toBe(2);
+    // Once the stale link is unlinked, its ends are free.
+    const [stale] = await listTransferDecisions(prisma, vault, TransferDecisionKind.LINK);
+    expect(await recordTransferDecisions(prisma, vault, { approve: [{ outTransactionId: thirdOut.id, inTransactionId: corrected.id }], dismiss: [], unlink: [stale.id] })).toMatchObject({ linked: 1, unlinked: 1 });
+    expect(await prisma.transferLinkEnd.count({ where: { userId: vault.userId } })).toBe(2);
+  });
+
+  it("keeps one decision per pair: approving a dismissed pair replaces the dismissal, dismissing a linked pair is refused", async () => {
+    const s = await seed();
+    const pair = await pairIds(s.vault, s.to);
+    await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [pair], unlink: [] });
+    expect(await recordTransferDecisions(prisma, s.vault, { approve: [pair], dismiss: [], unlink: [] })).toEqual({ linked: 1, dismissed: 0, unlinked: 0, undismissed: 1 });
+    expect((await listTransferDecisions(prisma, s.vault)).map((d) => d.kind)).toEqual([TransferDecisionKind.LINK]);
+    await expect(recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [pair], unlink: [] })).rejects.toMatchObject({ status: 409 });
+    expect((await listTransferDecisions(prisma, s.vault)).map((d) => d.kind)).toEqual([TransferDecisionKind.LINK]);
+    // Unlinking and dismissing in one request: the unlink comes first.
+    const [link] = await listTransferDecisions(prisma, s.vault);
+    expect(await recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [pair], unlink: [link.id] })).toEqual({ linked: 0, dismissed: 1, unlinked: 1, undismissed: 0 });
+    expect((await listTransferDecisions(prisma, s.vault)).map((d) => d.kind)).toEqual([TransferDecisionKind.DISMISSAL]);
+  });
+
+  it("two requests deciding one pair at once leave one decision", async () => {
+    for (let round = 0; round < 3; round++) {
+      await resetDatabase();
+      const s = await seed();
+      const pair = await pairIds(s.vault, s.to);
+      const results = await Promise.allSettled([
+        recordTransferDecisions(prisma, s.vault, { approve: [pair], dismiss: [], unlink: [] }),
+        recordTransferDecisions(prisma, s.vault, { approve: [], dismiss: [pair], unlink: [] })
+      ]);
+      // Whichever ran second either replaced the dismissal (the approval) or was refused (the
+      // dismissal): the link stands alone either way.
+      expect((await listTransferDecisions(prisma, s.vault)).map((d) => d.kind)).toEqual([TransferDecisionKind.LINK]);
+      expect(results[0].status).toBe("fulfilled");
+    }
+  });
+
+  it("never records a decision for an account deleted while the request ran", async () => {
+    // The account is emptied and deleted after the rows are read and before they are locked.
+    const s = await seed();
+    const pair = await pairIds(s.vault, s.to);
+    await expect(
+      recordTransferDecisions(prisma, s.vault, { approve: [pair], dismiss: [], unlink: [] }, {
+        afterRead: async () => {
+          await rollbackImportBatch(prisma, s.vault, s.toBatch);
+          expect(await deleteAccountIfEmpty(prisma, s.vault, s.to)).toBe(true);
+        }
+      })
+    ).rejects.toMatchObject({ status: 404 });
+    expect(await listTransferDecisions(prisma, s.vault)).toEqual([]);
+
+    // The deletion starts while the request holds the accounts: it waits, then removes the decision.
+    await resetDatabase();
+    const t = await seed();
+    const tPair = await pairIds(t.vault, t.to);
+    let deletion: Promise<boolean> | null = null;
+    await recordTransferDecisions(prisma, t.vault, { approve: [tPair], dismiss: [], unlink: [] }, {
+      afterLock: async () => {
+        deletion = rollbackImportBatch(prisma, t.vault, t.toBatch).then(() => deleteAccountIfEmpty(prisma, t.vault, t.to));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }).catch((error: { status?: number }) => {
+      // The rollback may commit before the rows are read again: then the request is refused.
+      expect(error.status).toBe(404);
+    });
+    expect(await deletion).toBe(true);
+    expect((await listAccounts(prisma, t.vault)).map((a) => a.id)).not.toContain(t.to);
+    expect((await listTransferDecisions(prisma, t.vault)).filter((d) => d.in.accountId === t.to || d.out.accountId === t.to)).toEqual([]);
   });
 });

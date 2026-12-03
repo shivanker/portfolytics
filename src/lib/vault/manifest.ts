@@ -270,11 +270,21 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       id: ROW_ID,
       userId: OWNER,
       kind: metadata("link or dismissal: the check constraint ties each kind to its indexes"),
-      outEndIndex: index("transfer-end of the withdrawal's name (a link only): a row is the out end of at most one link (unique per user)"),
-      inEndIndex: index("transfer-end of the deposit's name (a link only): a row is the in end of at most one link (unique per user)"),
+      outEndIndex: index("transfer-end of the withdrawal's name (a link only): checked on read against the payload; unique per user"),
+      inEndIndex: index("transfer-end of the deposit's name (a link only): checked on read against the payload; unique per user"),
       pairIndex: index("transfer-pair of the two names (a dismissal only): one dismissal per pair (unique per user)"),
       payload: sealedColumn("out and in: each row's account id and dedupe key, with its trade date, currency, and amount when recorded", "kind (authenticated copy)"),
       createdAt: CREATED
+    }
+  },
+  TransferLinkEnd: {
+    kind: "private",
+    reason:
+      "one end of one user's recorded link, so the database refuses a row as an end of two links in either role (src/lib/vault/repos/transfer-decisions.ts); blind index and ids only, the same index the link row carries",
+    fields: {
+      userId: OWNER,
+      endIndex: index("transfer-end of the row's name: a row is an end of at most one link, as withdrawal or deposit (primary key with the user)"),
+      decisionId: metadata("link to the user's own link, deleted with it")
     }
   },
   ValuationSnapshot: {
@@ -342,6 +352,18 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
 };
 
 /** Private models whose repositories are built, and which only `src/lib/vault/` may query. */
+/**
+ * Private models that hold only blind indexes and ids of a user's rows, with no sealed column:
+ * the database enforces a rule on them that it cannot read from the sealed rows. Repository-only
+ * like the converted models.
+ */
+export function indexOnlyPrivateModels(): string[] {
+  return Object.entries(VAULT_MANIFEST)
+    .filter(([, entry]) => entry.kind === "private" && Object.values(entry.fields).some((field) => field.class === "index") && Object.values(entry.fields).every((field) => field.class === "index" || field.class === "metadata"))
+    .map(([model]) => model)
+    .sort();
+}
+
 export function convertedPrivateModels(): string[] {
   return Object.entries(VAULT_MANIFEST)
     .filter(([, entry]) => entry.kind === "private" && Object.values(entry.fields).some((field) => field.class === "private" && "sealed" in field))

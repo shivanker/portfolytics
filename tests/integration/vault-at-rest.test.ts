@@ -251,15 +251,18 @@ beforeAll(async () => {
   await saveClassification(prisma, vault, instrumentId, { assetClass: null, vehicle: null, sector: PRIVATE.overrideSector, region: PRIVATE.overrideRegion, country: null });
   await updateAnalyticsSettings(prisma, vault.userId, { timeZone: "Europe/London" });
   // A transfer between the two accounts: the upload's account sends what the statement's
-  // account receives; the pair is linked, and dismissed too, so both decision kinds are stored.
+  // account receives; the pair is linked, and a second withdrawal of the same amount is
+  // dismissed as its match, so both decision kinds (and the link's ends) are stored.
   const statementDeposit = (await listLedger(prisma, vault)).find((tx) => tx.accountId !== accountId && tx.type === "DEPOSIT")!;
   const sent = await seedTransaction(prisma, vault, { accountId, type: "WITHDRAWAL", tradeDate: new Date("2024-03-05T12:00:00.000Z"), currency: "GBP", amount: `-${PRIVATE.statementDeposit}`, dedupKey: PRIVATE.transferDedupKey });
+  const notSent = await seedTransaction(prisma, vault, { accountId, type: "WITHDRAWAL", tradeDate: new Date("2024-03-06T12:00:00.000Z"), currency: "GBP", amount: `-${PRIVATE.statementDeposit}`, dedupKey: `${PRIVATE.transferDedupKey}-other` });
   const pair = { outTransactionId: sent.id, inTransactionId: statementDeposit.id };
-  expect(await recordTransferDecisions(prisma, vault, { approve: [pair], dismiss: [], unlink: [] })).toEqual({ linked: 1, dismissed: 0, unlinked: 0 });
-  expect(await recordTransferDecisions(prisma, vault, { approve: [], dismiss: [pair], unlink: [] })).toEqual({ linked: 0, dismissed: 1, unlinked: 0 });
+  const notPair = { outTransactionId: notSent.id, inTransactionId: statementDeposit.id };
+  expect(await recordTransferDecisions(prisma, vault, { approve: [pair], dismiss: [], unlink: [] })).toEqual({ linked: 1, dismissed: 0, unlinked: 0, undismissed: 0 });
+  expect(await recordTransferDecisions(prisma, vault, { approve: [], dismiss: [notPair], unlink: [] })).toEqual({ linked: 0, dismissed: 1, unlinked: 0, undismissed: 0 });
   expect((await listTransferDecisions(prisma, vault)).map((d) => [d.kind, d.out.dedupKey, d.in.amount.toString()])).toEqual([
     ["LINK", PRIVATE.transferDedupKey, PRIVATE.statementDeposit],
-    ["DISMISSAL", PRIVATE.transferDedupKey, PRIVATE.statementDeposit]
+    ["DISMISSAL", `${PRIVATE.transferDedupKey}-other`, PRIVATE.statementDeposit]
   ]);
   expect((await rebuildAfterLedgerChange(prisma, vault, { backfill: false })).valuation.status).toBe("BUILT");
 

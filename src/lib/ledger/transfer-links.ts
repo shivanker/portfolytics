@@ -24,8 +24,10 @@ import type { Decimal } from "@/lib/decimal";
 import type { VaultContext } from "@/lib/vault/context";
 import {
   deleteTransferDecisions,
+  findPairDecisions,
   insertTransferDismissals,
   insertTransferLinks,
+  lockTransferAccounts,
   type TransferEnd,
   type TransferRowName,
   type VaultTransferDecision
@@ -267,7 +269,11 @@ export const TRANSFER_TRANSACTION_LIMITS = { maxWaitMs: 5_000, timeoutMs: 30_000
 
 export type TransferPairRequest = { outTransactionId: string; inTransactionId: string };
 export type TransferDecisionRequest = { approve: TransferPairRequest[]; dismiss: TransferPairRequest[]; unlink: string[] };
-export type TransferDecisionOutcome = { linked: number; dismissed: number; unlinked: number };
+/** What was recorded; `undismissed` counts approved pairs whose earlier dismissal the link replaced. */
+export type TransferDecisionOutcome = { linked: number; dismissed: number; unlinked: number; undismissed: number };
+
+/** Test seams: `afterRead` runs once the named rows are read, `afterLock` once their accounts are locked. */
+export type TransferRecordHooks = { afterRead?: () => Promise<void> | void; afterLock?: () => Promise<void> | void };
 
 function statusError(message: string, status: number) {
   return Object.assign(new Error(message), { status });
@@ -279,13 +285,28 @@ function endOf(row: VaultTransaction): TransferEnd {
 
 /**
  * Records the user's decisions in one transaction, all or none: unlinks first (so a pair can be
- * unlinked and another linked in one request), then links, then dismissals. Only the ids are
- * taken from the caller: each row is read back for this user and checked, and the decision is
- * written from what the database holds. A row of another user is "not found" (404); a pair that
- * is not one movement, or a row that is already an end of a link, is refused (409). The caller
- * rebuilds the valuation afterwards (`rebuildAfterLedgerChange`).
+ * unlinked and another linked, or the same pair unlinked and dismissed, in one request), then
+ * links, then dismissals. Only the ids are taken from the caller: each row is read back for this
+ * user and checked, and the decision is written from what the database holds. A row of another
+ * user is "not found" (404); a pair that is not one movement, or a row that is already an end of
+ * a link, is refused (409).
+ *
+ * One decision per pair. Approving a pair the user dismissed replaces the dismissal: the later
+ * decision is the user's word, and it is how a dismissal is undone. Dismissing a pair that is a
+ * recorded link is refused (409): a linked pair is never offered for review, so such a request
+ * comes from a page that is out of date, and it must not silently undo a link. Unlink it first.
+ *
+ * The rows' accounts are locked before the rows are read again and anything is written
+ * (`lockTransferAccounts`), so this never interleaves with deleting one of those accounts, nor
+ * with another request deciding about the same pair. The caller rebuilds the valuation
+ * afterwards (`rebuildAfterLedgerChange`).
  */
-export async function recordTransferDecisions(prisma: PrismaClient, vault: VaultContext, request: TransferDecisionRequest): Promise<TransferDecisionOutcome> {
+export async function recordTransferDecisions(
+  prisma: PrismaClient,
+  vault: VaultContext,
+  request: TransferDecisionRequest,
+  hooks: TransferRecordHooks = {}
+): Promise<TransferDecisionOutcome> {
   for (const list of [request.approve, request.dismiss, request.unlink]) {
     if (list.length > MAX_TRANSFER_DECISIONS_PER_REQUEST) throw statusError(`At most ${MAX_TRANSFER_DECISIONS_PER_REQUEST} decisions of each kind per request`, 400);
   }
@@ -295,14 +316,26 @@ export async function recordTransferDecisions(prisma: PrismaClient, vault: Vault
   if (request.dismiss.some((pair) => approvedPairs.has(`${pair.outTransactionId}>${pair.inTransactionId}`))) {
     throw statusError("A pair cannot be approved and dismissed at once", 400);
   }
+  const named = [...approvedRows, ...request.dismiss.flatMap((pair) => [pair.outTransactionId, pair.inTransactionId])];
 
   return prisma.$transaction(async (tx) => {
-    const rows = await getTransactions(tx, vault, [...approvedRows, ...request.dismiss.flatMap((pair) => [pair.outTransactionId, pair.inTransactionId])]);
+    const notFound = () => statusError("A row of this pair was not found", 404);
+    const first = await getTransactions(tx, vault, named);
+    if (named.some((id) => !first.has(id))) throw notFound();
+    await hooks.afterRead?.();
+    // Lock the accounts, then read the rows again: a rollback or an account deletion that
+    // committed meanwhile is seen, and none can commit until this transaction does.
+    const accountIds = [...new Set([...first.values()].map((row) => row.accountId))];
+    const locked = await lockTransferAccounts(tx, vault, accountIds);
+    if (accountIds.some((id) => !locked.has(id))) throw notFound();
+    await hooks.afterLock?.();
+    const rows = await getTransactions(tx, vault, named);
+    if (named.some((id) => rows.get(id)?.accountId !== first.get(id)!.accountId)) throw notFound();
+
     const checked = (pairs: TransferPairRequest[]) =>
       pairs.map((pair) => {
-        const out = rows.get(pair.outTransactionId);
-        const arrived = rows.get(pair.inTransactionId);
-        if (!out || !arrived) throw statusError("A row of this pair was not found", 404);
+        const out = rows.get(pair.outTransactionId)!;
+        const arrived = rows.get(pair.inTransactionId)!;
         const problem = transferPairProblem(out, arrived);
         if (problem) throw statusError(`These rows are not one transfer: ${TRANSFER_PROBLEM_TEXT[problem]}`, 409);
         return { out: endOf(out), in: endOf(arrived) };
@@ -311,8 +344,20 @@ export async function recordTransferDecisions(prisma: PrismaClient, vault: Vault
     const dismissals = checked(request.dismiss);
     const unlinked = await deleteTransferDecisions(tx, vault, TransferDecisionKind.LINK, request.unlink);
     if (unlinked !== new Set(request.unlink).size) throw statusError("A recorded transfer to unlink was not found", 404);
+
+    const replaced: string[] = [];
+    for (const pair of links) {
+      const { dismissalId } = await findPairDecisions(tx, vault, pair.out, pair.in);
+      if (dismissalId) replaced.push(dismissalId);
+    }
+    const undismissed = await deleteTransferDecisions(tx, vault, TransferDecisionKind.DISMISSAL, replaced);
     const linked = await insertTransferLinks(tx, vault, links);
+    for (const pair of dismissals) {
+      if ((await findPairDecisions(tx, vault, pair.out, pair.in)).linkId) {
+        throw statusError("This pair is a recorded transfer; unlink it before marking it as not a transfer", 409);
+      }
+    }
     const dismissed = await insertTransferDismissals(tx, vault, dismissals);
-    return { linked: linked.length, dismissed: dismissed.length, unlinked };
+    return { linked: linked.length, dismissed: dismissed.length, unlinked, undismissed };
   }, { maxWait: TRANSFER_TRANSACTION_LIMITS.maxWaitMs, timeout: TRANSFER_TRANSACTION_LIMITS.timeoutMs });
 }

@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { convertedPrivateModels, sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
+import { convertedPrivateModels, indexOnlyPrivateModels, sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
 
 type SchemaField = { name: string; type: string; optional: boolean; list: boolean };
 
@@ -91,14 +91,17 @@ describe("vault manifest", () => {
     const match = /const VAULT_ONLY_MODELS = \[([^\]]*)\]/.exec(config);
     expect(match).not.toBeNull();
     const listed = [...match![1].matchAll(/"(\w+)"/g)].map((m) => m[1]).sort();
-    expect(listed).toEqual(convertedPrivateModels());
+    expect(listed).toEqual([...convertedPrivateModels(), ...indexOnlyPrivateModels()].sort());
   });
 
   it("seals every private model that holds a user's rows; only the account row, its sessions, and its preferences have no sealed column", () => {
     const privateModels = Object.entries(VAULT_MANIFEST).filter(([, entry]) => entry.kind === "private").map(([model]) => model).sort();
     // The user and session rows hold wrapped keys (private, opening nothing without the user's
     // secret or the session cookie's key), not sealed payloads.
-    expect(privateModels.filter((model) => !convertedPrivateModels().includes(model))).toEqual(["Session", "User", "UserAnalyticsSettings"]);
+    // A link's ends hold only the blind index the link row already carries, for the database's
+    // one-link-per-row rule.
+    expect(privateModels.filter((model) => !convertedPrivateModels().includes(model))).toEqual(["Session", "TransferLinkEnd", "User", "UserAnalyticsSettings"]);
+    expect(indexOnlyPrivateModels()).toEqual(["TransferLinkEnd"]);
     expect(convertedPrivateModels()).toEqual([
       "Account",
       "BrokerSnapshotSet",

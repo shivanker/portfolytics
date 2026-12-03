@@ -15,13 +15,19 @@
  * gone or no longer the same money is reported and ignored, never applied.
  *
  * Stored layout. Plaintext: `id`, `userId`, `kind`, `createdAt`, and blind indexes: for a link,
- * `outEndIndex` and `inEndIndex` (the "transfer-end" index of each row's name, each unique per
- * user, so the database itself refuses a row as an end of two links); for a dismissal,
+ * `outEndIndex` and `inEndIndex` (the "transfer-end" index of each row's name); for a dismissal,
  * `pairIndex` (the "transfer-pair" index of both names, unique per user). A check constraint
- * makes a link carry both end indexes and a dismissal only its pair index. Sealed in `payload`:
+ * makes a link carry both end indexes and a dismissal only its pair index. Each link also holds
+ * one `TransferLinkEnd` row per end, keyed by user and end index, so the database itself refuses
+ * a row as an end of two links whether it is the withdrawal of one and the deposit of the other
+ * or the same end twice. Sealed in `payload`:
  * the kind (an authenticated copy) and, for each end, its name and the trade date, currency, and
  * amount it had when the decision was made (so a decision whose row is gone can still be shown).
  * On every read the kind copy is compared and every index is recomputed from the decrypted names.
+ *
+ * Writers serialise on the accounts the decision names (`lockTransferAccounts`), as deleting an
+ * account does, so a decision is never recorded for an account being deleted and two requests
+ * never decide the same pair at once.
  */
 import { createHash } from "node:crypto";
 import { Prisma, TransferDecisionKind } from "@prisma/client";
@@ -99,10 +105,14 @@ async function insert(db: Db, vault: VaultContext, kind: TransferDecisionKind, p
   for (const pair of pairs) {
     const id = newRowId();
     const payload: DecisionPayload = { kind, out: endOf(pair.out, "out.amount"), in: endOf(pair.in, "in.amount") };
-    const data = { id, userId: vault.userId, kind, ...indexesOf(vault, kind, pair.out, pair.in), payload: sealColumn(vault, TRANSFER_DECISION_PAYLOAD, column(id), payload) };
+    const indexes = indexesOf(vault, kind, pair.out, pair.in);
+    const data = { id, userId: vault.userId, kind, ...indexes, payload: sealColumn(vault, TRANSFER_DECISION_PAYLOAD, column(id), payload) };
     if (kind === TransferDecisionKind.LINK) {
       try {
-        await db.transferDecision.create({ data, select: { id: true } });
+        await db.transferDecision.create({
+          data: { ...data, ends: { create: [{ userId: vault.userId, endIndex: indexes.outEndIndex! }, { userId: vault.userId, endIndex: indexes.inEndIndex! }] } },
+          select: { id: true }
+        });
       } catch (error) {
         if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw new TransferRowTakenError();
         throw error;
@@ -120,8 +130,8 @@ async function insert(db: Db, vault: VaultContext, kind: TransferDecisionKind, p
 /**
  * Records links. The caller checks each pair against the ledger first
  * (`recordTransferDecisions` in `src/lib/ledger/transfer-links.ts`); a row that is already an
- * end of a link is refused by the database (`TransferRowTakenError`, 409). Run it inside a
- * transaction to record several all or none. Returns the new ids.
+ * end of a link, in either role, is refused by the database (`TransferRowTakenError`, 409). Run
+ * it inside a transaction to record several all or none. Returns the new ids.
  */
 export function insertTransferLinks(db: Db, vault: VaultContext, pairs: ReadonlyArray<{ out: TransferEnd; in: TransferEnd }>): Promise<string[]> {
   return insert(db, vault, TransferDecisionKind.LINK, pairs);
@@ -130,6 +140,53 @@ export function insertTransferLinks(db: Db, vault: VaultContext, pairs: Readonly
 /** Records dismissals; a pair already dismissed is skipped. Returns the ids of the new rows. */
 export function insertTransferDismissals(db: Db, vault: VaultContext, pairs: ReadonlyArray<{ out: TransferEnd; in: TransferEnd }>): Promise<string[]> {
   return insert(db, vault, TransferDecisionKind.DISMISSAL, pairs);
+}
+
+/**
+ * Locks the user's accounts with these ids until the transaction ends (in id order, so two
+ * writers never wait on each other in a cycle) and returns the ids that exist. Recording a
+ * decision takes it for the accounts the decision names; deleting an account takes a stronger
+ * lock on its row (`deleteAccountIfEmpty`), so the two never interleave: either the decision is
+ * recorded first and the deletion removes it, or the account is gone and the decision refused.
+ * Two requests deciding about the same pair wait for each other too. Imports, which only
+ * reference the account, are not blocked.
+ */
+export async function lockTransferAccounts(db: Db, vault: VaultContext, accountIds: readonly string[]): Promise<Set<string>> {
+  const ids = [...new Set(accountIds)].sort();
+  if (ids.length === 0) return new Set();
+  const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT id FROM "Account" WHERE "userId" = ${vault.userId} AND id IN (${Prisma.join(ids)})
+    ORDER BY id COLLATE "C" FOR NO KEY UPDATE`);
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
+ * What the user has recorded about one pair: the link joining exactly these two rows, and the
+ * dismissal of the pair, each by id or null. Found by blind index, without decrypting.
+ */
+export async function findPairDecisions(db: Db, vault: VaultContext, out: TransferRowName, arrived: TransferRowName): Promise<{ linkId: string | null; dismissalId: string | null }> {
+  const link = indexesOf(vault, TransferDecisionKind.LINK, out, arrived);
+  const dismissal = indexesOf(vault, TransferDecisionKind.DISMISSAL, out, arrived);
+  const rows = await db.transferDecision.findMany({
+    where: {
+      userId: vault.userId,
+      OR: [
+        { kind: TransferDecisionKind.LINK, outEndIndex: link.outEndIndex, inEndIndex: link.inEndIndex },
+        { kind: TransferDecisionKind.DISMISSAL, pairIndex: dismissal.pairIndex }
+      ]
+    },
+    select: { id: true, kind: true }
+  });
+  return {
+    linkId: rows.find((row) => row.kind === TransferDecisionKind.LINK)?.id ?? null,
+    dismissalId: rows.find((row) => row.kind === TransferDecisionKind.DISMISSAL)?.id ?? null
+  };
+}
+
+/** One of the user's links, by id, or null (another user's id is null too). */
+export async function getTransferLink(db: Db, vault: VaultContext, id: string): Promise<VaultTransferDecision | null> {
+  const row = await db.transferDecision.findFirst({ where: { id, userId: vault.userId, kind: TransferDecisionKind.LINK }, select: SELECT });
+  return row ? decode(vault, row) : null;
 }
 
 /** Deletes the user's decisions of this kind with these ids; returns how many were deleted. */
