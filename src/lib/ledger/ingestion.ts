@@ -494,6 +494,16 @@ const serializableAttempts = LEDGER_TRANSACTION_LIMITS.attempts;
 /** NEW rows inserted per statement at commit. */
 const INSERT_CHUNK = 1000;
 
+/**
+ * A serializable transaction that lost to a concurrent one. A typed query reports it as P2034; a
+ * raw statement reports P2010 with the database's own code (40001) in `meta.code`.
+ */
+export function isSerializationFailure(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === "P2034") return true;
+  return error.code === "P2010" && (error.meta as { code?: unknown } | undefined)?.code === "40001";
+}
+
 export async function withSerializableRetry<T>(
   prisma: PrismaClient,
   operation: (tx: Prisma.TransactionClient) => Promise<T>,
@@ -507,9 +517,7 @@ export async function withSerializableRetry<T>(
       });
     } catch (error) {
       const retryable =
-        (error instanceof Prisma.PrismaClientKnownRequestError &&
-          error.code === "P2034") ||
-        isRetryableInstrumentResolutionError(error);
+        isSerializationFailure(error) || isRetryableInstrumentResolutionError(error);
       if (!retryable) throw error;
       if (attempt === serializableAttempts) {
         throw Object.assign(
