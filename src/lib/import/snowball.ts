@@ -1,6 +1,11 @@
 import { parse } from "csv-parse/sync";
-import { TransactionSource, TransactionType } from "@prisma/client";
-import { Decimal } from "@/lib/decimal";
+import { AccountType, TransactionSource, TransactionType } from "@prisma/client";
+import { z } from "zod";
+import { D, Decimal } from "@/lib/decimal";
+import { STORED_DECIMAL_PLACES } from "@/lib/import/formats/values";
+import { createInternalCash, internalCashSchema, type InternalCashOptions } from "@/lib/import/internal-cash";
+import { checkInstrumentText, isFigi } from "@/lib/ledger/identifiers";
+import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 
 /**
@@ -15,6 +20,17 @@ import type { CanonicalAccount, CanonicalTransaction, InstrumentIdentity } from 
  * price Snowball recorded for that day. Rows that are not ledger events, or that the file
  * itself cannot support, are returned in `heldOut` with a reason instead of being imported.
  * Nothing is dropped silently, and the raw file is stored whole by the import script.
+ *
+ * An account that pays nothing out (a pension) names its fund switches and the size of its
+ * charge sales in the profile (`internalCash`). A switch's trades then get no cash row, and
+ * a charge sale gets a FEE in place of the WITHDRAWAL.
+ *
+ * Values are read exactly and never repaired: a cell with more than twelve decimal places, an
+ * ISIN whose check digit does not agree, a symbol that is not a ticker, or a name that cannot be
+ * an instrument's stops the file with its line (src/lib/ledger/identifiers.ts).
+ *
+ * Pure: no database, network, or logging. `src/lib/import/snowball-load.ts` checks the rows
+ * against a user's ledger and commits them through the vault.
  */
 export const SNOWBALL_PROVIDER = "snowball";
 
@@ -27,6 +43,29 @@ export type SnowballImportOptions = {
    * A FIGI lets a later broker feed resolve to the same instrument instead of contradicting it.
    */
   instruments?: Record<string, SnowballInstrumentHint>;
+  /**
+   * Rows dated on or after this day (YYYY-MM-DD) are held out: the broker's own statement
+   * covers the account from then on and is loaded by its own importer.
+   */
+  supersededFrom?: string;
+  /**
+   * Rows dated on or before this day (YYYY-MM-DD) are held out: the broker's own statements
+   * cover the account up to then, and this file supplies only what came after.
+   */
+  supersededThrough?: string;
+  /**
+   * Import a dividend on an instrument the file never recorded buying, instead of holding
+   * it out. For an account whose owner says the income was real although the export has no
+   * record of the shares that paid it. Such a dividend is timed after the day's other rows,
+   * so turning this on leaves every other row's id and time as it was.
+   */
+  keepDividendsWithoutHolding?: boolean;
+  /**
+   * For an account that pays nothing out (a pension): the fund switches, whose trades get no
+   * deposit or withdrawal, and the largest sale that pays a charge, which gets a fee in place
+   * of a withdrawal. See `internal-cash.ts`.
+   */
+  internalCash?: InternalCashOptions;
 };
 
 export type SnowballHeldOutReason =
@@ -36,10 +75,15 @@ export type SnowballHeldOutReason =
   | "CUSTOM_SETTINGS"
   /** A cash row in a file whose cash is not tracked; replaced by per-trade deposits. */
   | "CASH_ROW"
-  /** A dividend on an instrument the file never recorded buying before that date. */
+  /**
+   * A dividend on an instrument the file never recorded buying before that date. Imported
+   * instead when the profile sets `keepDividendsWithoutHolding`.
+   */
   | "DIVIDEND_WITHOUT_HOLDING"
   /** A split dated when the file holds none of the instrument, so it changes nothing. */
-  | "SPLIT_WITHOUT_HOLDING";
+  | "SPLIT_WITHOUT_HOLDING"
+  /** A row in the period the broker's own statement covers; that statement is loaded instead. */
+  | "SUPERSEDED";
 
 export type SnowballHeldOut = {
   /** 1-based line in the file; the header is line 1. */
@@ -86,7 +130,11 @@ function decimal(value: string | undefined, column: string, line: number): Decim
   const text = (value ?? "").trim();
   if (text === "") return new Decimal(0);
   if (!DECIMAL.test(text)) throw new Error(`Line ${line}: ${column} "${text}" is not a plain decimal`);
-  return new Decimal(text);
+  const parsed = new Decimal(text);
+  if (parsed.decimalPlaces() > STORED_DECIMAL_PLACES) {
+    throw new Error(`Line ${line}: ${column} "${text}" has more than ${STORED_DECIMAL_PLACES} decimal places, which the ledger cannot store exactly`);
+  }
+  return parsed;
 }
 
 /** Cash moves in whole minor units; Snowball's per-unit prices carry rounding noise. */
@@ -151,23 +199,29 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
 
   function instrumentFor(row: Row): InstrumentIdentity {
     const hint = options.instruments?.[row.symbol];
+    if (hint?.figi !== undefined && !isFigi(hint.figi)) throw new Error(`The profile's FIGI for ${row.symbol} is not twelve upper-case letters and digits`);
+    const checked = (identity: InstrumentIdentity): InstrumentIdentity => {
+      const result = checkInstrumentText(identity);
+      if (!result.ok) throw new Error(`Line ${row.line}: ${result.reason}`);
+      return identity;
+    };
     if (ISIN.test(row.symbol)) {
-      return {
+      return checked({
         isin: row.symbol,
         name: hint?.name ?? fundNames.get(row.symbol) ?? row.symbol,
         figi: hint?.figi,
         currency: row.currency,
         assetType: "fund"
-      };
+      });
     }
     if (!row.exchange) throw new Error(`Line ${row.line}: ${row.symbol} has no Exchange`);
-    return {
+    return checked({
       symbol: row.symbol,
       exchange: row.exchange,
       figi: hint?.figi,
       name: hint?.name,
       currency: row.currency
-    };
+    });
   }
 
   const transactions: CanonicalTransaction[] = [];
@@ -177,6 +231,8 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
   const acquired = new Set<string>();
   const occurrences = new Map<string, number>();
   const emittedOnDate = new Map<string, number>();
+  const keptDividends: Array<() => void> = [];
+  const internalCash = createInternalCash(options.internalCash);
 
   function holdOut(row: Row, reason: SnowballHeldOutReason, amount?: Decimal) {
     heldOut.push({
@@ -243,7 +299,32 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
     if (quantity.isNegative()) oversold.push({ line: row.line, date: row.date, symbol: row.symbol, quantity });
   }
 
+  for (const key of ["supersededFrom", "supersededThrough"] as const) {
+    const day = options[key];
+    if (day !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error(`${key} "${day}" is not a YYYY-MM-DD date`);
+  }
+
   for (const row of rows) {
+    // Row ids and times depend only on a row's own date, so the rows kept are unchanged.
+    if (options.supersededFrom && row.date >= options.supersededFrom) {
+      holdOut(row, "SUPERSEDED");
+      continue;
+    }
+    if (options.supersededThrough && row.date <= options.supersededThrough) {
+      // The statements supply these rows, but the file still has to know what it holds
+      // afterwards: a later sale is not oversold, and a later dividend has its holding.
+      if (row.event === "BUY") {
+        acquired.add(row.symbol);
+        move(row, row.quantity);
+      } else if (row.event === "SELL") {
+        move(row, row.quantity.negated());
+      } else if (row.event === "SPLIT") {
+        const held = quantities.get(row.symbol) ?? new Decimal(0);
+        if (held.gt(0)) move(row, held.mul(row.price.minus(1)));
+      }
+      holdOut(row, "SUPERSEDED");
+      continue;
+    }
     switch (row.event) {
       case "CUSTOM_HOLDING_PRICE":
         holdOut(row, "CUSTOM_PRICE");
@@ -267,13 +348,16 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
         const instrument = instrumentFor(row);
         const cost = money(row.price.mul(row.quantity).plus(row.feeTax));
         const label = instrument.symbol ?? instrument.name ?? row.symbol;
-        emit(
-          row,
-          id,
-          "deposit",
-          { type: TransactionType.DEPOSIT, amount: cost.toFixed(), description: `Contribution funding the purchase of ${label}` },
-          "Source has no cash record: deposit of the purchase cost, then the purchase, at Snowball's recorded price"
-        );
+        const leg = internalCash.legFor({ date: row.date, fund: row.symbol, side: "BUY", value: cost });
+        if (leg.kind === "EXTERNAL") {
+          emit(
+            row,
+            id,
+            "deposit",
+            { type: TransactionType.DEPOSIT, amount: cost.toFixed(), description: `Contribution funding the purchase of ${label}` },
+            "Source has no cash record: deposit of the purchase cost, then the purchase, at Snowball's recorded price"
+          );
+        }
         emit(
           row,
           id,
@@ -287,7 +371,9 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
             description: row.note || `Buy ${label}`,
             instrument
           },
-          "Purchase at Snowball's recorded price"
+          leg.kind === "SWITCH"
+            ? `Purchase at Snowball's recorded price, paid for by the sale in the same switch, so no deposit: ${leg.note}`
+            : "Purchase at Snowball's recorded price"
         );
         acquired.add(row.symbol);
         move(row, row.quantity);
@@ -302,6 +388,7 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
         const instrument = instrumentFor(row);
         const proceeds = money(row.price.mul(row.quantity).minus(row.feeTax));
         const label = instrument.symbol ?? instrument.name ?? row.symbol;
+        const leg = internalCash.legFor({ date: row.date, fund: row.symbol, side: "SELL", value: proceeds });
         emit(
           row,
           id,
@@ -315,15 +402,27 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
             description: row.note || `Sell ${label}`,
             instrument
           },
-          "Sale at Snowball's recorded price"
+          leg.kind === "SWITCH"
+            ? `Sale at Snowball's recorded price; the proceeds stay in the account and pay for the purchases in the same switch, so no withdrawal: ${leg.note}`
+            : "Sale at Snowball's recorded price"
         );
-        emit(
-          row,
-          id,
-          "withdrawal",
-          { type: TransactionType.WITHDRAWAL, amount: proceeds.negated().toFixed(), description: `Proceeds of the ${label} sale leaving the account` },
-          "Source has no cash record: the sale, then a withdrawal of its proceeds"
-        );
+        if (leg.kind === "CHARGE") {
+          emit(
+            row,
+            id,
+            "fee",
+            { type: TransactionType.FEE, amount: proceeds.negated().toFixed(), description: `Charge paid by the sale of ${label}` },
+            "The account pays nothing out: a sale that is not part of a switch pays a charge, so the sale, then a fee for its proceeds"
+          );
+        } else if (leg.kind === "EXTERNAL") {
+          emit(
+            row,
+            id,
+            "withdrawal",
+            { type: TransactionType.WITHDRAWAL, amount: proceeds.negated().toFixed(), description: `Proceeds of the ${label} sale leaving the account` },
+            "Source has no cash record: the sale, then a withdrawal of its proceeds"
+          );
+        }
         move(row, row.quantity.negated());
         break;
       }
@@ -332,27 +431,35 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
         // Snowball puts the gross dividend in Quantity and the tax withheld in FeeTax.
         const net = money(row.quantity.minus(row.feeTax));
         if (!net.gt(0)) throw new Error(`Line ${row.line}: DIVIDEND is not positive after tax`);
-        if (!acquired.has(row.symbol)) {
+        const unheld = !acquired.has(row.symbol);
+        if (unheld && !options.keepDividendsWithoutHolding) {
           holdOut(row, "DIVIDEND_WITHOUT_HOLDING", net);
           break;
         }
         const id = rowId(row);
         const instrument = instrumentFor(row);
         const label = instrument.symbol ?? instrument.name ?? row.symbol;
-        emit(
-          row,
-          id,
-          "dividend",
-          { type: TransactionType.DIVIDEND, amount: net.toFixed(), taxes: row.feeTax.toFixed(), description: `${label} dividend`, instrument },
-          "Dividend net of the tax Snowball recorded"
-        );
-        emit(
-          row,
-          id,
-          "withdrawal",
-          { type: TransactionType.WITHDRAWAL, amount: net.negated().toFixed(), description: `${label} dividend leaving the account` },
-          "Source has no cash record: the dividend, then a withdrawal of it"
-        );
+        const write = () => {
+          emit(
+            row,
+            id,
+            "dividend",
+            { type: TransactionType.DIVIDEND, amount: net.toFixed(), taxes: row.feeTax.toFixed(), description: `${label} dividend`, instrument },
+            unheld
+              ? "Dividend net of the tax Snowball recorded. The file has no purchase of the shares that paid it; kept because the profile says to"
+              : "Dividend net of the tax Snowball recorded"
+          );
+          emit(
+            row,
+            id,
+            "withdrawal",
+            { type: TransactionType.WITHDRAWAL, amount: net.negated().toFixed(), description: `${label} dividend leaving the account` },
+            "Source has no cash record: the dividend, then a withdrawal of it"
+          );
+        };
+        // Written after every other row so it takes the last times of its day.
+        if (unheld) keptDividends.push(write);
+        else write();
         break;
       }
       case "SPLIT": {
@@ -387,10 +494,105 @@ export function parseSnowballExport(content: string, options: SnowballImportOpti
     }
   }
 
+  if (keptDividends.length) {
+    for (const write of keptDividends) write();
+    const order = new Map(transactions.map((tx, index) => [tx, index]));
+    transactions.sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime() || (order.get(a) as number) - (order.get(b) as number));
+  }
+
+  const unusedSwitchTrades = internalCash.unused();
+  if (unusedSwitchTrades.length) {
+    const first = unusedSwitchTrades[0];
+    throw new Error(
+      `The profile names ${unusedSwitchTrades.length} switch trade(s) the file does not import, the first being ` +
+        `${first.date} ${first.side} ${first.fund} for ${first.value}. A switch trade must equal a row's date, symbol, direction, and cash value`
+    );
+  }
+
   return {
     transactions,
     heldOut,
     positions: [...quantities.entries()].map(([symbol, quantity]) => ({ symbol, quantity })),
     oversold
   };
+}
+
+/**
+ * The import profile (`scripts/import-snowball.ts --profile`), in the predecessor's format so a
+ * profile written for it keeps working. `institutionName` is accepted and not used: the
+ * institution must be one of the shared catalogue's, whose name is shown.
+ */
+export const snowballProfileSchema = z
+  .object({
+    account: z
+      .object({
+        institutionSlug: z.string().regex(/^[a-z0-9_-]+$/),
+        institutionName: z.string().min(1),
+        durableKey: z.string().min(1),
+        name: z.string().min(1),
+        accountType: z.nativeEnum(AccountType),
+        currency: z.string().regex(/^[A-Z]{3}$/)
+      })
+      .strict(),
+    instruments: z
+      .record(z.string(), z.object({ figi: z.string().min(1).optional(), name: z.string().min(1).optional() }).strict())
+      .default({}),
+    supersededFrom: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .optional(),
+    supersededThrough: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .optional(),
+    keepDividendsWithoutHolding: z.boolean().optional(),
+    internalCash: internalCashSchema.optional()
+  })
+  .strict();
+
+export type SnowballProfile = z.infer<typeof snowballProfileSchema>;
+
+export type CheckedSnowballExport = {
+  filename: string;
+  /** The file exactly as read; stored verbatim as the batch's raw payload. */
+  content: string;
+  profile: SnowballProfile;
+  account: CanonicalAccount;
+  /** The ledger account key (`<institution slug>:<durable key>`). */
+  accountKey: string;
+  /** Null when the file could not be read (the reason is in `problems`). */
+  parsed: SnowballParseResult | null;
+  /** Cash in less cash out over the rows; a file without a cash record must leave none. */
+  cashLeft: Decimal;
+  /** Everything that stops the file from being loaded; empty when it may be. */
+  problems: string[];
+};
+
+/**
+ * The offline check: the profile against this repository's rules (a catalogue institution) and
+ * the file read under the profile's options. Reads nothing but its arguments.
+ */
+export function checkSnowballExport(file: { filename: string; content: string }, profile: SnowballProfile): CheckedSnowballExport {
+  const problems: string[] = [];
+  const { institutionName: _institutionName, ...account } = profile.account;
+  void _institutionName;
+  if (!isCatalogueInstitution(account.institutionSlug)) {
+    problems.push(`the profile's institutionSlug "${account.institutionSlug}" is not in the institution catalogue (src/lib/ledger/institutions.ts)`);
+  }
+  let parsed: SnowballParseResult | null = null;
+  try {
+    parsed = parseSnowballExport(file.content, {
+      account,
+      instruments: profile.instruments,
+      supersededFrom: profile.supersededFrom,
+      supersededThrough: profile.supersededThrough,
+      keepDividendsWithoutHolding: profile.keepDividendsWithoutHolding,
+      internalCash: profile.internalCash
+    });
+  } catch (error) {
+    problems.push(`${file.filename}: ${error instanceof Error ? error.message : "unreadable"}`);
+  }
+  const cashLeft = (parsed?.transactions ?? []).reduce((total, tx) => total.plus(D(tx.amount ?? 0)), new Decimal(0));
+  if (!cashLeft.isZero()) problems.push(`the import would leave ${cashLeft.toFixed(2)} of cash in an account without a cash record`);
+  return { filename: file.filename, content: file.content, profile, account, accountKey: `${account.institutionSlug}:${account.durableKey}`, parsed, cashLeft, problems };
 }
