@@ -12,19 +12,46 @@ promise.
 
 ## Status
 
-The code was imported from a private self-hosted predecessor and is being re-architected for
-Vercel and Neon: statement upload only, per-user encryption at rest, no background worker.
-[`docs/PLAN.md`](docs/PLAN.md) lists the work packages and their state. Statement upload is
-already the only data source, nothing runs in the background except a market-data cron, and
-every table holding a user's data is encrypted at rest (WP5), statements are uploaded
-through a format registry with each file's own self-check (WP6), and the security review's
-findings are fixed (WP9: session rows, shared market data that holds nothing user-derived,
-instrument tokens in URLs, a Content-Security-Policy, and more), and so are the second review
-pass's (WP10: statement parsing that never guesses a sign, currency, date order, or time zone;
-a bounded upload; a shared catalogue one user's file cannot block or rename; storage caps).
-The Vercel and Neon
-configuration is ready (WP7a); the deployment itself waits for the owner, who follows
-[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+Portfolytics is a personal project that one person built for their own accounts and runs for
+themselves. It is multi-user (sign-up is by invite code on a deployment), but the importers
+cover the brokers its author uses. An importer for another broker, or a fix for a statement
+layout an existing one refuses, is a welcome contribution:
+[`CONTRIBUTING.md`](CONTRIBUTING.md) says how, with synthetic data only.
+
+What works today:
+
+- Statement upload in the app for Trading 212, Interactive Brokers, and a generic CSV, each
+  checked against what the file itself states.
+- Command-line importers for sources that need a profile written once: Charles Schwab,
+  Hargreaves Lansdown, Aviva workplace pensions, and Snowball Analytics exports.
+- Overview, Performance (money-weighted and time-weighted return, benchmark), Diversification,
+  and Holdings pages; a transactions register; reconciliation against broker positions and
+  cash; and review of transfers between your own accounts, so money moved from one account to
+  another is not counted as money in and out.
+- Per-user encryption at rest, sessions, recovery codes, and an export of everything you own.
+
+[`docs/PLAN.md`](docs/PLAN.md) lists the work packages, their state, and the known limits;
+[`docs/reviews/`](docs/reviews) has the security reviews. Fund and ETF look-through is not
+built. There is no live broker connection: every figure comes from a file you upload.
+
+## Supported sources
+
+| Source | How | Guide |
+|---|---|---|
+| Trading 212 history export (CSV) | Imports page, or `scripts/import-statement.ts` | the Imports page |
+| Interactive Brokers activity statement (CSV) | Imports page, or `scripts/import-statement.ts` | [`interactive-brokers.md`](docs/importers/interactive-brokers.md) |
+| Any transactions CSV with date, action, and amount columns | Imports page | the Imports page |
+| Charles Schwab brokerage and Equity Award Center exports | `scripts/import-schwab.ts` | [`schwab.md`](docs/importers/schwab.md) |
+| Hargreaves Lansdown transaction history | `scripts/import-hargreaves.ts` | [`hargreaves-lansdown.md`](docs/importers/hargreaves-lansdown.md) |
+| Aviva workplace pension yearly statements (PDF) | `scripts/import-aviva-statements.ts` | [`aviva-pension.md`](docs/importers/aviva-pension.md) |
+| Aviva trade confirmations (PDF) or a transcribed history | `scripts/import-aviva-contract-notes.ts` | [`aviva-trade-confirmations.md`](docs/importers/aviva-trade-confirmations.md) |
+| Snowball Analytics export, for an account with no better source | `scripts/import-snowball.ts` | [`snowball.md`](docs/importers/snowball.md) |
+| A broker's positions and cash on a date, as evidence | `scripts/record-broker-snapshot.ts` | [`broker-snapshot-file.md`](docs/importers/broker-snapshot-file.md) |
+| Manual corrections (a split, a transfer in kind) | `scripts/import-corrections.ts` | the script's header |
+
+Every importer checks first and writes only with `--commit`, stores the exact file before any
+ledger row, and is safe to run again with a newer file. None of them repairs a row to make it
+importable.
 
 ## Deploying
 
@@ -56,11 +83,13 @@ preview that was never committed deletes it and its uploaded file, and the Impor
 every such preview and every upload that was never imported (with a delete). Each account may
 keep 512 MB of uploads and 25 uncommitted previews.
 
-Snowball Analytics exports and correction files are imported with
-`npx tsx scripts/import-snowball.ts` and `npx tsx scripts/import-corrections.ts` (each checks
-first and applies with `--commit`); `npx tsx scripts/check-ibkr-statement.ts --file <csv>`
-checks an Interactive Brokers statement offline (`--time-zone <zone>` for a statement not in US
-Eastern).
+The command-line importers in the table above run on the host against the database in
+`DATABASE_URL` and unlock your vault with your password. `npx tsx scripts/import-statement.ts`
+runs files of an in-app format through the same preview, self-check, and commit as the Imports
+page, and `npx tsx scripts/check-ibkr-statement.ts --file <csv>` checks Interactive Brokers
+statements offline, each against itself and several as a chain (`--time-zone <zone>` for a
+statement not in US Eastern). After loading accounts that send money to each other, review the
+suggested transfers on the Reconciliation page, or with `npx tsx scripts/transfer-links.ts`.
 
 ## Stack
 
@@ -139,4 +168,8 @@ docker compose -p portfolytics rm -sf postgres-test         # discard it (it sta
 `TEST_DATABASE_URL` says otherwise, refuses any database not named `portfolytics_test`, keeps
 market data disabled, and passes extra arguments to vitest (for example one test file).
 
-Agents and contributors: start with [`AGENTS.md`](AGENTS.md).
+## Contributing and security
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) explains how to add a statement format and what a change
+must keep. Report a vulnerability privately as [`SECURITY.md`](SECURITY.md) describes. Agents
+and contributors: start with [`AGENTS.md`](AGENTS.md). The licence is MIT ([`LICENSE`](LICENSE)).
