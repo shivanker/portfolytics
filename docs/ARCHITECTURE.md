@@ -362,8 +362,9 @@ the catalogue does not know creates a new instrument even when its bare symbol b
 another (two instruments may share a ticker, and one user's file must not decide what another
 can import); the new instrument takes only aliases no other instrument holds, so a symbol-only
 file still resolves to one row. A catalogue broker's own ticker (Trading 212's) that belongs to
-another instrument still contradicts a new identifier: the row is a conflict to review, and a
-commit of a new row with it is refused.
+another instrument contradicts the identity, whether its strong identifier is new or already names
+an instrument: the row is a conflict to review, and a commit of a new row with it is refused. A
+bare (canonical) ticker another instrument holds is never a conflict; it is only left unattached.
 
 One security is one instrument across brokers (WP22). The ISIN is what lets files from different
 brokers meet: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,
@@ -396,6 +397,17 @@ their check digits, exchange, currency, and asset type by their code shapes, and
 source (canonical or a catalogue broker), its type (the ones the importers write: canonical
 `isin`, `cusip`, `figi`, `symbol`; a broker's `symbol`; Interactive Brokers' `conid`), and the
 shape of its value. Correction files are checked whole when parsed, before any row is classified.
+The check runs on the normalised identity (`normalizeInstrumentIdentity`: symbol and name trimmed,
+ISIN, CUSIP, and FIGI trimmed and upper-cased, an empty field absent) and returns it, and
+`resolveInstrument` looks up, attaches, and stores exactly that identity, so the catalogue never
+holds text other than what passed (a padded symbol alias, a name ending in a line break).
+`findInstrumentByIdentity` normalises the same way. Exchange, currency, asset type, and alias
+values have no normal form and must be of their shape as given.
+
+When an import attaches an ISIN or FIGI to an instrument that had none of that kind (an instrument
+first known by a contract id), its market link is made due again (`nextAttemptAt` set to its
+`checkedAt`, unless it is `MANUAL` or `NO_MARKET_DATA`), so resolution searches by the new
+identifier (see "Market Data").
 
 Two listings of one ISIN at one broker (two contract ids, two exchanges) resolve to one instrument,
 as two brokers' rows do: the ISIN names the security, not the listing.
@@ -837,7 +849,9 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   distance from the close (`agreesBetter`); a tie keeps the order. When the closest is not the
   instrument's own listing (the ledger's ticker, on its exchange when the instrument has one)
   and an own listing passed within half a percentage point of it on both measures
-  (`NEAR_TIE_MARGIN`), the own listing is taken: the trades cannot tell two venues of one
+  (`NEAR_TIE_MARGIN`), the own listing is taken (only one an identifier provider or the file's
+  symbol gave, never one the search alone found; the ticker is compared whole, share class
+  included, and a ledger ticker written with its venue's suffix, `VUSA.L`, names that listing): the trades cannot tell two venues of one
   security apart, so the holding is priced where the ledger says it is listed and not by
   whichever close happened to fall nearer. A candidate no trade price
   could be compared with (none on a day it has a close, or no FX) is unverified, and is the last
@@ -848,14 +862,31 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   without fetching the rest. A link is `RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL` (set by an
   admin), `PRICE_CHECK_FAILED`, `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying).
 - **Retry days** (`nextAttemptAt`). An incomplete comparison is retried the next day, even when a
-  listing was taken: OpenFIGI or the search failed, or a candidate's fetch failed transiently, so
+  listing was taken: OpenFIGI or the search failed, a candidate's fetch failed transiently, or the
+  FX request failed so a listing that needed conversion had trades it could not compare
+  (`fxLookupFor` reports it; a currency the FX provider does not publish is not a failure), so
   a closer listing may not have been compared. Otherwise a `RESOLVED_UNVERIFIED` link is
   re-checked after seven days (a later trade may now check it), `UNRESOLVED` and
   `PRICE_CHECK_FAILED` links are retried after seven days, and a `RESOLVED` link has no retry day.
   An unverified link with no retry day (stored before unverified links had one) is due at once.
   When the re-check of a usable link cannot finish, the link is kept and only its retry day moves
   to the next day. `resolve --all` in `scripts/market-data.ts` re-checks every link of the named
-  user's instruments regardless of its retry day.
+  user's instruments regardless of its retry day. A link is also due once its instrument gains an
+  ISIN or FIGI it did not have (see "Identity").
+- **A link is published only over the decision that was read.** Resolution reads the links before
+  its provider requests, which can take a while. In the transaction that writes the outcome it
+  locks the link row and compares it with what it read (status, listing, method, who set it,
+  `checkedAt`, `nextAttemptAt`); if anything changed (an admin's `MANUAL` or `NO_MARKET_DATA`
+  decision, another resolution, a link made due by an improved identifier) or a link appeared
+  where none was read, nothing is published for that instrument (`written: false`). Either way
+  the user's need is recorded, and `neededFrom` is only ever lowered in one conditional update
+  (`lowerInstrumentNeed` in `needs.ts`), so an import that lowered it meanwhile keeps its year. A
+  manual link lowers the need the same way.
+- **Market facts carry the catalogue's identifiers.** `loadUserInstrumentFacts` adds to each
+  instrument the canonical ISIN and FIGI aliases the shared catalogue holds when its column is
+  empty (`withCanonicalIdentifiers`): an ISIN learned after the instrument was created is an
+  alias, and resolution searches by it. An alias that disagrees with the column is ignored, and
+  aliases that disagree with each other give none.
 - **Resolution runs in a user's request with that user's trades.** `resolveInstrumentLinks`
   takes the requesting user's instrument facts as an argument (`src/lib/market-data/facts.ts`,
   built through the ledger loader); no market-data code reads `Transaction` or any other
@@ -897,7 +928,13 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   actually traded and never needs rewriting. The ledger holds pre-split quantities plus
   explicit `SPLIT` rows, so quantity times stored close is right on every date.
 - Quote currency comes from the provider response (`GBp` is stored as `GBX`), not from
-  `Instrument.currency`.
+  `Instrument.currency`. When a chart omits it, the candidate is read in the currency the listing
+  already records (an earlier provider answer, or the first inference), because every holder's
+  valuation reads the listing's closes in that unit. Only a listing that records no currency
+  takes one inferred from the resolving user's priced trades (`currencyInferred`), and storage
+  (`writeListingFetch`) never replaces a recorded currency with an inference: only the provider's
+  own answer changes it. The first inference is still shared, because valuation reads the quote
+  currency from the listing alone.
 - The provider publishes a session's daily close some hours late (it arrives as null). Once
   the session has ended and settled, the parser takes that close from the quote's
   regular-market price, which is what the provider later publishes. A later refresh
