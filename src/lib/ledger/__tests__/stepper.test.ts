@@ -178,6 +178,49 @@ describe("LedgerStepper effects", () => {
     expect([...stepper.cashBalances()].map((c) => c.balance.toString())).toEqual(["1002"]);
   });
 
+  it("closing a short position leaves no cost behind for a later long one", () => {
+    const stepper = new LedgerStepper();
+    // Sell 100 to open at 2, buy 100 back at 1, then buy 100 more at 1.
+    const open = stepper.apply(tx({ type: TransactionType.SELL, amount: "200", quantity: "-100" }));
+    expect(strings(open).position).toMatchObject({ kind: "DISPOSE", quantityAfter: "-100", reduction: "0", bookCostAfter: "0" });
+    const cover = stepper.apply(tx({ type: TransactionType.BUY, amount: "-100", quantity: "100" }));
+    expect(strings(cover).position).toMatchObject({ kind: "ACQUIRE", quantityBefore: "-100", quantityAfter: "0", bookCostAfter: "0" });
+    expect(cover.position?.covered.toString()).toBe("100");
+    const long = stepper.apply(tx({ type: TransactionType.BUY, amount: "-100", quantity: "100" }));
+    expect(strings(long).position).toMatchObject({ quantityBefore: "0", quantityAfter: "100", bookCostBefore: "0", bookCostAfter: "100" });
+    expect(long.position?.covered.toString()).toBe("0");
+    expect(stepper.position(KEY)?.averageCost.toString()).toBe("1");
+    expect(stepper.position(KEY)?.costCurrency).toBe("GBP");
+  });
+
+  it("a purchase that covers a short and opens a long takes cost only for the long part", () => {
+    const stepper = new LedgerStepper();
+    stepper.apply(tx({ type: TransactionType.SELL, amount: "200", quantity: "-100" }));
+    const effect = stepper.apply(tx({ type: TransactionType.BUY, amount: "-300", quantity: "150" }));
+    expect(strings(effect).position).toMatchObject({ quantityBefore: "-100", quantityAfter: "50", bookCostAfter: "100" });
+    expect(effect.position?.covered.toString()).toBe("100");
+    expect(stepper.position(KEY)?.averageCost.toString()).toBe("2");
+  });
+
+  it("selling more while short removes nothing from a holding", () => {
+    const stepper = new LedgerStepper();
+    stepper.apply(tx({ type: TransactionType.BUY, amount: "-50", quantity: "5" }));
+    stepper.apply(tx({ type: TransactionType.SELL, amount: "80", quantity: "-8" }));
+    const effect = stepper.apply(tx({ type: TransactionType.SELL, amount: "20", quantity: "-2" }));
+    expect(strings(effect).position).toMatchObject({ quantityBefore: "-3", quantityAfter: "-5", reduction: "0", bookCostAfter: "0" });
+  });
+
+  it("a holding sold down to zero has no book cost left, whatever the division leaves", () => {
+    const stepper = new LedgerStepper();
+    stepper.apply(tx({ type: TransactionType.BUY, amount: "-10", quantity: "3" }));
+    stepper.apply(tx({ type: TransactionType.SELL, amount: "4", quantity: "-1" }));
+    stepper.apply(tx({ type: TransactionType.SELL, amount: "8", quantity: "-1.5" }));
+    const last = stepper.apply(tx({ type: TransactionType.SELL, amount: "4", quantity: "-0.5" }));
+    expect(strings(last).position).toMatchObject({ quantityAfter: "0", bookCostAfter: "0" });
+    const again = stepper.apply(tx({ type: TransactionType.BUY, amount: "-7", quantity: "1" }));
+    expect(strings(again).position).toMatchObject({ bookCostBefore: "0", bookCostAfter: "7" });
+  });
+
   it("keeps closed positions visible to the engine", () => {
     const stepper = new LedgerStepper();
     stepper.apply(tx({ type: TransactionType.BUY, amount: "-10", quantity: "1" }));

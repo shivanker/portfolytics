@@ -402,6 +402,9 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
         track.pool = track.pool.minus(removed);
         return removed;
       };
+      /** The share of `value` that closed a short position (the stepper's `covered` of `quantity`). */
+      const coverShare = (value: Decimal, position: NonNullable<LedgerEffect["position"]>, quantity: Decimal) =>
+        position.covered.isZero() || quantity.isZero() ? ZERO : money(value.times(position.covered).div(quantity.abs()));
       const addExternalCash = (acc: AccountDayAcc, amount: Decimal) => {
         if (amount.gte(0)) acc.deposits = acc.deposits.plus(amount);
         else acc.withdrawals = acc.withdrawals.minus(amount);
@@ -450,7 +453,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
             pacc.inKindFlow = pacc.inKindFlow.plus(valued.value);
             acc.inKindFlow = acc.inKindFlow.plus(valued.value);
             pacc.quantityActivity = true;
-            if (position.kind === "ACQUIRE") track.pool = track.pool.plus(valued.value);
+            if (position.kind === "ACQUIRE") track.pool = track.pool.plus(valued.value.minus(coverShare(valued.value, position, delta)));
             else if (position.kind === "DISPOSE") removeCost(track, position); // realised gain zero by construction
             issues.push({
               kind: "IN_KIND_TRANSFER",
@@ -491,7 +494,10 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
               acc.fees = acc.fees.plus(fee);
             }
             if (position.kind === "ACQUIRE") {
-              track.pool = track.pool.plus(amount.abs());
+              // The part of a purchase that closes a short is a realised result, not cost.
+              const covering = coverShare(amount, position, D(tx.quantity ?? null));
+              pacc.realisedGain = pacc.realisedGain.plus(covering);
+              track.pool = track.pool.plus(amount.minus(covering).abs());
             } else if (position.kind === "DISPOSE") {
               const removed = removeCost(track, position);
               pacc.realisedGain = pacc.realisedGain.plus(amount.minus(removed));

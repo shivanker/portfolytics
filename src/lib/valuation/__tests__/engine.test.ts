@@ -285,6 +285,25 @@ describe("computeValuation: further cases", () => {
     expectConsistent(inputs, result);
   });
 
+  it("a short position's sale and cover are realised, and no cost carries into a later long position", () => {
+    const OPTION = { id: "inst-opt", name: "XYZ 20JUN25 2 P", symbol: null, currency: "GBP" };
+    const inputs = buildInputs({
+      transactions: [
+        tx({ date: "2024-03-01", type: "DEPOSIT", amount: "1000" }),
+        tx({ date: "2024-03-01", type: "SELL", instrument: OPTION, quantity: "-100", price: "2", amount: "200" }),
+        tx({ date: "2024-03-04", type: "BUY", instrument: OPTION, quantity: "100", price: "1", amount: "-100" }),
+        tx({ date: "2024-03-05", type: "BUY", instrument: OPTION, quantity: "100", price: "1", amount: "-100" })
+      ],
+      valuationDate: "2024-03-05"
+    });
+    const result = computeValuation(inputs);
+    expect(day(result, "2024-03-01")).toMatchObject({ realisedGain: "200", costBasis: "0" });
+    expect(day(result, "2024-03-04")).toMatchObject({ realisedGain: "-100", costBasis: "0" });
+    expect(day(result, "2024-03-05")).toMatchObject({ realisedGain: "0", costBasis: "100" });
+    expect(position(result, "2024-03-05")).toMatchObject({ quantity: "100", costBasis: "100" });
+    expect(computeLedgerHoldings(inputs.transactions).holdings[0]).toMatchObject({ quantity: D(100), bookCost: D(100) });
+  });
+
   it("INTEREST and FEE rows hit income and fees; embedded trade fees convert at the trade's fxRate", () => {
     const inputs = buildInputs({
       transactions: [

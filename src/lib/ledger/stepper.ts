@@ -67,9 +67,12 @@ export type LedgerEffect = {
     kind: "ACQUIRE" | "DISPOSE" | "SPLIT" | "ADJUST";
     quantityBefore: Decimal;
     quantityAfter: Decimal;
-    /** |quantity| removed by a disposal, clamped to the holding as computeLedgerHoldings does;
-     *  zero for every other kind. */
+    /** |quantity| removed from a long holding by a disposal, clamped to that holding; zero for
+     *  every other kind, and for a disposal that adds to a short position. */
     reduction: Decimal;
+    /** Quantity of a short position an acquisition closed (zero when nothing was short). That
+     *  part of the row's cash closes the short and is not cost of a holding. */
+    covered: Decimal;
     bookCostBefore: Decimal;
     bookCostAfter: Decimal;
   };
@@ -143,12 +146,17 @@ export class LedgerStepper {
     const quantity = D(tx.quantity ?? 0);
     let kind: "ACQUIRE" | "DISPOSE" | "SPLIT" | "ADJUST";
     let reduction = new Decimal(0);
+    let covered = new Decimal(0);
 
     if (ACQUISITIONS.has(tx.type)) {
       kind = "ACQUIRE";
+      // Buying while short first closes the short; only the part that opens a long holding is
+      // its cost, in proportion to the quantity (a short position carries no cost).
+      if (quantity.gt(0) && quantityBefore.lt(0)) covered = Decimal.min(quantity, quantityBefore.neg());
+      const cost = covered.isZero() ? settled.amount.abs() : settled.amount.abs().times(quantity.minus(covered)).div(quantity);
       existing.quantity = existing.quantity.plus(quantity);
-      existing.bookCost = existing.bookCost.plus(settled.amount.abs());
-      if (!settled.amount.isZero()) {
+      existing.bookCost = existing.bookCost.plus(cost);
+      if (!cost.isZero()) {
         if (!this.costCurrencySeen.has(key)) {
           this.costCurrencySeen.add(key);
           existing.costCurrency = settled.currency;
@@ -158,7 +166,7 @@ export class LedgerStepper {
       }
     } else if (DISPOSALS.has(tx.type)) {
       kind = "DISPOSE";
-      reduction = Decimal.min(quantity.abs(), existing.quantity.abs());
+      reduction = quantityBefore.gt(0) ? Decimal.min(quantity.abs(), quantityBefore) : new Decimal(0);
       const costReduction = existing.averageCost.mul(reduction);
       existing.quantity = existing.quantity.minus(quantity.abs());
       existing.bookCost = Decimal.max(new Decimal(0), existing.bookCost.minus(costReduction));
@@ -168,6 +176,8 @@ export class LedgerStepper {
       existing.quantity = existing.quantity.plus(quantity);
     }
 
+    // A position that is closed or short holds nothing at cost, so no cost carries into a later holding.
+    if (existing.quantity.lte(0)) existing.bookCost = new Decimal(0);
     existing.averageCost = existing.quantity.isZero()
       ? new Decimal(0)
       : existing.bookCost.div(existing.quantity);
@@ -182,6 +192,7 @@ export class LedgerStepper {
         quantityBefore,
         quantityAfter: existing.quantity,
         reduction,
+        covered,
         bookCostBefore,
         bookCostAfter: existing.bookCost
       }
