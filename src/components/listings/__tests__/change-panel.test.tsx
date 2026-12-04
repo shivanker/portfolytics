@@ -68,6 +68,15 @@ function chosen(symbol: string, origin: "LOOKUP" | "CANDIDATE" | "CONFIRMED", ev
   };
 }
 
+/** A browser drops focus from a control as it is disabled; jsdom keeps it there, so drop it by hand. */
+function dropFocus() {
+  const other = document.createElement("button");
+  document.body.append(other);
+  other.focus();
+  other.blur();
+  other.remove();
+}
+
 describe("the change panel", () => {
   it("opens as a disclosure, takes focus, and returns it to Change on Escape", async () => {
     show();
@@ -132,7 +141,46 @@ describe("the change panel", () => {
     const strip = screen.getByRole("region", { name: "How your instruments are priced" });
     expect(within(strip).getByText("Want a look").parentElement!.nextElementSibling).toHaveTextContent("2");
     expect(within(strip).getByText("Your choices").parentElement!.nextElementSibling).toHaveTextContent("3");
+    // The list's own count agrees with the filter's: two still want a look, and the saved row is named apart.
+    expect(screen.getByRole("button", { name: "Want a look (2)" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("table")).toHaveAccessibleName("Want a look: 2 instruments, plus 1 that no longer wants a look");
     await waitFor(() => expect(actionsOf(HARBOURLINE).getByRole("button", { name: /^Change listing/ })).toHaveFocus());
+  });
+
+  it("gives focus back to the control an action started from, so Escape still closes the panel", async () => {
+    let answer: (response: Response) => void = () => {};
+    serve({ "POST /api/listings/lookup": () => new Promise<Response>((resolve) => (answer = resolve)) });
+    show();
+    openPanel(HARBOURLINE);
+    fireEvent.change(within(panel()).getByLabelText("Find a listing"), { target: { value: "HGEI.L" } });
+    const lookUp = within(panel()).getByRole("button", { name: "Look up" });
+    lookUp.focus();
+    fireEvent.click(lookUp);
+    const waiting = await within(panel()).findByRole("button", { name: "Looking up…" });
+    expect(waiting).toBeDisabled();
+    dropFocus();
+    expect(document.body).toHaveFocus();
+    answer(json({ query: "TICKER", incomplete: false, alternatives: [] }));
+    expect(await within(panel()).findByText("No listings found for “HGEI.L”.")).toBeInTheDocument();
+    await waitFor(() => expect(within(panel()).getByRole("button", { name: "Look up" })).toHaveFocus());
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("group", { name: /^Choose how/ })).not.toBeInTheDocument());
+  });
+
+  it("moves focus to the heading when the control an action started from is gone", async () => {
+    let answer: (response: Response) => void = () => {};
+    serve({ "POST /api/listings/check": () => new Promise<Response>((resolve) => (answer = resolve)) });
+    show();
+    openPanel(HARBOURLINE);
+    const check = within(panel()).getByRole("button", { name: "Check HGEI against your trades" });
+    check.focus();
+    fireEvent.click(check);
+    await waitFor(() => expect(check).toBeDisabled());
+    dropFocus();
+    expect(document.body).toHaveFocus();
+    answer(json({ alternative: alternative("HGEI", { evidence: failedEvidence(1, 9) }) }));
+    await waitFor(() => expect(within(panel()).queryByRole("button", { name: "Check HGEI against your trades" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("heading", { name: `Choose how ${HARBOURLINE} is priced` })).toHaveFocus());
   });
 
   it("says when a lookup finds nothing, and shows the route's refusal as an alert", async () => {

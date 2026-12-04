@@ -7,6 +7,7 @@ import { InstrumentReview } from "@/components/listings/InstrumentReview";
 import type { InstrumentReviewPage } from "@/lib/listings/types";
 import {
   ROW_NO_LISTING,
+  ROW_PENDING,
   allMatchedInstrumentReview,
   alternative,
   demoInstrumentReview,
@@ -109,6 +110,20 @@ describe("InstrumentReview page states", () => {
     expect(screen.getByText("Nothing wants a look")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show open positions" }));
     expect(listedNames()).toHaveLength(2);
+  });
+
+  it("does not say every instrument is priced while one the user holds is still being matched", () => {
+    show({
+      ...allMatchedInstrumentReview,
+      rows: [...allMatchedInstrumentReview.rows, ROW_PENDING],
+      counts: { ...allMatchedInstrumentReview.counts, total: allMatchedInstrumentReview.counts.total + 1, pending: 1 }
+    });
+    expect(screen.getByText("Nothing wants a look so far.")).toBeInTheDocument();
+    expect(screen.queryByText(/Every instrument you hold is priced/)).not.toBeInTheDocument();
+    expect(screen.getByText(/1 instrument is still being matched/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Want a look (0)" }));
+    expect(screen.getByText("Nothing wants a look so far")).toBeInTheDocument();
+    expect(screen.getByText("Nothing so far: 1 instrument you hold is still being matched.")).toBeInTheDocument();
   });
 
   it("with market data off, says every instrument is valued from trade prices and hides the listing controls", () => {
