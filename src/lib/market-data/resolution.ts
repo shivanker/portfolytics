@@ -632,7 +632,9 @@ export type CandidateEvaluation =
 /**
  * Fetches and validates one candidate listing for an instrument. Throws RateLimitedAbort on 429.
  * `sources` are every source that named the symbol (default: `method` alone); `statedCurrency` is
- * the currency an admin states for a manual link (`candidateCurrency`).
+ * the currency an admin stated for the listing, passed for a manual link and for a user's own
+ * check, choice, or lookup (`candidateCurrency`; `evaluateForUser` in `src/lib/listings/choose.ts`).
+ * Automatic resolution never passes it.
  */
 export async function evaluateCandidate(
   ctx: ResolutionContext,
@@ -738,7 +740,7 @@ export async function evaluateCandidate(
   return { accepted: false, failure: "price_check", priceCheck, fetched, record, sources, sharedRecord: sharedCandidateRecord(record), fxSkips };
 }
 
-/** `provider`: the chart states it; `stored`: the listing records a provider's earlier answer; `admin`: an admin states it for a manual link. */
+/** `provider`: the chart states it; `stored`: the listing records a provider's earlier answer; `admin`: an admin stated it (a manual link, or a user's own check of the listing). */
 export type CurrencySource = "provider" | "stored" | "admin";
 
 /** `read`: the listing's currency fields when the chart stated none (what the choice depended on); null when it stated one. */
@@ -748,7 +750,7 @@ type CandidateCurrency = ({ ok: true; currency: string; source: CurrencySource }
  * The currency a candidate's closes are read in: the chart's own answer; else the currency the
  * shared listing records from a provider's earlier answer (valuation reads its closes in that
  * currency for every holder, so this check reads them the same way); else, for a manual link
- * only, the currency the admin states. Nothing else: a currency inferred from the resolving
+ * and a user's own check only, the currency the admin stated. Nothing else: a currency inferred from the resolving
  * user's trades would make one user's ledger choose the unit of every holder's closes, so a
  * listing whose provider states none is not taken automatically (`no_currency`), and a currency a
  * listing records without a provider having stated it (an admin's, or an earlier build's
@@ -780,7 +782,7 @@ export async function storeAcceptedListing(
     processed: ProcessedBars;
     range: { from: LocalDate; to: LocalDate };
     fetchId: string | null;
-    /** The currency an admin stated for a listing whose provider states none (a manual link only). */
+    /** The currency an admin stated for a listing whose provider states none (a manual link, or a user's own check). */
     statedCurrency?: string | null;
     now: Date;
   }
@@ -1245,7 +1247,7 @@ export async function resolveInstrumentLinks(p: {
       evaluations.some((evaluation) => {
         // A listing evaluated only because a model suggested it is no verdict on the link: the
         // identifier providers did not name it this time (WP29: a suggestion never removes a link).
-        if (evaluation.sources.every((source) => source === "model_suggestion")) return false;
+        if (evaluation.sources.length > 0 && evaluation.sources.every((source) => source === "model_suggestion")) return false;
         const symbol = evaluation.accepted ? evaluation.result.symbol || evaluation.record.symbol : evaluation.record.symbol;
         if (symbol !== existingSymbol || evaluation.accepted) return false;
         // A check that failed on the trades it could convert, while others were skipped for a
