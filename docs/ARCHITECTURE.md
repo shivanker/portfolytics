@@ -398,14 +398,50 @@ left unattached. Whenever resolution leaves a ticker (canonical or a broker's) o
 because another holds it, it records that the ticker names more than one instrument: an alias of
 type `symbol-shared` (`SHARED_TICKER_ALIAS_TYPE`) under the ticker's source and value, on the
 instrument it was left off. An identity with no ISIN, CUSIP, FIGI, or contract id that names an
-instrument by such a ticker is then `AMBIGUOUS` (with `sharedTicker`), and its commit is refused
-with a message naming the ticker and asking for the row's ISIN, instead of taking the ticker's
-first holder. A row that carries the ISIN or contract id resolves as before. A ticker left off
-before this marker existed carries none until an identity that names it with its identifier is
-resolved again.
+instrument by such a ticker can no longer be answered by the catalogue alone. The importing
+user's own ledger answers it (WP26): when it already holds exactly one of the instruments the
+ticker names, the row resolves to that one, so a user whose ticker-only rows went to an
+instrument keeps them there whatever another user imports later, and the user who imported the
+other security keeps theirs. A user whose ledger holds none of them, or more than one, gets
+`AMBIGUOUS` (with `sharedTicker`): the commit is refused with a message naming the ticker and
+asking for the row's ISIN. A row that carries the ISIN or contract id resolves as before. A
+ticker left off before this marker existed carries none until an identity that names it with its
+identifier is resolved again. The ledger's answer is `ownInstruments`
+(`src/lib/ledger/own-instruments.ts`): which of the candidate instruments one of the user's
+transactions names, through the instrument blind index. A commit leaves its own batch's rows out,
+so a row it has just written never settles the question for a later row of the same file, and a
+file that names a ticker alone and also makes it shared is still refused whole. A user who rolls
+back every row they had in the instrument and imports the ticker-only file again is asked for the
+ISIN, because nothing of theirs says which was meant.
 
-One security is one instrument across brokers (WP22). The ISIN is what lets files from different
-brokers meet: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,
+An instrument is one trading line of a security (WP26, replacing WP22's "one security, one
+instrument"). An ISIN names a security, not a listing: one fund is often listed twice on one
+exchange, quoted in dollars under one ticker and in pounds under another, and a broker holds the
+two as two positions with two prices. So an instrument is identified by its ISIN and the currency
+it trades in, and within a broker that gives contract ids, by the contract id:
+
+- Instruments that hold the identity's ISIN are the security's lines. A line that holds one of
+  the identity's contract ids is the identity's line.
+- Otherwise a line that holds another contract id of the same broker is never chosen (it is
+  another contract there). Of the rest, the line holding the identity's FIGI or CUSIP, or the
+  broker's own ticker for it, is chosen; a broker's ticker names one line within that broker
+  whatever currency a row of it states (a distribution paid in the fund's currency on a line
+  quoted in pence).
+- Otherwise the currency decides (`lineCurrency`: a minor unit counts as its major currency, so
+  a line quoted in pence and one in pounds are one line). Lines in the identity's currency come
+  first; when there is none, or the identity states no currency, lines whose currency is not
+  known. Several lines left are told apart by the user's own ledger, then by the ticker, then
+  by age (the oldest, which no later import can change).
+- When no line can be the identity's, it becomes a new instrument with the same ISIN. Only the
+  first line holds the canonical ISIN alias (aliases are unique); every line holds the ISIN in
+  its own field, which the lookup also reads.
+
+Each line has its own market link, so each is priced from its own listing in its own currency.
+A line whose currency no file ever stated takes rows of any currency that no other line claims;
+that is a limit, not a rule (`docs/PLAN.md` "WP26").
+
+Files from different brokers still meet on one instrument when they name the same line. The ISIN
+is what lets them: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,
 ETFs, and mutual funds (from the statement's Security ID when its check digit agrees), and Schwab
 instruments whose profile gives one all carry it. The second broker's file resolves to the first's
 instrument by the ISIN, whichever was imported first, and attaches its own aliases (a contract id,
@@ -426,8 +462,9 @@ is authoritative within that broker:
   broker is another security reusing the ticker: a new instrument is made, and the first keeps
   its contract id.
 
-Two strong identifiers (ISIN, CUSIP, FIGI) that name two instruments are ambiguous and refused, as
-is one that disagrees with what its instrument already holds. An instrument with no identifier
+Two strong identifiers (ISIN, CUSIP, FIGI) that name two instruments which are not both lines of
+the identity's ISIN are ambiguous and refused, as is one that disagrees with what its instrument
+already holds. An instrument with no identifier
 it could be found by again (no ISIN, CUSIP, or FIGI and no alias) is refused rather than created.
 Everything written to the shared catalogue passes `checkInstrumentIdentity`
 (`src/lib/ledger/identifiers.ts`) first: symbol, ISIN, and name as before, CUSIP and FIGI with
@@ -450,8 +487,10 @@ not publish (see "Market Data"). The step is `markMarketLinkDue` in
 `src/lib/ledger/instruments.ts`; it writes the instrument's row first, in the lock order every link
 writer uses.
 
-Two listings of one ISIN at one broker (two contract ids, two exchanges) resolve to one instrument,
-as two brokers' rows do: the ISIN names the security, not the listing.
+Two listings of one ISIN at one broker (two contract ids) are two instruments (WP26); before, they
+resolved to one. A deployment loaded by an earlier build keeps its merged instruments until the
+steps in `docs/DEPLOYMENT.md` "Before upgrading: lines of one ISIN merged by an earlier build" are
+taken, because the merged instrument still holds both contract ids and each finds it.
 
 Pages and routes name an instrument by the user's **instrument token**, their instrument blind
 index (`src/lib/ledger/instrument-token.ts`), never by its catalogue id, which would name a

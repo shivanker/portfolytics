@@ -180,6 +180,36 @@ padded row. If another instrument holds it, the catalogue already has that secur
 deploy until the two are reconciled by hand (there is no merge tool), because the new build would
 keep resolving to one of them. Do this in one transaction, with a backup taken first (section 7).
 
+**Before upgrading: lines of one ISIN merged by an earlier build.** Until 2026-12-04 one ISIN
+was one instrument, so two lines of a fund (a dollar line and a sterling line, or two contract
+ids at Interactive Brokers) share one instrument in a database loaded before then. The new build
+changes nothing by itself: the merged instrument still holds both lines' contract ids and
+tickers, and each finds it. To find the merged instruments (read-only):
+
+```sql
+SELECT i.id, i.symbol, i.isin, i.currency, count(*) AS contract_ids
+FROM "Instrument" i JOIN "InstrumentAlias" a ON a."instrumentId" = i.id
+WHERE a."aliasType" = 'conid' GROUP BY i.id HAVING count(*) > 1;
+```
+
+A row is either two lines merged or one contract the broker renumbered in an identifier change
+(the statement shows that as a corporate action); only the first needs anything. A line another
+broker's file added without a contract id (a sterling line from one broker, a dollar line from
+another) does not show here: look for an instrument whose canonical `symbol` aliases are two
+different tickers. To split one, with a backup taken first (section 7):
+
+1. Each user whose ledger names the instrument rolls back the batches that wrote its rows
+   (`scripts/rollback-import-batch.ts`, or the Imports page).
+2. Delete the instrument's aliases other than `isin`, `cusip`, and `figi`. Its row, its ISIN,
+   its currency, and its market link stay: it becomes the line its currency names.
+3. The users load the same files again. Rows of the line the instrument's currency names find
+   it; the other line's rows make a new instrument with the same ISIN.
+4. Run `scripts/market-data.ts resolve` and `refresh`, then rebuild the valuation, so the new
+   line gets its own listing.
+
+Transfer links survive (they name rows by account and import identity). The project's own
+deployment did this on 2026-12-04 for four funds.
+
 **Before upgrading a database loaded by an earlier build: listing currencies inferred from trades.**
 An earlier build could store a listing's quote currency from one user's trades
 (`currencyInferred` true). The new build reads that as no currency and its first market-data

@@ -271,8 +271,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   an import never adds to it) and display names.
 - `src/lib/ledger/instruments.ts`: the shared instrument catalogue's resolution by aliases (an
   unknown strong identifier makes a new instrument even when its bare symbol is another's; a
-  catalogue broker's own alias for another instrument is a contradiction). One security is one
-  instrument across brokers: the ISIN merges them in any import order. A broker's contract id
+  catalogue broker's own alias for another instrument is a contradiction). An instrument is
+  one trading line of a security: the ISIN plus the currency it trades in (`lineCurrency`,
+  pence as pounds), and within a broker its contract id. Rows of two brokers that name the same
+  line meet on one instrument in any import order; two contract ids of one broker under one
+  ISIN, or two currencies, are two instruments that share the ISIN (`linesOfIsin`, `pickLine`).
+  A broker's contract id
   (`conid`) is authoritative within its broker: it finds its instrument when the ISIN is new
   (attaching the ISIN only if the instrument has none), an ISIN or FIGI naming another
   instrument contradicts it, and a reused ticker with a different contract id is a new
@@ -282,7 +286,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`resolveInstrumentWithNotes`); with nothing to compare it stays a contradiction. A ticker
   left off this way gets a `symbol-shared` marker alias (`SHARED_TICKER_ALIAS_TYPE`), and an
   identity with no ISIN, CUSIP, FIGI, or contract id that names an instrument by a marked
-  ticker is `AMBIGUOUS`: its commit is refused, naming the ticker and asking for the ISIN. A
+  ticker resolves to the one of the ticker's instruments the user's own ledger already holds
+  (`ownInstruments` in `own-instruments.ts`, passed as `options.own` by every caller that
+  classifies or commits a user's rows; a commit leaves its own batch out), so another user's
+  import never moves a user's ticker-only rows. A user who holds none or several of them gets
+  `AMBIGUOUS`: the commit is refused, naming the ticker and asking for the ISIN. A
   commit in which a row writes a marker looks every identity it resolved up again before it
   ends (`assertIdentityStillResolves`), because a remembered resolution never does.
   Attaching

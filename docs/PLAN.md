@@ -94,6 +94,7 @@ an unlocked script, never by an operator alone.
 | WP23 | Fixes from the re-check of WP20 | done |
 | WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
 | WP25 | Installable app: manifest and icons, no service worker | deployed 2026-12-04; the install itself on each device is still to check |
+| WP26 | An instrument is a trading line (ISIN and currency, contract id within a broker); a shared ticker follows the user's own ledger | done 2026-12-04 |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1524,12 +1525,10 @@ are recorded under the known limits; these last fixes have not been read by the 
 - Market data: an instrument has one shared listing, chosen with the first resolving user's
   trades (`docs/PRIVACY_MODEL.md` "One listing per instrument"). Aliases stored with padding
   by a build before normalisation are found by the read-only check in `docs/DEPLOYMENT.md`.
-- Shared tickers: one user importing a new ISIN under a ticker the catalogue knows makes other
-  users' rows that name that ticker alone refuse until they carry an ISIN (before, such rows
-  went silently to the first holder). Tickers left off an instrument before the marker
-  existed have none until an import names the ticker with its identifier again, and a re-run
-  of an older ticker-only file whose ticker has since become shared shows conflicts, not
-  duplicates.
+- Shared tickers: changed in WP26. A user whose ledger already holds one of the ticker's
+  instruments keeps resolving the ticker to it; only a user who holds none or several is asked
+  for the ISIN. Tickers left off an instrument before the marker existed have none until an
+  import names the ticker with its identifier again.
 - Listing currencies written by earlier builds: a currency inferred from trades, and an
   admin's stated currency recorded by the one build that first allowed it, are stored alike.
   The first refresh after an upgrade clears both, and until that refresh a valuation still
@@ -1572,3 +1571,50 @@ is decided. What whoever takes it up should know:
 - It adds a key and a place where private data rests, so it needs its own section in
   `docs/PRIVACY_MODEL.md` and a security review before it ships. Signing out, signing out
   everywhere, and a password change must each leave the device's copy unreadable.
+
+## WP26: an instrument is a trading line; a shared ticker follows the user's own ledger (done 2026-12-04)
+
+The owner asked for both after the first comparison with the predecessor.
+
+**Lines.** WP22 made one ISIN one instrument. An ISIN names a security, not a listing: a fund
+listed in dollars and in pounds has one ISIN, two tickers, two prices, and two positions at the
+broker, and the merged instrument showed one holding where the broker shows two and priced both
+from one listing. Now:
+
+- An instrument is identified by its ISIN and the currency it trades in (pence as pounds), and
+  within a broker that gives contract ids, by the contract id. The rules, in order, are in
+  `docs/ARCHITECTURE.md` "Identity" and on `findInstrumentByIdentity`.
+- Rows of two brokers that name the same line still meet on one instrument in any import
+  order. Two contract ids of one broker under one ISIN, or two currencies, are two instruments.
+- Each line has its own market link and is priced from its own listing.
+- Nothing in the schema changed. A second line holds the ISIN in its own field; the canonical
+  ISIN alias stays on the first.
+
+**Shared tickers.** A row that names an instrument only by a ticker more than one instrument
+claims resolves to the one the user's own ledger already holds. Another user's import no longer
+changes where a user's ticker-only rows go. A user who holds none of the instruments, or several,
+is asked for the ISIN as before.
+
+**Checked.** Twelve integration tests for lines (both orders of two contracts, five orders of
+two brokers and two lines, a broker's ticker over a row's currency, a third contract, the
+tie-breaks, a contract id outside the ISIN, and two statements end to end) and one for shared
+tickers (two users each keep their own instrument, a third is refused, and a user who comes to
+hold both is refused). A fresh load of the acceptance statements made exactly the lines the
+brokers show and changed no row otherwise.
+
+**Known limits.**
+
+- A line whose currency no file stated takes rows of any currency that no other line of the
+  ISIN claims. An Interactive Brokers instrument has no stated currency only when a statement
+  shows it with neither a trade nor an open position.
+- A contract the broker renumbered without an identifier change in the statement becomes a
+  second line. Before, the ISIN joined the two.
+- A broker without contract ids that lists two lines of one ISIN in one currency (two exchanges)
+  has them told apart only by its own ticker.
+- A deployment loaded by an earlier build keeps its merged instruments until the batches that
+  wrote them are rolled back, the merged instruments' aliases are cleared, and the files are
+  loaded again (`docs/DEPLOYMENT.md` section 3, "Before upgrading: lines of one ISIN merged by
+  an earlier build").
+- A user who rolls back every row they had on a shared ticker's instrument and imports the
+  ticker-only file again is asked for the ISIN.
+
