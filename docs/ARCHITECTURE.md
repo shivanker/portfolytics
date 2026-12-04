@@ -434,12 +434,17 @@ commit leaves it and after the statement's evidence is stored (`recheckResolutio
   instrument the user holds commits);
 - when a ticker is named with an identifier in one row, for an instrument that does not hold the
   ticker (a tentative choice), and alone in another row that went to a different instrument:
-  one holding would be split in two;
+  one holding would be split in two. The row with the identifier counts whether the commit
+  stores it or the ledger already has it (an export that repeats earlier rows);
 - when a statement names one position twice and the two fit different lines.
 
 A stored row is still recognised when the same file is uploaded again after its ticker became
 shared: the row with the same import identity is on an instrument every ticker of the row names,
-so it is a duplicate, not a conflict.
+so it is a duplicate, not a conflict. So is a stored row that is no trade and names its security
+by ISIN alone (no FIGI, CUSIP, or contract id) when it sits on another line of that ISIN than
+the catalogue would choose today (`isLineOfNamedSecurity`): which line such a row is of is the
+catalogue's choice, not something the file states, and the choice can change when the user comes
+to hold another line or a ticker is attached. The row stays where it was stored.
 
 An instrument is one trading line of a security (WP26, replacing WP22's "one security, one
 instrument"). An ISIN names a security, not a listing: one fund is often listed twice on one
@@ -470,11 +475,15 @@ it trades in, and within a broker that gives contract ids, by the contract id:
   so a line that later states its currency cannot draw away rows stored earlier.
 - An instrument that states no currency learns it from the first row that says what it trades
   in and names it on evidence (not from a tentative choice).
-- With no currency stated, every line that can be the identity's is a candidate. Several
-  candidates are told apart by the ticker (the one line known by it, whatever the user holds: a
-  row of a line the user is only now starting to trade must not go to the sibling they hold),
-  then by the user's own ledger (the one it holds), then by age (the oldest, which no later
-  import can change).
+- With no currency stated, every line that can be the identity's is a candidate, and a
+  security's one candidate is the line. Of several, the lines the user holds come first: those
+  their ledger already has rows on, and, for a row that is no trade, those the commit's own
+  trades name (`commitLines`: a dividend that comes before its line's first trade in one file
+  finds that line). A row that states no line is of a line its user holds, so a ticker that
+  names a line they do not hold decides nothing while they hold another; another user's import
+  may have attached it since. The ticker tells the held lines apart, or all of the lines when
+  the user holds none; then the single held line; then age (the oldest, which no later import
+  can change).
 - An identity with a contract id that matched nothing joins a line only on evidence of that line
   (the listing's identifier, the broker's own ticker for it, or the single line in its stated
   currency); otherwise it is a new line, because its contract id would be attached and names
@@ -484,17 +493,19 @@ it trades in, and within a broker that gives contract ids, by the contract id:
   its own field, which the lookup also reads.
 - A line chosen by the user's own ledger, by age, or as the single line for a row that states no
   currency and does not name it by its ticker is `tentative`: the row is stored on it and no
-  alias of the identity is attached. A choice by default or age still records, as for any
-  instrument, that a ticker of the identity which another instrument holds names two
-  instruments; a choice by the user's own ledger writes nothing.
+  alias of the identity is attached. A choice by the user's own ledger or by age writes nothing
+  at all: a guess between lines never becomes a claim another user's lookup reads. The single
+  line of a security still records, as for any instrument, that a ticker of the identity which
+  another instrument holds names two instruments.
 
 A commit resolves the instruments its new trades name by ISIN before any other row
 (`resolveTradedLines`), in row order, so a dividend that comes earlier in a file than the first
 trade of its line is matched after that line exists. A row that repeats the import identity of
 an earlier row of the commit is left out of this pass, as the commit will store only the first.
-A file with dividends of a line and no trade of it at all, loaded before any file that trades
-the line, puts those rows on whichever line the rules above pick; that is a limit
-(`docs/PLAN.md` "WP26").
+The pass notes the import identity of every row of every file, so a row of a later file that
+repeats one is left out too. A file with dividends of a line and no trade of it at all, loaded
+before any file that trades the line, puts those rows on whichever line the rules above pick;
+that is a limit (`docs/PLAN.md` "WP26").
 
 Each line has its own market link, and resolution looks for its listing in the line's own
 currency (which listing it keeps follows "Market Data" as for any instrument; a link an admin

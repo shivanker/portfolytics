@@ -1636,6 +1636,18 @@ nothing matched never claims a line of unknown currency; an instrument without a
 the same currency rule; a position named twice in one commit must be one instrument; and
 concentration adds each line under its own classification.
 
+A third reading found five more, in rows that name a security without saying which line. They
+were fixed with tests and have not been read by the reviewer again. Of several lines, those the
+user holds (and, for a row that is no trade, those the commit's own trades name) now come
+before the ticker, so a ticker another user's import attached to a sibling line never moves a
+user's later rows; the second review's case (a dividend before its line's first trade) is met
+by counting the lines the commit trades. A stored row that is no trade and names its security
+by ISIN alone is the same row again on whichever line of that ISIN it sits. A guess by age
+writes no shared-ticker marker. The split-holding refusal also reads rows the ledger already
+has that the file repeats. The pass that resolves traded lines notes every file's row
+identities. A statement's opening is never paired with an ending under another contract id,
+whatever else the two share.
+
 **Checked.** Twenty integration tests for lines (both orders of two contracts, five orders of
 two brokers and two lines, a broker's ticker over a row's currency, a third contract, the
 tie-breaks, a contract id outside the ISIN, a sibling line's FIGI, a dividend before its trade,
@@ -1645,16 +1657,28 @@ two statements end to end), six for shared tickers (two users each keep their ow
 third is refused, a user who comes to hold both is refused and their stored rows stay
 duplicates, three claimants of one ticker, a holder's own mixed file, a dividend before its
 line's trade in one file for a user who holds the sibling line, a ticker named with and without
-its ISIN), and one each for a two-file commit, a repeated file id, and a correction that may
-not add an instrument. A fresh load of the acceptance statements made exactly the lines the brokers
+its ISIN in one file and across an export that repeats the first row, a distribution kept on
+the user's line after another user's import attached its ticker to a sibling, a distribution in
+a file that buys the security's older line), and one each for a two-file commit, a repeated
+file id in one file and across two, a changed pair of tickers, and a correction that may not
+add an instrument. A fresh load of the acceptance statements made exactly the lines the brokers
 show and changed no row otherwise.
 
 **Known limits.**
 
 - A file with dividends or transfers of a line and no trade of it, loaded before any file that
-  trades the line, is matched without knowing the line's currency: to the user's own line, then
-  by ticker, then to the oldest line. When the trade's file follows and makes the right line,
-  the earlier rows stay where they are, and the commit that would move one is refused.
+  trades the line, is matched without knowing the line's currency: to a line the user holds
+  (told apart by the ticker), or with none held by the ticker, then the oldest line. A user who
+  holds one line and is paid on a sibling they do not hold yet gets the row on the line they
+  hold. When the trade's file follows and makes the right line, the earlier rows stay where
+  they are; uploaded again they are the same rows, not conflicts.
+- Two files in one commit that each buy a line of one ISIN in one currency, with nothing but
+  the order to tell the lines apart, are resolved in the order given.
+- An identity with a contract id and a ticker but no ISIN, CUSIP, or FIGI still joins the
+  instrument its ticker names when that instrument holds no contract id of the broker, as
+  before lines, and its contract id is attached there.
+- A ticker of an identity that no instrument holds or is marked for is not counted when a
+  shared ticker is settled: the row resolves by its other ticker.
 - A line created by such a row states no currency until a trade under the same ticker claims
   it. A trade under another ticker makes its own line, so a broker that spells a line's ticker
   differently from the row that created it gets a second instrument for the same line.
@@ -1671,8 +1695,8 @@ show and changed no row otherwise.
   share as well: give manual evidence the ISIN.
 - A row with an ISIN and a ticker the security's one line is not known by, with no currency a
   trade states, is stored on that line by default and its ticker is not attached. A later file
-  that names the ticker alone then makes an instrument of its own for it (one file doing both is
-  refused).
+  that names the ticker alone, without repeating that row, then makes an instrument of its own
+  for it (one file doing both, or repeating the row, is refused).
 - The concentration row for a security held on two lines links to the larger line's detail.
 - An instrument that holds two ISINs as aliases (one as its field) is merged for concentration by
   the field, or by the first alias when it has no field.

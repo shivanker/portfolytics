@@ -278,10 +278,13 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   ISIN, or two currencies, are two instruments that share the ISIN (`linesOfIsin`, `pickLine`).
   Only a `BUY` or `SELL` row says what a line trades in; the commit passes
   `lineCurrency: null` for every other row (`lookupOptions` in `ingestion.ts`) and resolves its
-  trades' lines first (`resolveTradedLines`). Among several candidate lines the one known by
-  the row's ticker comes first, then the one the user holds, then the oldest. A line chosen by
-  the user's own ledger, by age, or by default is `tentative`: no alias of the identity is
-  attached (and for the user's own ledger nothing is written at all). A FIGI or CUSIP another
+  trades' lines first (`resolveTradedLines`). Among several candidate lines those the user holds
+  come first (their ledger's, and for a row that is no trade the lines the commit's trades
+  name, `commitLines`), told apart by the row's ticker; with none held the ticker, then the
+  oldest. A line chosen by the user's own ledger, by age, or by default is `tentative`: no alias
+  of the identity is attached (and for the user's own ledger or age nothing is written at all).
+  A stored row that is no trade and names its security by ISIN alone is the same row again on
+  any line of that ISIN (`isLineOfNamedSecurity`), so a changed choice never makes a conflict. A FIGI or CUSIP another
   instrument holds than the one chosen is a contradiction. `CommitOptions.noNewInstruments`
   refuses a commit that would add an instrument (corrections without `--new-instruments`).
   A broker's contract id
