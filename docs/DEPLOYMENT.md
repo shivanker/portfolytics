@@ -302,13 +302,13 @@ derives each route's worst case from the code's own limits and checks it fits.
 | `POST /api/imports/preview` | 120 | the staging transaction (35 s) plus parsing and sealing | 7.2 s; 6.4 s through `next start` |
 | `POST /api/analytics/recompute` | 120 | a forced rebuild | 5.4 s (18,000 trades over ten years, 20 instruments) |
 | `POST /api/transfers` | 120 | one transaction recording the decisions (5 s wait + 30 s) and the rebuild | not measured; at most 100 decisions of each kind |
-| `POST /api/market-data/prepare` | 120 | one 8 s step, one provider request, then the rebuild | not measured separately |
+| `POST /api/market-data/prepare` | 120 | one 16 s step, one provider request, then the rebuild | not measured separately |
 | `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
 | `GET /api/listings/summary` | 30 | one read of the user's ledger and the listings it names (a 20 s allowance); no provider request | not measured |
 | `POST /api/listings/check` | 150 | the 30 s listing budget, its 4 s reserve, one provider request still running (32.5 s), and the choice transaction (5 s wait + 60 s) | not measured |
 | `PUT` and `DELETE /api/listings/choice` | 150 | the PUT as the check; the DELETE needs only the choice transaction (65 s), and one file has one duration | not measured |
 | `POST /api/listings/lookup` | 90 | the 30 s listing budget, its 4 s reserve, and one provider request still running; it writes only the fetch audit | not measured |
-| `POST /api/listings/suggest` | 240 | the 45 s suggest budget, its 4 s reserve, one provider request still running (32.5 s), and resolution's publication transaction (30 s wait + 120 s) | not measured; the model's latency from Vercel is unverified, and its client timeout is 20 s |
+| `POST /api/listings/suggest` | 240 | the 45 s suggest budget less its 20 s reserve (no provider request starts after 25 s), the candidate fetch still running and the FX request it may make (2 × 32.5 s), and resolution's publication transaction (30 s wait + 120 s): exactly 240 s. The model call starts only with 25 s left and ends by its 20 s timeout, so it is never the request still running | not measured; the model's latency from Vercel is unverified, and its client timeout is 20 s |
 
 Every other route keeps the platform default of 300 s.
 
@@ -453,7 +453,7 @@ change, so redeploy after changing one [docs: https://vercel.com/docs/environmen
 | `MARKET_DATA_ENABLED` | Production, Preview | `true` | `false` values everything from ledger trade prices (labelled estimates) and sends nothing to providers. |
 | `OPENFIGI_API_KEY` | optional | your OpenFIGI key | Raises OpenFIGI's limits. Sent only as a header. |
 | `ANTHROPIC_API_KEY` | optional, Production only | a key of its own, with a spend limit set in the Anthropic Console | Turns on model-suggested listings. Sensitive. Unset means off: nothing is sent and `POST /api/listings/suggest` answers 503. Sent only as the request's authorisation header; never logged or stored. |
-| `LISTING_SUGGESTIONS_DAILY_LIMIT` | optional | `500` (the default) | Model requests per UTC day across the whole deployment, counted from the fetch audit. `0` stops them. |
+| `LISTING_SUGGESTIONS_DAILY_LIMIT` | optional | `500` (the default) | Model requests per UTC day across the whole deployment, counted from the fetch audit; each request reserves its audit row before it calls the model, so concurrent requests cannot exceed it, and one that died mid-call stays counted. `0` stops them. |
 | `YAHOO_CHART_BASE_URL`, `YAHOO_USER_AGENT`, `FRANKFURTER_BASE_URL`, `OPENFIGI_BASE_URL`, `MARKET_DATA_MIN_INTERVAL_MS` | leave unset | built-in defaults | Change only to work around a provider problem. |
 
 Do not set `ANALYTICS_DEMO_DATA` (production refuses it) or `NODE_ENV` (Vercel sets it).
@@ -656,7 +656,8 @@ Pro (more rules), add a second rule:
 - The same paths.
 - Key: IP. Window: 60 s. Limit: 30 requests.
 
-The import form calls `prepare` about every 8 s while it works, so 30 a minute leaves room.
+The import form calls `prepare` at most about every 16 s while it works (sooner when a step
+finishes early), so 30 a minute leaves room.
 
 The listing routes (`/api/listings/`, WP28) let a signed-in user make price-provider requests on
 demand: a check, a choice, and a lookup each fetch up to a few listings within a 30 s budget.

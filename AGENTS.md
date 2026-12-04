@@ -568,9 +568,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   provider sends Claude Haiku one instrument's shared catalogue facts and checks at most three
   listings it answers; the source caches answers for every user (`ListingSuggestion`, by
   `suggestionRequestDigest`), audits each request as a `MarketDataFetch`, and enforces the daily
-  cap and the 25 s budget floor. A suggestion is only a candidate that must pass the price check.
-  `POST /api/listings/suggest` (`src/app/api/listings/suggest/route.ts`) drives it for one
-  instrument, and `scripts/market-data.ts resolve --suggest` for a user's. Off unless
+  cap (a request reserves its audit row under an advisory lock before the model call,
+  `reserveSuggestionRequest`) and the 25 s budget floor. A suggestion is only a candidate that must
+  pass the price check, and a failed one never rejects a usable link. `POST /api/listings/suggest`
+  (`src/app/api/listings/suggest/route.ts`) drives it for one instrument, and
+  `scripts/market-data.ts resolve --suggest` for a user's (refused with `--dry-run`). Off unless
   `ANTHROPIC_API_KEY` is set.
 - `src/app/instruments/page.tsx` and `src/components/listings/`: the Instrument prices page.
   `InstrumentReview` (page body, filters, counts, automatic suggestions), `ReviewTable`,

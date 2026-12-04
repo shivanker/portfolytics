@@ -851,11 +851,15 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   request. Both run under a time budget (`src/lib/market-data/budget.ts`, 210 s and 10 s, each
   with a 4 s reserve; the cron's 210 s lets one daily run refresh about 135 listings at the
   providers' 1.5 s pace, inside the route's 300 s platform limit) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
-  run checks before each instrument resolution, the FX pass, and each listing fetch, stops
-  cleanly when the budget is spent, and reports `budgetExhausted` with the deferred counts; what
-  did not start stays due. A unit already started is never interrupted, so a slow provider can
-  overrun by one unit; one instrument's resolution is at most the search and five listing
-  fetches. Listings go benchmarks first, then stalest first.
+  run checks before each instrument resolution, each of its candidate fetches, the FX pass, and
+  each listing fetch, stops cleanly when the budget is spent, and reports `budgetExhausted` with
+  the deferred counts; what did not start stays due. A unit already started is never interrupted,
+  so a slow provider can overrun by one unit (a candidate fetch with the run's one FX request it
+  may make). An instrument whose candidates were not all fetched has an incomplete comparison: a
+  usable link is kept and a candidate already taken is published, each retried the next day, as
+  after a provider failure; with neither, nothing is written, the instrument stays due
+  (`deferred`), and the next run compares it from the start. Listings go benchmarks first, then
+  stalest first.
 - **Cron route.** `GET /api/cron/market-data` with `Authorization: Bearer $CRON_SECRET`
   (refused with 503 while `CRON_SECRET` is unset, 401 on a wrong secret; constant-time
   comparison) runs `runScheduledMarketData` and answers counts and statuses only: no symbols,
@@ -865,8 +869,9 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   test runs it through a recording client and fails on any private table) and rebuilds no
   one's valuation. On Vercel it runs once a day (`vercel.json`, 05:00 UTC, within the hour on
   Hobby); a missed run only delays that day's closes to the next run.
-- **Prepare.** `POST /api/market-data/prepare` (signed in) runs one short budgeted step (8 s,
-  4 s reserve) of `prepareMarketData` for the session user: resolve the user's pending
+- **Prepare.** `POST /api/market-data/prepare` (signed in) runs one short budgeted step (16 s,
+  4 s reserve: time for one instrument's whole identifier pass at the providers' pace, since an
+  instrument cut short is compared again from the start) of `prepareMarketData` for the session user: resolve the user's pending
   instruments against their own trades (with the FX fill), else backfill listings whose stored
   history does not yet reach back to their need (with the FX fill only when FX itself still needs
   one, so repeated calls make no needless request), else fill FX alone when it still needs a
@@ -1103,6 +1108,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `PRICE_CHECK_FAILED`: the status still comes from the catalogue's candidates. Each result lists
   every evaluation with this user's check (`LinkResolutionResult.evaluations`, request-only
   figures, never stored), from which the suggest route builds its evidence without fetching again.
+  A suggestion that fails is no verdict on a usable link either: an evaluation whose only source is
+  `model_suggestion` never counts as rejecting the linked listing, so a model that suggests the
+  linked listing, and fails its check, cannot unpublish the link. The source is not asked about an
+  instrument whose identifier pass the budget cut short.
 - **Model-suggested listings (WP29).** The `SuggestionSource` is
   `src/lib/market-data/suggestions.ts`. It sends Claude Haiku (`providers/anthropic.ts`) one
   instrument's shared catalogue facts (name, ticker, ISIN, currency, exchange code, asset type, and
@@ -1112,6 +1121,11 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `ListingSuggestion` by the digest of the facts and the prompt version: 30 days, a failure one
   day, a rate limit not at all. Each request is audited as a `MarketDataFetch` (provider
   `anthropic`), and the count of those per UTC day enforces `LISTING_SUGGESTIONS_DAILY_LIMIT`. A
+  request reserves its place before calling the model: in one short transaction it takes the cap's
+  advisory lock (one fixed key, the only lock that transaction takes), counts today's rows, and
+  below the limit inserts its own audit row, which it completes with the answer after the call. So
+  concurrent requests never pass the count together, and a reservation whose request died stays
+  counted (outcome `NETWORK_ERROR`, `errorMessage` "pending", `report.pending`). A
   model request starts only with 25 s of budget left, so the prepare step and the post-import
   backfill never make one. With `ANTHROPIC_API_KEY` unset nothing is sent
   (`listingSuggestionsEnabled` in `src/lib/listings/flags.ts`).
@@ -1291,8 +1305,9 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   import commit backfills newly seen instruments in-request (see "Inline Jobs And The Cron
   Route"). Requests are serial with a minimum gap, bounded retries, and back-off on HTTP 429
   (short for request-scoped callers, long for the CLI).
-- `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run]`,
-  `refresh [--full]`, `link`, `no-market-data`, `prune`.
+- `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run | --suggest]`
+  (`--suggest` with `--dry-run` is refused: a model request writes its audit row and the shared
+  cache), `refresh [--full]`, `link`, `no-market-data`, `prune`.
 
 ### Listing Choices
 
@@ -1375,7 +1390,9 @@ is the user's own choice, which wins for that user.
   `resolveInstrumentLinks({ suggest })`, so a suggestion is published only through resolution's
   check; for a usable link it only checks each suggestion for the user (`checkListing`) and
   publishes nothing. It answers 503 `SUGGESTIONS_DISABLED` when suggestions are not configured, and
-  runs under `LISTING_SUGGEST_BUDGET_MS` (45 s). A review row is `suggestible`, and the summary
+  runs under `LISTING_SUGGEST_BUDGET_MS` (45 s) with a 20 s reserve (`LISTING_SUGGEST_RESERVE_MS`):
+  no provider request starts after 25 s, so the route's 240 s covers the last one, the FX request
+  it may make, and the publication transaction. A review row is `suggestible`, and the summary
   names up to five such instruments, while suggestions are on, the row wants a look for want of a
   listing or a failed check, the shared link is not usable, and the cache holds no fresh answer for
   its facts; the page and the import form then ask for them one at a time.
