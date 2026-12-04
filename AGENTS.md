@@ -543,7 +543,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `choose.ts` has `checkListing`, `chooseListing`, and `clearListingChoice` (one transaction under
   `LISTING_CHOICE_TRANSACTION_LIMITS` that locks only the listing row, refuses a changed currency,
   stores fetched closes, lowers the listing's `ListingNeed` with `lowerListingNeed`
-  (`src/lib/market-data/listing-needs.ts`), and writes the choice against its revision);
+  (`src/lib/market-data/listing-needs.ts`), and writes the choice against its revision); its
+  `evaluateForUser` is the user's currency rule for check, choose, and lookup: a chart that states
+  no currency is read in the stored listing's admin-stated currency (`adminCurrencyOf`) while that
+  row still records it, never in a trade-inferred one, and resolution does not use the rule;
   `lookup.ts` looks up a ticker or an ISIN and fetches at most three listings without storing
   them; `errors.ts` is the routes' error answers and body reader; `flags.ts` turns model
   suggestions on (WP29). Routes: `src/app/api/listings/{summary,check,choice,lookup}/route.ts`.
@@ -554,7 +557,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`src/lib/market-data/suggestion-source.ts`) and returns every evaluation it made; planning
   refreshes a listing a `ListingNeed` names like a linked one.
 - `src/lib/vault/repos/listing-choices.ts`: a user's own listing choice per instrument (sealed;
-  `saveListingChoice` with `expectedRevision`, null to create; a conflict is
+  `saveListingChoice` with `expectedRevision`, null to create; a new choice starts at a random
+  revision (`firstRevision`), so a revision read before a clear never matches the choice made
+  after it; a conflict is
   `ListingChoiceConflict` and never aborts the caller's transaction; `listingChoiceAggregates` for
   the fingerprint). The ledger loader reads them (`loadListingChoices`).
 - `src/lib/valuation/listing-choices.ts`: `applyListingChoices`, the user's choices over the

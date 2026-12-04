@@ -1303,8 +1303,12 @@ is the user's own choice, which wins for that user.
   instrument's blind index; `src/lib/vault/repos/listing-choices.ts`) holds either a listing
   (provider and symbol) or "no market price", how the user came to it (`origin`: confirmed the
   current listing, a candidate, a lookup, a suggestion), the check's outcome when they chose it
-  (`checkAtChoice`), and a revision. It names its instrument by blind index, never by catalogue id,
-  and survives a rollback and re-import of the rows. The valuation reads it through the ledger
+  (`checkAtChoice`), and a revision. A new choice starts at a random revision from 1 to 2^30
+  (`firstRevision`) and each save adds one, so a revision read before a choice was cleared and
+  made again in another window does not match the new choice (a one in 2^30 collision is accepted:
+  the revision guards a user's own windows against a lost update and is not a security boundary).
+  It names its instrument by blind index, never by catalogue id, and survives a rollback and
+  re-import of the rows. The valuation reads it through the ledger
   loader (`loadListingChoices`).
 - **In the valuation.** `loadValuationInputs` reads the choices inside the build's
   `readLedgerSnapshot`, and `applyListingChoices` (`src/lib/valuation/listing-choices.ts`) replaces
@@ -1330,8 +1334,16 @@ is the user's own choice, which wins for that user.
   first of its rules that holds; `TO_REVIEW` asks for attention only while the position is held).
   Counts are of held instruments only. A row names its instrument by token, never by catalogue id.
 - **Check** (`checkListing` in `choose.ts`, `POST /api/listings/check`) fetches one listing and
-  answers this user's evidence; a listing that fetched with a provider's currency has its closes
-  stored (shared, as resolution's are). It writes no link, need, or choice.
+  answers this user's evidence; a listing that fetched with a provider's or an admin's currency has
+  its closes stored (shared, as resolution's are). It writes no link, need, or choice.
+- **A user's currency rule** (`evaluateForUser` in `choose.ts`, used by check, choose, and lookup).
+  A chart that states a currency is read in it. A chart that states none is read in the currency a
+  provider stated earlier for the stored listing (as resolution does) or, unlike automatic
+  resolution, in the currency an admin stated for it (`adminCurrencyOf`, passed as
+  `evaluateCandidate`'s `statedCurrency`), so a user can check and choose an admin-stated listing
+  whether or not its closes must be fetched. The admin's currency counts only while the listing row
+  the evaluation read still records it; otherwise the answer is no currency. A trade-inferred
+  currency is never used. `resolveInstrumentLinks` does not use this rule.
 - **Choose** (`chooseListing`, `PUT /api/listings/choice`). "No market price" writes only the
   user's row. A listing is fetched only when its stored history does not cover the user's need
   (from 30 days before the need's start to five days before today, with a provider's or an
@@ -1349,8 +1361,8 @@ is the user's own choice, which wins for that user.
 - **Lookup** (`lookupListings` in `lookup.ts`, `POST /api/listings/lookup`): an ISIN goes to the
   search and OpenFIGI and its listings are ordered as resolution orders them (`candidateSymbols`);
   a ticker gives itself and its exchange-suffix rewrites; anything else is 400
-  `NOT_A_TICKER_OR_ISIN` with no request. At most three are fetched (`LOOKUP_EVALUATED`), their
-  closes not stored; lookup writes only the fetch audit.
+  `NOT_A_TICKER_OR_ISIN` with no request. At most three are fetched (`LOOKUP_EVALUATED`) under the
+  user's currency rule, their closes not stored; lookup writes only the fetch audit.
 - **Lock order.** Choose takes only the listing row; it never locks an instrument or a link, so it
   cannot deadlock with resolution's instrument → link → listing order.
 - **Routes and budgets.** `GET /api/listings/summary[?batch=<id>]` (counts over the ledger or one
