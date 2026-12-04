@@ -36,6 +36,6 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // Everything but the build's static files and the icon.
-  matcher: ["/((?!_next/static|_next/image|icon\\.svg|favicon\\.ico).*)"]
+  // Everything but the build's static files, the icons, and the web app manifest.
+  matcher: ["/((?!_next/static|_next/image|icon\\.svg|favicon\\.ico|apple-icon\\.png|icons/|manifest\\.webmanifest).*)"]
 };
