@@ -111,8 +111,8 @@ Sign-in verifies the password, unwraps the data key, and starts a session:
 
 **Shared reference data** has no user id and is plaintext: institutions, the instrument
 catalogue and its aliases, listings, daily closes, splits, FX rates, market links, the shared
-needs (`InstrumentMarketNeed`, `FxCurrencyNeed`), benchmarks, and the audit of market-data
-fetches.
+needs (`InstrumentMarketNeed`, `FxCurrencyNeed`, `ListingNeed`), benchmarks, the cache of model
+listing suggestions (`ListingSuggestion`), and the audit of market-data fetches.
 
 - An instrument's symbol, ISIN, and name come from the first importer's file, and other users
   whose files resolve to that instrument see them. Every format checks them at its boundary and
@@ -139,6 +139,16 @@ fetches.
   request's response only. Every other user's valuation runs the same cross-check against their
   own trades in their own request; a failure values that user's position from ledger prices
   (an estimate, with an issue), never from the link.
+- A user's own listing choice (WP28) is private and never writes the shared market link: the link
+  keeps its own rules for which sources may decide a listing for every holder, and no shared row
+  says which listing any user chose. What a choice leaves in shared tables is the listing itself
+  (provider, symbol, the provider's currency and closes) and its need (`ListingNeed`: the
+  listing and 1 January of the year it is needed from, with no user id and no instrument), so the
+  daily refresh keeps the listing fresh without reading a private row. Checking a listing stores
+  its closes as shared reference data, as resolution does, and writes no choice.
+- A model suggestion (WP29) is built from one instrument's shared catalogue facts only, and
+  cached once per instrument for every user (`ListingSuggestion`); the answer is shape-checked
+  and becomes at most a candidate that must pass a price check, never a link by itself.
 - A listing's quote currency is the provider's answer or an admin's statement, never one inferred
   from a user's trades: a listing whose provider states no currency is not linked automatically,
   so no user's trade currency reaches a shared row. One an earlier build inferred
@@ -166,7 +176,10 @@ cache, valuation issues, classification overrides, and which deposits and withdr
 linked as, or dismissed as, transfers between their own accounts (`TransferDecision`: only its
 kind and creation time are plaintext; each row it names, and that row's date, currency, and
 amount, are sealed; its `TransferLinkEnd` rows hold only the link's id and an end's blind
-index).
+index), and how the user chose to price an instrument (`UserListingChoice`: the instrument,
+the listing's provider and symbol or "no market price", how the listing was found, the user's
+own price check when they chose it, and when are sealed; only the row id, the instrument blind
+index, the revision an editor sends back, and the row's times are plaintext).
 
 The line can move. A field becomes metadata only with a reason recorded in the vault
 manifest; the default for a new field is private.
@@ -211,7 +224,9 @@ depend on them alone.
   `ImportRow.transactionId`, batch status and counts, `RawPayload.replayStatus`,
   `Account.isActive`, and the `createdAt` tie-break among evidence sets and reconciliation runs)
   change what a rollback deletes or refuses, which evidence wins a tie, or what the Imports page
-  shows, not a ledger figure.
+  shows, not a ledger figure. A listing choice's `revision` only makes the user's next save or
+  clear conflict (and the valuation rebuild); its instrument index is recomputed from the sealed
+  instrument id on every read.
 
 ## Blind indexes
 
@@ -220,7 +235,7 @@ It is stable for one user and different for every other user.
 
 | Index | Value | Why the database needs it |
 |---|---|---|
-| Instrument reference | instrument id | filter, group, and join a user's rows by instrument; also the instrument token URLs use |
+| Instrument reference | instrument id | filter, group, and join a user's rows by instrument; one classification override and one listing choice per instrument; also the instrument token URLs use |
 | Import identity | the deterministic identity of an imported row | the unique constraint that makes re-imports idempotent |
 | Account identity | institution and the account's durable key | one ledger account per real account |
 | Content identity | hash of an uploaded file | noticing the same file uploaded twice |
@@ -278,13 +293,25 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   agreed with most closely, so the choice also says which of them was closer. No figure is
   kept. The order candidates are tried in, which the link stores, comes from the catalogue row
   and the providers' answers only, never from the user's trades.
-- **One listing per instrument.** An instrument has one shared market link, so the first user
-  whose resolution publishes chooses the listing among those that pass, for every holder. The
-  choice reveals nothing beyond itself (above): no figure, date, or currency of that user's is
-  stored. It can price another holder from a venue they did not trade on; their own cross-check
-  still runs, and a failure values their position from ledger prices. The operator's remedy is a
-  manual link. Removing the limit would need a per-holder listing preference, which a shared row
-  cannot hold without saying which listing each holder chose.
+- **One shared listing per instrument.** An instrument has one shared market link, so the first
+  user whose resolution publishes chooses the default listing among those that pass, for every
+  holder. The choice reveals nothing beyond itself (above): no figure, date, or currency of that
+  user's is stored. It can price another holder from a venue they did not trade on; their own
+  cross-check still runs, and a failure values their position from ledger prices. Since WP28 a
+  holder can override it for themselves with their own listing choice, a sealed row of theirs
+  that no shared row reflects (the chosen listing's need aside, below). The operator's remedy for
+  everyone remains a manual link.
+- **A chosen listing.** `ListingNeed` says that some user chose or confirmed that listing, and
+  the year its need starts; never which user or which instrument. With few users, a need that
+  appears with a listing nobody's link names points at a user's choice, and its first fetch's
+  audit row and the listing's times (exact, as for every listing) can be matched to the request
+  that made it, as resolution's can. Needs are only lowered and never deleted, so a choice later
+  cleared still leaves its need. Checking or looking up a listing makes provider requests in the
+  user's request, and their audit rows time an interest the same way.
+- **Suggestions.** The `ListingSuggestion` row and its fetch audit say that someone asked about
+  an instrument on that day and what the model answered; never who. A link the model's candidate
+  helped publish stores the method `model_suggestion`, which says as much as a search match's
+  method does.
 - **Fetch audit keys.** An audit row's key names the request, never a count from a user's
   ledger: OpenFIGI's has the fixed key `openfigi mapping`. Its stored request body still lists
   the identifiers sent, as every audit body does.
@@ -325,7 +352,15 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
    else. The requests are Yahoo's chart (a ticker and a date range), Yahoo's search (an ISIN
    whose check digit agrees, fixed flags, and fixed headers, following no redirect; made only by
    resolution, in the resolving user's request), OpenFIGI's mapping (a FIGI or an ISIN), and
-   Frankfurter's rates (currency codes and a date range). Unit tests pin each request's URL,
+   Frankfurter's rates (currency codes and a date range). A signed-in user's listing check and
+   lookup (WP28) make the same chart, search, and mapping requests for the one listing or ISIN
+   they typed, after the same shape checks, in their own request; the typed query is neither
+   logged nor stored except as the provider request it became. Anthropic's Messages API (WP29),
+   only when `ANTHROPIC_API_KEY` is set: one instrument's shared catalogue facts (name, ticker,
+   ISIN, currency, exchange code, asset type, and the catalogue brokers its aliases name) with
+   fixed instructions, made in a signed-in user's request but carrying nothing of theirs (no
+   account, broker of theirs, id, email, amount, quantity, price, trade date, or who asked);
+   Anthropic receives it under the operator's API terms. Unit tests pin each request's URL,
    and the search's headers and redirect mode too.
 5. Logging goes through `src/lib/log.ts`. `console.*` is forbidden elsewhere in `src/`.
    A production log line carries only an event name, ids, counts, durations, statuses, and
@@ -369,7 +404,9 @@ These are part of the design, not optional coverage:
   free-text or JSON field of a shared model that names no source or a user-derived one.
 - **At-rest canary.** The integration suite imports fixtures full of unique canary values,
   then dumps every column of every table and asserts that no private canary appears
-  anywhere, and that instrument canaries appear only in shared catalogue tables.
+  anywhere, and that instrument canaries appear only in shared catalogue tables. It includes a
+  listing choice: the chosen symbol appears only in shared tables, and its `ListingNeed` row
+  holds no user id and only a day date.
 - **At-rest with market data.** Resolution runs with a provider that returns bars (an FX
   cross-check, a listing outside the ledger range, a manual link), and the shared tables are
   searched for trade dates, margins around them, ratios, deviations, and anchor counts.
@@ -380,7 +417,12 @@ These are part of the design, not optional coverage:
   handlers and page loaders in-process with the console guard installed; it does not cover the
   platform's own request handling or logging.
 - **Tamper cases.** Every authenticated copy the manifest lists has a case that changes the
-  plaintext column on a real row and expects the repository read to fail.
+  plaintext column on a real row and expects the repository read to fail. A listing choice's
+  instrument index moved to another instrument, and its payload moved to another row, fail the
+  read too.
+- **Model requests.** The suggestion provider's request carries no canary of the user's (account
+  names, amounts, dates, email) and no catalogue id, and the log canary drives the suggestion
+  route with the key set and unset.
 - **Debug switch.** A production configuration ignores a global debug flag.
 
 ## Future live connections
