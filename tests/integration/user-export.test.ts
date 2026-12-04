@@ -52,6 +52,9 @@ async function exportText(vault: VaultContext, options: UserExportOptions = {}):
 
 let owner: VaultContext;
 let other: VaultContext;
+/** The owner's two listing choices' revisions as saved (a new choice's revision is random, `firstRevision`). */
+let heldChoiceRevision: number;
+let goneChoiceRevision: number;
 
 beforeAll(async () => {
   await reset();
@@ -71,9 +74,9 @@ beforeAll(async () => {
   await saveClassification(prisma, owner, instrument.id, { assetClass: null, vehicle: null, sector: "ENERGY", region: null, country: null });
   // A listing choice for the held instrument, and one for an instrument the ledger no longer
   // holds (kept, and exported with its catalogue row).
-  await saveListingChoice(prisma, owner, { instrumentId: instrument.id, choice: { kind: "LISTING", provider: "yahoo", symbol: "EXPT.L" }, origin: "LOOKUP", checkAtChoice: "PASSED", chosenAt: new Date("2024-04-04T08:30:00.000Z"), expectedRevision: null });
+  heldChoiceRevision = (await saveListingChoice(prisma, owner, { instrumentId: instrument.id, choice: { kind: "LISTING", provider: "yahoo", symbol: "EXPT.L" }, origin: "LOOKUP", checkAtChoice: "PASSED", chosenAt: new Date("2024-04-04T08:30:00.000Z"), expectedRevision: null })).revision;
   const gone = await prisma.instrument.create({ data: { name: "Export Former Holding plc", isin: "XS0EXPORT018", currency: "GBP" } });
-  await saveListingChoice(prisma, owner, { instrumentId: gone.id, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null, chosenAt: new Date("2024-04-05T08:30:00.000Z"), expectedRevision: null });
+  goneChoiceRevision = (await saveListingChoice(prisma, owner, { instrumentId: gone.id, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null, chosenAt: new Date("2024-04-05T08:30:00.000Z"), expectedRevision: null })).revision;
   await saveListingChoice(prisma, other, { instrumentId: instrument.id, choice: { kind: "LISTING", provider: "yahoo", symbol: "OTHRCHC" }, origin: "CANDIDATE", checkAtChoice: "PASSED", chosenAt: new Date("2024-04-06T08:30:00.000Z"), expectedRevision: null });
 });
 
@@ -115,8 +118,8 @@ describe("the user's export", () => {
         .map((c: { instrumentId: string; choice: unknown; origin: string | null; checkAtChoice: string | null; chosenAt: string; revision: number }) => [c.instrumentId, c.choice, c.origin, c.checkAtChoice, c.chosenAt, c.revision])
         .sort((a: [string], b: [string]) => (a[0] === held.id ? -1 : b[0] === held.id ? 1 : 0))
     ).toEqual([
-      [held.id, { kind: "LISTING", provider: "yahoo", symbol: "EXPT.L" }, "LOOKUP", "PASSED", "2024-04-04T08:30:00.000Z", 1],
-      [gone.id, { kind: "NO_MARKET_DATA" }, null, null, "2024-04-05T08:30:00.000Z", 1]
+      [held.id, { kind: "LISTING", provider: "yahoo", symbol: "EXPT.L" }, "LOOKUP", "PASSED", "2024-04-04T08:30:00.000Z", heldChoiceRevision],
+      [gone.id, { kind: "NO_MARKET_DATA" }, null, null, "2024-04-05T08:30:00.000Z", goneChoiceRevision]
     ]);
     expect(exported.instruments.map((i: { isin: string }) => i.isin).sort()).toEqual(["XS0EXPORT000", "XS0EXPORT018"]);
   });
