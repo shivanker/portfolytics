@@ -52,7 +52,7 @@ describe("security headers (review finding 11)", () => {
     const [pattern] = config.matcher;
     const matches = (path: string) => new RegExp(`^${pattern}$`).test(path);
     for (const path of ["/", "/holdings", "/holdings/abc", "/login", "/api/export", "/api/auth/login"]) expect(matches(path), path).toBe(true);
-    for (const path of ["/_next/static/chunks/app.js", "/_next/image", "/icon.svg"]) expect(matches(path), path).toBe(false);
+    for (const path of ["/_next/static/chunks/app.js", "/_next/image", "/icon.svg", "/apple-icon.png", "/icons/icon-192.png", "/manifest.webmanifest"]) expect(matches(path), path).toBe(false);
   });
 
   it("every response carries nosniff, a same-origin referrer policy, and no framing", async () => {
