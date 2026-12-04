@@ -345,6 +345,20 @@ export async function countConfirmingDuplicates(db: Db, vault: VaultContext, tra
   });
 }
 
+/**
+ * The row of a committed import that stored one of the user's transactions (its `NEW` row), as it
+ * was staged: what the file said when the row entered the ledger. Null for a transaction no
+ * committed import row stored.
+ */
+export async function storingRowOfTransaction(db: Db, vault: VaultContext, transactionId: string): Promise<VaultImportRow | null> {
+  const row = await db.importRow.findFirst({
+    where: { transactionId, disposition: ImportRowDisposition.NEW, importBatch: { userId: vault.userId, status: ImportBatchStatus.COMMITTED } },
+    select: ROW_SELECT,
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+  });
+  return row ? decodeRow(vault, row) : null;
+}
+
 /** How many of the user's imports are staged (previewed and not yet committed or discarded). */
 export async function countStagedImportBatches(db: Db, vault: VaultContext): Promise<number> {
   return db.importBatch.count({ where: { userId: vault.userId, status: ImportBatchStatus.STAGED } });

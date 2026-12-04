@@ -15,6 +15,7 @@ import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import { claimRawPayload, deleteRawPayloadIfUnreferenced, getRawPayload, getRawPayloadForClaim, listCommittedBatchPayloads } from "@/lib/vault/repos/raw-payloads";
 import {
   countConfirmingDuplicates,
+  storingRowOfTransaction,
   createImportBatch,
   deleteStagedImportBatch,
   getImportBatch,
@@ -38,9 +39,9 @@ import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/n
 import {
   assertIdentityStillResolves,
   findInstrumentByIdentity,
-  isLineOfNamedSecurity,
   isRetryableInstrumentResolutionError,
   noteTentativeTickers,
+  noteTickersNotHeldBy,
   resolveInstrument,
   type InstrumentLookupOptions,
   type OwnInstruments,
@@ -163,19 +164,48 @@ async function compareInstrumentIdentity(
   if (lookup.status === "AMBIGUOUS" && lookup.sharedTicker && existing.instrumentId !== null && lookup.compatibleIds?.includes(existing.instrumentId)) {
     return [];
   }
-  if (lookup.status !== "RESOLVED") return ["instrumentId"];
-  if (lookup.instrumentId !== existing.instrumentId) {
-    // A row that is no trade and names its security by ISIN alone does not say which line it is
-    // of; the catalogue chose one when the row was stored and may choose another now. The stored
-    // row on a line of that ISIN is this row again, not a changed one.
-    const sameSecurity = existing.instrumentId !== null && !establishesLine(tx) && (await isLineOfNamedSecurity(prisma, tx.instrument, existing.instrumentId));
-    return sameSecurity ? [] : ["instrumentId"];
+  if (lookup.status === "RESOLVED" && lookup.instrumentId === existing.instrumentId) {
+    // The row is in the ledger already, on an instrument that does not hold a ticker the row
+    // gives with its identifier: a later row of this commit that names the ticker alone must not
+    // go elsewhere (the commit's last check).
+    noteTentativeTickers(tx.instrument, lookup, memo?.tentativeTickers);
+    return [];
   }
-  // The row is in the ledger already, on an instrument that does not hold a ticker the row gives
-  // with its identifier: a later row of this commit that names the ticker alone must not go
-  // elsewhere (the commit's last check).
-  noteTentativeTickers(tx.instrument, lookup, memo?.tentativeTickers);
+  // The catalogue would not put this row on the stored row's instrument today. That is a changed
+  // row only if the file changed: when it names its instrument exactly as the row that was stored
+  // did, the catalogue's answer is what moved (the user holds another line by now, a ticker was
+  // attached or became shared), and the stored row is this row again, where it was stored.
+  if (existing.instrumentId === null || !(await statesStoredInstrument(prisma, vault, existing, tx.instrument, memo))) return ["instrumentId"];
+  await noteTickersNotHeldBy(prisma, tx.instrument, existing.instrumentId, memo?.tentativeTickers);
   return [];
+}
+
+/** An instrument identity as a file stated it, in one spelling: keys in order, aliases in order, nothing empty. */
+function statedInstrumentKey(instrument: unknown): string {
+  const order = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(order).map((item) => JSON.stringify(item)).sort();
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .filter(([, item]) => item !== undefined && item !== null && !(Array.isArray(item) && item.length === 0))
+          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+          .map(([key, item]) => [key, order(item)])
+      );
+    }
+    return value;
+  };
+  return JSON.stringify(order(instrument ?? null));
+}
+
+/** Whether the import row that stored `existing` named its instrument exactly as `instrument` does. */
+async function statesStoredInstrument(prisma: DbClient, vault: VaultContext, existing: VaultTransaction, instrument: NonNullable<CanonicalTransaction["instrument"]>, memo?: CommitMemo): Promise<boolean> {
+  let stated = memo?.statedInstruments.get(existing.id);
+  if (stated === undefined) {
+    const row = await storingRowOfTransaction(prisma, vault, existing.id);
+    stated = row ? statedInstrumentKey((row.canonical as { instrument?: unknown } | null)?.instrument) : null;
+    memo?.statedInstruments.set(existing.id, stated);
+  }
+  return stated !== null && stated === statedInstrumentKey(instrument);
 }
 
 /**
@@ -194,6 +224,8 @@ type CommitMemo = {
   lookups: Map<string, Awaited<ReturnType<typeof findInstrumentByIdentity>>>;
   /** Which instruments the user's ledger already holds, for the catalogue's ties (`ownInstruments`); a commit leaves its own batches out. */
   own: OwnInstruments;
+  /** Per stored transaction: how the import row that stored it named its instrument (`statesStoredInstrument`); null when no row did. */
+  statedInstruments: Map<string, string | null>;
   /** A commit's `CommitGroup.tradedLines` and `tentativeTickers`; absent in a preview. */
   commitLines?: ReadonlySet<string>;
   tentativeTickers?: Map<string, string>;
@@ -243,6 +275,7 @@ function newCommitMemo(prisma: DbClient, vault: VaultContext, group?: CommitGrou
     resolvedAccounts: new Map(),
     instruments: group?.instruments ?? new Map(),
     lookups: new Map(),
+    statedInstruments: new Map(),
     own: group?.own ?? ownInstruments(prisma, vault),
     ...(group ? { commitLines: group.tradedLines, tentativeTickers: group.tentativeTickers } : {})
   };

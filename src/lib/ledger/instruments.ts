@@ -639,10 +639,12 @@ async function linesOfIsin(prisma: DbClient, instrumentIds: string[], givenIsin:
  *   identifier, the broker's own ticker for it, or the single line in its stated currency), never
  *   by a claim, the bare ticker, or default: its contract id would be attached, and a contract id
  *   is the broker's exact name for one line.
- * - A security's one candidate line is the line. Of several, the lines the user holds come first:
- *   those their ledger already has rows on (`own`) and those this commit's trades name
- *   (`commitLines`). A row that states no line is of a line its user holds, so what another user
- *   imports later (a ticker attached to a sibling line, say) never moves it. The identity's ticker
+ * - A security's one candidate line is the line. Several lines in a trade's currency are told
+ *   apart by the ticker the trade names (a trade is how a line comes to be held), then by the one
+ *   the user holds, then by age. For a row that states no currency the lines the user holds come
+ *   first: those their ledger already has rows on (`own`) and those this commit's trades name
+ *   (`commitLines`). Such a row is of a line its user holds, so a ticker another user's import
+ *   attached to a sibling line does not move it while they hold one line. The identity's ticker
  *   tells the held lines apart, or all of them when the user holds none; then the single held
  *   line; and last age: the oldest, which no later import can change.
  */
@@ -714,7 +716,8 @@ async function pickLine(
   // decides nothing while they hold another: another user's import may have attached it since.
   const mine = own ? await own(pool.map((line) => line.id)) : new Set<string>();
   const held = pool.filter((line) => mine.has(line.id) || commitLines?.has(line.id) === true);
-  if (byTicker.length === 1 && (!held.length || held.includes(byTicker[0]))) return { id: byTicker[0].id, evidence: "ticker" };
+  // A trade is different: it is how a line comes to be held, so the ticker it names decides.
+  if (byTicker.length === 1 && (tradesIn !== undefined || !held.length || held.includes(byTicker[0]))) return { id: byTicker[0].id, evidence: "ticker" };
   if (held.length === 1) return { id: held[0].id, evidence: "own" };
   if (held.length > 1) {
     const heldByTicker = held.filter((line) => byTicker.includes(line));
@@ -723,19 +726,34 @@ async function pickLine(
   return { id: pool[0].id, evidence: "age" };
 }
 
+/** Whether two instruments are lines of one security: they hold an ISIN in common (as a field or a canonical alias). */
+async function linesOfOneSecurity(prisma: DbClient, left: string, right: string): Promise<boolean> {
+  const rows = await prisma.instrument.findMany({
+    where: { id: { in: [left, right] } },
+    select: { id: true, isin: true, cusip: true, figi: true, aliases: { where: { source: "canonical", aliasType: "isin" }, select: { aliasType: true, aliasValue: true } } },
+  });
+  if (rows.length !== 2) return false;
+  const [first, second] = rows.map((row) => knownStrongValues(row, "isin"));
+  return [...first].some((isin) => second.has(isin));
+}
+
 /**
- * Whether a stored row's instrument is the same security as the one an identity names, when the
- * identity names its security by ISIN alone: no FIGI, CUSIP, or contract id that would say which
- * line. Which line such a row is of is the catalogue's choice, not something the file states, and
- * the choice can differ on a second upload (the user holds another line by then, or a ticker was
- * attached); the stored row on any line of that ISIN is this row again.
+ * Notes, for a commit's last check, the tickers an identity gives with an identifier that the
+ * instrument its stored row is on does not hold (`InstrumentLookupOptions.tentativeTickers`): the
+ * row is in the ledger already, wherever the catalogue would put it today.
  */
-export async function isLineOfNamedSecurity(prisma: DbClient, given: InstrumentIdentity, instrumentId: string): Promise<boolean> {
+export async function noteTickersNotHeldBy(prisma: DbClient, given: InstrumentIdentity, instrumentId: string, into: Map<string, string> | undefined): Promise<void> {
+  if (!into) return;
   const identity = normalizeInstrumentIdentity(given);
-  const isin = normalizedStrongIdentifier(identity.isin);
-  if (!isin || normalizedStrongIdentifier(identity.figi) || normalizedStrongIdentifier(identity.cusip)) return false;
-  if (instrumentAliases(identity).some(isContractIdAlias)) return false;
-  return (await linesOfIsin(prisma, [instrumentId], isin)) !== null;
+  if (!directStrongAliases(identity).length) return;
+  const tickers = instrumentAliases(identity).filter(isSymbolAlias);
+  if (!tickers.length) return;
+  const held = await prisma.instrumentAlias.findMany({
+    where: { instrumentId, OR: tickers.map((alias) => ({ source: alias.source, aliasType: alias.aliasType, aliasValue: alias.aliasValue })) },
+    select: { source: true, aliasType: true, aliasValue: true },
+  });
+  const heldKeys = new Set(held.map(aliasKey));
+  for (const alias of tickers) if (!heldKeys.has(aliasKey(alias))) into.set(aliasKey(alias), instrumentId);
 }
 
 /**
@@ -962,7 +980,8 @@ function unfindableInstrumentError() {
  *   rows could no longer be told apart on a second upload. Those rows need their ISIN.
  * - A ticker named alone that another row of the commit named with an identifier, for an
  *   instrument that does not hold it (`tentativeTickers`), is refused when the two rows went to
- *   different instruments: one holding would be split in two.
+ *   instruments that are not lines of one security: one holding would be split in two. (On a
+ *   sibling line that holds the ticker it is that line's row.)
  * - An identity that now resolves to another instrument than `instrumentId` was resolved before a
  *   later row of the commit added a line that fits it better. Its rows are on the earlier
  *   instrument, so the commit is refused; nothing is written.
@@ -983,10 +1002,14 @@ export async function assertIdentityStillResolves(
   const normalized = normalizeInstrumentIdentity(identity);
   const aliases = instrumentAliases(normalized);
   if (!directStrongAliases(normalized).length && !aliases.some(isContractIdAlias)) {
-    const elsewhere = aliases.filter(isSymbolAlias).find((alias) => {
+    let elsewhere: InstrumentAliasInput | undefined;
+    for (const alias of aliases.filter(isSymbolAlias)) {
       const other = expected.tentativeTickers.get(aliasKey(alias));
-      return other !== undefined && other !== expected.instrumentId;
-    });
+      if (other === undefined || other === expected.instrumentId) continue;
+      if (await linesOfOneSecurity(prisma, other, expected.instrumentId)) continue;
+      elsewhere = alias;
+      break;
+    }
     if (elsewhere) {
       throw Object.assign(
         new Error(
