@@ -21,7 +21,7 @@ import { BUDGET_RESERVE_MS, LISTING_REQUEST_BUDGET_MS } from "@/lib/market-data/
 import { YAHOO_SYMBOL_PATTERN } from "@/lib/market-data/links";
 import type { FigiListing } from "@/lib/market-data/providers/types";
 import { candidateSymbols, createResolutionContext, figiJobFor, searchIsinMatches } from "@/lib/market-data/resolution";
-import { fetchOutcome, recordFetch, YAHOO } from "@/lib/market-data/store";
+import { fetchOutcome, recordFetch, REQUEST_TRANSACTION_OPTIONS, YAHOO } from "@/lib/market-data/store";
 import { adminCurrencyOf, evaluateForUser, evaluationEvidence, instrumentOf, type ListingDeps } from "@/lib/listings/choose";
 import { evidenceOf } from "@/lib/listings/evidence";
 import { ListingRouteError } from "@/lib/listings/errors";
@@ -53,7 +53,7 @@ export async function lookupListings(deps: ListingDeps, vault: VaultContext, req
   if (!providers) throw new ListingRouteError("Market data is turned off, so listings cannot be looked up.", 503, "MARKET_DATA_DISABLED");
   const now = deps.now ?? new Date();
   const budget = deps.budget ?? timeBudget(LISTING_REQUEST_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS });
-  const ctx = createResolutionContext({ prisma: deps.prisma, providers, now });
+  const ctx = createResolutionContext({ prisma: deps.prisma, providers, now, transactions: REQUEST_TRANSACTION_OPTIONS });
   let incomplete = false;
   let symbols: string[];
 

@@ -6,11 +6,14 @@ import { requireApiVault } from "@/lib/security/auth";
 import { rebuildValuation } from "@/lib/valuation/persist";
 
 /**
- * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): one 8
- * s prepare step (`PREPARE_BUDGET_MS`) plus one provider unit's overrun, then the valuation
- * rebuild when nothing is left.
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
+ * last provider request of one 16 s prepare step starts within its budget less the reserve
+ * (`PREPARE_BUDGET_MS`, `BUDGET_RESERVE_MS`); then that request, the FX request a check may make,
+ * and the transactions that can follow them under a request's limits
+ * (`REQUEST_TRANSACTION_OPTIONS`: the FX rates' store, the publication, its fallback); then the
+ * valuation rebuild when nothing is left. A step normally ends within its budget.
  */
-export const maxDuration = 120;
+export const maxDuration = 245;
 
 /**
  * One short, budgeted step of preparing market data for the session user's portfolio after

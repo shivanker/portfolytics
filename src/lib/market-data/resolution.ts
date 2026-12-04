@@ -48,6 +48,7 @@ import {
   requestKey,
   sameListingCurrency,
   TRANSACTION_OPTIONS,
+  type TransactionLimits,
   writeListingFetch,
   type ListingCurrency,
   type OkBars,
@@ -85,6 +86,29 @@ export function hasTrustedSource(sources: readonly CandidateMethod[]): boolean {
 
 /** At most this many of a model's suggestions are fetched for one instrument (WP29). */
 export const MAX_SUGGESTED_CANDIDATES = 2;
+
+/**
+ * The suggested listings a run fetches: those no other source already had it try, in the model's
+ * order, each once, at most `MAX_SUGGESTED_CANDIDATES`.
+ */
+export function suggestionsToTry(suggested: readonly string[], tried: ReadonlySet<string>): string[] {
+  return suggested
+    .map((symbol) => symbol.trim())
+    .filter((symbol, index, all) => isTickerSymbol(symbol) && !tried.has(symbol) && all.indexOf(symbol) === index)
+    .slice(0, MAX_SUGGESTED_CANDIDATES);
+}
+
+/**
+ * Whether a link's stored candidate records show that a suggested listing a run would fetch was
+ * never fetched: the run that asked the model had no time left for it, or a later run without
+ * suggestions rewrote the records. The review asks again by itself for such a row (the model's
+ * answer is cached, so only the fetches are made).
+ */
+export function suggestionsLeftUnchecked(suggested: readonly string[], candidates: ReadonlyArray<{ symbol: string; method?: string | null }>): boolean {
+  const byOthers = new Set(candidates.filter((candidate) => candidate.method !== "model_suggestion").map((candidate) => candidate.symbol));
+  const checked = new Set(candidates.filter((candidate) => candidate.method === "model_suggestion").map((candidate) => candidate.symbol));
+  return suggestionsToTry(suggested, byOthers).some((symbol) => !checked.has(symbol));
+}
 export type CandidateOutcome =
   | "passed"
   | "unverified"
@@ -434,6 +458,8 @@ export type ResolutionContext = {
   providers: MarketDataProviders;
   now: Date;
   dryRun: boolean;
+  /** The limits of every transaction this run makes (`REQUEST_TRANSACTION_OPTIONS` inside a request). */
+  transactions: TransactionLimits;
   cache: Map<string, CachedFetch>;
   /**
    * EUR-based rates loaded for the cross-check (`loadFx`): `quotes` and `from` say what `rows`
@@ -456,12 +482,19 @@ export type ResolutionContext = {
   requests: { yahoo: number; openfigi: number; frankfurter: number };
 };
 
-export function createResolutionContext(p: { prisma: PrismaClient; providers: MarketDataProviders; now: Date; dryRun?: boolean }): ResolutionContext {
+export function createResolutionContext(p: {
+  prisma: PrismaClient;
+  providers: MarketDataProviders;
+  now: Date;
+  dryRun?: boolean;
+  transactions?: TransactionLimits;
+}): ResolutionContext {
   return {
     prisma: p.prisma,
     providers: p.providers,
     now: p.now,
     dryRun: p.dryRun === true,
+    transactions: p.transactions ?? TRANSACTION_OPTIONS,
     cache: new Map(),
     fx: { rows: [], quotes: new Set(), from: null, fetched: false, failed: false, requested: new Set(), omitted: new Set(), malformed: new Set(), dryRows: [] },
     requests: { yahoo: 0, openfigi: 0, frankfurter: 0 }
@@ -549,7 +582,7 @@ async function fetchFxOnce(ctx: ResolutionContext, wanted: string[], from: Local
       });
       const written = await writeFxRates(tx, rates, fetch.id, ctx.now);
       await tx.marketDataFetch.update({ where: { id: fetch.id }, data: { rowsWritten: written.inserted + written.changed } });
-    }, TRANSACTION_OPTIONS);
+    }, ctx.transactions);
   } else {
     ctx.fx.dryRows = rates.map((row) => ({ date: row.date, quote: row.quote, rate: D(row.rate) }));
   }
@@ -1034,11 +1067,19 @@ export async function resolveInstrumentLinks(p: {
    * `budget.ts`), so at most one unit of provider work is still running at the deadline. An
    * instrument whose candidates were not all fetched has an incomplete comparison: a usable link
    * is kept and a candidate taken is published, each retried the next day; with neither, nothing
-   * is written and the instrument stays due (`deferred`). The model is not asked about it. With a
+   * is written and the instrument stays due (`deferred`), unless it was the run's first, which
+   * had the whole budget: that one is recorded with what was tried and retried the next day, so
+   * that repeated runs always move on. The model is not asked about it. With a
    * budget, instruments never checked before go first, so a new import is priced first. Without
    * one (the command line) nothing stops.
    */
   budget?: TimeBudget;
+  /**
+   * The limits of the run's transactions: `REQUEST_TRANSACTION_OPTIONS` inside a request, so that
+   * the FX store, the publication, and its fallback fit the route's duration. Without them the
+   * command line's (`TRANSACTION_OPTIONS`).
+   */
+  transactions?: TransactionLimits;
   /**
    * WP29: model-suggested listings. For an instrument where no candidate passed, and while the
    * budget admits it, the source is asked and up to `MAX_SUGGESTED_CANDIDATES` of its listings
@@ -1193,8 +1234,9 @@ export async function resolveInstrumentLinks(p: {
         const answer = await p.suggest.suggest(instrument.id, p.budget);
         if (answer.kind === "suggested") {
           const tried = new Set(evaluations.flatMap((evaluation) => [evaluation.record.symbol, evaluation.accepted ? evaluation.result.symbol : ""]).filter(Boolean));
-          const fresh = answer.listings.map((listing) => listing.symbol.trim()).filter((symbol, index, all) => isTickerSymbol(symbol) && !tried.has(symbol) && all.indexOf(symbol) === index);
-          for (const symbol of fresh.slice(0, MAX_SUGGESTED_CANDIDATES)) {
+          for (const symbol of suggestionsToTry(answer.listings.map((listing) => listing.symbol), tried)) {
+            // With no time left the listing stays unchecked; the review sees that from the stored
+            // records (`suggestionsLeftUnchecked`) and asks again, at no model request.
             if (!hasTimeFor(p.budget)) break;
             const evaluation = await evaluateCandidate(ctx, entry, symbol, "model_suggestion", { sources: ["model_suggestion"] });
             evaluations.push(evaluation);
@@ -1218,13 +1260,16 @@ export async function resolveInstrumentLinks(p: {
     const accepted = chooseCandidate(evaluations, ownListingTest(instrument), ownListingInTradeCurrencyTest(instrument));
     // Whether the existing usable link stays (see the doc comment).
     const usable = link !== null && USABLE.includes(link.status);
-    if (cutShort && !accepted && !usable) {
-      // Cut short with nothing taken and no usable link: nothing is written, so the instrument is
-      // not recorded as having no listing. It stays as it was (no link, or its link still due) and
-      // the next run compares it again.
+    if (cutShort && !accepted && !usable && index > 0) {
+      // Cut short with nothing taken and no usable link, after earlier instruments used part of
+      // the budget: nothing is written, so the instrument is not recorded as having no listing. It
+      // stays as it was (no link, or its link still due), and the next run starts with it.
       report.deferred += 1;
       continue;
     }
+    // The run's first instrument had the whole budget. Cut short all the same, it is recorded as
+    // an incomplete comparison (below: what was tried, retried the next day), because another run
+    // of the same length would stop at the same place and no later instrument would ever start.
     const yahooInstrumentType = accepted?.result.meta.instrumentType ?? null;
     const previousHints = (link?.providerHints ?? {}) as ProviderHints;
     const hints: ProviderHints = {
@@ -1327,7 +1372,7 @@ export async function resolveInstrumentLinks(p: {
                 where: { instrumentId: instrument.id, revision: expectedRevision },
                 data: { nextAttemptAt, revision: { increment: 1 } }
               });
-            }, TRANSACTION_OPTIONS);
+            }, ctx.transactions);
       if (kept.count === 1) report.kept += 1;
       else {
         result.publication = "skipped";
@@ -1409,14 +1454,14 @@ export async function resolveInstrumentLinks(p: {
         const named = providerName(figiListings, instrument);
         if (named && named !== instrument.name) await tx.instrument.update({ where: { id: instrument.id }, data: { name: named } });
         return true;
-      }, TRANSACTION_OPTIONS).catch(async (error: unknown) => {
+      }, ctx.transactions).catch(async (error: unknown) => {
         if (!(error instanceof CurrencyChanged)) throw error;
         // The listing's currency changed since the check read it: nothing is published, and
         // this user's need is still recorded.
         await prisma.$transaction(async (tx) => {
           await lockInstrumentForLink(tx, instrument.id);
           await lowerInstrumentNeed(tx, instrument.id, entry.neededFrom);
-        }, TRANSACTION_OPTIONS);
+        }, ctx.transactions);
         return false;
       });
       result.written = published;

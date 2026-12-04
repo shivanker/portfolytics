@@ -22,13 +22,17 @@ import { loadReviewRow } from "@/lib/listings/review";
 import type { ListingAlternative, ListingErrorBody, SuggestListingsResponse } from "@/lib/listings/types";
 import { LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS } from "@/lib/market-data/jobs";
 import { resolveInstrumentLinks, type LinkResolutionResult } from "@/lib/market-data/resolution";
+import { REQUEST_TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/market-data/suggestion-source";
+import { getValuationState } from "@/lib/valuation/persist";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
  * 45 s budget (`LISTING_SUGGEST_BUDGET_MS`) less its 20 s reserve (`LISTING_SUGGEST_RESERVE_MS`),
- * by when the last provider request starts; that request and the FX request it may make; and
- * resolution's publication transaction (`TRANSACTION_OPTIONS`). `platform-config.test.ts` holds it.
+ * by when the last provider request starts; that request and the FX request it may make; and the
+ * transactions that can follow them, each under a request's limits
+ * (`REQUEST_TRANSACTION_OPTIONS`): the FX rates' store, resolution's publication, and its fallback.
+ * That is 195 s; `platform-config.test.ts` holds the sum.
  */
 export const maxDuration = 240;
 
@@ -70,7 +74,7 @@ async function resolveWithSuggestions(
 ): Promise<{ answer: SuggestionAnswer; published: boolean; alternatives: ListingAlternative[] }> {
   const providers = createDefaultMarketDataProviders(env, { policy: INTERACTIVE_HTTP_POLICY });
   const asked = recording(source);
-  const report = await resolveInstrumentLinks({ prisma, providers, now, instrumentIds: [instrumentId], facts: new Map([[instrumentId, entry]]), suggest: asked, budget });
+  const report = await resolveInstrumentLinks({ prisma, providers, now, instrumentIds: [instrumentId], facts: new Map([[instrumentId, entry]]), suggest: asked, budget, transactions: REQUEST_TRANSACTION_OPTIONS });
   const result: LinkResolutionResult | undefined = report.results.find((item) => item.instrumentId === instrumentId);
   const published = result?.publication === "published" && result.method === "model_suggestion";
   const answer: SuggestionAnswer =
@@ -179,11 +183,12 @@ export async function POST(request: Request) {
         ? await resolveWithSuggestions(instrumentId, entry, source, budget, now)
         : await suggestForUser(vault, instrumentId, token, entry, link.marketSymbol?.symbol ?? null, source, budget, now);
 
-    const row = await loadReviewRow(prisma, vault, instrumentId);
+    const [row, valuation] = await Promise.all([loadReviewRow(prisma, vault, instrumentId), getValuationState(prisma, vault)]);
     const response: SuggestListingsResponse = {
       answer: outcome.answer.kind === "suggested" ? "SUGGESTED" : outcome.answer.kind === "none" ? "NONE" : "UNAVAILABLE",
       unavailableReason: outcome.answer.kind === "unavailable" ? outcome.answer.reason : null,
       published: outcome.published,
+      valuationStale: !valuation.isCurrent,
       row,
       alternatives: outcome.alternatives
     };

@@ -255,8 +255,9 @@ export function ChangePanel({
     const answer = await run<SuggestListingsResponse>("suggest", "Asking for suggested listings…", () => listingRequest("/api/listings/suggest", "POST", { instrumentToken: row.instrumentToken }));
     if (!answer) return;
     onAlternatives(answer.alternatives);
-    // A suggestion that passed now prices the instrument; the stored valuation predates it.
-    onRowChanged(answer.row, answer.published ? true : null, null);
+    // The request may have published a listing (the model's, or an identifier provider's found on
+    // the way): the server says whether the stored valuation now predates its inputs.
+    onRowChanged(answer.row, answer.valuationStale ? true : null, null);
     if (answer.answer === "UNAVAILABLE") {
       setMessage({ kind: "error", text: UNAVAILABLE_TEXT[answer.unavailableReason ?? "error"] });
     } else if (answer.answer === "NONE" || answer.alternatives.length === 0) {

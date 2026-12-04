@@ -7,11 +7,12 @@ import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 
 /**
- * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
- * listing budget with its reserve, one provider unit's overrun, and one choice transaction. A
- * DELETE writes only the user's row and needs far less; both methods share the file's duration.
+ * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): as the
+ * check route's (the fetch starts within the listing budget less its reserve; then that request,
+ * the FX request, the FX rates' store, and one choice transaction). A DELETE writes only the
+ * user's row and needs far less; both methods share the file's duration.
  */
-export const maxDuration = 150;
+export const maxDuration = 195;
 
 const token = z.string().max(64);
 // The column is a 32-bit integer: a larger number names no stored revision and is refused here, not by the database.

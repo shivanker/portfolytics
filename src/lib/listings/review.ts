@@ -25,9 +25,9 @@ import { crossCheckTrades, type PriceCheck } from "@/lib/market-data/cross-check
 import { majorCurrency, normalizeQuoteCurrency } from "@/lib/market-data/currency";
 import { buildInstrumentFacts, type PricedTrade } from "@/lib/market-data/facts";
 import { createEcbLookup, loadEcbRows, type EcbLookup } from "@/lib/market-data/fx";
-import type { CandidateMethod, CandidateRecord } from "@/lib/market-data/resolution";
+import { suggestionsLeftUnchecked, type CandidateMethod, type CandidateRecord } from "@/lib/market-data/resolution";
 import { listingCurrencyOrigin, YAHOO } from "@/lib/market-data/store";
-import { suggestionFactsOf, suggestionIsFresh, suggestionRequestDigest } from "@/lib/market-data/suggestions";
+import { storedListings, suggestionFactsOf, suggestionIsFresh, suggestionRequestDigest } from "@/lib/market-data/suggestions";
 import { evidenceOf } from "@/lib/listings/evidence";
 import { ListingRouteError } from "@/lib/listings/errors";
 import { listingSuggestionsEnabled } from "@/lib/listings/flags";
@@ -235,7 +235,7 @@ async function buildReview(prisma: PrismaClient, vault: VaultContext, options: {
 
   const rows: Array<{ row: InstrumentReviewRow; id: string; name: string }> = [];
   const suggestionsOn = listingSuggestionsEnabled();
-  const askable: Array<{ id: string; row: InstrumentReviewRow }> = [];
+  const askable: Array<{ id: string; row: InstrumentReviewRow; candidates: CandidateRecord[] }> = [];
   for (const instrument of instruments) {
     const id = instrument.id;
     const entry = facts.get(id)!;
@@ -338,16 +338,18 @@ async function buildReview(prisma: PrismaClient, vault: VaultContext, options: {
       }
     });
     const row = rows[rows.length - 1].row;
-    if (suggestionsOn && row.attention && (reason === "NO_LISTING" || reason === "PRICE_CHECK_FAILED") && (!link || link.status === "UNRESOLVED" || link.status === "PRICE_CHECK_FAILED")) askable.push({ id, row });
+    if (suggestionsOn && row.attention && (reason === "NO_LISTING" || reason === "PRICE_CHECK_FAILED") && (!link || link.status === "UNRESOLVED" || link.status === "PRICE_CHECK_FAILED")) askable.push({ id, row, candidates: candidatesOf(link?.candidates) });
   }
 
-  // A row is suggestible while the shared cache holds no fresh answer for its catalogue facts.
+  // A row is suggestible while the shared cache holds no fresh answer for its catalogue facts, or
+  // holds one whose listings the run that asked had no time to fetch.
   if (askable.length > 0) {
     const cached = new Map((await prisma.listingSuggestion.findMany({ where: { instrumentId: { in: askable.map((entry) => entry.id) } } })).map((entry) => [entry.instrumentId, entry]));
     for (const entry of askable) {
       const answer = cached.get(entry.id);
       const fresh = answer !== undefined && suggestionIsFresh(answer, options.now) && answer.requestDigest === suggestionRequestDigest(await suggestionFactsOf(prisma, entry.id));
-      entry.row.suggestible = !fresh;
+      const unchecked = fresh && answer.outcome === "SUGGESTED" && suggestionsLeftUnchecked(storedListings(answer.suggestions).map((listing) => listing.symbol), entry.candidates);
+      entry.row.suggestible = !fresh || unchecked;
     }
   }
 

@@ -10,7 +10,7 @@ import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency } from "@/lib/market-data/currency";
 import { earliestNeededFrom } from "@/lib/market-data/needs";
 import type { FxProvider } from "@/lib/market-data/providers/types";
-import { fetchOutcome, recordFetch, TRANSACTION_OPTIONS, type Db } from "@/lib/market-data/store";
+import { fetchOutcome, recordFetch, TRANSACTION_OPTIONS, type Db, type TransactionLimits } from "@/lib/market-data/store";
 
 export const FX_SOURCE = "frankfurter-ecb";
 export const FX_BASE = "EUR";
@@ -229,7 +229,7 @@ export async function writeFxRates(
  * which store none of the answer's rates and stay unfilled for the next run), and the run's clock
  * (`checkedAt`).
  */
-export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date): Promise<FxRefreshReport> {
+export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date, transactions: TransactionLimits = TRANSACTION_OPTIONS): Promise<FxRefreshReport> {
   const plan = await planFx(prisma, now);
   const report: FxRefreshReport = { currencies: plan.currencies, missing: [], range: null, full: false, rowsWritten: 0, changed: false, rateLimited: false, error: null, incomplete: false, malformedQuotes: [] };
   if (plan.from === null) return report;
@@ -279,7 +279,7 @@ export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date)
     report.rowsWritten = written.inserted + written.changed;
     report.changed = report.rowsWritten > 0;
     await tx.marketDataFetch.update({ where: { id: fetch.id }, data: { rowsWritten: report.rowsWritten } });
-  }, TRANSACTION_OPTIONS);
+  }, transactions);
   return report;
 }
 

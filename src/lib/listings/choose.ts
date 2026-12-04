@@ -47,7 +47,7 @@ import {
   type CandidateRecord,
   type ResolutionContext
 } from "@/lib/market-data/resolution";
-import { lastFullFetchFrom, listingCurrencyOrigin, sameListingCurrency, YAHOO, type ListingCurrency } from "@/lib/market-data/store";
+import { lastFullFetchFrom, listingCurrencyOrigin, REQUEST_TRANSACTION_OPTIONS, sameListingCurrency, YAHOO, type ListingCurrency } from "@/lib/market-data/store";
 import { evidenceOf, type EvidenceFailure } from "@/lib/listings/evidence";
 import { ListingRouteError } from "@/lib/listings/errors";
 import { checkOutcomeOf, closeWindowDays, foundByOf, fxQuotesFor, loadClosesOnDays, loadReviewRow, usableCurrency } from "@/lib/listings/review";
@@ -199,7 +199,7 @@ async function evaluate(
 ): Promise<CandidateEvaluation> {
   const budget = budgetOf(deps);
   if (!hasTimeFor(budget)) throw new ListingRouteError("There was no time left to fetch prices. Try again.", 503, "PROVIDER_ERROR");
-  const ctx = createResolutionContext({ prisma: deps.prisma, providers, now: deps.now ?? new Date() });
+  const ctx = createResolutionContext({ prisma: deps.prisma, providers, now: deps.now ?? new Date(), transactions: REQUEST_TRANSACTION_OPTIONS });
   try {
     return await evaluateForUser(ctx, facts, symbol, method, adminCurrency);
   } catch (error) {

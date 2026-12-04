@@ -149,8 +149,9 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
         }
         addAlternatives(token, result.data.alternatives);
         replaceRow(result.data.row);
-        // A suggestion that passed now prices the instrument; the stored valuation predates it.
-        if (result.data.published) setStale(true);
+        // The request may have published a listing (the model's, or an identifier provider's found
+        // on the way): the server says whether the stored valuation now predates its inputs.
+        if (result.data.valuationStale) setStale(true);
         if (result.data.answer === "UNAVAILABLE" && result.data.unavailableReason !== "no_time") break;
       }
       if (alive.current) setAutoSuggesting(0);

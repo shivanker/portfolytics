@@ -8,10 +8,12 @@ import { requireApiVault } from "@/lib/security/auth";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
- * listing budget (`LISTING_REQUEST_BUDGET_MS`) with its reserve, one provider unit's overrun, and
- * one choice transaction (`LISTING_CHOICE_TRANSACTION_LIMITS`) storing the fetched closes.
+ * listing's fetch starts within the listing budget (`LISTING_REQUEST_BUDGET_MS`) less its reserve;
+ * then that request and the FX request its check may make, the FX rates' store
+ * (`REQUEST_TRANSACTION_OPTIONS`), and one choice transaction
+ * (`LISTING_CHOICE_TRANSACTION_LIMITS`) storing the fetched closes.
  */
-export const maxDuration = 150;
+export const maxDuration = 195;
 
 const bodySchema: z.ZodType<CheckListingRequest> = z.object({ instrumentToken: z.string().max(64), symbol: z.string().max(64) }).strict();
 

@@ -92,6 +92,12 @@ export type SuggestListingsResponse = {
   unavailableReason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" | null;
   /** A model candidate that passed the user's check was published to the shared link (WP29 rule). */
   published: boolean;
+  /**
+   * Whether the user's stored valuation is out of date after this request. The request can change
+   * what prices the instrument without `published`: an identifier provider's listing may pass and
+   * be published before the model is asked, and a check stores closes.
+   */
+  valuationStale: boolean;
   row: InstrumentReviewRow;
   alternatives: ListingAlternative[];
 };

@@ -24,7 +24,20 @@ export const OVERLAP_TOLERANCE = D("0.005");
 export const LISTING_BACKOFF_DAYS = [1, 7, 30];
 /** Transport or parse failures in a row before a listing is marked FAILING. */
 export const FAILING_AFTER = 3;
-export const TRANSACTION_OPTIONS = { timeout: 120_000, maxWait: 30_000 } as const;
+/** A transaction's limits, as Prisma takes them. */
+export type TransactionLimits = { readonly timeout: number; readonly maxWait: number };
+/** The limits of a market-data transaction on the command line and in the daily cron. */
+export const TRANSACTION_OPTIONS: TransactionLimits = { timeout: 120_000, maxWait: 30_000 };
+/**
+ * The limits of a market-data transaction inside a signed-in user's request (resolution, the
+ * post-import backfill, the prepare step, and the listing routes). They are tighter than the
+ * command line's so that the transactions which can follow a request's last provider request fit
+ * the route's `maxDuration` (`platform-config.test.ts` adds them up). A transaction that runs past
+ * them fails the request and writes nothing: its instrument or listing stays due, and the next
+ * request or the command line does it. Closes and rates are inserted in one statement, so only a
+ * history the provider revised row by row comes near the limit.
+ */
+export const REQUEST_TRANSACTION_OPTIONS: TransactionLimits = { timeout: 30_000, maxWait: 5_000 };
 
 export function listingBackoff(now: Date, failures: number): Date {
   const days = LISTING_BACKOFF_DAYS[Math.min(Math.max(failures, 1), LISTING_BACKOFF_DAYS.length) - 1];

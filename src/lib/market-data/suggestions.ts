@@ -137,7 +137,7 @@ export function suggestionIsFresh(row: { outcome: string; askedOn: Date }, now: 
 }
 
 /** The stored suggestions, shape-checked again on read (a malformed entry is left out). */
-function storedListings(value: Prisma.JsonValue): SuggestedListing[] {
+export function storedListings(value: Prisma.JsonValue): SuggestedListing[] {
   if (!Array.isArray(value)) return [];
   const asAnswer = value.map((entry) =>
     entry && typeof entry === "object" && !Array.isArray(entry)

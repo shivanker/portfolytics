@@ -40,6 +40,7 @@ import {
   recordFetch,
   requestKey,
   TRANSACTION_OPTIONS,
+  type TransactionLimits,
   writeListingFetch
 } from "@/lib/market-data/store";
 
@@ -168,6 +169,7 @@ type RunState = {
   now: Date;
   report: MarketDataRefreshReport;
   changed: Set<string>;
+  transactions: TransactionLimits;
 };
 
 async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Prisma.InputJsonValue | null = null): Promise<void> {
@@ -192,7 +194,7 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
     await prisma.$transaction(async (tx) => {
       await recordFetch(tx, { provider: "yahoo", marketSymbolId: listing.id, requestKey: key, raw: result.raw, outcome, isFullHistory: full, errorMessage: message.slice(0, 500) });
       await markListingFailure(tx, listing, result.kind === "not_found" ? { kind: "not_found" } : { kind: "error", message }, now);
-    }, TRANSACTION_OPTIONS);
+    }, state.transactions);
     return;
   }
 
@@ -257,7 +259,7 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
         } as Prisma.InputJsonValue
       }
     });
-  }, TRANSACTION_OPTIONS);
+  }, state.transactions);
 }
 
 export async function refreshMarketData(p: {
@@ -280,8 +282,14 @@ export async function refreshMarketData(p: {
   budget?: TimeBudget;
   /** Skip incremental fetches of listings fetched within this window (the repeatable cron). */
   skipFetchedWithinMs?: number;
+  /**
+   * The limits of every transaction the run makes: `REQUEST_TRANSACTION_OPTIONS` inside a user's
+   * request; otherwise the command line's and the cron's (`TRANSACTION_OPTIONS`).
+   */
+  transactions?: TransactionLimits;
 }): Promise<MarketDataRefreshReport> {
   const { prisma, providers, now } = p;
+  const transactions = p.transactions ?? TRANSACTION_OPTIONS;
   const report: MarketDataRefreshReport = {
     linksResolved: 0,
     linksUnresolved: 0,
@@ -306,7 +314,7 @@ export async function refreshMarketData(p: {
   }
   let resolution: LinkResolutionReport | null = null;
   if (p.resolveFor) {
-    resolution = await resolveInstrumentLinks({ prisma, providers, now, facts: p.resolveFor, budget: p.budget });
+    resolution = await resolveInstrumentLinks({ prisma, providers, now, facts: p.resolveFor, budget: p.budget, transactions });
     const { results, ...summary } = resolution;
     report.resolution = summary;
     // Decisions published to links, not what a resolver found and then could not publish.
@@ -318,11 +326,11 @@ export async function refreshMarketData(p: {
   }
 
   if (p.fx !== false) {
-    if (hasTimeFor(p.budget)) report.fx = await refreshFx(prisma, providers.fx, now);
+    if (hasTimeFor(p.budget)) report.fx = await refreshFx(prisma, providers.fx, now, transactions);
     else report.budgetExhausted = true;
   }
 
-  const state: RunState = { prisma, providers, now, report, changed: new Set([...cleared, ...(resolution?.changedMarketSymbolIds ?? [])]) };
+  const state: RunState = { prisma, providers, now, report, changed: new Set([...cleared, ...(resolution?.changedMarketSymbolIds ?? [])]), transactions };
   if (!report.rateLimited && p.listings !== false) {
     const { plans, skipped } = await planListings(prisma, now, {
       full: p.full === true,

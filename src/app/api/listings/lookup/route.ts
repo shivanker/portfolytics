@@ -9,10 +9,11 @@ import { requireApiVault } from "@/lib/security/auth";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
- * listing budget (`LISTING_REQUEST_BUDGET_MS`) with its reserve and one provider unit's overrun.
- * Lookup writes nothing but the fetch audit.
+ * last listing's fetch starts within the listing budget (`LISTING_REQUEST_BUDGET_MS`) less its
+ * reserve; then that request, the FX request its check may make, and the FX rates' store
+ * (`REQUEST_TRANSACTION_OPTIONS`). Lookup writes nothing else but the fetch audit.
  */
-export const maxDuration = 90;
+export const maxDuration = 130;
 
 const bodySchema: z.ZodType<LookupListingsRequest> = z.object({ instrumentToken: z.string().max(64), query: z.string().max(200) }).strict();
 

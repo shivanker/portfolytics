@@ -22,6 +22,7 @@ import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
 import { fxFillPending } from "@/lib/market-data/fx";
 import { dueForResolution } from "@/lib/market-data/resolution";
+import { REQUEST_TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 
 /**
  * The cron route's budget. The platform runs the cron once a day (Vercel Hobby) and lets it run
@@ -35,9 +36,10 @@ export const CRON_BUDGET_MS = 210_000;
 export const POST_IMPORT_BUDGET_MS = 10_000;
 /**
  * One prepare call's budget: short calls the client repeats while it shows progress. Resolution
- * starts no candidate fetch once the budget is spent, and an instrument whose candidates were not
- * all fetched is left due and compared again from the start, so one call must have time for one
- * instrument's whole identifier pass at the providers' pace (the search and `MAX_CANDIDATES`
+ * starts no candidate fetch once the budget is spent. An instrument whose candidates were not all
+ * fetched is not compared in full: a call's first is recorded with what was tried and tried again
+ * the next day, and a later one is left due for the next call. So one call should have time for
+ * one instrument's whole identifier pass at the providers' pace (the search and `MAX_CANDIDATES`
  * fetches 1.5 s apart, with the OpenFIGI request and the FX request): about 10 s of the 12 s left
  * before the reserve (`platform-config.test.ts`).
  */
@@ -55,7 +57,7 @@ export const LISTING_SUGGEST_BUDGET_MS = 45_000;
 /**
  * The suggest request's reserve: no provider request starts with less than this left, so the last
  * one starts by 25 s and the route's duration covers it, the FX request it may make, and the
- * publication transaction (`platform-config.test.ts`). The model call has its own floor
+ * transactions that follow under a request's limits (`platform-config.test.ts`). The model call has its own floor
  * (`SUGGESTION_MIN_REMAINING_MS`, 25 s), so a model answered in under 5 s leaves time to fetch its
  * suggestions.
  */
@@ -138,6 +140,9 @@ function interactiveProviders(deps: MarketDataJobDeps): MarketDataProviders | nu
   return createDefaultMarketDataProviders(env, { policy: INTERACTIVE_HTTP_POLICY });
 }
 
+/** A signed-in user's request bounds its market-data transactions (`REQUEST_TRANSACTION_OPTIONS`); the cron does not. */
+const IN_REQUEST = { transactions: REQUEST_TRANSACTION_OPTIONS } as const;
+
 function outcome(report: MarketDataRefreshReport): MarketDataRunResult {
   return { status: report.budgetExhausted || report.rateLimited ? "PARTIAL" : "COMPLETE", report };
 }
@@ -191,7 +196,7 @@ export async function backfillNewInstruments(
   const providers = interactiveProviders(deps);
   if (!providers) return { status: "DISABLED" };
   if ((await pendingInstruments(deps.prisma, facts, now)) === 0) return { status: "NOTHING_TO_DO" };
-  const report = await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts });
+  const report = await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts, ...IN_REQUEST });
   return outcome(report);
 }
 
@@ -239,11 +244,11 @@ export async function prepareMarketData(
   const budget = timeBudget(options.budgetMs ?? PREPARE_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS, now: deps.clock });
   let run: MarketDataRunResult | null = null;
   if ((await pendingInstruments(deps.prisma, facts, now)) > 0) {
-    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts }));
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts, ...IN_REQUEST }));
   } else if ((await countListingsNeedingHistory(deps.prisma, now)) > 0) {
-    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, fx: await fxFillPending(deps.prisma, now) }));
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, fx: await fxFillPending(deps.prisma, now), ...IN_REQUEST }));
   } else if (await fxFillPending(deps.prisma, now)) {
-    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, listings: false }));
+    run = outcome(await refreshMarketData({ prisma: deps.prisma, providers, now, budget, listings: false, ...IN_REQUEST }));
   }
   const after = deps.now?.() ?? new Date();
   const instrumentsPending = await pendingInstruments(deps.prisma, facts, after);
