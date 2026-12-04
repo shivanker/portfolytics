@@ -14,11 +14,15 @@
  *   `requestDigest` (SHA-256 of `SUGGESTION_PROMPT_VERSION` and the facts) is the current one. A
  *   rate-limited call is not cached.
  * - **Daily cap**: at most `LISTING_SUGGESTIONS_DAILY_LIMIT` model requests per UTC day across the
- *   platform, counted from the audit (`MarketDataFetch` rows of provider `anthropic`). Two requests
- *   at the same moment may both pass the count; the cap counts both afterwards.
- * - **Audit**: one `MarketDataFetch` per model request, with the response JSON gzipped and a
- *   report of the facts sent, the symbols kept, how many entries were dropped, and the usage.
- *   `errorMessage` holds the failure's type only. Pruned after 90 days with the other responses.
+ *   platform, counted from the audit (`MarketDataFetch` rows of provider `anthropic`). A request
+ *   reserves its place before it calls the model (`reserveSuggestionRequest`): under one advisory
+ *   lock it counts today's rows and, below the limit, inserts its own audit row, so concurrent
+ *   requests never pass the count together. A reservation whose request died without an answer
+ *   stays counted (outcome `NETWORK_ERROR`, `errorMessage` "pending", `report.pending`).
+ * - **Audit**: one `MarketDataFetch` per model request, the reservation completed with the
+ *   response JSON gzipped and a report of the facts sent, the symbols kept, how many entries were
+ *   dropped, and the usage. `errorMessage` holds the failure's type only. Pruned after 90 days with
+ *   the other responses.
  * - **Time**: the model request starts only with `SUGGESTION_MIN_REMAINING_MS` left on the
  *   caller's budget (the call may take up to 20 s); a cached answer needs none.
  */
@@ -178,9 +182,56 @@ function auditOutcome(result: ListingSuggestionResult): MarketDataFetchOutcome {
   }
 }
 
-/** Model requests recorded since the start of `now`'s UTC day. */
-export async function suggestionsAskedToday(prisma: PrismaClient, now: Date): Promise<number> {
+/** Model requests recorded since the start of `now`'s UTC day, reservations included. */
+export async function suggestionsAskedToday(prisma: PrismaClient | Prisma.TransactionClient, now: Date): Promise<number> {
   return prisma.marketDataFetch.count({ where: { provider: ANTHROPIC_PROVIDER, startedAt: { gte: utcDay(now) } } });
+}
+
+/** The first key of the daily cap's advisory lock (an advisory lock's namespace: "sugg"). */
+const SUGGESTION_CAP_LOCK_SPACE = 0x73756767;
+
+/** The reservation's transaction: a lock, a count, and an insert (`platform-config.test.ts` counts it). */
+export const SUGGESTION_RESERVATION_LIMITS = { maxWait: 2_000, timeout: 5_000 } as const;
+
+/** What a reservation's audit row says until its request records the answer (and after, if it never does). */
+export const PENDING_SUGGESTION_ERROR = "pending";
+
+/**
+ * Reserves one model request under the daily cap: in one short transaction, takes the cap's
+ * transaction-scoped advisory lock (one fixed key for the whole platform), counts today's
+ * requests, and below `limit` inserts this request's audit row; null at the limit. Concurrent
+ * reservations wait for each other at the lock, and each counts the rows the ones before it
+ * committed, so no more than `limit` pass in a day. The lock is the only one the transaction takes
+ * and no other transaction takes it, so it waits on nothing else; the model call runs after the
+ * commit. The row reads as a request that recorded no answer (`NETWORK_ERROR`, "pending", with
+ * `report.pending`) until `completeSuggestionRequest` fills it, so a request that died stays counted.
+ */
+async function reserveSuggestionRequest(prisma: PrismaClient, facts: SuggestionFacts, startedAt: Date, limit: number): Promise<string | null> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(${SUGGESTION_CAP_LOCK_SPACE}::int4, 0)`);
+    if ((await suggestionsAskedToday(tx, startedAt)) >= limit) return null;
+    const row = await tx.marketDataFetch.create({
+      data: {
+        provider: ANTHROPIC_PROVIDER,
+        requestKey: suggestionRequestKey(facts),
+        url: ANTHROPIC_MESSAGES_URL,
+        httpStatus: null,
+        outcome: MarketDataFetchOutcome.NETWORK_ERROR,
+        startedAt,
+        durationMs: 0,
+        report: {
+          purpose: "listing-suggestion",
+          model: SUGGESTION_MODEL,
+          promptVersion: SUGGESTION_PROMPT_VERSION,
+          request: suggestionRequestFacts(facts) as Prisma.InputJsonObject,
+          pending: true
+        },
+        errorMessage: PENDING_SUGGESTION_ERROR
+      },
+      select: { id: true }
+    });
+    return row.id;
+  }, SUGGESTION_RESERVATION_LIMITS);
 }
 
 /**
@@ -201,21 +252,19 @@ export function createSuggestionSource(deps: { prisma: PrismaClient; provider: L
 
       if (budget && budget.deadline - budget.now() < SUGGESTION_MIN_REMAINING_MS) return { kind: "unavailable", reason: "no_time" };
       const limit = deps.dailyLimit ?? env.LISTING_SUGGESTIONS_DAILY_LIMIT;
-      if ((await suggestionsAskedToday(prisma, now())) >= limit) return { kind: "unavailable", reason: "daily_limit" };
-
       const startedAt = now();
+      const reservedId = await reserveSuggestionRequest(prisma, facts, startedAt, limit);
+      if (reservedId === null) return { kind: "unavailable", reason: "daily_limit" };
+
       const clockStart = performance.now();
       const result = await provider.suggest(facts);
       const durationMs = Math.max(0, Math.round(performance.now() - clockStart));
       const body = compressBody(result.raw);
-      const fetchRow = await prisma.marketDataFetch.create({
+      const fetchRow = await prisma.marketDataFetch.update({
+        where: { id: reservedId },
         data: {
-          provider: ANTHROPIC_PROVIDER,
-          requestKey: suggestionRequestKey(facts),
-          url: ANTHROPIC_MESSAGES_URL,
           httpStatus: result.raw !== null ? 200 : null,
           outcome: auditOutcome(result),
-          startedAt,
           durationMs,
           responseSha256: body.sha256,
           responseGzip: body.gzip,
