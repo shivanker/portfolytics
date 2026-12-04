@@ -199,16 +199,28 @@ another) does not show here: look for an instrument whose canonical `symbol` ali
 different tickers. To split one, with a backup taken first (section 7):
 
 1. Each user whose ledger names the instrument rolls back the batches that wrote its rows
-   (`scripts/rollback-import-batch.ts`, or the Imports page).
+   (`scripts/rollback-import-batch.ts`, or the Imports page), newest first. A batch is not
+   rolled back while a later upload of the same file confirms its rows as duplicates: roll that
+   later batch back first. Check that no row of any user still names the instrument before the
+   next step.
 2. Delete the instrument's aliases other than `isin`, `cusip`, and `figi`. Its row, its ISIN,
-   its currency, and its market link stay: it becomes the line its currency names.
-3. The users load the same files again. Rows of the line the instrument's currency names find
-   it; the other line's rows make a new instrument with the same ISIN.
+   its currency, and its market link stay: it becomes the line its currency names. A `figi` or
+   `cusip` names one listing: if it is the other line's (compare the listing it belongs to with
+   the instrument's currency), delete it too and clear the instrument's own `figi` or `cusip`
+   field, or the other line's rows will be refused as contradicting it.
+3. The users load the same files again, oldest statement first. Rows of the line the
+   instrument's currency names find it; the other line's rows make a new instrument with the
+   same ISIN.
 4. Run `scripts/market-data.ts resolve` and `refresh`, then rebuild the valuation, so the new
    line gets its own listing.
+5. Check the result: each line's `currency`, its market link's listing and quote currency
+   (`scripts/market-data.ts status`), and each user's units per line against the broker's
+   statement.
 
-Transfer links survive (they name rows by account and import identity). The project's own
-deployment did this on 2026-12-04 for four funds.
+Do one step at a time and read its result before the next; a rollback that was refused must not
+be followed by the alias deletion. Transfer links survive (they name rows by account and import
+identity). Shared-ticker markers written by an earlier build need nothing: they are read as
+before, and new ones are written per instrument.
 
 **Before upgrading a database loaded by an earlier build: listing currencies inferred from trades.**
 An earlier build could store a listing's quote currency from one user's trades

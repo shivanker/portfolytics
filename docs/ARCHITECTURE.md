@@ -396,23 +396,40 @@ commit of a new row with it is refused): an identifier reaches an instrument onl
 strong anchor. A bare (canonical) ticker another instrument holds is never a conflict; it is only
 left unattached. Whenever resolution leaves a ticker (canonical or a broker's) off an instrument
 because another holds it, it records that the ticker names more than one instrument: an alias of
-type `symbol-shared` (`SHARED_TICKER_ALIAS_TYPE`) under the ticker's source and value, on the
-instrument it was left off. An identity with no ISIN, CUSIP, FIGI, or contract id that names an
-instrument by such a ticker can no longer be answered by the catalogue alone. The importing
-user's own ledger answers it (WP26): when it already holds exactly one of the instruments the
-ticker names, the row resolves to that one, so a user whose ticker-only rows went to an
-instrument keeps them there whatever another user imports later, and the user who imported the
-other security keeps theirs. A user whose ledger holds none of them, or more than one, gets
-`AMBIGUOUS` (with `sharedTicker`): the commit is refused with a message naming the ticker and
-asking for the row's ISIN. A row that carries the ISIN or contract id resolves as before. A
-ticker left off before this marker existed carries none until an identity that names it with its
-identifier is resolved again. The ledger's answer is `ownInstruments`
-(`src/lib/ledger/own-instruments.ts`): which of the candidate instruments one of the user's
-transactions names, through the instrument blind index. A commit leaves its own batch's rows out,
-so a row it has just written never settles the question for a later row of the same file, and a
-file that names a ticker alone and also makes it shared is still refused whole. A user who rolls
-back every row they had in the instrument and imports the ticker-only file again is asked for the
-ISIN, because nothing of theirs says which was meant.
+type `symbol-shared` (`SHARED_TICKER_ALIAS_TYPE`) under the ticker's source, on the instrument it
+was left off. Its value is the ticker, `|`, and that instrument's id, so every instrument a
+ticker was left off carries its own marker (aliases are unique by source, type, and value; a
+marker written by an earlier build carries the ticker alone and is read the same). An identity
+with no ISIN, CUSIP, FIGI, or contract id that names an instrument by such a ticker can no longer
+be answered by the catalogue alone. The importing user's own ledger answers it (WP26): the
+ticker's claimants are its holder and every instrument marked for it, and when the user's ledger
+already holds exactly one of them, the row resolves to that one. So a user whose ticker-only rows
+went to an instrument keeps them there whatever another user imports later, and the user who
+imported the other security keeps theirs. An identity that gives several tickers (a bare one and
+a broker's) resolves this way only to an instrument every one of them names. A user whose ledger
+holds none of the claimants, or more than one, gets `AMBIGUOUS` (with `sharedTicker`): the commit
+is refused with a message naming the ticker and asking for the row's ISIN. A row that carries the
+ISIN or contract id resolves as before. A ticker left off before this marker existed carries none
+until an identity that names it with its identifier is resolved again.
+
+The ledger's answer is `ownInstruments` (`src/lib/ledger/own-instruments.ts`): which of the
+candidate instruments one of the user's transactions names, through the instrument blind index.
+A commit leaves out the rows of every batch it is committing, so a row it has just written never
+settles the question for a later row of the same commit, in the same file or another. What one
+user's ledger decided is never written to the shared catalogue: a lookup settled this way is
+`tentative`, and attaches no alias and writes no marker. A user who rolls back every row they had
+in the instrument and imports the ticker-only file again is asked for the ISIN, because nothing
+of theirs says which was meant.
+
+A commit ends by looking up every identity it resolved once more, against the catalogue as the
+commit leaves it and after the statement's evidence is stored (`recheckResolutions`,
+`assertIdentityStillResolves`). It refuses, writing nothing, when an identity no longer resolves,
+when it now resolves to another instrument than its rows were stored on, and when it names alone
+a ticker that became shared inside this commit, even if the user's ledger would settle it: the
+file itself gives the ticker to two instruments, and once committed the ledger would hold both.
+A stored row is still recognised when the same file is uploaded again after its ticker became
+shared: the row with the same import identity is on one of the ticker's instruments, so it is a
+duplicate, not a conflict.
 
 An instrument is one trading line of a security (WP26, replacing WP22's "one security, one
 instrument"). An ISIN names a security, not a listing: one fund is often listed twice on one
@@ -427,18 +444,43 @@ it trades in, and within a broker that gives contract ids, by the contract id:
   broker's own ticker for it, is chosen; a broker's ticker names one line within that broker
   whatever currency a row of it states (a distribution paid in the fund's currency on a line
   quoted in pence).
-- Otherwise the currency decides (`lineCurrency`: a minor unit counts as its major currency, so
-  a line quoted in pence and one in pounds are one line). Lines in the identity's currency come
-  first; when there is none, or the identity states no currency, lines whose currency is not
-  known. Several lines left are told apart by the user's own ledger, then by the ticker, then
-  by age (the oldest, which no later import can change).
+- A FIGI or CUSIP names one listing. One held by another instrument than the one chosen, or
+  than the new line about to be made, is `CONTRADICTORY`: a contract id on one line with a
+  sibling line's FIGI is refused, and a listing's identifier is never copied onto a second line.
+- Otherwise the currency the row says the line trades in decides (`lineCurrency`: a minor unit
+  counts as its major currency, so a line quoted in pence and one in pounds are one line). Only a
+  trade says it: a purchase or sale is priced in the line's currency, while the currency on a
+  dividend, tax, or transfer row is what was paid or valued in. The commit passes
+  `lineCurrency: null` for every row that is not a `BUY` or a `SELL`, and such a row neither
+  picks a line by currency nor states one. One line in the stated currency is the line. With
+  none, the identity claims the single line that states no currency, holds no contract id, and
+  is not known under another ticker, and that line's currency is then recorded; otherwise it is
+  a new line. A line of unknown currency never takes rows of a stated currency in any other way,
+  so a line that later states its currency cannot draw away rows stored earlier.
+- An instrument found by a contract id, a listing's identifier, or the broker's own ticker that
+  states no currency learns it from a row that does.
+- With no currency stated, every line that can be the identity's is a candidate. Several
+  candidates are told apart by the user's own ledger (the one it holds), then by the ticker,
+  then by age (the oldest, which no later import can change).
+- An identity with a contract id that matched nothing joins a line only on evidence of that line
+  (the listing's identifier, or the single line in its stated currency); otherwise it is a new
+  line, because its contract id would be attached and names one line exactly.
 - When no line can be the identity's, it becomes a new instrument with the same ISIN. Only the
   first line holds the canonical ISIN alias (aliases are unique); every line holds the ISIN in
   its own field, which the lookup also reads.
+- A line chosen by the user's own ledger, by age, or as the single line for a row that states no
+  currency and does not name it by its ticker is `tentative`: the row is stored on it and nothing
+  of the identity is written to the catalogue.
+
+A commit resolves the instruments its new trades name by ISIN before any other row
+(`resolveTradedLines`), in row order, so a dividend that comes earlier in a file than the first
+trade of its line is matched after that line exists. A file with dividends of a line and no
+trade of it at all, loaded before any file that trades the line, puts those rows on whichever
+line the rules above pick; that is a limit (`docs/PLAN.md` "WP26").
 
 Each line has its own market link, so each is priced from its own listing in its own currency.
-A line whose currency no file ever stated takes rows of any currency that no other line claims;
-that is a limit, not a rule (`docs/PLAN.md` "WP26").
+The diversification page's concentration figures count the lines of one ISIN as one security
+(`mergeLinesOfSecurities`); holdings and allocation show each line.
 
 Files from different brokers still meet on one instrument when they name the same line. The ISIN
 is what lets them: Trading 212 rows, Hargreaves Lansdown and Aviva rows, Interactive Brokers stocks,

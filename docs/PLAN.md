@@ -1584,8 +1584,10 @@ from one listing. Now:
 - An instrument is identified by its ISIN and the currency it trades in (pence as pounds), and
   within a broker that gives contract ids, by the contract id. The rules, in order, are in
   `docs/ARCHITECTURE.md` "Identity" and on `findInstrumentByIdentity`.
-- Rows of two brokers that name the same line still meet on one instrument in any import
+- Trades of two brokers that name the same line still meet on one instrument in any import
   order. Two contract ids of one broker under one ISIN, or two currencies, are two instruments.
+- Only a purchase or sale says what a line trades in. A dividend, tax, or transfer row states
+  the currency paid, so it neither picks a line by currency nor states one.
 - Each line has its own market link and is priced from its own listing.
 - Nothing in the schema changed. A second line holds the ISIN in its own field; the canonical
   ISIN alias stays on the first.
@@ -1595,18 +1597,56 @@ claims resolves to the one the user's own ledger already holds. Another user's i
 changes where a user's ticker-only rows go. A user who holds none of the instruments, or several,
 is asked for the ISIN as before.
 
-**Checked.** Twelve integration tests for lines (both orders of two contracts, five orders of
+**Review.** A separate model reviewed the first build and found fifteen points; the build was
+reworked before it was deployed:
+
+- A FIGI or CUSIP held by another line than the one chosen is a contradiction, and is never
+  copied onto a new line.
+- Every instrument a ticker was left off carries its own marker (the marker's value now ends in
+  the instrument's id), and an identity with several tickers resolves only to an instrument all
+  of them name.
+- A choice made from the user's own ledger, by age, or by default writes nothing to the shared
+  catalogue.
+- A commit's last check runs always, after the statement's evidence, over every file of a
+  multi-file commit: each identity must still resolve to the instrument its rows are on, and a
+  ticker that became shared inside the commit is refused when named alone, whoever the user is.
+- A row that is not a trade no longer states or picks a line's currency, and a commit resolves
+  its trades' lines first.
+- A line of unknown currency no longer takes rows of any currency. A trade under the same ticker
+  claims it once and states its currency.
+- A multi-file commit leaves every one of its files out of the user's own ledger when it settles
+  a tie.
+- A statement's opening is paired with the previous ending by the broker's own ids before the
+  ISIN.
+- Concentration counts the lines of one ISIN as one security.
+
+**Checked.** Seventeen integration tests for lines (both orders of two contracts, five orders of
 two brokers and two lines, a broker's ticker over a row's currency, a third contract, the
-tie-breaks, a contract id outside the ISIN, and two statements end to end) and one for shared
-tickers (two users each keep their own instrument, a third is refused, and a user who comes to
-hold both is refused). A fresh load of the acceptance statements made exactly the lines the
-brokers show and changed no row otherwise.
+tie-breaks, a contract id outside the ISIN, a sibling line's FIGI, a dividend before its trade,
+a contract line without a currency, tentative choices, and two statements end to end), five for
+shared tickers (two users each keep their own instrument, a third is refused, a user who comes
+to hold both is refused and their stored rows stay duplicates, three claimants of one ticker, a
+holder's own mixed file, a dividend before its line's trade in one file), and one for a
+two-file commit. A fresh load of the acceptance statements made exactly the lines the brokers
+show and changed no row otherwise.
 
 **Known limits.**
 
-- A line whose currency no file stated takes rows of any currency that no other line of the
-  ISIN claims. An Interactive Brokers instrument has no stated currency only when a statement
-  shows it with neither a trade nor an open position.
+- A file with dividends or transfers of a line and no trade of it, loaded before any file that
+  trades the line, is matched without knowing the line's currency: to the user's own line, then
+  by ticker, then to the oldest line. When the trade's file follows and makes the right line,
+  the earlier rows stay where they are, and the commit that would move one is refused.
+- A line created by such a row states no currency until a trade under the same ticker claims
+  it. A trade under another ticker makes its own line, so a broker that spells a line's ticker
+  differently from the row that created it gets a second instrument for the same line.
+- A preview classifies rows by their import identity and does not resolve new instruments, so
+  it can show a row as new that the commit then refuses for its instrument (an ambiguous ticker,
+  contradictory identifiers). The refusal writes nothing and says why.
+- A row with no file id of its own is identified by its facts, the ISIN among them and not the
+  line. Two trades of two lines of one ISIN on one day with equal quantity, price, and amount,
+  from a broker that gives neither a row id nor a contract id, count as one row and its repeat.
+- The fund loaders (Hargreaves Lansdown, Aviva, Snowball) and manual broker evidence find an
+  instrument by its ISIN and expect one line; a fund has one.
 - A contract the broker renumbered without an identifier change in the statement becomes a
   second line. Before, the ISIN joined the two.
 - A broker without contract ids that lists two lines of one ISIN in one currency (two exchanges)

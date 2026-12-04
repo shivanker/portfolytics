@@ -266,7 +266,10 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   contradicts the ISIN, refuses the commit as a conflict to review; either answer tells the user
   someone imported that alias for another instrument. A row naming an instrument by a ticker alone
   that more than one instrument claims (a `symbol-shared` marker) is refused until it gives its
-  ISIN, which tells the user the same. An `ADMIN` sees the whole catalogue through the market-link route,
+  ISIN, unless the user's own ledger already holds exactly one of those instruments; the refusal
+  tells the user the same. What a user's ledger settles (which of several instruments or lines
+  their row means) is never written to the catalogue, so one user's holdings do not change what
+  another user's file resolves to. An `ADMIN` sees the whole catalogue through the market-link route,
   which with few users approaches "what the others hold": "no admin view of another user's
   portfolio" holds per user, not for the union.
 - **Pass or fail.** A market link's `priceCheckPassed` and candidate outcomes say whether the
