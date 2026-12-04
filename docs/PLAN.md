@@ -31,7 +31,7 @@ migrating data from the predecessor.
 | Order of work | Refactor to in-memory analytics first (WP3), encrypt second (WP5), so each step is checked against unchanged tests. |
 | History | No deployed database exists. Packages add migrations; WP7 squashes them to one `init` before the first deploy. |
 | Sign-up at launch | Invite code (`SIGNUP_MODE=invite`). Owner, 2026-12-03. |
-| Publication | Open source on the owner's GitHub, built by the owner for their own use and open to others. The remote starts private; the owner makes it public. Commits are authored by the project's automation account with the owner as co-author (owner's choice on 2026-12-03, replacing the owner's own author address: the hosting platform builds a commit only when its author owns the deployment). |
+| Publication | Open source on the owner's GitHub, built by the owner for their own use and open to others. The remote started private; the owner made it public on 2026-12-04. Commits are authored by the owner (from 2026-12-04; between 2026-12-03 and then by the project's automation account with the owner as co-author). |
 | Statement importers | Written first for the brokers and file layouts the owner has. Other brokers and layouts come as contributions. A contributed format follows the same rules: it never guesses, and it holds out what it cannot read. |
 | Licence | MIT (owner, 2026-12-03). |
 | Hosting | Vercel Hobby with Neon through Vercel, in the UK region, at the free `vercel.app` address. Not commercial for now, so Hobby's terms fit (owner, 2026-12-03). |
@@ -89,7 +89,7 @@ an unlocked script, never by an operator alone.
 | WP18 | Internal cash, Snowball cutoff and switch rules, Aviva trade confirmations | done |
 | WP19 | Acceptance: the owner's statements loaded locally and compared with the predecessor | done |
 | WP20 | Review of WP12 to WP18, and fixes | done; re-checked in WP23 and WP24 |
-| WP21 | Publication: contributing guide, security contact, continuous integration | done; making the repository public waits for the owner |
+| WP21 | Publication: contributing guide, security contact, continuous integration | done; the owner made the repository public on 2026-12-04 |
 | WP22 | One security, one instrument across brokers | done |
 | WP23 | Fixes from the re-check of WP20 | done |
 | WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
@@ -911,12 +911,11 @@ section 5 checks on production, with the owner's own account:
   shared (4). Statements were loaded by the script loaders, so the upload form has not been
   used on the platform.
 - **Git integration** is not connected, so deployments are made from the command line. It
-  cannot be connected as things stand: Vercel connects a repository owned by a personal GitHub
-  account only for that account's owner, never for a collaborator, and the hosting account is a
-  collaborator. A Hobby team also builds a private repository's commit only when its author is
-  the team's owner. Pushing to GitHub therefore deploys nothing; ways round it (a deploy
-  workflow in GitHub Actions with a Vercel token, or the repository and the hosting account
-  having one owner) are the owner's choice.
+  cannot be connected as things stand, public repository or not: Vercel connects a repository
+  owned by a personal GitHub account only for that account's owner, never for a collaborator,
+  and the hosting account is a collaborator. Pushing to GitHub therefore deploys nothing; ways
+  round it (a deploy workflow in GitHub Actions with a Vercel token, or the repository and the
+  hosting account having one owner) are the owner's choice.
 - Each migration since has been additive and applied in the build of the deployment that
   carried it.
 
@@ -1169,8 +1168,8 @@ recorded here):
 
 ## Open questions for the owner
 
-Making the repository public is the owner's decision, and the owner will say when; do not ask.
-The first deployment was made on 2026-12-03 at the owner's request.
+None. The first deployment was made on 2026-12-03 at the owner's request, and the owner made
+the repository public on 2026-12-04.
 
 ## WP11: dependency upgrade (done 2026-12-03)
 
