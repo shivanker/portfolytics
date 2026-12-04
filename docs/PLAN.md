@@ -95,6 +95,8 @@ an unlocked script, never by an operator alone.
 | WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
 | WP25 | Installable app: manifest and icons, no service worker | deployed 2026-12-04; the install itself on each device is still to check |
 | WP26 | An instrument is a trading line (ISIN and currency, contract id within a broker); a shared ticker follows the user's own ledger | done 2026-12-04 |
+| WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | planned |
+| WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | planned |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1747,3 +1749,740 @@ for row.
 - A user who rolls back every row they had on a shared ticker's instrument and imports the
   ticker-only file again is asked for the ISIN.
 
+
+## WP28: a user's own listing choice and the instrument review page (planned)
+
+The owner asked (2026-12-04) for every instrument to be priced from one listing "for which we
+can fetch prices reliably and unambiguously", inferred automatically, then shown after an import
+for the user to correct "from a dropdown of alternative options if something looks off", with
+the corrections kept as the user's own settings. Two decisions stay apart:
+
+- **Which instrument a row belongs to** changes the ledger and stays with the identity rules
+  (ISIN, line currency, broker contract id; WP22, WP26). No inferred exchange enters the ledger
+  key. Turning an identity refusal into a question in the preview is a later package (below).
+- **Which listing prices an instrument** is derived and reversible. This package lets a user
+  choose it for themselves and shows every choice on one page.
+
+### Decisions
+
+1. **A user's listing choice is a sealed private row** (`UserListingChoice`), one per user and
+   instrument, modelled on `UserInstrumentClassification`. It overrides the shared
+   `InstrumentMarketLink` for that user alone, and only in that user's request. The shared link is
+   never written by a user's choice, so it keeps its own rules (WP10: a user's prices never make an
+   identifier's listing lose to the file's ticker) and stores nothing that says which listing any
+   user chose.
+2. **Three kinds of choice:** a listing (`LISTING`, with `origin` `CONFIRMED` when it is the
+   listing already used, which is a pin), and no market price (`NO_MARKET_DATA`: value from the
+   user's own trade prices). A pin survives any later change of the shared link.
+3. **A choice names its instrument by catalogue id** (sealed, with the instrument blind index for
+   the unique key) **and its listing by provider and symbol** (sealed), never by row id. Catalogue
+   instruments and listings outlive rollbacks and re-imports, so a choice survives both, as
+   transfer links survive by naming rows by `dedupKey`. A choice whose instrument no longer has a
+   row in the ledger is kept, ignored, and exported; it applies again if the instrument returns.
+4. **The user's explicit choice wins, labelled.** A chosen listing that the user's own trades
+   disagree with still prices the position, with a warning issue. Choosing one requires
+   `acknowledgeMismatch: true`, which the page sends only after the user ticks that they read the
+   evidence. `NO_MARKET_DATA` values the position from trade anchors with an information issue.
+5. **A choice does not repair the shared link, even when it passes the user's check.** Decided:
+   the shared link's rules deliberately limit which sources may decide a listing for every holder
+   (identifier providers first, never a file's ticker or a search guess unverified); a user's typed
+   ticker is none of them, and a write would reveal one user's choice to everyone. An `UNRESOLVED`
+   shared link stays for the next resolution (and WP29's model candidates).
+6. **The cron keeps a chosen listing fresh through a shared, user-less need record**
+   (`ListingNeed`: listing and year, no instrument, no user). `planListings` treats a listing with
+   a need like one with a usable link. Needs are only lowered and never deleted (as
+   `InstrumentMarketNeed`); the privacy model records the leak.
+7. **Choosing a listing that is not stored fetches it in the request**, under a 30 s budget, with
+   at most one chart request and one FX request; the request holds until the fetch ends and nothing
+   "pending" is stored. A listing whose stored history already covers the user's need (from 30
+   days before it to five days before today) is checked against stored closes with no request.
+8. **A check stores what it fetched.** `POST /api/listings/check` stores a fetched listing's closes
+   (shared reference data) when the chart stated a currency, so the choice that usually follows
+   makes no second request. Such a listing has no link and no need, so the cron leaves it alone
+   until something links or chooses it.
+9. **No inline rebuild.** A choice changes the valuation fingerprint; the page shows one "Your
+   changes apply at the next valuation build" bar with Update now (`POST /api/analytics/recompute`),
+   so a user making ten choices builds once.
+10. **Only uncertain matches ask for attention**, by the rule in "To review" below, and only for
+    instruments held now. Closed positions show their state under a filter and are not counted.
+
+### Schema (one migration, `20261207010000_listing_choices`, also holding WP29's table)
+
+```prisma
+/// One user's choice of how an instrument is priced (src/lib/vault/repos/listing-choices.ts).
+/// Plaintext: ids, the instrument blind index (one choice per instrument), the revision an editor
+/// sends back, and times. Sealed: the instrument id, the choice, its origin, the user's check
+/// outcome when it was made, and when.
+model UserListingChoice {
+  id              String   @id
+  userId          String
+  instrumentIndex String
+  revision        Int      @default(1)
+  payload         Bytes
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, instrumentIndex])
+}
+
+/// A listing some user's own choice needs prices for, from 1 January of a year. No user id and
+/// no instrument: the cron reads it to keep chosen listings fresh. Only ever lowered.
+model ListingNeed {
+  marketSymbolId String       @id
+  neededFrom     DateTime     @db.Date
+  marketSymbol   MarketSymbol @relation(fields: [marketSymbolId], references: [id], onDelete: Cascade)
+}
+
+/// WP29: the newest model answer for an instrument's shared catalogue facts (no user data).
+model ListingSuggestion {
+  instrumentId  String     @id
+  requestDigest String
+  askedOn       DateTime   @db.Date
+  model         String
+  outcome       String     // SUGGESTED | NONE | REFUSED | FAILED
+  suggestions   Json       // [{ symbol, exchange, quoteCurrency, confidence }], shape-checked
+  fetchId       String?
+  instrument    Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+}
+```
+
+Back-relations: `User.listingChoices`, `MarketSymbol.listingNeed ListingNeed?`,
+`Instrument.listingSuggestion ListingSuggestion?`. The migration only creates tables and indexes;
+the running build never reads them, so it is safe to run before the new code goes live. After a
+rollback of the code the rows are ignored (valuation falls back to the shared link) and apply
+again on the next deploy; nothing fails (`docs/DEPLOYMENT.md` section 10 gets that sentence).
+
+Vault manifest:
+
+| Field | Class |
+|---|---|
+| `UserListingChoice.id` | `ROW_ID` |
+| `.userId` | `OWNER` |
+| `.instrumentIndex` | index: instrument, one choice per user and instrument (unique per user) |
+| `.revision` | metadata: the version an editor sends back, so a stale save is refused |
+| `.payload` | `sealedColumn("instrumentId", "choice", "origin", "checkAtChoice", "chosenAt")` |
+| `.createdAt`, `.updatedAt` | metadata: timestamps |
+| `ListingNeed` | `sharedModel("listings some user's own choice needs prices for, by year", { marketSymbolId: "system", neededFrom: null })` |
+| `ListingSuggestion` | `sharedModel("the newest model answer for an instrument's catalogue facts", { instrumentId: "system", requestDigest: "system", askedOn: null, model: "system", outcome: "system", suggestions: "provider", fetchId: "system" })` |
+
+`UserListingChoice` joins the lint list of repository-only models. `MarketDataFetch.provider`
+gains the value `anthropic` (a string column; no migration).
+
+### Contracts
+
+**Repository** (`src/lib/vault/repos/listing-choices.ts`, the only module that queries the model):
+
+```ts
+export type ListingChoiceValue = { kind: "LISTING"; provider: "yahoo"; symbol: string } | { kind: "NO_MARKET_DATA" };
+export type ListingChoiceOrigin = "CONFIRMED" | "CANDIDATE" | "LOOKUP" | "SUGGESTION";
+export type ListingCheckOutcome = "PASSED" | "FAILED" | "NOT_CHECKED";
+export type VaultListingChoice = {
+  id: string;
+  instrumentId: string;
+  choice: ListingChoiceValue;
+  origin: ListingChoiceOrigin | null; // null for NO_MARKET_DATA
+  checkAtChoice: ListingCheckOutcome | null; // the user's own cross-check when chosen; null for NO_MARKET_DATA
+  chosenAt: Date;
+  revision: number;
+  updatedAt: Date;
+};
+export class ListingChoiceConflict extends Error {} // the revision is not the expected one
+
+export function listListingChoices(db: Db, vault: VaultContext, instrumentIds?: readonly string[]): Promise<VaultListingChoice[]>;
+export function getListingChoice(db: Db, vault: VaultContext, instrumentId: string): Promise<VaultListingChoice | null>;
+/** expectedRevision null: no choice may exist (a unique violation is a conflict); else a conditional update on it, revision + 1. */
+export function saveListingChoice(db: Db, vault: VaultContext, input: Omit<VaultListingChoice, "id" | "revision" | "updatedAt"> & { expectedRevision: number | null }): Promise<VaultListingChoice>;
+export function deleteListingChoice(db: Db, vault: VaultContext, instrumentId: string, expectedRevision: number): Promise<void>; // conflict when missing or changed
+/** Metadata only: `${count}:${md5 of "id:revision" sorted by id}`. */
+export function listingChoiceAggregates(db: Db, owner: { userId: string }): Promise<string>;
+```
+
+The codec is `definePayloadCodec("vault.listingChoice", strictSchema)`; `chosenAt` uses
+`zIsoDateTime`, the symbol must pass `isTickerSymbol`. Every read recomputes the instrument index
+from the decrypted id (`checkIndex`). The loader adds
+`loadListingChoices(db, vault, instrumentIds?)` and `LedgerAggregates.listingChoices`.
+
+**Valuation** (`src/lib/valuation/inputs.ts`, `listing-choices.ts`, `engine.ts`):
+
+```ts
+// ValuationLink gains (absent means SHARED):
+origin?: "SHARED" | "USER_LISTING" | "USER_NO_MARKET_DATA";
+
+// src/lib/valuation/listing-choices.ts (pure)
+export type ChosenListing = { marketSymbolId: string; symbol: string; quoteCurrency: string | null; exchangeTimezone: string | null };
+/** Replaces each chosen instrument's link in `links` (only instruments in `links`' instrument set). Key of `listings`: `${provider}:${symbol}`. */
+export function applyListingChoices(
+  links: Map<string, ValuationLink>,
+  choices: ReadonlyArray<Pick<VaultListingChoice, "instrumentId" | "choice">>,
+  listings: ReadonlyMap<string, ChosenListing>,
+  instrumentIds: ReadonlySet<string>
+): { exchangeTimeZones: Map<string, string | null> };
+```
+
+- `LISTING` with a stored listing: `{ marketSymbolId, status: "MANUAL", quoteCurrency, symbol, origin: "USER_LISTING" }`.
+  With no stored listing of that symbol: `{ marketSymbolId: null, status: "UNRESOLVED", origin: "USER_LISTING" }`.
+- `NO_MARKET_DATA`: `{ marketSymbolId: null, status: "NO_MARKET_DATA", quoteCurrency: null, origin: "USER_NO_MARKET_DATA" }`.
+- `loadValuationInputs` reads the choices inside the build's `readLedgerSnapshot`, looks up the
+  chosen listings by provider and symbol, applies them before `applyUserPriceChecks`, and loads
+  their closes and splits with the others.
+- `applyUserPriceChecks`: for `USER_LISTING` a failed check sets `userPriceCheck: "FAILED"` and
+  keeps status `MANUAL` (the listing still prices it).
+- Engine issues for held instruments (existing kinds, new reasons, so the snapshot format does not
+  change):
+
+| Link | Kind, severity | `reason` | Message |
+|---|---|---|---|
+| `USER_LISTING`, check failed | `PRICE_CHECK_FAILED`, warn | `CHOSEN_LISTING_DISAGREES` | "X is valued from the listing you chose, SYM, although your own trade prices do not match it." |
+| `USER_LISTING`, listing not stored | `UNRESOLVED_SYMBOL`, warn | `CHOSEN_LISTING_MISSING` | "X: the listing you chose, SYM, has no stored prices, so it is valued from ledger prices." |
+| `USER_LISTING`, not checked | none | | the user chose it; the review page says "not checked" |
+| `USER_NO_MARKET_DATA` | `UNRESOLVED_SYMBOL`, info | `CHOSEN_NO_MARKET_DATA` | "X is valued from your own trade prices, as you chose." |
+
+- The fingerprint adds `listingChoices` (the aggregate above). `VALUATION_ENGINE_VERSION` 11.
+- `loadInstruments` (`src/lib/analytics/services/instruments.ts`) overlays the user's choice on
+  `market` and adds `market.source: "SHARED" | "YOUR_CHOICE"`, so holding detail shows the listing
+  that prices the user's position.
+
+**Listing needs** (`src/lib/market-data/listing-needs.ts`):
+
+```ts
+/** Lowers (or inserts) the listing's need; call after locking the listing row. */
+export function lowerListingNeed(tx: Prisma.TransactionClient, marketSymbolId: string, neededFrom: Date): Promise<void>;
+```
+
+`planListings` (`refresh.ts`) also selects listings with a `ListingNeed` and takes the earlier of
+it and the links' needs; benchmarks are unchanged.
+
+**Review DTOs** (`src/lib/listings/types.ts`; builders copy it exactly):
+
+```ts
+import type { LocalDate } from "@/lib/analytics/types";
+import type { ListingChoiceOrigin } from "@/lib/vault/repos/listing-choices";
+export type { ListingChoiceOrigin };
+
+export type ListingEvidence = {
+  outcome: "PASSED" | "FAILED" | "NOT_CHECKED" | "NO_DATA" | "NO_CURRENCY" | "NOT_FETCHED" | "ERROR";
+  /** The user's priced trades compared, and those inside the band (the cross-check's figures). */
+  anchors: number;
+  withinBand: number;
+  /** Median trade price over close as a decimal string; set when anchors > 0. */
+  medianRatio: string | null;
+  /** One plain-English sentence, user-safe, built by `evidenceOf`. The UI prints it as given. */
+  sentence: string;
+};
+
+export type ListingAlternative = {
+  symbol: string;
+  exchange: string | null; // the stored listing's exchange name, else null
+  quoteCurrency: string | null;
+  origin: Exclude<ListingChoiceOrigin, "CONFIRMED">;
+  /** Fixed text: "identifier" | "fund search" | "the file's ticker" | "your search" | "model suggestion". */
+  foundBy: string;
+  evidence: ListingEvidence;
+  /** WP29 only. */
+  confidence?: "high" | "medium" | "low";
+};
+
+export type ReviewState = "MATCHED" | "CHOSEN" | "NO_MARKET_PRICE" | "TO_REVIEW" | "PENDING";
+export type ReviewReason =
+  | "PRICE_CHECK_FAILED" | "UNVERIFIED" | "NO_LISTING" | "LISTING_HAS_NO_PRICES"
+  | "CHOSEN_LISTING_DISAGREES" | "CHOSEN_LISTING_MISSING" | null;
+
+export type InstrumentReviewRow = {
+  instrumentToken: string;
+  file: { name: string; symbol: string | null; isin: string | null; currency: string | null; exchange: string | null; assetType: string | null };
+  accounts: Array<{ id: string; name: string }>;
+  held: boolean;
+  listing: {
+    symbol: string;
+    exchange: string | null;
+    quoteCurrency: string | null;
+    source: "AUTOMATIC" | "ADMIN" | "YOUR_CHOICE";
+    lastCloseDate: LocalDate | null;
+  } | null;
+  evidence: ListingEvidence | null; // the user's check of `listing`
+  state: ReviewState;
+  reason: ReviewReason;
+  /** state TO_REVIEW and held. */
+  attention: boolean;
+  choice: { kind: "LISTING" | "NO_MARKET_DATA"; origin: ListingChoiceOrigin | null; revision: number; chosenAt: string } | null;
+  /** The shared link's other candidates, then nothing else; lookups and suggestions arrive through their routes. */
+  alternatives: ListingAlternative[];
+  /** WP29: the client may ask for suggestions without the user asking (see WP29). False until then. */
+  suggestible: boolean;
+};
+
+export type InstrumentReviewPage = {
+  counts: { total: number; attention: number; matched: number; chosen: number; noMarketPrice: number; pending: number };
+  /** Attention first, then pending, then held, then closed; by name within each. */
+  rows: InstrumentReviewRow[];
+  marketDataEnabled: boolean;
+  suggestionsEnabled: boolean;
+  /** The stored valuation's fingerprint is not the current one (a choice or anything else changed). */
+  valuationStale: boolean;
+};
+
+export type ListingSummary = {
+  scope: "LEDGER" | "BATCH";
+  total: number;
+  matched: number; // total - attention - pending
+  attention: number;
+  pending: number;
+  /** WP29: instrument tokens the client may ask suggestions for, at most 5. Empty until then. */
+  suggestible: string[];
+};
+
+export type CheckListingRequest = { instrumentToken: string; symbol: string };
+export type CheckListingResponse = { alternative: ListingAlternative };
+
+export type ChooseListingRequest =
+  | { instrumentToken: string; kind: "LISTING"; symbol: string; origin: ListingChoiceOrigin; expectedRevision: number | null; acknowledgeMismatch?: boolean }
+  | { instrumentToken: string; kind: "NO_MARKET_DATA"; expectedRevision: number | null };
+export type ClearListingChoiceRequest = { instrumentToken: string; expectedRevision: number };
+export type ChooseListingResponse = { row: InstrumentReviewRow; valuationStale: boolean };
+
+export type LookupListingsRequest = { instrumentToken: string; query: string };
+export type LookupListingsResponse = { query: "TICKER" | "ISIN"; alternatives: ListingAlternative[]; incomplete: boolean };
+
+export type SuggestListingsRequest = { instrumentToken: string };
+export type SuggestListingsResponse = {
+  answer: "SUGGESTED" | "NONE" | "UNAVAILABLE";
+  unavailableReason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" | null;
+  /** A model candidate that passed the user's check was published to the shared link (WP29 rule). */
+  published: boolean;
+  row: InstrumentReviewRow;
+  alternatives: ListingAlternative[];
+};
+
+export type ListingErrorCode =
+  | "INVALID_REQUEST" | "NOT_A_TICKER_OR_ISIN" | "INSTRUMENT_NOT_FOUND" | "CONFIRM_NOT_CURRENT"
+  | "REVISION_CONFLICT" | "LISTING_CURRENCY_CHANGED"
+  | "NO_DATA" | "NO_CURRENCY" | "NO_BARS_IN_RANGE" | "MISMATCH_NOT_ACKNOWLEDGED"
+  | "PROVIDER_ERROR" | "PROVIDER_RATE_LIMITED" | "MARKET_DATA_DISABLED" | "SUGGESTIONS_DISABLED";
+export type ListingErrorBody = { error: string; code: ListingErrorCode; evidence?: ListingEvidence };
+```
+
+**Service functions** (`src/lib/listings/`):
+
+```ts
+// review.ts
+export function loadInstrumentReview(prisma: PrismaClient, vault: VaultContext, opts?: { now?: Date }): Promise<InstrumentReviewPage>;
+export function loadListingSummary(prisma: PrismaClient, vault: VaultContext, opts?: { batchId?: string; now?: Date }): Promise<ListingSummary>;
+export function loadReviewRow(prisma: PrismaClient, vault: VaultContext, instrumentId: string): Promise<InstrumentReviewRow>;
+// review-state.ts (pure)
+export type ReviewStateInput = {
+  choice: { kind: "LISTING" | "NO_MARKET_DATA"; listingStored: boolean } | null;
+  link: { status: MarketLinkStatus; priceCheckPassed: boolean | null } | null; // the shared link
+  listingUsable: boolean; // the effective listing has closes and a quote currency
+  userCheck: ListingCheckOutcome | null; // the user's check of the effective listing; null with none
+};
+export function reviewStateOf(input: ReviewStateInput): { state: ReviewState; reason: ReviewReason };
+// evidence.ts (pure)
+export function evidenceOf(input: { check: PriceCheck | null; failure?: "not_found" | "no_currency" | "no_bars_in_range" | "error" | "not_fetched"; pricedTrades: number }): ListingEvidence;
+// choose.ts and lookup.ts
+export type ListingDeps = { prisma: PrismaClient; providers: MarketDataProviders | null; now?: Date; budget?: TimeBudget };
+export function checkListing(deps: ListingDeps, vault: VaultContext, req: CheckListingRequest): Promise<CheckListingResponse>;
+export function chooseListing(deps: ListingDeps, vault: VaultContext, req: ChooseListingRequest): Promise<ChooseListingResponse>;
+export function clearListingChoice(deps: ListingDeps, vault: VaultContext, req: ClearListingChoiceRequest): Promise<ChooseListingResponse>;
+export function lookupListings(deps: ListingDeps, vault: VaultContext, req: LookupListingsRequest): Promise<LookupListingsResponse>;
+// errors.ts
+export class ListingRouteError extends Error { constructor(message: string, readonly status: number, readonly code: ListingErrorCode, readonly evidence?: ListingEvidence) }
+// flags.ts
+export function listingSuggestionsEnabled(): boolean; // WP28: false; WP29 reads the environment
+```
+
+The review checks each instrument's listing and stored alternatives against the user's priced
+trades with stored closes (as `applyUserPriceChecks` does, no session range), reading closes only
+on and up to four days before the user's trade dates. `evidenceOf` wording:
+
+| Outcome | Sentence |
+|---|---|
+| `PASSED` | "14 of your 15 trade prices fall within this listing's prices on their days." |
+| `FAILED`, ratio within 5% of 100 or 0.01 | "Your trade prices are about 100 times this listing's (or a hundredth): one of them is probably in pence and the other in pounds." |
+| `FAILED` | "Only 3 of your 15 trade prices fall within this listing's prices on their days." |
+| `NOT_CHECKED` | "None of your trades falls on a day this listing has a price." / "Your ledger has no trade price to compare with." |
+| `NO_DATA` | "The price provider has no data for this listing." |
+| `NO_CURRENCY` | "The price provider does not say which currency this listing is quoted in." |
+| `NO_BARS_IN_RANGE` mapped to `NO_DATA` | "This listing has no prices for the dates you held it." |
+| `NOT_FETCHED` | "Not checked yet." |
+| `ERROR` | "The price provider could not be reached. Try again later." |
+
+### To review
+
+`reviewStateOf` takes the choice, the shared link (status, `priceCheckPassed`), whether the
+effective listing has closes and a currency, and the user's check of it. First match wins:
+
+1. Choice `NO_MARKET_DATA` → `NO_MARKET_PRICE`.
+2. Choice `LISTING`: listing not stored → `TO_REVIEW`, `CHOSEN_LISTING_MISSING`; else `CHOSEN`, with
+   reason `CHOSEN_LISTING_DISAGREES` when the user's check failed (shown, not counted).
+3. No shared link → `PENDING` (resolution has not run; the import form's prepare loop runs it).
+4. Shared `NO_MARKET_DATA` → `NO_MARKET_PRICE` (an admin's decision).
+5. Shared `UNRESOLVED` → `TO_REVIEW`, `NO_LISTING`. Shared `PRICE_CHECK_FAILED` → `TO_REVIEW`,
+   `PRICE_CHECK_FAILED`.
+6. Usable link without closes or currency → `TO_REVIEW`, `LISTING_HAS_NO_PRICES`.
+7. User's check `FAILED` → `TO_REVIEW`, `PRICE_CHECK_FAILED`.
+8. User's check `PASSED` → `MATCHED`.
+9. User's check `NOT_CHECKED`: `MATCHED` when the link is `RESOLVED`, or `MANUAL` with
+   `priceCheckPassed` true; otherwise `TO_REVIEW`, `UNVERIFIED`.
+
+`attention = state === "TO_REVIEW" && held`. `held` is a nonzero quantity in any account on the
+valuation date (ledger holdings, not the snapshot).
+
+### Choosing, checking, lookup
+
+- **Instrument:** every route resolves `instrumentToken` with `resolveInstrumentToken`; a token
+  that names nothing of the user's is 404 `INSTRUMENT_NOT_FOUND`. Facts come from
+  `loadUserInstrumentFacts` (the user's own trades only).
+- **Check** fetches one candidate with `evaluateCandidate(ctx, facts, symbol, method)` (method
+  `user_lookup`, or the candidate's own method), stores its closes when it fetched with a currency
+  (`storeAcceptedListing` under the lock below; no link, no need), and answers the evidence. It
+  writes no choice.
+- **Choose** (`LISTING`): `CONFIRMED` only for the listing the row uses now (else 400
+  `CONFIRM_NOT_CURRENT`). Fetch only when the stored history does not cover the need (Decision 7).
+  A `FAILED` check without `acknowledgeMismatch` is 422 `MISMATCH_NOT_ACKNOWLEDGED` with the
+  evidence; no data, no currency, or no closes in the held range are 422. Then one transaction:
+  1. `createMany({ provider, symbol }, skipDuplicates)` and `SELECT … FOR UPDATE` on the listing;
+     when the chart stated no currency, `sameListingCurrency` against what the check read, else
+     409 `LISTING_CURRENCY_CHANGED`;
+  2. `storeAcceptedListing` when fetched;
+  3. `lowerListingNeed(listing, facts.neededFrom)`;
+  4. `saveListingChoice(…, expectedRevision)`; a conflict is 409 `REVISION_CONFLICT`.
+
+  Lock order: the listing, then its need, then the user's own row. No writer here takes an
+  instrument or link lock, and the writers that do (resolution, manual link) take the listing last,
+  so no cycle forms. `NO_MARKET_DATA` and clearing write only the user's row.
+- **Lookup:** the query is trimmed and at most 40 characters. An ISIN (`isIsin`, check digit
+  agrees) is sent to the price provider's search (`searchIsin`) and OpenFIGI's mapping, and their
+  listings ordered as `candidateSymbols` orders them; a ticker (`isTickerSymbol`) gives itself and
+  its exchange-suffix rewrites (`exchangeSuffixCandidates` with the instrument's exchange).
+  Anything else is 400 `NOT_A_TICKER_OR_ISIN` and makes no request. Up to three candidates are
+  evaluated within the budget, without storing their closes (`incomplete` when the budget stopped
+  it); the rest come back `NOT_FETCHED`. The query is never logged or stored except as the provider request it became.
+- **Budget:** `LISTING_REQUEST_BUDGET_MS = 30_000` with `BUDGET_RESERVE_MS`, the interactive HTTP
+  policy, one FX request at most. A 429 is 503 `PROVIDER_RATE_LIMITED`; a provider failure 502
+  `PROVIDER_ERROR`; `MARKET_DATA_ENABLED=false` makes check and lookup 503
+  `MARKET_DATA_DISABLED` while `NO_MARKET_DATA` and clearing still work. There is no pending
+  state: the client shows "Fetching prices for SYM…" until the answer.
+
+### Routes
+
+Every route: signed in (`requireApiVault`), the existing cross-site check for mutations, JSON body
+of at most 4 KiB (`requireJsonContentType`, `readTextBody`), answers `noStoreJson`, errors as
+`ListingErrorBody`, a 5xx logged once as `safeError` with the user id, a 4xx not logged.
+
+| Route | Method | Body / query | Answer | `maxDuration` |
+|---|---|---|---|---|
+| `/api/listings/summary` | GET | `?batch=<batch id>` optional (a committed batch of the user's, else 404) | `ListingSummary` | 30 |
+| `/api/listings/check` | POST | `CheckListingRequest` | `CheckListingResponse` | 150 |
+| `/api/listings/choice` | PUT | `ChooseListingRequest` | `ChooseListingResponse` | 150 |
+| `/api/listings/choice` | DELETE | `ClearListingChoiceRequest` | `ChooseListingResponse` | 90 |
+| `/api/listings/lookup` | POST | `LookupListingsRequest` | `LookupListingsResponse` | 90 |
+| `/api/listings/suggest` (WP29) | POST | `SuggestListingsRequest` | `SuggestListingsResponse` | 240 |
+
+Check and choose write in one transaction under `LISTING_CHOICE_TRANSACTION_LIMITS = { maxWaitMs:
+5_000, timeoutMs: 60_000 }` (exported from `choose.ts`; storing a full history of closes is the
+slow part); lookup writes nothing but the fetch audit. `platform-config.test.ts` adds, with
+`CHOICE_TX = maxWaitMs + timeoutMs` and `MARKET_TX = TRANSACTION_OPTIONS.maxWait +
+TRANSACTION_OPTIONS.timeout` (resolution's publication):
+
+- check, choice PUT: `LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + CHOICE_TX`;
+- choice DELETE: `CHOICE_TX`; lookup: `LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS`;
+- summary: a 20 s read allowance;
+- suggest: `LISTING_SUGGEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + MARKET_TX`.
+
+The owner's firewall rate-limit rule (`docs/DEPLOYMENT.md` section 6) should cover `/api/listings/`.
+
+### The page
+
+`/instruments`, "Instrument prices", a Ledger page (entry in `LEDGER_ROUTES`: label "Instrument
+prices", description "Which market listing prices each instrument"), laid out like
+Reconciliation (`Nav`, `main`), server-rendered from `loadInstrumentReview`.
+
+- **Header:** h1, subtitle "Which market listing prices each of your instruments. Your choices
+  apply to your portfolio only." `MetricStrip`: Want a look (attention), Matched, Your choices,
+  Ledger prices (no market price).
+- **Changes bar:** when `valuationStale`, `UpdatingNotice`-style bar "Your changes apply at the
+  next valuation build" with `UpdateNowButton`.
+- **Filter:** `SegmentedControl` "Want a look (M)" (default when M > 0), "Open", "Closed", "All",
+  through `useLocalParam`; a client-side text filter kept in component state and session storage,
+  never in the URL.
+- **Table** (`data-table pin-first`, inside `Panel variant="flush"`): Instrument (name; ticker ·
+  ISIN · currency in `.text-meta`; account names), Priced from (symbol · exchange · quote currency,
+  a tag "Automatic", "Set by an administrator", or "Your choice"), Evidence (the sentence, tone by
+  outcome, never colour alone: ✓ / ! / ? marks), Action ("Change" disclosure; "Confirm" on
+  attention rows whose listing exists). Phone: the evidence and action wrap under the identity.
+- **Change panel** (a disclosure row, `aria-expanded`, focus moved into it): radio list of the
+  current listing and `alternatives`, each with its evidence and a "Check" button when
+  `NOT_FETCHED`; "Find a listing" field (ticker or ISIN, placeholder "VUSA.L or IE00…") posting
+  lookup and adding its answers to the list; "No market price: use my own trade prices"; WP29's
+  "Suggest listings". "Use this listing" saves; a `FAILED` alternative shows the checkbox "Use it
+  anyway: my trade prices do not match it" first. "Undo my choice" clears. A 409 reloads the row
+  and keeps the selection for the user to save again. `InspectorButton` "How we check" explains the
+  cross-check in two sentences.
+- **States:** no instruments → `EmptyState` "Add transactions to see how they are priced" with
+  Imports; market data off → a notice that every instrument is valued from trade prices, and the
+  listing controls hidden; a failed load → `SectionErrorState` "Couldn't load instrument prices"
+  with Retry; a pending action → the button disabled with its progress text, `aria-busy` on the row;
+  an action's error → `role="alert"` in the panel with the route's message.
+- **Post-import step** (`ImportForm.tsx`): after the prepare loop ends, `GET
+  /api/listings/summary?batch=<id>` and print under the commit message: "12 instruments are priced
+  from market listings; 2 want a look. Review instrument prices →" (or "All 12 instruments are
+  priced from market listings." with a plain link; "3 are still being matched" when pending). A
+  failed summary prints nothing.
+
+### Tests
+
+- Unit: `reviewStateOf` (every rule, held and not held); `evidenceOf` (each sentence, the pence
+  hint at ratio 100 and 0.01, singular and plural); `applyListingChoices` (stored, missing,
+  `NO_MARKET_DATA`, instrument not in the ledger); engine issues for the three new reasons;
+  `applyUserPriceChecks` keeps a failing chosen listing; lookup refuses a non-shaped query with no
+  outbound request; route bodies (schema, size, content type).
+- Component: the page in each state (empty, market data off, attention filter default, all
+  matched), the change panel (check, lookup results, acknowledge checkbox, conflict reload, undo),
+  phone layout snapshot of a row, the post-import summary sentences; synthetic fixtures
+  (`src/lib/listings/fixtures.ts`).
+- Postgres: repository round trip, conflict on stale revision and on a second create; choice
+  survives a rollback and re-import of its rows; fingerprint changes on save, change, and delete;
+  valuation uses the chosen listing, the issue reasons, and `NO_MARKET_DATA`; the shared link is
+  untouched by every choice; choose fetches when history is short and not otherwise; the listing
+  lock and `LISTING_CURRENCY_CHANGED` under `racingClient`; `planListings` refreshes a listing that
+  only a `ListingNeed` names; another user's token is 404 on every route; summary by batch; user
+  export includes `listingChoices` and their instruments.
+- Guardrails: tamper case for `UserListingChoice.instrumentIndex`; at-rest canary with a choice
+  (the symbol only in shared tables, `ListingNeed` with no user id and day dates only); log canary
+  drives every new route (forced failures included) and the page; the manifest test covers the
+  three models.
+
+### Documentation
+
+`docs/ARCHITECTURE.md`: "Market Data" (the shared link is one of two sources; `ListingNeed` in
+planning; "One shared link per instrument" rewritten as the shared default with a per-user
+override), "Valuation Snapshot" (fingerprint, engine version 11), a new "Listing Choices" section
+(model, routes, lock order, the review rule), "User Export", "Repositories".
+`docs/PRIVACY_MODEL.md`: private data list, residual leaks ("A chosen listing": `ListingNeed`
+says some user chose or confirmed a listing, and the year; the check's stored closes and fetch
+audit time an interest as resolution's do), "One listing per instrument" amended, guardrail list.
+`docs/DEPLOYMENT.md`: durations table, rate-limit rule, section 10 sentence. `AGENTS.md` code map.
+
+### Known limits
+
+- `ListingNeed` is never removed, so a listing chosen once is refreshed daily after every user has
+  moved on; at the providers' pace each costs 1.5 s of the cron's 210 s.
+- A user cannot state a quote currency; a listing whose provider states none can be chosen only
+  after an admin states it.
+- The check of a stored listing uses closes without session ranges, so it is stricter than
+  resolution's (as the valuation's is).
+- A choice for an instrument the catalogue later splits into lines (WP26) stays on the old
+  instrument; the new line has none.
+- Holdings and the Overview read prices from the valuation snapshot, so a choice shows after
+  Update now, not at once.
+- Lookup and check let a signed-in user make provider requests on demand, bounded only by the
+  budget per request and the firewall rule.
+
+## WP29: model-suggested listings (planned)
+
+When the identifier providers give nothing that passes the user's trades, ask Claude Haiku
+(`claude-haiku-5-5`) for candidate listings. **The model proposes; the price check decides.**
+
+### Decisions
+
+1. **A suggestion is only ever a candidate.** It is published to the shared link only by
+   resolution's existing rules: it passed the resolving user's cross-check, the link was not
+   usable (none, `UNRESOLVED`, `PRICE_CHECK_FAILED`), and the revision is the one read. It is never
+   taken unverified and never preferred as the instrument's own listing. Otherwise it reaches a
+   user only as an alternative they may choose (WP28).
+2. **When it is asked:** (a) in resolution's second pass, when no candidate passed and the budget
+   admits a model call; in practice that is the suggest route and the CLI (`scripts/market-data.ts
+   resolve --suggest`), because the prepare and backfill budgets (8 s and 10 s) do not admit one;
+   (b) automatically from the client for rows with `suggestible` (attention with reason
+   `NO_LISTING` or `PRICE_CHECK_FAILED` on a shared link that is not usable, and no fresh cached
+   answer): the review page asks for at most five per visit and the import form for the summary's
+   `suggestible` tokens, one request at a time; (c) when the user presses "Suggest listings" on any
+   row.
+3. **What is sent:** one instrument's shared catalogue facts and fixed instructions: name, ticker,
+   ISIN, catalogue currency, exchange code, asset type, and the display names of catalogue
+   brokers whose aliases the instrument carries. Never the user's own accounts or brokers (sealed),
+   ids, email, amounts, quantities, prices, trade dates, or which user asked. The instrument name
+   is the first importer's shape-checked text and is passed as data; whatever the model answers is
+   shape-checked and can only become a candidate that must pass a price check, and the call has no
+   tools.
+4. **Shared cache:** the answer depends only on shared facts, so one `ListingSuggestion` row per
+   instrument serves every user. Fresh for 30 days (`SUGGESTED`, `NONE`, `REFUSED`) or one day
+   (`FAILED`), and only while `requestDigest` (SHA-256 of the prompt version and the request facts)
+   is unchanged. A rate-limited call is not cached.
+5. **Off unless configured:** with `ANTHROPIC_API_KEY` unset (or `MARKET_DATA_ENABLED` false)
+   nothing is sent, `listingSuggestionsEnabled()` is false, the button is hidden, and the route
+   answers 503 `SUGGESTIONS_DISABLED`. A platform-wide daily cap
+   (`LISTING_SUGGESTIONS_DAILY_LIMIT`, default 500 model requests per UTC day, counted from the
+   audit) answers `UNAVAILABLE`, `daily_limit`.
+
+### The call
+
+- The official SDK (`@anthropic-ai/sdk`, a new dependency: typed errors and the current request
+  format), constructed with `maxRetries: 0`, `timeout: 20_000`, and the provider layer's `fetch`
+  (so the log canary's recorder sees it). Model `claude-haiku-5-5`, `max_tokens: 1024`, effort
+  `low`, structured output with the JSON schema below, no sampling parameters, no thinking budget.
+  **The builder reads the current Anthropic API documentation (Messages, structured outputs,
+  effort, stop reasons, errors) and does not rely on memory for the request shape.**
+- Output schema: `{ listings: Array<{ yahooSymbol: string; exchange: string | null;
+  quoteCurrency: string | null; confidence: "high" | "medium" | "low" }> }`, at most three. After
+  parsing, each entry is checked again: `isTickerSymbol` and `YAHOO_SYMBOL_PATTERN`,
+  `isExchangeCode`, `normalizeQuoteCurrency` then `isCurrencyCode`; a failing entry is dropped and
+  counted. No free text is requested, stored, or shown.
+- `stop_reason` `refusal` is `REFUSED`, `max_tokens` is `FAILED`; `RateLimitError` is
+  `rate_limited`; any other error is `FAILED`, logged as `safeError` (never the key or the body).
+- Audit: one `MarketDataFetch` per call: provider `anthropic`, `requestKey` `suggest <ISIN or
+  ticker>`, `url` the fixed Messages endpoint, the response JSON gzipped, `report` `{ purpose:
+  "listing-suggestion", model, promptVersion, request: <the facts sent>, symbols, dropped, usage }`,
+  `errorMessage` the error's type only. Pruned after 90 days with the other responses.
+
+### Contracts
+
+```ts
+// src/lib/market-data/suggestion-source.ts (WP28's backend package creates it)
+export type SuggestedListing = { symbol: string; exchange: string | null; quoteCurrency: string | null; confidence: "high" | "medium" | "low" };
+export type SuggestionAnswer =
+  | { kind: "suggested"; listings: SuggestedListing[]; cached: boolean }
+  | { kind: "none"; cached: boolean } // no answer, or refused
+  | { kind: "unavailable"; reason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" };
+export interface SuggestionSource {
+  /** One instrument, from the shared catalogue only; at most one model request; never throws for a provider failure. */
+  suggest(instrumentId: string, budget: TimeBudget | undefined): Promise<SuggestionAnswer>;
+}
+
+// src/lib/market-data/suggestions.ts (WP29)
+export function createSuggestionSource(deps: { prisma: PrismaClient; provider: ListingSuggestionProvider | null; now?: () => Date }): SuggestionSource;
+export function suggestionFactsOf(prisma: PrismaClient, instrumentId: string): Promise<SuggestionFacts>;
+export type SuggestionFacts = { name: string; symbol: string | null; isin: string | null; currency: string | null; exchange: string | null; assetType: string | null; brokers: string[] };
+
+// src/lib/market-data/providers/anthropic.ts (WP29)
+export type ListingSuggestionResult =
+  | { kind: "ok"; listings: SuggestedListing[]; dropped: number; raw: string; model: string; usage: { input: number; output: number } }
+  | { kind: "refused" | "failed" | "rate_limited"; errorType: string | null; raw: string | null };
+export interface ListingSuggestionProvider { suggest(facts: SuggestionFacts): Promise<ListingSuggestionResult> }
+export function createAnthropicSuggestionProvider(env: { ANTHROPIC_API_KEY: string }, opts: { fetch: typeof fetch }): ListingSuggestionProvider;
+```
+
+Resolution (`resolution.ts`, WP28's backend package): `CandidateMethod` gains `user_lookup` and
+`model_suggestion`; `chooseCandidate` takes a listing unverified, or as the own listing, only when
+one of its sources is an identifier provider, the file's ticker, its suffix rewrite, or `manual`
+(today's `notSearchOnly`, now excluding the two new methods as well as the search);
+`resolveInstrumentLinks` takes `suggest?: SuggestionSource` and, per instrument where no candidate
+passed and `hasTimeFor(budget)`, asks it and evaluates up to `MAX_SUGGESTED_CANDIDATES = 2`
+listings not already tried (sources `["model_suggestion"]`), then chooses over all evaluations.
+`LinkResolutionResult` gains `evaluations: Array<{ symbol: string; method: CandidateMethod;
+priceCheck: PriceCheck | null; failure: "not_found" | "no_currency" | "no_bars_in_range" | "error" |
+null; quoteCurrency: string | null }>` (request-only figures) so the suggest route builds evidence
+without a second fetch.
+
+The suggest route: resolve the token; when the shared link is not usable, call
+`resolveInstrumentLinks({ instrumentIds: [id], facts, suggest, budget })` and read `published`
+from the result; otherwise ask the source and `checkListing` each suggestion. Answer
+`SuggestListingsResponse` with the suggestions as alternatives (`origin: "SUGGESTION"`, `foundBy:
+"model suggestion"`, `confidence`). Budget `LISTING_SUGGEST_BUDGET_MS = 45_000`; the model call
+starts only with 25 s left. `listingSuggestionsEnabled()` becomes `env.MARKET_DATA_ENABLED &&
+Boolean(env.ANTHROPIC_API_KEY)`; `suggestible` and `ListingSummary.suggestible` are filled from
+it and the cache.
+
+### Tests
+
+- Unit: the provider's request (URL, model, schema, the body holds exactly the facts, no key in
+  anything recorded), validation drops malformed entries, refusal and truncation and each error
+  class; `chooseCandidate` never takes a model-only or lookup-only candidate unverified or as own
+  listing; the digest changes with the prompt version and each fact.
+- Postgres: cache reused across two users and refreshed when a fact changes; daily cap; a passing
+  suggestion published with method `model_suggestion` over an `UNRESOLVED` link, never over
+  `MANUAL`, `NO_MARKET_DATA`, or a usable link; a failing one only offered; audit row content.
+- Guardrails: the privacy test asserts the model request carries no canary of the user's (account
+  names, amounts, dates, email) and no catalogue id; log canary drives the suggest route with the
+  recorder answering the Messages endpoint, and once with the key unset.
+
+### Documentation
+
+`docs/PRIVACY_MODEL.md` (written by the WP28 privacy owner from this plan): rule 4 gains "Anthropic's
+Messages API, only when `ANTHROPIC_API_KEY` is set: one instrument's shared catalogue facts (name,
+ticker, ISIN, currency, exchange code, asset type, and the catalogue brokers its aliases name) with
+fixed instructions, made in a signed-in user's request but carrying nothing of theirs; Anthropic
+receives it under the operator's API terms"; residual leaks gain "Suggestions": the cache row and
+the audit say someone asked about an instrument that day and what the model answered, and a
+published link's `model_suggestion` method says the same as a search match's. `docs/ARCHITECTURE.md`
+"Market Data" (the second pass, the cache, the cap), `docs/DEPLOYMENT.md` (the two environment
+variables, Anthropic key handling), `README.md`, `.env.example`, `AGENTS.md`.
+
+### Known limits
+
+- Prepare and the post-import backfill never ask the model (their budgets are too short); the
+  client's automatic requests and the CLI do.
+- Two requests for one instrument at the same moment may both call the model; the cap counts both.
+- A suggestion found for a usable link (the user's own check failed) helps that user only.
+- The answer's quality is unmeasured; an evaluation set of synthetic instruments with known
+  listings is a later step.
+
+## Builder packages for WP28 and WP29
+
+Four builders, each in its own worktree from the commit that adds this plan. Files are owned by
+exactly one package; another package that needs text in an owned file hands it to the integrator.
+Only one Postgres test database exists (127.0.0.1:5443): packages A, B, and D run the integration
+suite, one at a time, as `flock /tmp/portfolytics-pg-test.lock npm run test:integration`.
+Package A commits the schema, migration, and manifest first; B and D rebase onto that commit before
+their first integration run.
+
+**A. Choice store and valuation.** Creates `prisma/migrations/20261207010000_listing_choices/`,
+`src/lib/vault/repos/listing-choices.ts`, `src/lib/valuation/listing-choices.ts`, their tests.
+Edits `prisma/schema.prisma` (all three models), `src/lib/vault/manifest.ts`, the lint list,
+`src/lib/ledger/loader.ts`, `src/lib/valuation/{inputs,engine,fingerprint,version}.ts`,
+`src/lib/analytics/services/instruments.ts`, `src/lib/export/user-export.ts`, `scripts/valuation.ts`
+(`explain` names a choice), `tests/integration/{vault-tamper,vault-at-rest,vault-repositories,user-export,valuation}.test.ts`,
+`docs/PRIVACY_MODEL.md` (WP28 and WP29 text). Hands ARCHITECTURE and AGENTS text to B.
+
+**B. Listing operations, routes, resolution.** Creates `src/lib/listings/{types,evidence,review-state,review,choose,lookup,flags,errors}.ts`,
+`src/lib/market-data/{listing-needs,suggestion-source}.ts`, `src/app/api/listings/{summary,check,choice,lookup}/route.ts`,
+`tests/integration/listings.test.ts`, unit tests. Edits `src/lib/market-data/{resolution,refresh,jobs}.ts`
+(budget constants live in `jobs.ts`), `src/lib/deploy/__tests__/platform-config.test.ts`,
+`tests/integration/{market-data,log-canary}.test.ts`, `docs/ARCHITECTURE.md`, `docs/DEPLOYMENT.md`,
+`AGENTS.md`. Assumes A's repository and loader signatures as written here; until A lands it may
+stub `loadListingChoices` locally and must drop the stub when rebasing.
+
+**C. Review page and post-import step.** Creates `src/app/instruments/page.tsx`,
+`src/components/listings/*` (`InstrumentReview`, `ReviewTable`, `ChangePanel`, `EvidenceLine`,
+`PostImportListings`) with `__tests__/`, `src/lib/listings/fixtures.ts`. Edits
+`src/components/ImportForm.tsx`, `src/components/analytics/shell/url-state.ts` (`LEDGER_ROUTES`).
+Copies `src/lib/listings/types.ts` verbatim from this plan and stubs `review.ts` and `flags.ts`
+with the exact signatures above returning fixtures; the integrator keeps B's files. Needs no
+database. Hands the log-canary step for `/instruments` to the integrator.
+
+**D. Model suggestions (WP29).** Creates `src/lib/market-data/providers/anthropic.ts`,
+`src/lib/market-data/suggestions.ts`, `src/app/api/listings/suggest/route.ts`,
+`tests/integration/listing-suggestions.test.ts`, unit tests. Edits `package.json`,
+`package-lock.json`, `src/lib/env.ts`, `.env.example`, `README.md`. Assumes B's `SuggestionSource`,
+`resolveInstrumentLinks({ suggest })`, `evaluations`, `checkListing`, and `loadReviewRow` as written
+here, against stubs until B lands. Hands to the integrator: the body of `listingSuggestionsEnabled`,
+the fill of `suggestible`, the CLI flag in `scripts/market-data.ts`, the platform-config entry for
+the suggest route, the log-canary steps and the recorder's Messages answer, and its ARCHITECTURE,
+DEPLOYMENT, and AGENTS text.
+
+**Integration order:** A, then B (rebased on A), then D (on B), then C (on D), then the handed
+text, then the whole verification (`typecheck`, `test`, `lint`, the integration suite, `build`)
+and this plan's status table. A review by a separate model reads the merged result before deploy.
+
+## Later: identity questions, saved account profiles, model extraction (sketch)
+
+**Identity questions in the preview.** Today an ambiguous identity (a ticker several instruments
+claim, a line the file cannot tell) refuses the commit. The preview could instead list each such
+identity with the instruments it could mean (name, ISIN, currency, which the user holds) and let
+the user pick before committing; the pick is stored in the batch's sealed summary and replayed, and
+never written to the catalogue as anyone else's answer. It changes ledger rows, so it needs the
+identity rules' own review.
+
+**Saved account profiles.** The script importers read a per-account profile file (opening
+holdings, closing figures to check, internal-cash rules, cutoffs). The in-app form would keep the
+same profile as a sealed per-account row, edited on the account's page and offered on the next
+upload of that account, so an assumption validated once (for example which sales are charges) is
+reused and shown, not re-entered. The profile's checks stay the importer's.
+
+**Model extraction of unknown statements.** For a PDF, an image, or a CSV no format reads, a
+model could propose rows in the generic format. It would run only after an explicit opt-in per
+upload (the file leaves the host for the model provider, which the privacy model must say), and
+its rows would be accepted only when the statement's own arithmetic agrees (opening plus rows
+equals closing, per currency and position), with every row shown in the preview as extracted, not
+read.
