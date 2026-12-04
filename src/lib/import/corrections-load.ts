@@ -111,6 +111,9 @@ export async function commitCorrection(
       }
     ],
     expect: "ALL_NEW",
+    // The check passes each row on its own; only the commit sees what two rows do together (one
+    // claiming a line, the next then needing a new one), so the commit holds the same line.
+    noNewInstruments: !newInstruments,
     recheck: async (tx) => (await checkCorrectionAgainstLedger(tx, vault, parsed, { newInstruments })).problems
   });
   return { check, committed };

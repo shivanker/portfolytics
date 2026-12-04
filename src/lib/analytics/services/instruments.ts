@@ -45,7 +45,11 @@ export async function loadInstruments(ctx: AnalyticsContext, ids: Iterable<strin
   const [instruments, overrides] = await Promise.all([
     ctx.prisma.instrument.findMany({
       where: { id: { in: unique } },
-      include: { marketLink: { include: { marketSymbol: { select: { id: true, symbol: true, quoteCurrency: true, currencyInferred: true } } } } }
+      include: {
+        marketLink: { include: { marketSymbol: { select: { id: true, symbol: true, quoteCurrency: true, currencyInferred: true } } } },
+        // An instrument first known by a broker's contract id holds an ISIN it learned later as an alias only.
+        aliases: { where: { source: "canonical", aliasType: "isin" }, select: { aliasValue: true }, orderBy: { aliasValue: "asc" }, take: 1 }
+      }
     }),
     memo(ctx, `classifications|${ctx.userId}`, () => requestClassifications(ctx.prisma, ctx.vault))
   ]);
@@ -62,7 +66,8 @@ export async function loadInstruments(ctx: AnalyticsContext, ids: Iterable<strin
           )
         )
       : null;
-    const identity = { id: i.id, name: i.name, symbol: i.symbol, isin: i.isin, figi: i.figi, exchange: i.exchange, currency: i.marketLink?.marketSymbol?.quoteCurrency ?? i.currency };
+    const isin = i.isin ?? i.aliases[0]?.aliasValue ?? null;
+    const identity = { id: i.id, name: i.name, symbol: i.symbol, isin, figi: i.figi, exchange: i.exchange, currency: i.marketLink?.marketSymbol?.quoteCurrency ?? i.currency };
     const hints = hintsOf(i.marketLink?.providerHints);
     const classification = resolveClassification({ instrument: identity, hints, seed: defaultSeedIndex, override });
     const supplied = override ? resolveClassification({ instrument: identity, hints, seed: defaultSeedIndex, override: null }) : classification;
@@ -70,7 +75,7 @@ export async function loadInstruments(ctx: AnalyticsContext, ids: Iterable<strin
       id: i.id,
       name: i.name,
       symbol: i.symbol,
-      isin: i.isin,
+      isin,
       figi: i.figi,
       exchange: i.exchange,
       currency: i.currency,

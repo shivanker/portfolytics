@@ -15,7 +15,8 @@ import { statRatio } from "@/lib/analytics/math/boundary";
 import { Decimal } from "@/lib/decimal";
 
 export type ConcentrationInput = {
-  instruments: Array<{ instrumentId: string; value: Decimal; isStock: boolean }>;
+  /** `stockValue`: how much of `value` is single stock, for an entry merged from lines classified differently; else all or none by `isStock`. */
+  instruments: Array<{ instrumentId: string; value: Decimal; isStock: boolean; stockValue?: Decimal }>;
   cashValue: Decimal;
   threshold: number;
 };
@@ -36,12 +37,13 @@ export type ConcentrationResult = {
 
 /**
  * One entry per security: instruments that share an ISIN are trading lines of one security and
- * are added together, under the id of the line with the greatest value (the lower id on a tie).
- * An instrument without an ISIN stays on its own.
+ * are added together, under the id of the line with the greatest value (the lower id on a tie),
+ * which is the line a page links to. `stockValue` is the part held on lines classified as single
+ * stock. An instrument without an ISIN stays on its own.
  */
-export function mergeLinesOfSecurities<T extends { instrumentId: string; value: Decimal; isin: string | null; accountIds: Iterable<string> }>(
+export function mergeLinesOfSecurities<T extends { instrumentId: string; value: Decimal; isin: string | null; accountIds: Iterable<string>; isStock?: boolean }>(
   lines: T[]
-): Array<{ instrumentId: string; value: Decimal; accountIds: Set<string>; lineIds: string[] }> {
+): Array<{ instrumentId: string; value: Decimal; stockValue: Decimal; accountIds: Set<string>; lineIds: string[] }> {
   const groups = new Map<string, T[]>();
   for (const line of lines) {
     const key = line.isin ? `isin:${line.isin.toUpperCase()}` : `id:${line.instrumentId}`;
@@ -52,6 +54,8 @@ export function mergeLinesOfSecurities<T extends { instrumentId: string; value: 
     return {
       instrumentId: lead.instrumentId,
       value: group.reduce((sum, line) => sum.plus(line.value), new Decimal(0)),
+      // Each line keeps its own classification: the lead's is not applied to the whole.
+      stockValue: group.reduce((sum, line) => (line.isStock ? sum.plus(line.value) : sum), new Decimal(0)),
       accountIds: new Set(group.flatMap((line) => [...line.accountIds])),
       lineIds: group.map((line) => line.instrumentId).sort()
     };
@@ -76,7 +80,7 @@ export function concentration(input: ConcentrationInput): ConcentrationResult {
     : null;
 
   const top = (n: number) => weightOf(ranked.slice(0, n).reduce((s, i) => s.plus(i.value), new Decimal(0)));
-  const stockValue = ranked.filter((i) => i.isStock).reduce((s, i) => s.plus(i.value), new Decimal(0));
+  const stockValue = ranked.reduce((s, i) => s.plus(i.stockValue ?? (i.isStock ? i.value : new Decimal(0))), new Decimal(0));
   const rankedOut = ranked.map((i) => ({
     instrumentId: i.instrumentId,
     value: i.value,

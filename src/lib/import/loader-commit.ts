@@ -178,9 +178,11 @@ export async function stageAndCommit(
     expect: CommitExpectation;
     alreadyStored?: CanonicalTransaction[];
     recheck?: (tx: Prisma.TransactionClient) => Promise<string[]>;
+    /** The loader checked that every instrument is in the catalogue and may not add one (`CommitOptions.noNewInstruments`). */
+    noNewInstruments?: boolean;
   }
 ): Promise<LoaderCommitted[]> {
-  const { batches, expect, alreadyStored = [], recheck } = params;
+  const { batches, expect, alreadyStored = [], recheck, noNewInstruments } = params;
   if (!batches.length) return [];
   const staged: Array<{ filename: string; batchId: string; rawPayloadId: string }> = [];
   const unattached: string[] = [];
@@ -218,6 +220,7 @@ export async function stageAndCommit(
     const committed = await commitImportBatches(prisma, vault, staged.map((entry) => entry.batchId), {
       expect,
       loaderGroup,
+      ...(noNewInstruments ? { noNewInstruments } : {}),
       before: recheck,
       after: (tx) => stillStored(tx, vault, alreadyStored)
     });

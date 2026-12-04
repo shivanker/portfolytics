@@ -72,9 +72,18 @@ async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve
     const identity = position.instrument as InstrumentIdentity;
     let instrumentId: string | null = null;
     if (mode === "resolve") {
-      const options = { own, marked: commit?.marked };
+      const options: InstrumentLookupOptions = { own, tentativeTickers: commit?.tentativeTickers };
       instrumentId = (await resolveInstrument(db as Prisma.TransactionClient, identity, options))?.id ?? null;
-      if (instrumentId) commit?.resolved.set(`position:${JSON.stringify(identity)}`, { identity, options, instrumentId });
+      if (instrumentId && commit) {
+        // The same position named again later in the commit must be the same instrument: a row
+        // or position in between may have added a line that fits it better.
+        const key = `position:${JSON.stringify(identity)}`;
+        const earlier = commit.resolved.get(key);
+        if (earlier && earlier.instrumentId !== instrumentId) {
+          throw Object.assign(new Error(`The statement's positions name ${identity.symbol ?? identity.isin ?? "an instrument"} twice, and the two fit different lines of the same security.`), { status: 409 });
+        }
+        commit.resolved.set(key, { identity, options, instrumentId, row: false });
+      }
     } else {
       const lookup = await findInstrumentByIdentity(db, identity, { own });
       instrumentId = lookup.status === "RESOLVED" ? lookup.instrumentId : null;
@@ -93,8 +102,8 @@ async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve
 /** What a commit shares with its batches' evidence (`CommitGroup` in ingestion.ts): the holdings before it, and where resolutions are remembered for its last check. */
 export type EvidenceCommit = {
   own: OwnInstruments;
-  marked: Set<string>;
-  resolved: Map<string, { identity: InstrumentIdentity; options: InstrumentLookupOptions; instrumentId: string }>;
+  tentativeTickers: Map<string, string>;
+  resolved: Map<string, { identity: InstrumentIdentity; options: InstrumentLookupOptions; instrumentId: string; row: boolean }>;
 };
 
 function candidateOf(ev: StagedEvidence, positions: Position[]): Candidate {

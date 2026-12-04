@@ -249,11 +249,22 @@ async function computeDiversification(ctx: AnalyticsContext, dimension: Dimensio
   data.concentration = await section(errors, "concentration", () => data.concentration, () => {
     // One entry per security: the trading lines of one ISIN are one exposure.
     const securities = mergeLinesOfSecurities(
-      [...merged.entries()].map(([instrumentId, m]) => ({ instrumentId, value: m.value, isin: instruments.get(instrumentId)?.isin ?? null, accountIds: m.accountIds }))
+      [...merged.entries()].map(([instrumentId, m]) => ({
+        instrumentId,
+        value: m.value,
+        isin: instruments.get(instrumentId)?.isin ?? null,
+        accountIds: m.accountIds,
+        isStock: instruments.get(instrumentId)?.vehicle === "STOCK"
+      }))
     );
     const accountsOf = new Map(securities.map((security) => [security.instrumentId, security.accountIds]));
     const result = concentration({
-      instruments: securities.map((security) => ({ instrumentId: security.instrumentId, value: security.value, isStock: instruments.get(security.instrumentId)?.vehicle === "STOCK" })),
+      instruments: securities.map((security) => ({
+        instrumentId: security.instrumentId,
+        value: security.value,
+        isStock: instruments.get(security.instrumentId)?.vehicle === "STOCK",
+        stockValue: security.stockValue
+      })),
       cashValue,
       threshold
     });

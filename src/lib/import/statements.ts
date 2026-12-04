@@ -232,8 +232,20 @@ export function openingDifferences(previous: StagedEvidence | undefined, opening
       unmatched.splice(found, 1);
     };
     const opens = opening.positions.map((position) => instrumentKeys(position.instrument));
-    opens.forEach((keys, index) => take(index, keys.filter((key) => key.startsWith("alias\u0000"))));
-    opens.forEach((keys, index) => { if (!ended.has(index)) take(index, keys); });
+    const aliasKeys = (keys: Iterable<string>) => [...keys].filter((key) => key.startsWith("alias\u0000"));
+    /** The kinds of alias (source and type) among these keys: `alias`, source, type, value. */
+    const aliasKinds = (keys: string[]) => new Set(keys.map((key) => key.split("\u0000").slice(1, 3).join("\u0000")));
+    opens.forEach((keys, index) => take(index, aliasKeys(keys)));
+    opens.forEach((keys, index) => {
+      if (ended.has(index)) return;
+      // By the ISIN, but never an ending the broker names by another id of a kind this opening
+      // also gives (another contract id): those are two positions, one closed and one opened.
+      const kinds = aliasKinds(aliasKeys(keys));
+      const found = unmatched.findIndex((entry) => keys.some((key) => entry.keys.has(key)) && ![...aliasKinds(aliasKeys(entry.keys))].some((kind) => kinds.has(kind)));
+      if (found === -1) return;
+      ended.set(index, unmatched[found]);
+      unmatched.splice(found, 1);
+    });
     opening.positions.forEach((position, index) => {
       const end = ended.get(index)?.quantity ?? D(0);
       if (!end.eq(D(position.quantity))) differences.push(`${position.label} ended at ${end.toFixed()} and opens at ${D(position.quantity).toFixed()}`);

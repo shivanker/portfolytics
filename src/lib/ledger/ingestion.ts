@@ -151,7 +151,9 @@ async function compareInstrumentIdentity(
   }
   // A ticker named alone that names several instruments cannot say which the row is, but the
   // stored row with this row's import identity can: it is one of them, so this is that row again.
-  if (lookup.status === "AMBIGUOUS" && lookup.sharedTicker && existing.instrumentId !== null && lookup.instrumentIds.includes(existing.instrumentId)) {
+  // Only an instrument every ticker of the row names: two tickers that name no instrument in
+  // common are a changed identity, not this row again.
+  if (lookup.status === "AMBIGUOUS" && lookup.sharedTicker && existing.instrumentId !== null && lookup.compatibleIds?.includes(existing.instrumentId)) {
     return [];
   }
   if (
@@ -190,13 +192,29 @@ export type CommitGroup = {
   batchIds: readonly string[];
   own: OwnInstruments;
   instruments: CommitMemo["instruments"];
-  /** Every identity the commit resolved to an instrument, by memo key, with how it was looked up. */
-  resolved: Map<string, { identity: NonNullable<CanonicalTransaction["instrument"]>; options: InstrumentLookupOptions; instrumentId: string }>;
-  marked: Set<string>;
+  /**
+   * Every identity the commit resolved to an instrument, by memo key, with how it was looked up:
+   * for a ledger row (`row`) or for a position of the statement's evidence.
+   */
+  resolved: Map<string, { identity: NonNullable<CanonicalTransaction["instrument"]>; options: InstrumentLookupOptions; instrumentId: string; row: boolean }>;
+  /** Tickers the commit stored a row past without attaching them (`InstrumentLookupOptions.tentativeTickers`). */
+  tentativeTickers: Map<string, string>;
+  /** The import identities (account and dedupe key) already seen by the pass that resolves traded lines, across the commit's batches. */
+  seen: Set<string>;
+  /** The caller may not add an instrument to the catalogue (`CommitOptions.noNewInstruments`). */
+  noNewInstruments: boolean;
 };
 
-function newCommitGroup(tx: Prisma.TransactionClient, vault: VaultContext, batchIds: readonly string[]): CommitGroup {
-  return { batchIds, own: ownInstruments(tx, vault, { exceptBatchIds: batchIds }), instruments: new Map(), resolved: new Map(), marked: new Set() };
+function newCommitGroup(tx: Prisma.TransactionClient, vault: VaultContext, batchIds: readonly string[], options: Pick<CommitOptions, "noNewInstruments">): CommitGroup {
+  return {
+    batchIds,
+    own: ownInstruments(tx, vault, { exceptBatchIds: batchIds }),
+    instruments: new Map(),
+    resolved: new Map(),
+    tentativeTickers: new Map(),
+    seen: new Set(),
+    noNewInstruments: options.noNewInstruments === true
+  };
 }
 
 function newCommitMemo(prisma: DbClient, vault: VaultContext, group?: CommitGroup): CommitMemo {
@@ -208,10 +226,10 @@ async function resolveRowInstrument(tx: Prisma.TransactionClient, row: Canonical
   const key = instrumentMemoKeyOf(row);
   let instrument = memo.instruments.get(key);
   if (instrument === undefined) {
-    const options = { ...lookupOptions(group.own, row), marked: group.marked };
+    const options: InstrumentLookupOptions = { ...lookupOptions(group.own, row), tentativeTickers: group.tentativeTickers, ...(group.noNewInstruments ? { create: false as const } : {}) };
     instrument = await resolveInstrument(tx, row.instrument, options);
     memo.instruments.set(key, instrument);
-    if (row.instrument && instrument) group.resolved.set(key, { identity: row.instrument, options, instrumentId: instrument.id });
+    if (row.instrument && instrument) group.resolved.set(key, { identity: row.instrument, options, instrumentId: instrument.id, row: true });
     // Resolution can create the instrument, attach aliases, or state a line's currency: every later lookup sees it.
     memo.lookups.clear();
   }
@@ -228,22 +246,24 @@ async function resolveTradedLines(tx: Prisma.TransactionClient, vault: VaultCont
   const batch = await getImportBatchWithRows(tx, vault, importBatchId);
   if (!batch || batch.status !== ImportBatchStatus.STAGED) return;
   const memo = newCommitMemo(tx, vault, group);
-  const trades = [...batch.rows]
+  const rows = [...batch.rows]
     .sort((a, b) => a.rowNumber - b.rowNumber)
     .filter((row) => row.disposition !== ImportRowDisposition.INVALID)
-    .map((row) => reviveCanonical(row.canonical))
-    .filter((canonical) => canonical.instrument?.isin && establishesLine(canonical));
-  if (!trades.length) return;
-  await prefetchIdentities(tx, vault, memo, trades);
-  // Only a row the commit will store: one the ledger already has, or that repeats an earlier row
-  // of the file, is never resolved by the commit either.
-  const seen = new Set<string>();
-  for (const canonical of trades) {
+    .map((row) => reviveCanonical(row.canonical));
+  if (!rows.some((canonical) => canonical.instrument?.isin && establishesLine(canonical))) return;
+  await prefetchIdentities(tx, vault, memo, rows);
+  // Only a row the commit will store: one the ledger already has, or that repeats the import
+  // identity of an earlier row of the commit (any row, in any of its files), is never resolved
+  // by the commit either, so it must not reach the catalogue from here.
+  for (const canonical of rows) {
+    const { errors, dedupKey } = validateCanonical(canonical);
+    if (errors.length || !dedupKey) continue;
+    const identity = `${ledgerAccountKey(canonical.account)}|${dedupKey}`;
+    const repeat = group.seen.has(identity);
+    group.seen.add(identity);
+    if (repeat || !canonical.instrument?.isin || !establishesLine(canonical)) continue;
     const classified = await classifyCanonicalTransaction(tx, vault, canonical, memo);
-    if (classified.disposition !== "NEW" || !classified.dedupKey) continue;
-    const identity = `${ledgerAccountKey(canonical.account)}|${classified.dedupKey}`;
-    if (seen.has(identity)) continue;
-    seen.add(identity);
+    if (classified.disposition !== "NEW") continue;
     await resolveRowInstrument(tx, canonical, memo, group);
   }
 }
@@ -253,8 +273,10 @@ async function resolveTradedLines(tx: Prisma.TransactionClient, vault: VaultCont
  * as the commit leaves it (`assertIdentityStillResolves`). Throwing rolls back everything.
  */
 async function recheckResolutions(tx: Prisma.TransactionClient, group: CommitGroup) {
+  // The instruments the commit stored ledger rows on: with what the ledger held before, what it holds after.
+  const stored = new Set([...group.resolved.values()].filter((entry) => entry.row).map((entry) => entry.instrumentId));
   for (const { identity, options, instrumentId } of group.resolved.values()) {
-    await assertIdentityStillResolves(tx, identity, { instrumentId, marked: group.marked }, { own: options.own, lineCurrency: options.lineCurrency });
+    await assertIdentityStillResolves(tx, identity, { instrumentId, stored, tentativeTickers: group.tentativeTickers }, { own: options.own, lineCurrency: options.lineCurrency });
   }
 }
 
@@ -657,6 +679,12 @@ export type CommitOptions = {
   acceptSelfCheckFailure?: boolean;
   /** Without it, every row is committed as it classifies at commit (the Imports page's commit). */
   expect?: CommitExpectation;
+  /**
+   * The caller checked that every instrument its rows name is in the catalogue and may not add
+   * one: a row whose instrument would have to be created refuses the commit (a correction file
+   * without leave to add instruments).
+   */
+  noNewInstruments?: boolean;
 };
 
 /**
@@ -685,7 +713,7 @@ function expectationProblem(expect: CommitExpectation | undefined, rowNumber: nu
 export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string, options: CommitOptions = {}) {
   return withSerializableRetry(prisma, async (tx) => {
     await requireLoaderGroup(tx, vault, importBatchId, undefined);
-    const group = newCommitGroup(tx, vault, [importBatchId]);
+    const group = newCommitGroup(tx, vault, [importBatchId], options);
     await resolveTradedLines(tx, vault, importBatchId, group);
     const committed = await commitStagedBatch(tx, vault, importBatchId, options, group);
     await recheckResolutions(tx, group);
@@ -773,7 +801,7 @@ export async function commitImportBatches(prisma: PrismaClient, vault: VaultCont
     if (problems.length) throw new CommitRefused(problems);
     // One group for all of them: a tie in one file is never settled by a row another file of the
     // same commit has just written, and the last check covers every file's resolutions.
-    const group = newCommitGroup(tx, vault, importBatchIds);
+    const group = newCommitGroup(tx, vault, importBatchIds, commitOptions);
     for (const id of importBatchIds) await resolveTradedLines(tx, vault, id, group);
     const committed: CommittedBatch[] = [];
     for (const id of importBatchIds) committed.push(await commitStagedBatch(tx, vault, id, commitOptions, group));
