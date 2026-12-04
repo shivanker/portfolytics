@@ -20,13 +20,14 @@ import { evidenceOf } from "@/lib/listings/evidence";
 import { listingSuggestionsEnabled } from "@/lib/listings/flags";
 import { loadReviewRow } from "@/lib/listings/review";
 import type { ListingAlternative, ListingErrorBody, SuggestListingsResponse } from "@/lib/listings/types";
-import { BUDGET_RESERVE_MS, LISTING_SUGGEST_BUDGET_MS } from "@/lib/market-data/jobs";
+import { LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS } from "@/lib/market-data/jobs";
 import { resolveInstrumentLinks, type LinkResolutionResult } from "@/lib/market-data/resolution";
 import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/market-data/suggestion-source";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
- * 45 s budget (`LISTING_SUGGEST_BUDGET_MS`) and its reserve, one provider unit's overrun, and
+ * 45 s budget (`LISTING_SUGGEST_BUDGET_MS`) less its 20 s reserve (`LISTING_SUGGEST_RESERVE_MS`),
+ * by when the last provider request starts; that request and the FX request it may make; and
  * resolution's publication transaction (`TRANSACTION_OPTIONS`). `platform-config.test.ts` holds it.
  */
 export const maxDuration = 240;
@@ -170,7 +171,7 @@ export async function POST(request: Request) {
     if (!instrumentId || !entry) throw new ListingRouteError("Instrument not found", 404, "INSTRUMENT_NOT_FOUND");
 
     const now = new Date();
-    const budget = timeBudget(LISTING_SUGGEST_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS });
+    const budget = timeBudget(LISTING_SUGGEST_BUDGET_MS, { reserveMs: LISTING_SUGGEST_RESERVE_MS });
     const source = createSuggestionSource({ prisma, provider: createDefaultSuggestionProvider() });
     const link = await prisma.instrumentMarketLink.findUnique({ where: { instrumentId }, select: { status: true, marketSymbol: { select: { symbol: true } } } });
     const outcome =

@@ -991,8 +991,9 @@ async function currentIdentifiers(tx: Prisma.TransactionClient, instrument: Inst
  * touched.
  *
  * The next day is stored as the link's retry day whenever the comparison was incomplete (OpenFIGI
- * or the search failed, a candidate's fetch failed transiently, or a trade could not be converted
- * for a reason a retry can change: `fxSkipsRetryNextDay`), even when a candidate was taken: the
+ * or the search failed, a candidate's fetch failed transiently, the time budget ran out before
+ * every candidate was fetched, or a trade could not be converted for a reason a retry can change:
+ * `fxSkipsRetryNextDay`), even when a candidate was taken: the
  * missing answer might have given a closer listing. A trade whose currency the FX provider does
  * not publish has its comparison rechecked after `RECHECK_UNVERIFIED_DAYS`. Otherwise an
  * unverified link is re-checked after `RECHECK_UNVERIFIED_DAYS`, an unresolved or failed one
@@ -1027,8 +1028,13 @@ export async function resolveInstrumentLinks(p: {
   /** The requesting user's instrument facts (`src/lib/ledger/instrument-facts.ts`). */
   facts: Map<string, InstrumentFacts>;
   /**
-   * Stops before the next instrument once the budget runs out (see `budget.ts`). With a
-   * budget, instruments never checked before go first, so a new import is priced first.
+   * Starts no instrument, candidate fetch, or model request once the budget runs out (see
+   * `budget.ts`), so at most one unit of provider work is still running at the deadline. An
+   * instrument whose candidates were not all fetched has an incomplete comparison: a usable link
+   * is kept and a candidate taken is published, each retried the next day; with neither, nothing
+   * is written and the instrument stays due (`deferred`). The model is not asked about it. With a
+   * budget, instruments never checked before go first, so a new import is priced first. Without
+   * one (the command line) nothing stops.
    */
   budget?: TimeBudget;
   /**
@@ -1126,7 +1132,7 @@ export async function resolveInstrumentLinks(p: {
   for (const [index, entry] of due.entries()) {
     if (!hasTimeFor(p.budget)) {
       report.budgetExhausted = true;
-      report.deferred = due.length - index;
+      report.deferred += due.length - index;
       break;
     }
     const instrument = entry.instrument;
@@ -1142,13 +1148,21 @@ export async function resolveInstrumentLinks(p: {
     let incomplete = figiFailed;
     // A conversion the FX provider cannot give (it does not publish the currency): rechecked weekly.
     let unpublishedFx = false;
+    // The budget ran out before every candidate was fetched (the comparison is then incomplete).
+    let cutShort = false;
     try {
       // The search is this instrument's first provider request, inside the unit the budget
-      // check above admitted. The unit is bounded by `MAX_CANDIDATES` fetches after it.
+      // check above admitted.
       const isinMatches = await searchIsinMatches(ctx, instrument);
       if (isinMatches === null) incomplete = true;
       const candidates = candidateSymbols(instrument, figiListings, isinMatches);
       for (const candidate of candidates) {
+        // Each fetch (with the run's one FX request it may make) is a unit of provider work: none
+        // starts once the budget is spent, so at most one is still running at the deadline.
+        if (!hasTimeFor(p.budget)) {
+          cutShort = true;
+          break;
+        }
         const evaluation = await evaluateCandidate(ctx, entry, candidate.symbol, candidate.method, { sources: candidate.sources });
         evaluations.push(evaluation);
         records.push(evaluation.record);
@@ -1165,9 +1179,15 @@ export async function resolveInstrumentLinks(p: {
         if (evaluation.failure === "price_check" && !firstFailedCheck) firstFailedCheck = evaluation.priceCheck;
         if (evaluation.failure === "transient") incomplete = true;
       }
+      if (cutShort) {
+        // Not every candidate was compared: a usable link is kept and a retry is scheduled, as after
+        // a provider failure, and the model is not asked about a comparison that did not finish.
+        incomplete = true;
+        report.budgetExhausted = true;
+      }
       // WP29's second pass: no candidate passed, so ask for suggestions while there is time.
       const passed = evaluations.some((evaluation) => evaluation.accepted && evaluation.status === "RESOLVED");
-      if (p.suggest && !passed && hasTimeFor(p.budget)) {
+      if (p.suggest && !passed && !cutShort && hasTimeFor(p.budget)) {
         const answer = await p.suggest.suggest(instrument.id, p.budget);
         if (answer.kind === "suggested") {
           const tried = new Set(evaluations.flatMap((evaluation) => [evaluation.record.symbol, evaluation.accepted ? evaluation.result.symbol : ""]).filter(Boolean));
@@ -1194,6 +1214,15 @@ export async function resolveInstrumentLinks(p: {
     }
 
     const accepted = chooseCandidate(evaluations, ownListingTest(instrument), ownListingInTradeCurrencyTest(instrument));
+    // Whether the existing usable link stays (see the doc comment).
+    const usable = link !== null && USABLE.includes(link.status);
+    if (cutShort && !accepted && !usable) {
+      // Cut short with nothing taken and no usable link: nothing is written, so the instrument is
+      // not recorded as having no listing. It stays as it was (no link, or its link still due) and
+      // the next run compares it again.
+      report.deferred += 1;
+      continue;
+    }
     const yahooInstrumentType = accepted?.result.meta.instrumentType ?? null;
     const previousHints = (link?.providerHints ?? {}) as ProviderHints;
     const hints: ProviderHints = {
@@ -1210,8 +1239,6 @@ export async function resolveInstrumentLinks(p: {
         : MarketLinkStatus.UNRESOLVED;
     const acceptedSymbol = accepted ? accepted.result.symbol || accepted.record.symbol : null;
 
-    // Whether the existing usable link stays (see the doc comment).
-    const usable = link !== null && USABLE.includes(link.status);
     const existingSymbol = link?.marketSymbol?.symbol ?? null;
     const existingRejected =
       existingSymbol !== null &&

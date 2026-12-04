@@ -33,8 +33,15 @@ import { dueForResolution } from "@/lib/market-data/resolution";
 export const CRON_BUDGET_MS = 210_000;
 /** The post-import backfill's budget: the import response should not wait long. */
 export const POST_IMPORT_BUDGET_MS = 10_000;
-/** One prepare call's budget: short calls the client repeats while it shows progress. */
-export const PREPARE_BUDGET_MS = 8_000;
+/**
+ * One prepare call's budget: short calls the client repeats while it shows progress. Resolution
+ * starts no candidate fetch once the budget is spent, and an instrument whose candidates were not
+ * all fetched is left due and compared again from the start, so one call must have time for one
+ * instrument's whole identifier pass at the providers' pace (the search and `MAX_CANDIDATES`
+ * fetches 1.5 s apart, with the OpenFIGI request and the FX request): about 10 s of the 12 s left
+ * before the reserve (`platform-config.test.ts`).
+ */
+export const PREPARE_BUDGET_MS = 16_000;
 /** No new unit of provider work starts with less than this left (see `budget.ts`). */
 export const BUDGET_RESERVE_MS = 4_000;
 /**
@@ -45,6 +52,14 @@ export const BUDGET_RESERVE_MS = 4_000;
 export const LISTING_REQUEST_BUDGET_MS = 30_000;
 /** One suggest request (WP29): the identifier providers, the model call, and its candidates' fetches. */
 export const LISTING_SUGGEST_BUDGET_MS = 45_000;
+/**
+ * The suggest request's reserve: no provider request starts with less than this left, so the last
+ * one starts by 25 s and the route's duration covers it, the FX request it may make, and the
+ * publication transaction (`platform-config.test.ts`). The model call has its own floor
+ * (`SUGGESTION_MIN_REMAINING_MS`, 25 s), so a model answered in under 5 s leaves time to fetch its
+ * suggestions.
+ */
+export const LISTING_SUGGEST_RESERVE_MS = 20_000;
 /**
  * A scheduled run does not refetch a listing fetched this recently, so calling the cron
  * route again after a budget ran out continues with the listings still due.
