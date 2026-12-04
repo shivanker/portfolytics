@@ -81,7 +81,9 @@ export default async function HoldingsPage({ searchParams }: { searchParams: Pro
   `sectionError(data.errors, "contributions")` and pass it to `FigureFrame error={…}`.
   Never let one section blank the page.
 - Under `UpdatingNotice valuation={trust.valuation}` (top of your content) the page shows a
-  slim banner while a newer valuation builds, is stale, or failed.
+  slim banner while a newer valuation builds, is stale, or failed. A stale valuation updates by
+  itself when the page opens, and the banner says so while it runs; render the page inside
+  `AnalyticsShell`, which turns automatic updates on (off for demo data).
 - The services' query echo (`data.query`) is what the shell displays: scope label, resolved
   period dates, benchmark. Never re-derive these on the client.
 - `getHoldingDetail` returns `null` for an unknown instrument: call `notFound()`.
@@ -295,13 +297,28 @@ children, actions?, surface?})`, `SectionErrorState({name, error, retry?, surfac
 **Valuation states** (`shared/ValuationStates.tsx`): `NotBuiltState({holdings,
 hasTransactions, valuation, unavailable?})` with `LedgerHoldingsTable`, `UpdatingNotice({valuation})`,
 `EmptyScopeState({allAccountsHref})`, `BeforeInceptionState({period, inception})`.
-`NotBuiltState` offers "Build valuation" (nothing builds in the background; an import commit
-builds one too) and says "Valuation is being built" only while a build is running.
+`NotBuiltState` builds the valuation by itself when the ledger has transactions (nothing builds
+in the background; the page starts it, and an import commit builds one too), offers "Build
+valuation" when that fails or is held off, and says "Valuation is being built" only while a
+build started elsewhere is running. `UpdatingNotice` (a client component in
+`shared/UpdatingNotice.tsx`, re-exported here) does the same for a STALE valuation.
 `ValuationStatusPoller` polls `GET /api/analytics/status` only while a build started by another
 request is running (state `UPDATING`) and refreshes once its run is current; it stops quietly
 on 404. `UpdateNowButton` posts `POST /api/analytics/recompute`, which rebuilds inline and
 answers `{ result: { status, runId? }, valuation }`; it refreshes the page on the answer, and
 follows the status route only when the answer is `BUSY` (another build was running).
+
+The request lives in `useValuationUpdate(valuation, { auto })` (`shared/UpdateNow.tsx`), and
+`UpdateNowControl` draws its button and status line; `UpdateNowButton` is the two together.
+With `auto`, and automatic updates on (`AutoValuationUpdates`, which `AnalyticsShell` renders
+with `enabled={!demo}`; off by default, so a component test or page outside the shell never
+starts one), a STALE or NOT_BUILT valuation starts one unforced update when the component
+mounts (`{ "force": false }`: a valuation already current answers `SKIPPED_UNCHANGED`). Never on
+FAILED, UPDATING, CURRENT, or an unknown state (`shouldAutoUpdate`). At most one per mount,
+and none while this tab started one in the last `AUTO_UPDATE_THROTTLE_MS` (two minutes,
+`claimAutoUpdate` over `sessionStorage`; with storage blocked, one per page load). While it
+runs there is no button, only a `role="status"` line; a failure shows the manual button with
+the usual failure text, and the retry is a forced rebuild.
 
 **`InspectorButton`** (client, `shared/Inspector.tsx`) — the 18px ⓘ (44px hit area) or text
 button that opens a labelled dialog with `rows` (`{label, value, strong?}`) and explanatory

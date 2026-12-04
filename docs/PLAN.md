@@ -95,6 +95,7 @@ an unlocked script, never by an operator alone.
 | WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
 | WP25 | Installable app: manifest and icons, no service worker | deployed 2026-12-04; the install itself on each device is still to check |
 | WP26 | An instrument is a trading line (ISIN and currency, contract id within a broker); a shared ticker follows the user's own ledger | done 2026-12-04 |
+| WP27 | The valuation updates by itself when an analytics page opens on an out-of-date build | done 2026-12-04 |
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | planned |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | planned |
 
@@ -1749,6 +1750,40 @@ for row.
 - A user who rolls back every row they had on a shared ticker's instrument and imports the
   ticker-only file again is asked for the ISIN.
 
+
+## WP27: the valuation updates when the app is opened (done 2026-12-04)
+
+The owner asked that opening the app bring the figures up to date without a click. The daily
+cron writes shared closes but cannot rebuild a user's valuation, because it holds no user's key;
+so every morning, and after every new close, the analytics pages opened on the stale banner
+and waited for "Update now".
+
+- An analytics page (Overview, Performance, Diversification, Holdings, and a holding's page)
+  that opens on a stale valuation renders the stored figures at once and starts the rebuild
+  from the browser. The banner says that newer prices and ledger activity are being included
+  and which date the figures shown run to, and the page refreshes when the build is stored.
+  Signing in lands on Overview, so sign-in is covered. A user with transactions and no
+  valuation yet gets the first build the same way.
+- The automatic request asks for a rebuild only when the inputs changed
+  (`POST /api/analytics/recompute` with `{ "force": false }`), so a valuation another tab
+  already updated costs one fingerprint read. The manual buttons send no body and force the
+  rebuild as before; any other body is refused before anything is built.
+- No loops: one automatic attempt per page load, and none within two minutes of the tab's last
+  one, so moving between pages after an attempt ran or failed sends nothing. A failed or
+  held-off attempt leaves the manual button with the usual failure text. Nothing starts after a
+  failed build, while a build is running, on demo data, or where valuations are unavailable.
+- Nothing else changed: no background work, no new cron, and no market-data request on this
+  path (the rebuild reads stored prices only).
+
+**Checked.** Component tests: the automatic start on a stale valuation and on a not-built one
+with transactions; none after a failed build, while a build runs, when current, on demo data,
+for an empty ledger, or where valuations are unavailable; one attempt per page even when the
+build leaves the valuation stale; the per-tab throttle and a browser that blocks
+`sessionStorage`; a running build followed until it is stored; a failure falling back to the
+button, whose retry is forced. Route tests: no body, an empty body, `{}`, and `force: true`
+force the rebuild; `force: false` does not; a malformed, mistyped, over-long, non-JSON, or
+extra-field body is refused. The log canary drives the unforced request and two malformed
+bodies carrying canary values. Not checked in a browser or on the deployment.
 
 ## WP28: a user's own listing choice and the instrument review page (planned)
 

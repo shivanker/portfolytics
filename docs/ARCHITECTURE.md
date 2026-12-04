@@ -882,13 +882,31 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   ledger-changing scripts (corrections, Snowball import, Aviva statements, rollback,
   empty-account deletion)
   rebuild the same way after `--commit`, without the market-data backfill.
-- **Update now.** `POST /api/analytics/recompute` forces a rebuild inline and answers
-  `{ result: { status: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY", runId? }, valuation }`, where
-  `runId` is the stored build's id and `valuation` is what `GET /api/analytics/status` returns
-  (state, run id, build time, valuation date, latest price date; no job ids). `BUSY` means
-  another request's build holds the user's build lease; the client then polls the status route
-  until that build is stored. A failed build answers 500 without details, keeps the previous
-  build, and records the failure (the trust strip shows FAILED).
+- **Update now, and the automatic update.** `POST /api/analytics/recompute` rebuilds inline and
+  answers `{ result: { status: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY", runId? }, valuation }`,
+  where `runId` is the stored build's id and `valuation` is what `GET /api/analytics/status`
+  returns (state, run id, build time, valuation date, latest price date; no job ids). With no
+  body (the "Update now" and "Build valuation" buttons) the rebuild is forced. The body
+  `{ "force": false }` rebuilds only when the inputs' fingerprint differs from the stored
+  build's, so a valuation another tab or request already made current answers
+  `SKIPPED_UNCHANGED` after one fingerprint read; any other body is refused (400, or 415 when
+  it is not JSON) before anything is built. `BUSY` means another request's build holds the
+  user's build lease; the client then polls the status route until that build is stored. A
+  failed build answers 500 without details, keeps the previous build, and records the failure
+  (the trust strip shows FAILED).
+
+  The cron cannot rebuild anyone's valuation (it holds no user's key), so the browser starts
+  the rebuild: an analytics page that opens on a STALE valuation, or on NOT_BUILT while the
+  ledger has transactions, renders the stored figures at once and sends the unforced request
+  from the client (`useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`),
+  says in its notice that newer prices and ledger activity are being included and which date
+  the figures shown run to, and refreshes the page when the build is stored. It reads stored
+  prices only, never fetches market data, and is never started on FAILED, UPDATING, or CURRENT,
+  on demo data, or where valuations are unavailable. Each page load makes at most one automatic
+  attempt, and a tab makes none within two minutes of its last (`sessionStorage`; a browser that
+  blocks it is limited to one per page load), so a build that leaves the valuation stale again
+  (the cron writing closes meanwhile) starts no loop. When an automatic attempt fails, or is
+  held off, the page offers the manual button with the same failure text as before.
 - **Reconciliation** runs inline on demand (the Reconciliation page's button and
   `POST /api/reconciliation`). Nothing is scheduled. The newest 20 runs per user are kept.
 
@@ -978,8 +996,11 @@ point-in-time snapshot: a ledger change made during the download may show only i
 sections.
 
 A refresh that changes closes or FX, a new valuation date, a manual broker snapshot, or a
-settings change makes a valuation stale; pages then show the stale state with Update now. A
-user with no valuation sees "Build valuation".
+settings change makes a valuation stale; the next analytics page the user opens updates it by
+itself (see "Update now, and the automatic update" under "Inline Jobs And The Cron Route"),
+showing the stored figures until the new build is stored. A user with no valuation and some
+transactions gets a first build the same way; "Update now" and "Build valuation" remain for a
+failed or held-off attempt.
 
 ## Analytics
 

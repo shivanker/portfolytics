@@ -592,7 +592,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/analytics/services/`: the only entry point pages use to read analytics.
   `load.ts` holds the in-memory readers over the snapshot and the ledger; `memo.ts` and
   `request.ts` the per-request memoisation (no cross-request cache); `recompute.ts` is the
-  inline Update-now rebuild.
+  inline rebuild behind Update now (forced) and the automatic update a page starts when it
+  opens on a stale or unbuilt valuation (`{ "force": false }`; the client side is
+  `useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`).
 - `src/lib/analytics/fixtures/demo.ts`: synthetic demo DTOs for development and component
   tests.
 - `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)
