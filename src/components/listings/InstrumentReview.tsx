@@ -266,7 +266,14 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
   const visible = filterRows(data.rows, filter, search, open ? new Set([...keep, open.token]) : keep);
   const searching = search.trim() !== "";
   const filterOptions = REVIEW_FILTERS.map((value) => ({ value, label: `${FILTER_WORD[value]} (${formatCount(tabs[value])})` }));
-  const listCountText = searching ? `${formatCount(visible.length)} of ${plural(data.rows.length, "instrument")}` : plural(visible.length, "instrument");
+  // Under "Want a look" a row the user just settled stays in view; the count says so, so that it
+  // never contradicts the filter's own number.
+  const settled = filter === "attention" ? visible.filter((row) => !row.attention).length : 0;
+  const listed = visible.length - settled;
+  const settledText = settled > 0 ? `, plus ${formatCount(settled)} that no longer ${settled === 1 ? "wants" : "want"} a look` : "";
+  const listCountText = `${searching ? `${formatCount(listed)} of ${plural(data.rows.length, "instrument")}` : plural(listed, "instrument")}${settledText}`;
+  // Instruments the user holds that matching has not reached yet: nothing is known about them.
+  const pendingHeld = data.rows.filter((row) => row.state === "PENDING" && row.held).length;
 
   return (
     <>
@@ -300,9 +307,13 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
 
       <div className="mt-3 grid gap-1 text-compact">
         {counts.attention === 0 && page.marketDataEnabled ? (
-          <p className="m-0 text-gain-ink">
-            <span aria-hidden="true">✓ </span>Nothing wants a look. Every instrument you hold is priced from a listing your trades agree with, or as you chose.
-          </p>
+          pendingHeld > 0 ? (
+            <p className="m-0 text-muted">Nothing wants a look so far.</p>
+          ) : (
+            <p className="m-0 text-gain-ink">
+              <span aria-hidden="true">✓ </span>Nothing wants a look. Every instrument you hold is priced from a listing your trades agree with, or as you chose.
+            </p>
+          )
         ) : null}
         {counts.pending > 0 ? (
           <p className="m-0 text-muted">
@@ -355,14 +366,16 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
               </EmptyState>
             ) : filter === "attention" ? (
               <EmptyState
-                title="Nothing wants a look"
+                title={pendingHeld > 0 ? "Nothing wants a look so far" : "Nothing wants a look"}
                 actions={
                   <button type="button" className="btn" onClick={() => setFilter("open")}>
                     Show open positions
                   </button>
                 }
               >
-                Every instrument you hold is priced from a listing your trades agree with, or as you chose.
+                {pendingHeld > 0
+                  ? `Nothing so far: ${plural(pendingHeld, "instrument you hold is", "instruments you hold are")} still being matched.`
+                  : "Every instrument you hold is priced from a listing your trades agree with, or as you chose."}
               </EmptyState>
             ) : (
               <EmptyState>{filter === "closed" ? "No closed positions." : filter === "open" ? "No open positions." : "No instruments."}</EmptyState>

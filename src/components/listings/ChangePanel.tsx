@@ -82,6 +82,9 @@ export function ChangePanel({
   const lookupId = useId();
   const ackId = useId();
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  /** The control an action started from, to give focus back to when the action ends. */
+  const startedFrom = useRef<HTMLElement | null>(null);
   const alternatives = mergeAlternatives(row, extra);
   const [selection, setSelection] = useState<Selection | null>(() => initialSelection(row, alternatives));
   const [acknowledged, setAcknowledged] = useState(false);
@@ -97,6 +100,20 @@ export function ChangePanel({
     headingRef.current?.focus();
   }, []);
 
+  // A control is disabled while its request runs, and a browser drops focus from a disabled
+  // control to the document, where Escape no longer reaches the panel. When the action ends,
+  // focus goes back to the control it started from, or to the heading if that control is gone.
+  useEffect(() => {
+    if (busy !== null) return;
+    const from = startedFrom.current;
+    startedFrom.current = null;
+    // Only when focus was dropped: a user who moved it elsewhere meanwhile keeps it there.
+    const active = document.activeElement;
+    if (!from || !panelRef.current || (active !== null && active !== document.body)) return;
+    if (from.isConnected && !from.matches(":disabled")) from.focus();
+    else headingRef.current?.focus();
+  }, [busy]);
+
   const currentEvidence = row.listing ? (overrides[row.listing.symbol] ?? row.evidence) : null;
   const evidenceOfAlternative = (alternative: ListingAlternative) => overrides[alternative.symbol] ?? alternative.evidence;
   const selectedAlternative = selection?.kind === "alternative" ? alternatives.find((alternative) => alternative.symbol === selection.symbol) ?? null : null;
@@ -109,6 +126,8 @@ export function ChangePanel({
   }
 
   async function run<T>(action: string, progress: string, request: () => Promise<{ ok: true; data: T } | ListingFailure>): Promise<T | null> {
+    const focused = document.activeElement;
+    startedFrom.current = focused instanceof HTMLElement && panelRef.current?.contains(focused) ? focused : null;
     setBusy(progress);
     setBusyAction(action);
     onBusy(progress);
@@ -253,7 +272,7 @@ export function ChangePanel({
   const radioName = `listing-${panelId}`;
 
   return (
-    <div id={panelId} role="group" aria-labelledby={headingId} aria-busy={busy !== null} onKeyDown={onKeyDown} className="whitespace-normal rounded-md border border-wash-line bg-wash p-4 text-left max-sm:p-3">
+    <div id={panelId} ref={panelRef} role="group" aria-labelledby={headingId} aria-busy={busy !== null} onKeyDown={onKeyDown} className="whitespace-normal rounded-md border border-wash-line bg-wash p-4 text-left max-sm:p-3">
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
         <h3 id={headingId} ref={headingRef} tabIndex={-1} className="text-[15px] font-heavy tracking-[-0.012em] focus:outline-none focus-visible:ring-2 focus-visible:ring-teal">
           Choose how {name} is priced
