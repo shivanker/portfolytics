@@ -8,6 +8,7 @@ import { AccountType, ImportBatchStatus, PrismaClient, RawPayloadKind, Transacti
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { LoaderCommitRefused, planLoaderBatches, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
 import { commitImportBatch, commitImportBatches, CommitRefused, createImportPreview, discardStagedImportBatch, rollbackImportBatch } from "@/lib/ledger/ingestion";
+import { resolveInstrument } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
@@ -148,6 +149,38 @@ describe.sequential("strict commits", () => {
 
     const [done] = await commitImportBatches(prisma, vault, [first.id], { expect: "ALL_NEW" });
     expect(done).toMatchObject({ status: ImportBatchStatus.COMMITTED, insertedCount: 1 });
+  });
+});
+
+describe.sequential("several batches in one commit and the catalogue's ties", () => {
+  it("never settles a tie in one file by a row another file of the same commit has just written", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "strict-lines@example.com" });
+    const isin = "XS0ZZGROUP16";
+    const conid = (value: string) => [{ source: "ibkr", aliasType: "conid", aliasValue: value }];
+    // Two lines of one ISIN that trade in dollars, the older first.
+    const older = await prisma.$transaction(async (tx) => (await resolveInstrument(tx, { symbol: "GRPA", name: "Synthetic Group Fund", isin, currency: "USD", aliases: conid("940001") }))!.id);
+    const newer = await prisma.$transaction(async (tx) => (await resolveInstrument(tx, { symbol: "GRPB", name: "Synthetic Group Fund", isin, currency: "USD", aliases: conid("940002") }))!.id);
+    const buy = (externalId: string, instrument: CanonicalTransaction["instrument"]): CanonicalTransaction => ({
+      source: TransactionSource.CSV,
+      account: ACCOUNT,
+      type: TransactionType.BUY,
+      tradeDate: new Date(Date.UTC(2024, 0, 2, 12)),
+      currency: "USD",
+      amount: "-10",
+      quantity: "1",
+      price: "10",
+      externalId,
+      instrument
+    });
+    // The first file buys the newer line by its contract id; the second names the security by its ISIN alone.
+    const first = await stage(vault, [buy("named", { symbol: "GRPB", name: "Synthetic Group Fund", isin, currency: "USD", aliases: conid("940002") })], "first.csv");
+    const second = await stage(vault, [buy("by-isin", { name: "Synthetic Group Fund", isin, currency: "USD" })], "second.csv");
+    await commitImportBatches(prisma, vault, [first.id, second.id], { expect: "ALL_NEW" });
+
+    // As the second file would be read on its own before the first: the older line, not the one the first file bought.
+    const stored = new Map((await listLedger(prisma, vault)).map((tx) => [tx.externalId, tx.instrumentId]));
+    expect(stored.get("named")).toBe(newer);
+    expect(stored.get("by-isin")).toBe(older);
   });
 });
 

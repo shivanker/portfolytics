@@ -67,10 +67,12 @@ async function commitElsewhere(vault: VaultContext, account: typeof ACCOUNT, ins
       {
         source: TransactionSource.CSV,
         account,
-        type: instrument ? TransactionType.DIVIDEND : TransactionType.INTEREST,
+        // A purchase when it names an instrument: a trade states the currency its line trades in.
+        type: instrument ? TransactionType.BUY : TransactionType.INTEREST,
         tradeDate: new Date("2024-01-15T12:00:00Z"),
         currency: "GBP",
-        amount: "1.00",
+        amount: instrument ? "-1.00" : "1.00",
+        ...(instrument ? { quantity: "1", price: "1.00" } : {}),
         externalId: `elsewhere:${Math.random()}`,
         ...(instrument ? { instrument } : {})
       }
@@ -140,7 +142,7 @@ describe.sequential("correction files through the vault", () => {
     expect(racing.fired).toBe(1);
     expect(refusal).toBeInstanceOf(LoaderCommitRefused);
     expect((refusal as LoaderCommitRefused).problems).toEqual([expect.stringMatching(/^correction:arrival:1: instrument SYNA /)]);
-    expect((await listLedger(prisma, vault)).map((tx) => tx.type)).toEqual([TransactionType.DIVIDEND]);
+    expect((await listLedger(prisma, vault)).map((tx) => tx.type)).toEqual([TransactionType.BUY]);
   });
 
   it("refuses an account that does not exist, before anything is stored", async () => {

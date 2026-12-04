@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { concentration } from "@/lib/analytics/math/concentration";
+import { concentration, mergeLinesOfSecurities } from "@/lib/analytics/math/concentration";
 import { D } from "@/lib/decimal";
 
 describe("concentration", () => {
@@ -37,5 +37,27 @@ describe("concentration", () => {
   it("one holding gives effective count 1 even with cash; cash only gives null", () => {
     expect(concentration({ instruments: [instruments[0]], cashValue: D(100), threshold: 0.1 }).effectiveN).toBe(1);
     expect(concentration({ instruments: [], cashValue: D(100), threshold: 0.1 }).effectiveN).toBeNull();
+  });
+});
+
+describe("mergeLinesOfSecurities", () => {
+  it("adds the trading lines of one ISIN together under the larger line, and leaves the rest alone", () => {
+    const merged = mergeLinesOfSecurities([
+      { instrumentId: "dollar", value: D(300), isin: "IE0000WPLN05", accountIds: ["x"] },
+      { instrumentId: "sterling", value: D(700), isin: "ie0000wpln05", accountIds: ["y", "x"] },
+      { instrumentId: "other", value: D(500), isin: "US0000WPXA04", accountIds: ["x"] },
+      { instrumentId: "ticker-only-1", value: D(50), isin: null, accountIds: ["x"] },
+      { instrumentId: "ticker-only-2", value: D(50), isin: null, accountIds: ["y"] }
+    ]);
+    expect(merged.map((m) => [m.instrumentId, m.value.toFixed(), [...m.accountIds].sort(), m.lineIds])).toEqual([
+      ["sterling", "1000", ["x", "y"], ["dollar", "sterling"]],
+      ["other", "500", ["x"], ["other"]],
+      ["ticker-only-1", "50", ["x"], ["ticker-only-1"]],
+      ["ticker-only-2", "50", ["y"], ["ticker-only-2"]]
+    ]);
+    // Two lines of 30% and 70% of a security are one holding of the whole, so one security is the top holding.
+    const result = concentration({ instruments: merged.map((m) => ({ instrumentId: m.instrumentId, value: m.value, isStock: false })), cashValue: D(0), threshold: 0.6 });
+    expect(result.top1).toBe(0.625);
+    expect(result.overThreshold).toEqual([{ instrumentId: "sterling", weight: 0.625 }]);
   });
 });

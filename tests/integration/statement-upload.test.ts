@@ -44,7 +44,7 @@ const GENERIC = fixture("generic-2025.csv");
 const T212_SMALL = fs.readFileSync(path.join(process.cwd(), "tests/fixtures/trading212.csv"), "utf8");
 const ACCOUNT_KEY = "ibkr:num:U9000001";
 const EMAIL_PREFIX = "statement-upload-";
-const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE", "ZZMIXED", "ZZOWNED"];
+const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE", "ZZMIXED", "ZZOWNED", "ZZLINEA", "ZZLINEB"];
 
 let vault: VaultContext;
 let userCounter = 0;
@@ -445,7 +445,7 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     await commit(second, row("XS0ZZOWNED14", "B-1"), "Second");
     const [secondInstrument] = await instrumentsOf(second);
     expect(secondInstrument).not.toBe(firstInstrument);
-    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: "ZZOWNED" } })).toBe(1);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: { startsWith: "ZZOWNED|" } } })).toBe(1);
 
     // Each user's later ticker-only file goes where that user's ledger already is; a preview says the same.
     vault = first;
@@ -457,7 +457,7 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     expect(await instrumentsOf(second)).toEqual([secondInstrument]);
     // The ticker stays with its first holder, and nothing more was marked.
     expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol", aliasValue: "ZZOWNED" } })).toBe(1);
-    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: "ZZOWNED" } })).toBe(1);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: { startsWith: "ZZOWNED|" } } })).toBe(1);
 
     // A user who holds neither cannot say which is meant, and neither can one who holds both.
     const third = await freshUser();
@@ -467,6 +467,55 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     expect((await instrumentsOf(first)).sort()).toEqual([firstInstrument, secondInstrument].sort());
     await expect(commit(first, row(null, "A-4", "2025-04-03"), "First refused")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/ticker ZZOWNED .*needs its ISIN/) });
     expect(await instrumentsOf(first)).toHaveLength(2);
+    // The rows already stored are still the same rows: the first file again is a duplicate, not a conflict.
+    const firstRow = (await listLedger(prisma, first)).find((tx) => tx.tradeDate.toISOString().startsWith("2025-01-03"))!;
+    const replay = await upload(row(null, "A-1"), "first-replay.csv", { account: { mode: "existing", accountId: firstRow.accountId } });
+    expect(replay.counts).toMatchObject({ new: 0, duplicate: 1, conflict: 0 });
+    expect(await commitImportBatch(prisma, first, replay.id)).toMatchObject({ insertedCount: 0, duplicateCount: 1, conflictCount: 0 });
+  });
+
+  it("refuses the file that makes a ticker shared and names it alone, even from a user whose ledger already holds the ticker's instrument", async () => {
+    const header = "Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference";
+    // The user's ledger knows the share by its ticker alone.
+    await commitImportBatch(prisma, vault, (await upload([header, "2025-01-03,Buy,ZZMIXED,,2,10,20.00,GBP,H-1"].join("\n"), "held.csv", { account })).id);
+    const [held] = [...new Set((await listLedger(prisma, vault)).map((tx) => tx.instrumentId))];
+
+    // One file that names the ticker alone and also gives it to a second security: once committed
+    // the ledger would hold both, and the ticker-only rows could not be told apart again.
+    const mixed = [header, "2025-02-03,Buy,ZZMIXED,,1,10,10.00,GBP,H-2", "2025-02-04,Buy,ZZMIXED,XS0ZZMIXED20,1,10,10.00,GBP,H-3"].join("\n");
+    const preview = await upload(mixed, "mixed.csv", { account });
+    await expect(commitImportBatch(prisma, vault, preview.id)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/ticker ZZMIXED .*needs its ISIN/) });
+    expect((await listLedger(prisma, vault)).map((tx) => tx.instrumentId)).toEqual([held]);
+    expect(await prisma.instrument.count({ where: { symbol: "ZZMIXED" } })).toBe(1);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: { startsWith: "ZZMIXED" } } })).toBe(0);
+
+    // The two apart are fine: the second security by its ISIN, and then the ticker alone is refused.
+    await commitImportBatch(prisma, vault, (await upload([header, "2025-02-04,Buy,ZZMIXED,XS0ZZMIXED20,1,10,10.00,GBP,H-3"].join("\n"), "second.csv", { account })).id);
+    expect(new Set((await listLedger(prisma, vault)).map((tx) => tx.instrumentId)).size).toBe(2);
+  });
+
+  it("puts a dividend that comes before its line's first trade in the file on that line, not on another line of the ISIN", async () => {
+    const header = "Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference";
+    // Another user's ledger holds the dollar line of the security.
+    await commitImportBatch(prisma, vault, (await upload([header, "2025-01-03,Buy,ZZLINEB,XS0ZZLINES18,1,10,10.00,USD,L-1"].join("\n"), "dollar.csv", { account })).id);
+    const [dollarLine] = (await listLedger(prisma, vault)).map((tx) => tx.instrumentId);
+
+    // This user's file: a distribution paid in dollars, then the purchase that says the line trades in pounds.
+    vault = await freshUser();
+    const file = [header, "2025-02-03,Dividend,ZZLINEA,XS0ZZLINES18,,,1.00,USD,L-2", "2025-02-04,Buy,ZZLINEA,XS0ZZLINES18,1,10,10.00,GBP,L-3"].join("\n");
+    const committed = await commitImportBatch(prisma, vault, (await upload(file, "sterling.csv", { account })).id);
+    expect(committed).toMatchObject({ insertedCount: 2, conflictCount: 0 });
+    const lines = [...new Set((await listLedger(prisma, vault)).map((tx) => tx.instrumentId))];
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toBe(dollarLine);
+    expect(await prisma.instrument.findMany({ where: { isin: "XS0ZZLINES18" }, select: { symbol: true, currency: true }, orderBy: { symbol: "asc" } })).toEqual([
+      { symbol: "ZZLINEA", currency: "GBP" },
+      { symbol: "ZZLINEB", currency: "USD" }
+    ]);
+    // The same file again adds nothing.
+    const [{ accountId }] = await listLedger(prisma, vault);
+    const again = await upload(file, "sterling-again.csv", { account: { mode: "existing", accountId } });
+    expect(again.counts).toMatchObject({ new: 0, duplicate: 2, conflict: 0 });
   });
 });
 

@@ -380,7 +380,7 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     const second = ids.find((id) => id !== first)!;
     expect(await aliasesOf(first)).toEqual(["canonical/symbol/WPRU:NYSE", `ibkr/conid/${RU.first}`]);
     // The symbol stays with the first; the second carries the marker that the symbol names two instruments (review finding 1).
-    expect(await aliasesOf(second)).toEqual(["canonical/symbol-shared/WPRU:NYSE", `ibkr/conid/${RU.second}`]);
+    expect(await aliasesOf(second)).toEqual([`canonical/symbol-shared/WPRU:NYSE|${second}`, `ibkr/conid/${RU.second}`]);
     // Each contract id finds its own instrument again.
     await expect(findInstrumentByIdentity(prisma, reused)).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
     await expect(
@@ -401,7 +401,8 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     const held = { source: "trading212", aliasType: "symbol", aliasValue: "WPOT" };
     const note = [{ ...held, reason: "HELD_BY_ANOTHER_INSTRUMENT" }];
     const identity: InstrumentIdentity = { symbol: "WPOT", isin: XA.isin, aliases: [held] };
-    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [], unattached: note });
+    // The row states no currency, so it is the ISIN's one line by default: found, and nothing of it attached.
+    await expect(findInstrumentByIdentity(prisma, identity)).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [], tentative: true, unattached: note });
     const resolved = await prisma.$transaction((tx) => resolveInstrumentWithNotes(tx, identity));
     expect(resolved.instrument?.id).toBe(xa.id);
     expect(resolved.unattached).toEqual(note);
@@ -421,7 +422,7 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     expect(await aliasesOf(tickerOnly!.id)).not.toContain(`canonical/isin/${XA.isin}`);
 
     // A bare ticker another instrument holds is no conflict either, and is left off silently.
-    await expect(findInstrumentByIdentity(prisma, { symbol: "WPOT", isin: XA.isin })).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [] });
+    await expect(findInstrumentByIdentity(prisma, { symbol: "WPOT", isin: XA.isin })).resolves.toEqual({ status: "RESOLVED", instrumentId: xa.id, aliasesToAttach: [], tentative: true });
     // Another catalogue broker's own ticker for the same share resolves to it and is attached.
     await expect(
       findInstrumentByIdentity(prisma, { symbol: "WPXA", isin: XA.isin, aliases: [{ source: "schwab", aliasType: "symbol", aliasValue: "WPXA" }] })
@@ -471,6 +472,34 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
     // A ticker no other instrument claims still resolves alone.
     await importT212(t212(XA.isin, XA.symbol, "WP22 Synthetic Corp", "wp22-xa"));
     await expect(findInstrumentByIdentity(prisma, { symbol: XA.symbol, aliases: [{ ...held, aliasValue: XA.symbol }] })).resolves.toMatchObject({ status: "RESOLVED" });
+  });
+
+  it("remembers every instrument a ticker was left off, and resolves the ticker alone for a user who holds any one of them", async () => {
+    const make = (isin: string, label: string) => prisma.$transaction(async (tx) => (await resolveInstrument(tx, { symbol: "WPOT", isin, name: `WP22 ${label} Corp` }))!.id);
+    const first = await make(RT.isin, "First");
+    const second = await make(AB.isin, "Second");
+    const third = await make(XA.isin, "Third");
+    expect(new Set([first, second, third]).size).toBe(3);
+    // The ticker stays with its first holder; each later instrument carries its own marker.
+    expect(await aliasesOf(first)).toContain("canonical/symbol/WPOT");
+    expect(await aliasesOf(second)).toContain(`canonical/symbol-shared/WPOT|${second}`);
+    expect(await aliasesOf(third)).toContain(`canonical/symbol-shared/WPOT|${third}`);
+
+    const alone: InstrumentIdentity = { symbol: "WPOT" };
+    const holding = (...held: string[]) => ({ own: async (ids: string[]) => new Set(ids.filter((id) => held.includes(id))) });
+    for (const mine of [first, second, third]) {
+      await expect(findInstrumentByIdentity(prisma, alone, holding(mine))).resolves.toMatchObject({ status: "RESOLVED", instrumentId: mine, aliasesToAttach: [], tentative: true });
+    }
+    // A user who holds none of them, or more than one, is asked for the ISIN; all three are named.
+    for (const options of [undefined, holding(), holding(second, third)]) {
+      const lookup = await findInstrumentByIdentity(prisma, alone, options);
+      expect(lookup).toMatchObject({ status: "AMBIGUOUS", sharedTicker: "WPOT" });
+      expect(lookup.status === "AMBIGUOUS" && [...lookup.instrumentIds].sort()).toEqual([first, second, third].sort());
+    }
+    // Resolving it for the third's holder writes nothing: the ticker and the markers stay as they were.
+    await expect(prisma.$transaction(async (tx) => (await resolveInstrument(tx, alone, holding(third)))!.id)).resolves.toBe(third);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol", aliasValue: "WPOT" } })).toBe(1);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: { startsWith: "WPOT|" } } })).toBe(2);
   });
 
   it("makes a new instrument for an unknown ISIN or contract id whose broker ticker another holds, and finds it again on a replay", async () => {
@@ -639,6 +668,73 @@ describe.sequential("one ISIN, several trading lines", () => {
     expect([dollar, sterling, second]).not.toContain(euro);
     await expect(byIsin({ currency: "EUR" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: euro });
     expect(await instrumentsWithIsin(LN.isin)).toHaveLength(4);
+  });
+
+  it("refuses a listing's identifier that a sibling line holds, and never copies it onto a second line", async () => {
+    const dollar = await resolve({ ...usdLine, figi: XA.figi });
+    const sterling = await resolve(gbpLine);
+    // The sterling line's contract id with the dollar line's FIGI: the two disagree about the line.
+    await expect(findInstrumentByIdentity(prisma, { ...gbpLine, figi: XA.figi })).resolves.toEqual({ status: "CONTRADICTORY", fields: ["figi"] });
+    // A contract id no line holds, with that FIGI: no new line is made to carry it a second time.
+    const third: InstrumentIdentity = { symbol: "WPLC", name, isin: LN.isin, exchange: "AEB", currency: "USD", figi: XA.figi, aliases: conid(LN.otherConid) };
+    await expect(findInstrumentByIdentity(prisma, third)).resolves.toEqual({ status: "CONTRADICTORY", fields: ["figi"] });
+    await expect(resolve(third)).rejects.toMatchObject({ status: 409 });
+    expect((await instrumentsWithIsin(LN.isin)).map((instrument) => instrument.id).sort()).toEqual([dollar, sterling].sort());
+    // Without a contract id, the FIGI names its line whatever currency the row states.
+    await expect(findInstrumentByIdentity(prisma, { isin: LN.isin, name, figi: XA.figi, currency: "GBP" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
+  });
+
+  it("lets only a trade say what a line trades in: a dividend that comes first makes a line of unknown currency, which the trade under its ticker then claims", async () => {
+    // A distribution of the sterling line, paid in dollars, before any trade of it is known.
+    const paid = await resolve({ symbol: "WPLB", name, isin: LN.isin, currency: "USD" }, { lineCurrency: null });
+    expect((await prisma.instrument.findUniqueOrThrow({ where: { id: paid } })).currency).toBeNull();
+    // A trade of another ticker in dollars is not that line: two tickers under one ISIN are two lines.
+    const dollar = await resolve({ symbol: "WPLA", name, isin: LN.isin, currency: "USD" });
+    expect(dollar).not.toBe(paid);
+    // The sterling line's own trade claims the line and states its currency.
+    await expect(resolve(penceRow)).resolves.toBe(paid);
+    expect((await prisma.instrument.findUniqueOrThrow({ where: { id: paid } })).currency).toBe("GBX");
+    // A later distribution of each line, whatever currency it is paid in, finds its line by the ticker.
+    await expect(resolve({ symbol: "WPLB", name, isin: LN.isin, currency: "USD" }, { lineCurrency: null })).resolves.toBe(paid);
+    await expect(resolve({ symbol: "WPLA", name, isin: LN.isin, currency: "GBP" }, { lineCurrency: null })).resolves.toBe(dollar);
+    expect(await instrumentsWithIsin(LN.isin)).toHaveLength(2);
+    expect((await prisma.instrument.findUniqueOrThrow({ where: { id: dollar } })).currency).toBe("USD");
+  });
+
+  it("never joins a stated currency to a line a broker holds under a contract id without one, and lets that broker's own row state it", async () => {
+    // The broker's line, from a statement that gave no currency for it.
+    const unstated = await resolve({ symbol: "WPLA", name, isin: LN.isin, exchange: "LSEETF", aliases: conid(LN.usdConid) });
+    expect((await prisma.instrument.findUniqueOrThrow({ where: { id: unstated } })).currency).toBeNull();
+    // Another broker's row in pence is not that line; it would have been, had unknown meant any.
+    const sterling = await resolve(penceRow);
+    expect(sterling).not.toBe(unstated);
+    // The broker's own later row finds the line by its contract id and states what it trades in.
+    await expect(resolve(usdLine)).resolves.toBe(unstated);
+    expect((await prisma.instrument.findUniqueOrThrow({ where: { id: unstated } })).currency).toBe("USD");
+    // Every earlier row still finds the line it was stored on.
+    await expect(resolve(penceRow)).resolves.toBe(sterling);
+    expect(await instrumentsWithIsin(LN.isin)).toHaveLength(2);
+  });
+
+  it("writes nothing to the catalogue for a line chosen by the user's own ledger, by default, or by age", async () => {
+    const dollar = await resolve(usdLine);
+    const second = await resolve({ symbol: "WPLC", name, isin: LN.isin, exchange: "AEB", currency: "USD", aliases: conid(LN.otherConid) });
+    const schwab = { source: "schwab", aliasType: "symbol", aliasValue: "WPLB" };
+    const row: InstrumentIdentity = { symbol: "WPLB", name, isin: LN.isin, currency: "USD", aliases: [schwab] };
+    const holding = (id: string) => ({ own: async (ids: string[]) => new Set(ids.filter((each) => each === id)) });
+    const before = { dollar: await aliasesOf(dollar), second: await aliasesOf(second) };
+
+    // Chosen by what this user holds: another user's lookup must not find the line by this row's ticker afterwards.
+    await expect(findInstrumentByIdentity(prisma, row, holding(second))).resolves.toEqual({ status: "RESOLVED", instrumentId: second, aliasesToAttach: [], tentative: true });
+    await expect(resolve(row, holding(second))).resolves.toBe(second);
+    // Chosen by age.
+    await expect(resolve(row)).resolves.toBe(dollar);
+    expect({ dollar: await aliasesOf(dollar), second: await aliasesOf(second) }).toEqual(before);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", instrumentId: { in: [dollar, second] } } })).toBe(0);
+    // The single line, for a row that states no currency: found, and nothing of the row attached.
+    const sterling = await resolve(gbpLine);
+    await prisma.instrument.deleteMany({ where: { id: { in: [dollar, second] } } });
+    await expect(findInstrumentByIdentity(prisma, { symbol: "WPLA", name, isin: LN.isin, aliases: [{ ...schwab, aliasValue: "WPLA" }] })).resolves.toEqual({ status: "RESOLVED", instrumentId: sterling, aliasesToAttach: [], tentative: true });
   });
 
   it("still refuses a contract id that names an instrument which is no line of the ISIN", async () => {
