@@ -65,8 +65,12 @@ export function tabCounts(rows: readonly InstrumentReviewRow[]): Record<ReviewFi
 
 type Counts = InstrumentReviewPage["counts"];
 
-/** One row's contribution to the page's counts (each row counts once, in its state). */
+/**
+ * One row's contribution to the page's counts: an instrument the user holds counts once, in its
+ * state; a closed position counts nowhere, as on the server (`countRows`).
+ */
 function contribution(row: InstrumentReviewRow): Counts {
+  if (!row.held) return { total: 0, attention: 0, matched: 0, chosen: 0, noMarketPrice: 0, pending: 0 };
   return {
     total: 1,
     attention: row.attention ? 1 : 0,

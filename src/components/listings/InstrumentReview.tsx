@@ -149,6 +149,8 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
         }
         addAlternatives(token, result.data.alternatives);
         replaceRow(result.data.row);
+        // A suggestion that passed now prices the instrument; the stored valuation predates it.
+        if (result.data.published) setStale(true);
         if (result.data.answer === "UNAVAILABLE" && result.data.unavailableReason !== "no_time") break;
       }
       if (alive.current) setAutoSuggesting(0);
@@ -273,7 +275,7 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
   const settledText = settled > 0 ? `, plus ${formatCount(settled)} that no longer ${settled === 1 ? "wants" : "want"} a look` : "";
   const listCountText = `${searching ? `${formatCount(listed)} of ${plural(data.rows.length, "instrument")}` : plural(listed, "instrument")}${settledText}`;
   // Instruments the user holds that matching has not reached yet: nothing is known about them.
-  const pendingHeld = data.rows.filter((row) => row.state === "PENDING" && row.held).length;
+  const pendingHeld = counts.pending;
 
   return (
     <>

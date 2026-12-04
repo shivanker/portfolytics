@@ -46,6 +46,18 @@ function initialSelection(row: InstrumentReviewRow, alternatives: readonly Listi
 }
 
 /**
+ * What is picked, read against the row as it is now. The panel outlives a reload of its row, and
+ * the reload can make the picked alternative the listing in use (another window chose it), drop
+ * it, or drop the listing in use; a pick that names nothing on the page is no pick.
+ */
+function reconcileSelection(picked: Selection | null, row: InstrumentReviewRow, alternatives: readonly ListingAlternative[]): Selection | null {
+  if (picked?.kind === "current") return row.listing ? picked : null;
+  if (picked?.kind !== "alternative") return picked;
+  if (alternatives.some((alternative) => alternative.symbol === picked.symbol)) return picked;
+  return row.listing?.symbol === picked.symbol ? { kind: "current" } : null;
+}
+
+/**
  * The change panel of one instrument (docs/PLAN.md WP28 "The page"): the current listing and its
  * alternatives with their evidence, a lookup by ticker or ISIN, suggestions when enabled, "No
  * market price", and save. A listing the user's trades disagree with needs the acknowledgement
@@ -86,7 +98,10 @@ export function ChangePanel({
   /** The control an action started from, to give focus back to when the action ends. */
   const startedFrom = useRef<HTMLElement | null>(null);
   const alternatives = mergeAlternatives(row, extra);
-  const [selection, setSelection] = useState<Selection | null>(() => initialSelection(row, alternatives));
+  const [picked, setSelection] = useState<Selection | null>(() => initialSelection(row, alternatives));
+  // A reloaded row (after a conflict) can move what was picked: the alternative may now be the
+  // listing in use, or be gone, and the listing in use may be gone.
+  const selection = reconcileSelection(picked, row, alternatives);
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -240,7 +255,8 @@ export function ChangePanel({
     const answer = await run<SuggestListingsResponse>("suggest", "Asking for suggested listings…", () => listingRequest("/api/listings/suggest", "POST", { instrumentToken: row.instrumentToken }));
     if (!answer) return;
     onAlternatives(answer.alternatives);
-    onRowChanged(answer.row, null, null);
+    // A suggestion that passed now prices the instrument; the stored valuation predates it.
+    onRowChanged(answer.row, answer.published ? true : null, null);
     if (answer.answer === "UNAVAILABLE") {
       setMessage({ kind: "error", text: UNAVAILABLE_TEXT[answer.unavailableReason ?? "error"] });
     } else if (answer.answer === "NONE" || answer.alternatives.length === 0) {
