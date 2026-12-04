@@ -571,6 +571,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `maxDuration` to the Hobby limits and the code's own budgets.
 - `vercel.json`: the build command, the function region, and the daily cron. Each heavy route
   sets `export const maxDuration` itself.
+- `.github/workflows/`: `ci.yml` (typecheck, lint, unit tests, build, and the Postgres suite on
+  every push to `main` and every pull request) and `deploy.yml` (production deployment of a
+  commit of `main` that passed CI, started by hand or by a `deploy-*` tag only;
+  `docs/DEPLOYMENT.md` "Deploying from GitHub Actions"). `deploy.yml` names CI's two jobs, so
+  rename them in both files.
 - `src/app/manifest.ts`: the web app manifest that makes the app installable (its own window
   and icon; no service worker and nothing kept on the device, which a test in
   `src/components/__tests__/app-icon.test.ts` holds). `src/lib/ui/app-icons.ts` lists the PNG

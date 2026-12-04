@@ -913,9 +913,10 @@ section 5 checks on production, with the owner's own account:
 - **Git integration** is not connected, so deployments are made from the command line. It
   cannot be connected as things stand, public repository or not: Vercel connects a repository
   owned by a personal GitHub account only for that account's owner, never for a collaborator,
-  and the hosting account is a collaborator. Pushing to GitHub therefore deploys nothing; ways
-  round it (a deploy workflow in GitHub Actions with a Vercel token, or the repository and the
-  hosting account having one owner) are the owner's choice.
+  and the hosting account is a collaborator. Pushing to GitHub therefore deploys nothing. At the
+  owner's choice (2026-12-04) a Deploy workflow in GitHub Actions deploys a commit of `main` that
+  passed CI when it is started by hand or by a `deploy-*` tag, never on a push
+  (`docs/DEPLOYMENT.md` "Deploying from GitHub Actions").
 - Each migration since has been additive and applied in the build of the deployment that
   carried it.
 

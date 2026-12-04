@@ -52,10 +52,12 @@ them before step 4.
   changed later [docs: https://neon.com/docs/introduction/regions].
 - **Domain.** Either the `<project>.vercel.app` address Vercel gives the project, or your own
   domain (step 4.8).
-- **How deployments reach Vercel.** Either push a Git repository connected to the project (a
-  private GitHub, GitLab, or Bitbucket repository; this repository has no remote today), or
-  deploy from your machine with the Vercel CLI (`vercel deploy` for a preview, `vercel deploy
-  --prod` for production). Neon's automatic branch per preview is driven by Git branches
+- **How deployments reach Vercel.** Either push a Git repository connected to the project, or
+  deploy with the Vercel CLI (`vercel deploy` for a preview, `vercel deploy --prod` for
+  production), from your machine or from the repository's Deploy workflow ("Deploying from
+  GitHub Actions" in section 3). Vercel connects a repository on a personal GitHub account only
+  for that account's owner; when the Vercel account is someone else's, use the CLI or the
+  workflow. Neon's automatic branch per preview is driven by Git branches
   [docs: https://neon.com/docs/guides/vercel-managed-integration]. With CLI deployments, use the
   manual preview database in section 12.
 
@@ -247,6 +249,37 @@ stated currency the same way, so a row found here can also be an admin's decisio
 link. The refresh clears it like the others and resolution does not touch a manual link: note
 each such row's instrument and currency before deploying, and state the currency again
 afterwards. The project's own deployment had no such row when it moved past that build.
+
+### Deploying from GitHub Actions
+
+`.github/workflows/deploy.yml` deploys one commit of `main` to production with the Vercel CLI.
+It is for a project whose repository is not connected to Vercel. It never runs on a push to a
+branch, so a commit reaches production only when someone with write access asks:
+
+- **Actions → Deploy → Run workflow**, on `main`; or
+- push a tag named `deploy-<anything>` on the commit: `git tag deploy-<name> <commit>` and
+  `git push origin deploy-<name>`.
+
+It refuses a commit that is not on `main`, and one on which the CI workflow's two jobs have not
+passed. CI runs for the newest commit of each push to `main`, so deploy a commit that was the
+tip of a push. Vercel then builds the commit as it builds any deployment: the migration step
+above runs, and a failed build leaves the previous deployment serving. One deployment runs at a
+time.
+
+It needs three repository secrets (**Settings → Secrets and variables → Actions**, or
+`gh secret set <name>`):
+
+| Secret | Value |
+|---|---|
+| `VERCEL_TOKEN` | A token of the Vercel account that owns the project: **Account Settings → Tokens**, scoped to the project's team, with an expiry you note. The CLI's own sign-in cannot create one. |
+| `VERCEL_ORG_ID` | `orgId` in `.vercel/project.json` after `vercel link`. |
+| `VERCEL_PROJECT_ID` | `projectId` in the same file. |
+
+The token can deploy to the team and read its projects' environment variables, so treat it as
+you treat `AUTH_SECRET`; revoke it under **Account Settings → Tokens** and set a new one when it
+expires or leaks. A pull request from a fork cannot start the workflow and is never given the
+secrets. The workflow's log is public when the repository is: it prints the CLI's output with
+every address removed and never the build log, which stays in the Vercel dashboard.
 
 ### Function durations
 
