@@ -24,6 +24,7 @@ import type {
 } from "@/lib/market-data/providers/types";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { refreshMarketData } from "@/lib/market-data/refresh";
+import { REQUEST_TRANSACTION_OPTIONS, TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 import { MAX_SUGGESTED_CANDIDATES, resolveInstrumentLinks } from "@/lib/market-data/resolution";
 import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/market-data/suggestion-source";
 import { resolveInstrument } from "@/lib/ledger/instruments";
@@ -1964,6 +1965,44 @@ describe("market-data jobs", () => {
     expect(prices.calls).toEqual([]);
     expect(fx.calls).toEqual([]);
     expect(await prisma.instrumentMarketLink.count()).toBe(0);
+  });
+
+  it("bounds every transaction of a user's request by the request's limits, and the scheduled run's by the command line's", async () => {
+    const { prices, providers } = fakeProviders();
+    const { context } = await setupXyz(prices);
+    const seen: unknown[] = [];
+    const recording = new Proxy(prisma, {
+      get(target, property) {
+        if (property === "$transaction") {
+          return (operation: unknown, options?: unknown) => {
+            seen.push(options);
+            return (target.$transaction as (operation: unknown, options?: unknown) => Promise<unknown>)(operation, options);
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      }
+    });
+    // The backfill resolves XYZ (a publication), stores its history, and fills FX.
+    const backfill = await backfillNewInstruments({ prisma: recording, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context));
+    expect(backfill.status).toBe("COMPLETE");
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(seen.every((options) => options === REQUEST_TRANSACTION_OPTIONS)).toBe(true);
+
+    // A prepare step a day later re-reads what is due under the same limits.
+    seen.length = 0;
+    const second = await createInstrument({ symbol: "PREP", exchange: "NASDAQ" });
+    await trade(context, second.id, "2024-01-04", "BUY", "5", "100.2");
+    prices.set("PREP", xyzCloses());
+    await prepareMarketData({ prisma: recording, providers, now: () => NOW_1, clock: () => 0 }, await factsOf(context));
+    expect(seen.length).toBeGreaterThanOrEqual(1);
+    expect(seen.every((options) => options === REQUEST_TRANSACTION_OPTIONS)).toBe(true);
+
+    seen.length = 0;
+    const later = new Date("2024-01-11T23:00:00Z");
+    await runScheduledMarketData({ prisma: recording, providers, now: () => later, clock: () => 0 });
+    expect(seen.length).toBeGreaterThanOrEqual(1);
+    expect(seen.every((options) => options === TRANSACTION_OPTIONS)).toBe(true);
   });
 
   it("the post-import backfill resolves and backfills a new instrument, then has nothing to do", async () => {

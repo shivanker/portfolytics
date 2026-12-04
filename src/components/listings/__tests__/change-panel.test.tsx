@@ -308,7 +308,7 @@ describe("the change panel", () => {
     expect(within(panel()).getByRole("button", { name: "Choose a listing" })).toBeDisabled();
   });
 
-  it("shows the changes bar when a suggestion the user asked for was published for the instrument", async () => {
+  it("shows the changes bar when asking for suggestions left the valuation out of date", async () => {
     const matched: InstrumentReviewRow = {
       ...ROW_NO_LISTING,
       suggestible: false,
@@ -318,7 +318,8 @@ describe("the change panel", () => {
       reason: null,
       attention: false
     };
-    serve({ "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: true, alternatives: [], row: matched }) });
+    serve({ "POST /api/listings/suggest": () => json({ answer: "NONE", unavailableReason: null, published: false, valuationStale: true, alternatives: [], row: matched }) });
+    // An identifier provider's listing passed on the way and was published; the model was not needed.
     // Not suggestible, so the page asks nothing by itself.
     const rows = demoInstrumentReview.rows.map((row) => (row.instrumentToken === ROW_NO_LISTING.instrumentToken ? { ...row, suggestible: false } : row));
     show({ ...demoInstrumentReview, rows, suggestionsEnabled: true });

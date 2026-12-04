@@ -29,6 +29,8 @@ import {
   isinSearchFor,
   linkIsDue,
   MAX_CANDIDATES,
+  suggestionsLeftUnchecked,
+  suggestionsToTry,
   TRUSTED_SOURCES,
   type CandidateEvaluation,
   type CandidateMethod,
@@ -627,5 +629,28 @@ describe("market identifiers from the catalogue's canonical aliases", () => {
     expect(withCanonicalIdentifiers(instrument({}), [alias("isin", "US0000WPRT02")]).isin).toBeNull();
     const unchanged = instrument({ isin: ISIN });
     expect(withCanonicalIdentifiers(unchanged, [alias("isin", ISIN)])).toBe(unchanged);
+  });
+});
+
+describe("suggested listings a run fetches, and those left unchecked", () => {
+  it("fetches those no other source tried, each once, at most two, in the model's order", () => {
+    expect(suggestionsToTry([" SYNA.L ", "SYNB.DE", "SYNA.L", "SYNC.PA"], new Set())).toEqual(["SYNA.L", "SYNB.DE"]);
+    expect(suggestionsToTry(["SYNA.L", "SYNB.DE", "SYNC.PA"], new Set(["SYNA.L"]))).toEqual(["SYNB.DE", "SYNC.PA"]);
+    expect(suggestionsToTry(["not a ticker", ""], new Set())).toEqual([]);
+  });
+
+  it("says a suggestion is unchecked until a record of the model's method names it", () => {
+    const own = { symbol: "SYNA", method: "ledger_symbol" };
+    // The run that asked had no time left: only the identifier pass is on record.
+    expect(suggestionsLeftUnchecked(["SYNB.DE"], [own])).toBe(true);
+    expect(suggestionsLeftUnchecked(["SYNB.DE"], [])).toBe(true);
+    expect(suggestionsLeftUnchecked(["SYNB.DE"], [own, { symbol: "SYNB.DE", method: "model_suggestion" }])).toBe(false);
+    // One of two fetched before the time ran out.
+    expect(suggestionsLeftUnchecked(["SYNB.DE", "SYNC.PA"], [{ symbol: "SYNB.DE", method: "model_suggestion" }])).toBe(true);
+    // A third suggestion is never fetched by a run, and one another source tried needs no fetch.
+    const both = [{ symbol: "SYNB.DE", method: "model_suggestion" }, { symbol: "SYNC.PA", method: "model_suggestion" }];
+    expect(suggestionsLeftUnchecked(["SYNB.DE", "SYNC.PA", "SYND.MI"], both)).toBe(false);
+    expect(suggestionsLeftUnchecked(["SYNA"], [own])).toBe(false);
+    expect(suggestionsLeftUnchecked([], [own])).toBe(false);
   });
 });

@@ -161,7 +161,7 @@ describe("suggestions", () => {
   it("asks once by itself for rows that want suggestions, one at a time, and adds the answers", async () => {
     const suggested = alternative("QFRB", { exchange: "NasdaqGS", quoteCurrency: "USD", origin: "SUGGESTION", foundBy: "model suggestion", confidence: "high", evidence: passedEvidence(5, 5) });
     const fetchMock = routeFetch({
-      "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: false, row: { ...ROW_NO_LISTING, suggestible: false }, alternatives: [suggested] })
+      "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: false, valuationStale: false, row: { ...ROW_NO_LISTING, suggestible: false }, alternatives: [suggested] })
     });
     vi.stubGlobal("fetch", fetchMock);
     show({ ...demoInstrumentReview, suggestionsEnabled: true });
@@ -184,7 +184,7 @@ describe("a suggestion published while the page is open", () => {
       reason: null,
       attention: false
     };
-    vi.stubGlobal("fetch", routeFetch({ "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: true, row: matched, alternatives: [] }) }));
+    vi.stubGlobal("fetch", routeFetch({ "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: true, valuationStale: true, row: matched, alternatives: [] }) }));
     show({ ...demoInstrumentReview, suggestionsEnabled: true });
     expect(screen.queryByText("Your changes apply at the next valuation build.")).not.toBeInTheDocument();
     expect(await screen.findByText("Your changes apply at the next valuation build.")).toBeInTheDocument();
