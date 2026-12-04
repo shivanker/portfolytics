@@ -38,6 +38,14 @@ export const PREPARE_BUDGET_MS = 8_000;
 /** No new unit of provider work starts with less than this left (see `budget.ts`). */
 export const BUDGET_RESERVE_MS = 4_000;
 /**
+ * One listing check, choice, or lookup on the review page (WP28): the request holds until its
+ * fetch ends (nothing "pending" is stored), so the user waits at most about this long. A check or
+ * choice makes at most one chart request and one FX request; a lookup evaluates up to three.
+ */
+export const LISTING_REQUEST_BUDGET_MS = 30_000;
+/** One suggest request (WP29): the identifier providers, the model call, and its candidates' fetches. */
+export const LISTING_SUGGEST_BUDGET_MS = 45_000;
+/**
  * A scheduled run does not refetch a listing fetched this recently, so calling the cron
  * route again after a budget ran out continues with the listings still due.
  */

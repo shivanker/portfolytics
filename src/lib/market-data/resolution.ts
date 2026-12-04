@@ -18,6 +18,7 @@ import { D, type Decimal } from "@/lib/decimal";
 import { majorCurrency, minorDivisor, normalizeQuoteCurrency, resolveQuoteCurrency } from "@/lib/market-data/currency";
 import { exchangeSuffixCandidates, figiCandidates, listingsMatchingInstrument, ownListingInTradeCurrencyTest, ownListingTest, yahooSymbolForFigiListing } from "@/lib/market-data/exchanges";
 import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
+import type { SuggestionSource } from "@/lib/market-data/suggestion-source";
 import { BACKFILL_LEAD_DAYS, createEcbLookup, loadEcbRows, wellFormedFxRates, writeFxRates, type EcbLookup } from "@/lib/market-data/fx";
 import { instrumentNeeds, lowerInstrumentNeed } from "@/lib/market-data/needs";
 import { RateLimitedAbort } from "@/lib/market-data/http";
@@ -53,7 +54,37 @@ import {
   type ProcessedBars
 } from "@/lib/market-data/store";
 
-export type CandidateMethod = "ledger_symbol" | "exchange_suffix" | "openfigi_figi" | "openfigi_isin" | "yahoo_isin" | "manual";
+/**
+ * Where a candidate listing came from. `user_lookup` is a listing a user looked up or typed on the
+ * review page (WP28) and `model_suggestion` one a model proposed (WP29): like a search match, each
+ * is only a guess until a trade price confirms it (`TRUSTED_SOURCES`).
+ */
+export type CandidateMethod =
+  | "ledger_symbol"
+  | "exchange_suffix"
+  | "openfigi_figi"
+  | "openfigi_isin"
+  | "yahoo_isin"
+  | "manual"
+  | "user_lookup"
+  | "model_suggestion";
+
+/**
+ * The sources whose listing may be taken unverified, or preferred as the instrument's own listing
+ * (`chooseCandidate`): an identifier provider, the file's own ticker and its suffix rewrite, and an
+ * admin's manual link. The price provider's search, a user's lookup, and a model's suggestion name
+ * no ISIN, exchange, or share class the catalogue stated, so a listing only they gave wins only by
+ * passing the trades and agreeing most closely.
+ */
+export const TRUSTED_SOURCES: ReadonlySet<CandidateMethod> = new Set<CandidateMethod>(["openfigi_figi", "openfigi_isin", "ledger_symbol", "exchange_suffix", "manual"]);
+
+/** Whether some source that named the listing is trusted (`TRUSTED_SOURCES`). */
+export function hasTrustedSource(sources: readonly CandidateMethod[]): boolean {
+  return sources.some((source) => TRUSTED_SOURCES.has(source));
+}
+
+/** At most this many of a model's suggestions are fetched for one instrument (WP29). */
+export const MAX_SUGGESTED_CANDIDATES = 2;
 export type CandidateOutcome =
   | "passed"
   | "unverified"
@@ -222,6 +253,10 @@ type AcceptedEvaluation = Extract<CandidateEvaluation, { accepted: true }>;
  *   alone found is a guess until a trade price confirms it (the search answer names no ISIN,
  *   exchange, or share class), so it is never taken unverified: the link stays unresolved and
  *   is retried.
+ *
+ * "An identifier provider or the file's symbol" is `TRUSTED_SOURCES` (an admin's manual symbol
+ * too); a user's lookup (`user_lookup`) and a model's suggestion (`model_suggestion`) are treated
+ * as the search is: never taken unverified, never preferred as the own listing.
  */
 export function chooseCandidate(
   evaluations: CandidateEvaluation[],
@@ -229,7 +264,7 @@ export function chooseCandidate(
   isOwnInTradeCurrency?: (symbol: string) => boolean
 ): AcceptedEvaluation | null {
   const fromIdentifier = (evaluation: CandidateEvaluation) => evaluation.sources.some((source) => source === "openfigi_figi" || source === "openfigi_isin");
-  const notSearchOnly = (evaluation: CandidateEvaluation) => evaluation.sources.some((source) => source !== "yahoo_isin");
+  const notSearchOnly = (evaluation: CandidateEvaluation) => hasTrustedSource(evaluation.sources);
   const ownInTradeCurrency =
     isOwnInTradeCurrency !== undefined &&
     evaluations.some(
@@ -829,6 +864,13 @@ export type LinkResolutionResult = {
    */
   evaluated: { status: MarketLinkStatus; method: CandidateMethod; symbol: string; quoteCurrency: string; currencyInferred: boolean; priceCheck: PriceCheck } | null;
   providerHints: ProviderHints;
+  /**
+   * Every candidate this resolution fetched, in the order tried, with this user's check of it
+   * (request-only figures, never stored): the suggest route builds each suggestion's evidence from
+   * these without fetching it again. `failure` is null when the listing fetched and has a quote
+   * currency (its `priceCheck` then says whether it passed); `symbol` is the symbol requested.
+   */
+  evaluations: CandidateEvaluationSummary[];
   /** True when this resolution's decision was published to the link. */
   written: boolean;
   /**
@@ -839,6 +881,32 @@ export type LinkResolutionResult = {
    */
   publication: "published" | "kept" | "skipped" | "dry_run";
 };
+
+export type CandidateEvaluationSummary = {
+  symbol: string;
+  method: CandidateMethod;
+  priceCheck: PriceCheck | null;
+  failure: "not_found" | "no_currency" | "no_bars_in_range" | "error" | null;
+  quoteCurrency: string | null;
+};
+
+/** What a request may say about one evaluation (`LinkResolutionResult.evaluations`). */
+export function summarizeEvaluation(evaluation: CandidateEvaluation): CandidateEvaluationSummary {
+  const base = { symbol: evaluation.record.symbol, method: evaluation.record.method, priceCheck: evaluation.priceCheck };
+  if (evaluation.accepted) return { ...base, failure: null, quoteCurrency: evaluation.quoteCurrency };
+  const quoteCurrency = evaluation.fetched?.quoteCurrency ?? null;
+  switch (evaluation.failure) {
+    case "not_found":
+      return { ...base, failure: "not_found", quoteCurrency };
+    case "transient":
+    case "error":
+      return { ...base, failure: "error", quoteCurrency };
+    case "data":
+      return { ...base, failure: evaluation.record.outcome === "no_currency" ? "no_currency" : "no_bars_in_range", quoteCurrency };
+    case "price_check":
+      return { ...base, failure: null, quoteCurrency };
+  }
+}
 
 export type LinkResolutionReport = {
   considered: number;
@@ -962,6 +1030,14 @@ export async function resolveInstrumentLinks(p: {
    * budget, instruments never checked before go first, so a new import is priced first.
    */
   budget?: TimeBudget;
+  /**
+   * WP29: model-suggested listings. For an instrument where no candidate passed, and while the
+   * budget admits it, the source is asked and up to `MAX_SUGGESTED_CANDIDATES` of its listings
+   * not already tried are evaluated (source `model_suggestion`), then the choice is made over
+   * every evaluation. Such a listing is published only when it passed this user's trades and the
+   * link was not usable; over a usable link it is reported (`evaluated`) and the link is kept.
+   */
+  suggest?: SuggestionSource;
 }): Promise<LinkResolutionReport> {
   const { prisma, now } = p;
   const ctx = createResolutionContext(p);
@@ -1082,11 +1158,31 @@ export async function resolveInstrumentLinks(p: {
         if (evaluation.accepted) {
           // With no priced trade at all no later candidate could be verified either: take the
           // first unverified one an identifier provider gave, without fetching the rest.
-          if (evaluation.status === "RESOLVED_UNVERIFIED" && entry.trades.length === 0 && candidate.sources.some((source) => source !== "yahoo_isin")) break;
+          if (evaluation.status === "RESOLVED_UNVERIFIED" && entry.trades.length === 0 && hasTrustedSource(candidate.sources)) break;
           continue;
         }
         if (evaluation.failure === "price_check" && !firstFailedCheck) firstFailedCheck = evaluation.priceCheck;
         if (evaluation.failure === "transient") incomplete = true;
+      }
+      // WP29's second pass: no candidate passed, so ask for suggestions while there is time.
+      const passed = evaluations.some((evaluation) => evaluation.accepted && evaluation.status === "RESOLVED");
+      if (p.suggest && !passed && hasTimeFor(p.budget)) {
+        const answer = await p.suggest.suggest(instrument.id, p.budget);
+        if (answer.kind === "suggested") {
+          const tried = new Set(evaluations.flatMap((evaluation) => [evaluation.record.symbol, evaluation.accepted ? evaluation.result.symbol : ""]).filter(Boolean));
+          const fresh = answer.listings.map((listing) => listing.symbol.trim()).filter((symbol, index, all) => isTickerSymbol(symbol) && !tried.has(symbol) && all.indexOf(symbol) === index);
+          for (const symbol of fresh.slice(0, MAX_SUGGESTED_CANDIDATES)) {
+            if (!hasTimeFor(p.budget)) break;
+            const evaluation = await evaluateCandidate(ctx, entry, symbol, "model_suggestion", { sources: ["model_suggestion"] });
+            evaluations.push(evaluation);
+            records.push(evaluation.record);
+            sharedRecords.push(evaluation.sharedRecord);
+            if (fxSkipsRetryNextDay(evaluation.fxSkips)) incomplete = true;
+            else if (evaluation.fxSkips.length > 0) unpublishedFx = true;
+            // A guess that failed the check says nothing about the listings the catalogue named:
+            // the link's status still comes from those (UNRESOLVED stays UNRESOLVED).
+          }
+        }
       }
     } catch (error) {
       if (error instanceof RateLimitedAbort) {
@@ -1126,11 +1222,15 @@ export async function resolveInstrumentLinks(p: {
         // have carried it.
         return evaluation.failure === "not_found" || (evaluation.failure === "price_check" && !fxSkipsRetryNextDay(evaluation.fxSkips));
       });
+    // A listing only a model suggested replaces no usable link (WP29): it reaches this user as an
+    // alternative, and the link stays for the identifier providers' next answer.
+    const suggestionOnly = accepted !== null && accepted.sources.every((source) => source === "model_suggestion");
     const keepExisting =
       usable &&
       ((!accepted && incomplete) ||
         (!accepted && !existingRejected) ||
-        (accepted !== null && incomplete && acceptedSymbol !== existingSymbol && !existingRejected));
+        (accepted !== null && incomplete && acceptedSymbol !== existingSymbol && !existingRejected) ||
+        (suggestionOnly && acceptedSymbol !== existingSymbol));
 
     // A kept link is reported as the link it is: its own listing's columns, with this run's
     // check of that listing when it was tried; a different listing accepted is shown apart.
@@ -1165,6 +1265,7 @@ export async function resolveInstrumentLinks(p: {
             }
           : null,
       providerHints: hints,
+      evaluations: evaluations.map(summarizeEvaluation),
       written: false,
       publication: ctx.dryRun ? "dry_run" : keepExisting ? "kept" : "skipped"
     };

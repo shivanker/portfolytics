@@ -4,9 +4,10 @@
  * re-read the last 10 days; a revised overlap or a newly reported past split triggers a full
  * refetch in the same run.
  *
- * The plan comes from shared data only: each usable link's `neededFrom`, the listings'
- * staleness, and the benchmarks (which cover from the earliest need). Nothing here reads a
- * user's rows, so the cron route can run it without any user's key.
+ * The plan comes from shared data only: each usable link's `neededFrom`, each listing's
+ * `ListingNeed` (a listing some user's own choice needs, WP28: planned like a listing with a
+ * usable link), the listings' staleness, and the benchmarks (which cover from the earliest need).
+ * Nothing here reads a user's rows, so the cron route can run it without any user's key.
  *
  * A listing currency an earlier build inferred from one user's trades is cleared at the start of
  * every run (`clearTradeInferredCurrency`).
@@ -83,7 +84,8 @@ async function planListings(
         where: { status: { in: USABLE_LINKS } },
         select: { instrumentId: true, neededFrom: true, instrument: { select: { marketNeed: { select: { neededFrom: true } } } } }
       },
-      benchmarks: { select: { id: true } }
+      benchmarks: { select: { id: true } },
+      listingNeed: { select: { neededFrom: true } }
     },
     orderBy: { symbol: "asc" }
   });
@@ -94,7 +96,8 @@ async function planListings(
   let skipped = 0;
   for (const listing of listings) {
     const isBenchmark = listing.benchmarks.length > 0;
-    if (!isBenchmark && listing.links.length === 0) continue;
+    // A listing some user chose (`ListingNeed`) is kept fresh like one with a usable link.
+    if (!isBenchmark && listing.links.length === 0 && !listing.listingNeed) continue;
     if (wanted && !wanted.has(listing.symbol.toUpperCase())) continue;
     if (listing.status === MarketSymbolStatus.DISABLED) {
       skipped += 1;
@@ -102,6 +105,7 @@ async function planListings(
     }
     // Each linked instrument's need: the earlier of its link's and the one imports recorded for it.
     const starts = listing.links.map((link) => earlierNeed(link.neededFrom, link.instrument.marketNeed?.neededFrom)).filter((value): value is Date => !!value);
+    if (listing.listingNeed) starts.push(listing.listingNeed.neededFrom);
     if (isBenchmark && earliestNeed) starts.push(earliestNeed);
     if (starts.length === 0) {
       skipped += 1;
