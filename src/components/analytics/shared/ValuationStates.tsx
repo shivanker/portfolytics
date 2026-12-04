@@ -70,10 +70,11 @@ export function LedgerHoldingsTable({ holdings }: { holdings: readonly LedgerHol
 
 /**
  * The not-built state (TECH_PLAN 7.4): shown when `query.run` is null. Nothing builds in the
- * background, so it offers "Build valuation" (an import builds one too); while a first build
- * is already running in another request it says so and polls for the run. It keeps the
- * ledger-only holdings available. With no transactions at all it shows the new-ledger empty
- * state instead.
+ * background; opening the page builds the valuation by itself (once per page load, throttled
+ * per tab, off for demo data), and "Build valuation" is offered if that fails or is throttled
+ * (an import builds one too). While a first build is already running in another request it
+ * says so and polls for the run. It keeps the ledger-only holdings available. With no
+ * transactions at all it shows the new-ledger empty state instead.
  */
 export function NotBuiltState({
   holdings,
@@ -115,7 +116,13 @@ export function NotBuiltState({
         {!unavailable ? (
           <div className="mt-3">
             <ValuationStatusPoller valuation={valuation} />
-            <UpdateNowButton valuation={valuation} className="btn btn-solid" label="Build valuation" />
+            <UpdateNowButton
+              valuation={valuation}
+              className="btn btn-solid"
+              label="Build valuation"
+              auto
+              autoText="Building the valuation from your ledger… this page refreshes when it is ready."
+            />
           </div>
         ) : null}
       </Panel>
@@ -124,28 +131,8 @@ export function NotBuiltState({
   );
 }
 
-/** A slim notice while a newer valuation is building, or after a failed build. */
-export function UpdatingNotice({ valuation }: { valuation: TrustSummary["valuation"] }) {
-  if (valuation.state === "CURRENT" || valuation.state === "NOT_BUILT") return null;
-  const date = valuation.valuationDate ? formatLocalDate(valuation.valuationDate) : null;
-  const text =
-    valuation.state === "UPDATING"
-      ? `Updating valuations. The figures below are from ${date ?? "the previous build"}${valuation.builtAt ? `, built ${formatInstant(valuation.builtAt)}` : ""}.`
-      : valuation.state === "STALE"
-        ? `These valuations run to ${date ?? "an earlier date"}. Newer ledger activity or prices are not included yet.`
-        : `The latest valuation build failed. The figures below are from ${date ?? "the previous build"}.`;
-  return (
-    <div
-      className={`mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-panel border px-4 py-2 text-compact ${valuation.state === "FAILED" ? "border-berry/40 bg-heat-neg-1 text-loss-ink" : "border-wash-line bg-wash text-ink"}`}
-    >
-      <p role="status" className="m-0">
-        {text}
-      </p>
-      <ValuationStatusPoller valuation={valuation} />
-      <UpdateNowButton valuation={valuation} />
-    </div>
-  );
-}
+/** The notice above a page's figures while its valuation is not current (a client component). */
+export { UpdatingNotice } from "@/components/analytics/shared/UpdatingNotice";
 
 /** An explicit account selection that matches none of the user's accounts (BUILD_NOTES ruling 1). */
 export function EmptyScopeState({ allAccountsHref }: { allAccountsHref: string }) {

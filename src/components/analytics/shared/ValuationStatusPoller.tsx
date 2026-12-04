@@ -10,8 +10,8 @@ type Valuation = TrustSummary["valuation"];
  * Polls `GET /api/analytics/status` (TECH_PLAN 7.4; returns TrustSummary["valuation"])
  * while a build started by another request is running (state UPDATING), and refreshes the
  * page once its run is current. Nothing builds in the background, so a missing or stale
- * valuation is not polled for; Update now builds it. Stops quietly if the route is missing or
- * the session ends. Renders nothing.
+ * valuation is not polled for; the page's automatic update (or Update now) builds it. Stops
+ * quietly if the route is missing or the session ends. Renders nothing.
  */
 export function ValuationStatusPoller({ valuation, intervalMs = 20_000 }: { valuation: Pick<Valuation, "state" | "runId" | "builtAt"> | null; intervalMs?: number }) {
   const router = useRouter();

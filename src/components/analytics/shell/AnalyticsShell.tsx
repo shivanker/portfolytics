@@ -6,6 +6,7 @@ import { AnalyticsNavigationProvider, PendingRegion } from "@/components/analyti
 import { AccountScopeControl } from "@/components/analytics/shell/AccountScopeControl";
 import { PeriodControl } from "@/components/analytics/shell/PeriodControl";
 import { PageHeader } from "@/components/analytics/shell/PageHeader";
+import { AutoValuationUpdates } from "@/components/analytics/shared/UpdateNow";
 import { scopeButtonLabel } from "@/components/analytics/shell/scope";
 import { formatDateRange } from "@/lib/ui/format";
 
@@ -82,7 +83,10 @@ export function AnalyticsShell({
               {toolbarExtra}
             </AnalyticsControls>
           ) : null}
-          <PendingRegion>{children}</PendingRegion>
+          {/* Out-of-date valuations update by themselves when a page opens, except on demo data. */}
+          <AutoValuationUpdates enabled={!demo}>
+            <PendingRegion>{children}</PendingRegion>
+          </AutoValuationUpdates>
           <footer className="mb-8 mt-[25px] flex justify-between gap-2.5 border-t border-line py-[13px] text-legend text-muted max-sm:mt-[18px] max-sm:text-[10px]">
             <span>Portfolytics · {demo ? "Demo data, synthetic portfolio" : "Ledger-derived valuations"}</span>
             <span>Daily close · {query.baseCurrency}</span>
