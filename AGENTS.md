@@ -532,7 +532,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   the shared needs (`needs.ts`: `InstrumentMarketLink.neededFrom`, `FxCurrencyNeed`). `jobs.ts`
   holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;
   the post-import backfill; `prepareMarketData` behind `POST /api/market-data/prepare`), and
-  `budget.ts` the time budgets they run under.
+  `budget.ts` the time budgets they run under. A request-scoped caller of resolution or the
+  refresh passes `transactions: REQUEST_TRANSACTION_OPTIONS` (`store.ts`), so the transactions
+  after its last provider request fit the route's `maxDuration`
+  (`platform-config.test.ts` adds them up); only the cron and the command line keep
+  `TRANSACTION_OPTIONS`. A budgeted run's first instrument, cut short, is recorded as an
+  incomplete comparison; a later one is left due.
 - Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
   instrument, which wins over the shared link for that user and never writes it.
   `src/lib/listings/types.ts` is the review's DTOs (exactly the plan's text); `review.ts` builds the

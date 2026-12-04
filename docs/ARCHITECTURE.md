@@ -858,8 +858,14 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   may make). An instrument whose candidates were not all fetched has an incomplete comparison: a
   usable link is kept and a candidate already taken is published, each retried the next day, as
   after a provider failure; with neither, nothing is written, the instrument stays due
-  (`deferred`), and the next run compares it from the start. Listings go benchmarks first, then
-  stalest first.
+  (`deferred`), and the next run compares it from the start. The run's first instrument is the
+  exception: it had the whole budget, so another run of the same length would stop at the same
+  place and no later instrument would ever start. It is recorded with what was tried
+  (`UNRESOLVED` or `PRICE_CHECK_FAILED`) and tried again the next day. Listings go benchmarks
+  first, then stalest first. Inside a user's request every market-data transaction runs under
+  `REQUEST_TRANSACTION_OPTIONS` (5 s to get a connection, 30 s to run) so that the transactions
+  after a run's last provider request fit the route's duration; the cron and the command line
+  keep `TRANSACTION_OPTIONS` (30 s and 120 s).
 - **Cron route.** `GET /api/cron/market-data` with `Authorization: Bearer $CRON_SECRET`
   (refused with 503 while `CRON_SECRET` is unset, 401 on a wrong secret; constant-time
   comparison) runs `runScheduledMarketData` and answers counts and statuses only: no symbols,
@@ -871,7 +877,7 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   Hobby); a missed run only delays that day's closes to the next run.
 - **Prepare.** `POST /api/market-data/prepare` (signed in) runs one short budgeted step (16 s,
   4 s reserve: time for one instrument's whole identifier pass at the providers' pace, since an
-  instrument cut short is compared again from the start) of `prepareMarketData` for the session user: resolve the user's pending
+  instrument cut short is not compared in full) of `prepareMarketData` for the session user: resolve the user's pending
   instruments against their own trades (with the FX fill), else backfill listings whose stored
   history does not yet reach back to their need (with the FX fill only when FX itself still needs
   one, so repeated calls make no needless request), else fill FX alone when it still needs a
@@ -939,7 +945,7 @@ documentation, which locally, and which only the first deployment can confirm.
   redacted. A failed migration fails the build, so no deployment is created. Migrations must be
   backward compatible with the code they replace (expand, then contract).
 - **Durations.** Each heavy route exports `maxDuration` (cron, commit, rollback, export 300 s;
-  discard 180 s; preview, recompute, prepare 120 s), derived from `LEDGER_TRANSACTION_LIMITS`,
+  prepare 245 s; discard 180 s; preview, recompute 120 s), derived from `LEDGER_TRANSACTION_LIMITS`,
   the market-data budgets, and measured times; `src/lib/deploy/__tests__/platform-config.test.ts`
   checks each against its worst case and the Hobby maximum.
 - **Cron.** One daily run of `GET /api/cron/market-data` (`vercel.json`); see "Inline Jobs And
@@ -1392,10 +1398,17 @@ is the user's own choice, which wins for that user.
   publishes nothing. It answers 503 `SUGGESTIONS_DISABLED` when suggestions are not configured, and
   runs under `LISTING_SUGGEST_BUDGET_MS` (45 s) with a 20 s reserve (`LISTING_SUGGEST_RESERVE_MS`):
   no provider request starts after 25 s, so the route's 240 s covers the last one, the FX request
-  it may make, and the publication transaction. A review row is `suggestible`, and the summary
+  it may make, and the transactions that follow under a request's limits (195 s in all). A review
+  row is `suggestible`, and the summary
   names up to five such instruments, while suggestions are on, the row wants a look for want of a
   listing or a failed check, the shared link is not usable, and the cache holds no fresh answer for
-  its facts; the page and the import form then ask for them one at a time.
+  its facts, or holds one whose listings the run had no time to fetch
+  (`suggestionsLeftUnchecked`: a suggested listing that no stored candidate record of the link
+  shows as checked; asking again costs no model request, since the answer is cached); the page
+  and the import form then ask for them one at a time. The route's answer carries
+  `valuationStale` (the user's valuation is no longer current), because resolution may publish an
+  identifier provider's listing in a request whose `published` is false (that field speaks only
+  of a model's listing); the page shows its Update now bar from it.
 
 ### Price Resolution
 

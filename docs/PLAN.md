@@ -828,7 +828,7 @@ in any test changed.
   - 120 s: the preview, recompute, and prepare.
 
   Each is derived from the code's own limits (four serializable attempts of 5 + 30 s, the 10 s
-  backfill, the 8 s prepare step, one provider request of 32.5 s, a rebuild allowance), and
+  backfill, the prepare step (8 s then, 16 s since WP29), one provider request of 32.5 s, a rebuild allowance), and
   `src/lib/deploy/__tests__/platform-config.test.ts` checks them.
 
   Measured at 20,000 rows on the development host: preview 7.2 s, commit 15.7 s, forced rebuild
@@ -2323,8 +2323,15 @@ build differs from the text above:
 
 - A 5xx answer of the listing routes carries no `code` (the import routes' rule: one redacted log
   line, a fixed message). An unknown batch on the summary route is 404 `INVALID_REQUEST`.
-- `PUT` and `DELETE` on `/api/listings/choice` are one route file and share its `maxDuration`
-  (150 s); the delete makes no provider request.
+- `PUT` and `DELETE` on `/api/listings/choice` are one route file and share its `maxDuration`;
+  the delete makes no provider request.
+- The durations are 195 s for check and choice and 130 s for lookup, not the table's, and the
+  sums are not the ones above. A check that has started can make two provider requests (the
+  chart and one FX request) and then store the FX rates in a transaction, so each sum counts
+  from the last fetch's start (the budget less its reserve) and adds both requests and that
+  transaction, which inside a request is limited to 5 s for a connection and 30 s to run
+  (`REQUEST_TRANSACTION_OPTIONS`). `docs/DEPLOYMENT.md` "Function durations" has the table as
+  built.
 - Under "Want a look" a row the user settled in this visit stays in view, and the list's count
   names it apart ("2 instruments, plus 1 that no longer wants a look").
 - While an instrument the user holds is still being matched, the page says "Nothing wants a look
@@ -2341,6 +2348,20 @@ so Escape no longer closed the panel). Not exercised: choosing a different passi
 a cross-currency alternative, a provider failure, market data switched off, a screen reader, and
 contrast. The app has no dark palette; that is not this package's.
 
+**Review.** A separate model read the merged build of this package and WP29 and reported ten
+points, none of them private data leaving the host. Those that belong here, all fixed:
+
+- A choice cleared and made again started at revision 1 again, so a save or a clear from a window
+  that had read the first choice landed on its replacement. A new choice now starts at a random
+  revision (`firstRevision`), and the route refuses a revision the column cannot hold.
+- A listing whose currency an admin stated could be checked and chosen only while its stored
+  closes covered the user's history; when prices had to be fetched it answered "no currency".
+  Check, choose, and lookup now read such a chart in the admin's currency while the listing row
+  still records it (`evaluateForUser`); automatic resolution does not.
+- After a stale save reloaded the row, the panel could still hold a pick whose alternative was
+  gone and act on it. The pick is now read against the row as it is (`reconcileSelection`).
+- Changing a closed position moved the counts, which are over instruments held.
+
 ## WP29: model-suggested listings (built 2026-12-04, not deployed)
 
 When the identifier providers give nothing that passes the user's trades, ask Claude Haiku
@@ -2355,7 +2376,7 @@ When the identifier providers give nothing that passes the user's trades, ask Cl
    user only as an alternative they may choose (WP28).
 2. **When it is asked:** (a) in resolution's second pass, when no candidate passed and the budget
    admits a model call; in practice that is the suggest route and the CLI (`scripts/market-data.ts
-   resolve --suggest`), because the prepare and backfill budgets (8 s and 10 s) do not admit one;
+   resolve --suggest`), because the prepare and backfill budgets (16 s and 10 s) do not admit one;
    (b) automatically from the client for rows with `suggestible` (attention with reason
    `NO_LISTING` or `PRICE_CHECK_FAILED` on a shared link that is not usable, and no fresh cached
    answer): the review page asks for at most five per visit and the import form for the summary's
@@ -2493,6 +2514,64 @@ variables, Anthropic key handling), `README.md`, `.env.example`, `AGENTS.md`.
   is cached; the summary names at most five such instruments.
 - The log canary allows the instrument's name in requests to the model's host and nowhere else
   outbound; the model key may appear only in that host's request header.
+- `SuggestListingsResponse` also carries `valuationStale: boolean`: whether the user's valuation
+  is no longer current after the request. `published` speaks only of a model's listing, and
+  resolution in the same request can publish an identifier provider's listing; the page shows its
+  Update now bar from `valuationStale`.
+- A row is also `suggestible` while its cached answer names a listing that no stored candidate
+  record of the link shows as checked (`suggestionsLeftUnchecked`): the answer arrived with no
+  time left to fetch it, and asking again fetches it without a second model request.
+- The suggest sum is the last start (25 s), a check's two provider requests and FX store, and
+  the publication and its fallback transaction, each under a request's limits: 195 s of the
+  route's 240 s.
+
+**Review.** The points of the same review that belong here, all fixed:
+
+- A listing the model suggested and that then failed its check, or had no data, counted as a
+  verdict on a usable link that named the same listing, and could clear it for every holder. An
+  evaluation made only because the model named it now rejects no link.
+- The daily cap counted finished requests, so requests at the same moment could all pass it and a
+  request that died was never counted. A request now reserves its place first: under one advisory
+  lock it counts the day's audit rows and inserts its own, and completes that row after the call.
+- Resolution looked at its time budget only between instruments, so one admitted instrument could
+  run the search, five fetches, the model, and two more fetches past the deadline, and the suggest
+  route could outrun its 240 s. It now starts no candidate fetch once the budget is spent. An
+  instrument cut short has an incomplete comparison: a usable link is kept and a candidate already
+  taken is published, each retried the next day; with neither, nothing is written and it stays
+  due (the run's first instrument apart; see the second reading below). The suggest request keeps
+  a 20 s reserve (`LISTING_SUGGEST_RESERVE_MS`), and the prepare
+  step's budget went from 8 s to 16 s so that one call has time for one instrument's whole pass.
+- `resolve --dry-run --suggest` asked the model and wrote its audit row and the cache while
+  printing that nothing was written. The two flags together are refused.
+- The page showed no "Update now" bar after a suggestion was published. It does now.
+- The log canary's recorded model answer was not in the contracted shape, so no suggestion ever
+  reached the price check in that test. It is, and the test asserts that one did.
+
+**Second reading.** The same model read the fixes. It found the browser fixes and eight of the
+ten points complete, and four further points, all fixed. These last fixes were not read again.
+
+- The duration sums left out database transactions: after a run's last provider request came
+  the FX rates' store, the publication, and a fallback, each allowed 30 s for a connection and
+  120 s to run, so the suggest route could pass its 240 s and prepare its 120 s. Market-data
+  transactions inside a user's request now run under `REQUEST_TRANSACTION_OPTIONS` (5 s and
+  30 s), every sum counts them, and prepare, check, choice, and lookup have longer durations
+  (245, 195, 195, and 130 s). The cron and the command line keep the longer limits.
+- A prepare step whose first instrument was cut short left it due, and the next step started
+  with it again, so a slow provider could hold every later instrument back for good. The run's
+  first instrument, which had the whole budget, is now recorded with what was tried and tried
+  again the next day; only a later instrument cut short is left due.
+- A model answer that arrived with no time left to fetch its listings was cached, and the row
+  was not asked about again by itself for up to 30 days. Such a row stays `suggestible`.
+- The suggest route could publish an identifier provider's listing while answering `published:
+  false`, and the page then showed no Update now bar. The answer carries `valuationStale`.
+
+Left as they are: the import commit's 300 s covers every retry of the ledger transaction with
+the backfill's usual overrun, or one attempt with the backfill's whole worst case, but not both
+at their worst (376 s); the commit stands before the backfill starts, and a page that opens on a
+stale valuation rebuilds it. The cron's sum counts no transaction after its last request (its
+transactions keep the 120 s limit, because a listing's revised history is rewritten row by row).
+A transaction that passes the request's 30 s fails the request and writes nothing. No duration
+has been measured on the platform, and no request has been made to the real model.
 
 ## Builder packages for WP28 and WP29
 

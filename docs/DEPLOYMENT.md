@@ -105,8 +105,9 @@ terminates TLS.
   - The valuation build lease is one `INSERT ... ON CONFLICT ... RETURNING` statement, not a
     lock.
   - Raw queries are single statements.
-  - The market-data transactions last up to 120 s; the pooler pins one server connection for
-    that time, and its own limit applies only to waiting for a connection
+  - The market-data transactions last up to 120 s in the cron and on the command line, and up
+    to 30 s inside a user's request (`REQUEST_TRANSACTION_OPTIONS`); the pooler pins one server
+    connection for that time, and its own limit applies only to waiting for a connection
     (`query_wait_timeout=120`).
 
   **[local]** The whole Postgres integration suite (312 tests, including the concurrent-commit
@@ -293,22 +294,33 @@ without it, Hobby functions are limited to far less, and the commit route can ne
 Each route sets `export const maxDuration`. `src/lib/deploy/__tests__/platform-config.test.ts`
 derives each route's worst case from the code's own limits and checks it fits.
 
+A budgeted run starts no provider request once less than its reserve is left, so its worst case
+is counted from that last start. A candidate's check that has started can make two provider
+requests (the chart and the run's one FX request, 32.5 s each) and then store the FX rates in a
+transaction; resolution then publishes in a second transaction, and a third follows a
+publication that found the listing's currency changed. Inside a user's request each of these
+transactions waits at most 5 s for a connection and runs at most 30 s
+(`REQUEST_TRANSACTION_OPTIONS` in `src/lib/market-data/store.ts`); one that runs longer fails the
+request and writes nothing, and its instrument stays due. "The check" below is the two requests
+and the FX store (100 s); "resolution's tail" is the check and the two publication transactions
+(170 s).
+
 | Route | Seconds | Worst case it covers | Measured locally (20,000-row file) |
 |---|---|---|---|
 | `GET /api/cron/market-data` | 300 | the 210 s refresh budget plus one provider request still running (15 s timeout, a retry after 2 s, 15 s) | the four seeded listings take seconds |
-| `POST /api/imports/[id]/commit` | 300 | four serializable attempts of at most 5 s wait + 30 s each (140 s), the 10 s backfill plus one provider request, and the rebuild | commit 15.7 s; with backfill and rebuild through `next start` 16.4 s |
+| `POST /api/imports/[id]/commit` | 300 | four serializable attempts of at most 5 s wait + 30 s each (140 s), the 10 s backfill plus one provider request, and the rebuild (242.5 s); or one attempt (35 s), the backfill's last start at 6 s, resolution's tail, and the rebuild (271 s). Every attempt failing and the backfill's whole tail together (376 s) do not fit: the commit stands before the backfill starts, and a page that opens on a stale valuation rebuilds it | commit 15.7 s; with backfill and rebuild through `next start` 16.4 s |
 | `POST /api/imports/[id]/rollback` | 300 | four serializable attempts (140 s) and the rebuild | not measured; the same kind of transaction |
 | `POST /api/imports/[id]/discard` | 180 | four serializable attempts (140 s) | not measured |
 | `POST /api/imports/preview` | 120 | the staging transaction (35 s) plus parsing and sealing | 7.2 s; 6.4 s through `next start` |
 | `POST /api/analytics/recompute` | 120 | a forced rebuild | 5.4 s (18,000 trades over ten years, 20 instruments) |
 | `POST /api/transfers` | 120 | one transaction recording the decisions (5 s wait + 30 s) and the rebuild | not measured; at most 100 decisions of each kind |
-| `POST /api/market-data/prepare` | 120 | one 16 s step, one provider request, then the rebuild | not measured separately |
+| `POST /api/market-data/prepare` | 245 | one 16 s step's last start at 12 s, resolution's tail (170 s), then the 60 s rebuild allowance: 242 s. A step normally ends within its 16 s | not measured separately |
 | `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
 | `GET /api/listings/summary` | 30 | one read of the user's ledger and the listings it names (a 20 s allowance); no provider request | not measured |
-| `POST /api/listings/check` | 150 | the 30 s listing budget, its 4 s reserve, one provider request still running (32.5 s), and the choice transaction (5 s wait + 60 s) | not measured |
-| `PUT` and `DELETE /api/listings/choice` | 150 | the PUT as the check; the DELETE needs only the choice transaction (65 s), and one file has one duration | not measured |
-| `POST /api/listings/lookup` | 90 | the 30 s listing budget, its 4 s reserve, and one provider request still running; it writes only the fetch audit | not measured |
-| `POST /api/listings/suggest` | 240 | the 45 s suggest budget less its 20 s reserve (no provider request starts after 25 s), the candidate fetch still running and the FX request it may make (2 × 32.5 s), and resolution's publication transaction (30 s wait + 120 s): exactly 240 s. The model call starts only with 25 s left and ends by its 20 s timeout, so it is never the request still running | not measured; the model's latency from Vercel is unverified, and its client timeout is 20 s |
+| `POST /api/listings/check` | 195 | the fetch starts within the 30 s listing budget less its 4 s reserve (26 s), then the check (100 s) and the choice transaction (5 s wait + 60 s): 191 s | not measured |
+| `PUT` and `DELETE /api/listings/choice` | 195 | the PUT as the check; the DELETE needs only the choice transaction (65 s), and one file has one duration | not measured |
+| `POST /api/listings/lookup` | 130 | the last listing's fetch starts by 26 s, then its check (100 s): 126 s; it writes only the fetch audit and the FX rates | not measured |
+| `POST /api/listings/suggest` | 240 | the 45 s suggest budget less its 20 s reserve (no provider request starts after 25 s), then resolution's tail (170 s): 195 s; for a usable link, the check and a choice transaction (190 s). The model call starts only with 25 s left and ends by its 20 s timeout, so it is never the request still running | not measured; the model's latency from Vercel is unverified, and its client timeout is 20 s |
 
 Every other route keeps the platform default of 300 s.
 
