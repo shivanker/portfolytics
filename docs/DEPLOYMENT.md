@@ -200,11 +200,15 @@ different tickers. To split one, with a backup taken first (section 7):
 
 1. Each user whose ledger names the instrument rolls back the batches that wrote its rows
    (`scripts/rollback-import-batch.ts`, or the Imports page), newest first. A batch is not
-   rolled back while a later upload of the same file confirms its rows as duplicates: roll that
-   later batch back first. Check that no row of any user still names the instrument before the
+   rolled back while a later upload of the same file confirms its rows, or its statement
+   evidence, as duplicates: roll that later batch back first. Check that no row of any user still names the instrument before the
    next step.
 2. Delete the instrument's aliases other than `isin`, `cusip`, and `figi`. Its row, its ISIN,
-   its currency, and its market link stay: it becomes the line its currency names. A `figi` or
+   its currency, and its market link stay: it becomes the line its currency names. Read the
+   market link first (`scripts/market-data.ts status`): it must be that line's listing, quoted
+   in the instrument's currency. A link an admin set by hand (`MANUAL`) is never changed by
+   resolution; if it names the other line's listing, link the instrument to its own listing
+   again (`scripts/market-data.ts link`) after the reload. A `figi` or
    `cusip` names one listing: if it is the other line's (compare the listing it belongs to with
    the instrument's currency), delete it too and clear the instrument's own `figi` or `cusip`
    field, or the other line's rows will be refused as contradicting it.

@@ -1584,11 +1584,14 @@ from one listing. Now:
 - An instrument is identified by its ISIN and the currency it trades in (pence as pounds), and
   within a broker that gives contract ids, by the contract id. The rules, in order, are in
   `docs/ARCHITECTURE.md` "Identity" and on `findInstrumentByIdentity`.
-- Trades of two brokers that name the same line still meet on one instrument in any import
-  order. Two contract ids of one broker under one ISIN, or two currencies, are two instruments.
+- Trades of two brokers that name the same line still meet on one instrument whichever is
+  imported first (rows that are not trades follow the rules for a row that states no
+  currency). Two contract ids of one broker under one ISIN, or two currencies, are two
+  instruments.
 - Only a purchase or sale says what a line trades in. A dividend, tax, or transfer row states
   the currency paid, so it neither picks a line by currency nor states one.
-- Each line has its own market link and is priced from its own listing.
+- Each line has its own market link, and resolution looks for its listing in the line's own
+  currency.
 - Nothing in the schema changed. A second line holds the ISIN in its own field; the canonical
   ISIN alias stays on the first.
 
@@ -1620,14 +1623,30 @@ reworked before it was deployed:
   ISIN.
 - Concentration counts the lines of one ISIN as one security.
 
-**Checked.** Seventeen integration tests for lines (both orders of two contracts, five orders of
+A second review of that rework found ten more points, fixed the same day: a line known by the
+row's ticker is chosen before the line the user holds (a dividend of a line the user was only
+starting to trade went to the sibling they held, and conflicted when the file was uploaded
+again); a file that names a ticker with an ISIN for one instrument and alone for another is
+refused; the shared-ticker refusal now asks exactly whether the ledger would hold two of the
+ticker's instruments after the commit, so a file whose rows all go to the user's one instrument
+commits; a stored row counts as a duplicate only on an instrument all of its tickers name; a
+correction without leave to add instruments cannot add one through two rows that each pass
+alone; a row that repeats an earlier row's file id never reaches the catalogue; a contract id
+nothing matched never claims a line of unknown currency; an instrument without an ISIN follows
+the same currency rule; a position named twice in one commit must be one instrument; and
+concentration adds each line under its own classification.
+
+**Checked.** Twenty integration tests for lines (both orders of two contracts, five orders of
 two brokers and two lines, a broker's ticker over a row's currency, a third contract, the
 tie-breaks, a contract id outside the ISIN, a sibling line's FIGI, a dividend before its trade,
-a contract line without a currency, tentative choices, and two statements end to end), five for
-shared tickers (two users each keep their own instrument, a third is refused, a user who comes
-to hold both is refused and their stored rows stay duplicates, three claimants of one ticker, a
-holder's own mixed file, a dividend before its line's trade in one file), and one for a
-two-file commit. A fresh load of the acceptance statements made exactly the lines the brokers
+a contract line without a currency, an unmatched contract id against a line of unknown currency,
+tentative choices, a ticker-only instrument's currency, two tickers with nothing in common, and
+two statements end to end), six for shared tickers (two users each keep their own instrument, a
+third is refused, a user who comes to hold both is refused and their stored rows stay
+duplicates, three claimants of one ticker, a holder's own mixed file, a dividend before its
+line's trade in one file for a user who holds the sibling line, a ticker named with and without
+its ISIN), and one each for a two-file commit, a repeated file id, and a correction that may
+not add an instrument. A fresh load of the acceptance statements made exactly the lines the brokers
 show and changed no row otherwise.
 
 **Known limits.**
@@ -1644,9 +1663,22 @@ show and changed no row otherwise.
   contradictory identifiers). The refusal writes nothing and says why.
 - A row with no file id of its own is identified by its facts, the ISIN among them and not the
   line. Two trades of two lines of one ISIN on one day with equal quantity, price, and amount,
-  from a broker that gives neither a row id nor a contract id, count as one row and its repeat.
-- The fund loaders (Hargreaves Lansdown, Aviva, Snowball) and manual broker evidence find an
-  instrument by its ISIN and expect one line; a fund has one.
+  from a broker that gives neither a row id nor a contract id, are numbered apart within one
+  file, but in two separate files they collide: the second is a duplicate, or a conflict.
+- The fund loaders (Hargreaves Lansdown, Aviva, Snowball) find an instrument by its ISIN and
+  expect one line; a fund has one. Manual broker evidence does too, and its lookup by symbol
+  takes a ticker's first holder without reading the shared-ticker markers, which matters for a
+  share as well: give manual evidence the ISIN.
+- A row with an ISIN and a ticker the security's one line is not known by, with no currency a
+  trade states, is stored on that line by default and its ticker is not attached. A later file
+  that names the ticker alone then makes an instrument of its own for it (one file doing both is
+  refused).
+- The concentration row for a security held on two lines links to the larger line's detail.
+- An instrument that holds two ISINs as aliases (one as its field) is merged for concentration by
+  the field, or by the first alias when it has no field.
+- A statement that ends with a position under one contract id and the next that opens with one
+  under another contract id of the same ISIN are reported as two differences; one named by a
+  contract id and the other by the ISIN alone are still paired by the ISIN.
 - A contract the broker renumbered without an identifier change in the statement becomes a
   second line. Before, the ISIN joined the two.
 - A broker without contract ids that lists two lines of one ISIN in one currency (two exchanges)

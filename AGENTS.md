@@ -273,14 +273,17 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   unknown strong identifier makes a new instrument even when its bare symbol is another's; a
   catalogue broker's own alias for another instrument is a contradiction). An instrument is
   one trading line of a security: the ISIN plus the currency it trades in (`lineCurrency`,
-  pence as pounds), and within a broker its contract id. Rows of two brokers that name the same
-  line meet on one instrument in any import order; two contract ids of one broker under one
+  pence as pounds), and within a broker its contract id. Trades of two brokers that name the same
+  line meet on one instrument whichever is imported first; two contract ids of one broker under one
   ISIN, or two currencies, are two instruments that share the ISIN (`linesOfIsin`, `pickLine`).
   Only a `BUY` or `SELL` row says what a line trades in; the commit passes
   `lineCurrency: null` for every other row (`lookupOptions` in `ingestion.ts`) and resolves its
-  trades' lines first (`resolveTradedLines`). A line chosen by the user's own ledger, by age, or
-  by default is `tentative`: nothing of the identity is written to the catalogue. A FIGI or
-  CUSIP another instrument holds than the one chosen is a contradiction.
+  trades' lines first (`resolveTradedLines`). Among several candidate lines the one known by
+  the row's ticker comes first, then the one the user holds, then the oldest. A line chosen by
+  the user's own ledger, by age, or by default is `tentative`: no alias of the identity is
+  attached (and for the user's own ledger nothing is written at all). A FIGI or CUSIP another
+  instrument holds than the one chosen is a contradiction. `CommitOptions.noNewInstruments`
+  refuses a commit that would add an instrument (corrections without `--new-instruments`).
   A broker's contract id
   (`conid`) is authoritative within its broker: it finds its instrument when the ISIN is new
   (attaching the ISIN only if the instrument has none), an ISIN or FIGI naming another
@@ -298,8 +301,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   user's import never moves a user's ticker-only rows. A user who holds none or several of them
   gets `AMBIGUOUS`: the commit is refused, naming the ticker and asking for the ISIN. Every
   commit ends by looking up each identity it resolved once more (`recheckResolutions`,
-  `assertIdentityStillResolves`): it must resolve to the instrument its rows are on, and a
-  ticker that became shared inside the commit is refused when named alone.
+  `assertIdentityStillResolves`): it must resolve to the instrument its rows are on; a shared
+  ticker named alone is refused when the commit also stores rows on another of the ticker's
+  instruments; and a ticker named with an ISIN in one row and alone in another must not end on
+  two instruments.
   Attaching
   an ISIN or FIGI to an instrument that had none makes its market link due again (manual
   decisions are left alone).
