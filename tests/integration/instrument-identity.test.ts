@@ -701,15 +701,11 @@ describe.sequential("one ISIN, several trading lines", () => {
     // The currency decides between the dollar lines and the sterling line.
     await expect(byIsin({ currency: "GBP" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
     await expect(byIsin({ currency: "GBX" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
-    // Two dollar lines. A user who holds neither, or the one the ticker names, gets that one.
+    // Two dollar lines, and a trade (it states the currency): the ticker it names says which,
+    // whatever the user holds. A trade is how a line comes to be held.
     await expect(byIsin({ currency: "USD", symbol: "WPLC" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
     await expect(byIsin({ currency: "USD", symbol: "WPLC" }, [dollar, second])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
-    // A user who holds only the other line keeps it: the ticker of a line they do not hold decides
-    // nothing (another user's import may have attached it), and nothing is written for the choice.
-    const heldOnly = await byIsin({ currency: "USD", symbol: "WPLA" }, [second]);
-    expect(heldOnly).toMatchObject({ status: "RESOLVED", instrumentId: second, tentative: "own", aliasesToAttach: [] });
-    // Unless this commit's own trades name the ticker's line: the user is starting to trade it.
-    await expect(byIsin({ currency: "USD", symbol: "WPLA" }, [second], [dollar])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
+    await expect(byIsin({ currency: "USD", symbol: "WPLA" }, [second])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
     // Without a ticker of either, the user's own ledger says which; without that the older.
     await expect(byIsin({ currency: "USD" }, [second])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second, tentative: "own" });
     await expect(byIsin({ currency: "USD" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar, tentative: "age" });
@@ -719,7 +715,11 @@ describe.sequential("one ISIN, several trading lines", () => {
     // No currency stated: every line is a candidate, and the same order of tie-breaks applies.
     await expect(byIsin({}, [sterling])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
     await expect(byIsin({ symbol: "WPLB" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
-    await expect(byIsin({ symbol: "WPLB" }, [dollar])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar, tentative: "own" });
+    // A row that states no currency is of a line its user holds: the ticker of a line they do
+    // not hold decides nothing (another user's import may have attached it), and nothing is
+    // written for the choice.
+    await expect(byIsin({ symbol: "WPLB" }, [dollar])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar, tentative: "own", aliasesToAttach: [] });
+    // Unless this commit's own trades name the ticker's line: the user is starting to trade it.
     await expect(byIsin({ symbol: "WPLB" }, [dollar], [sterling])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
     await expect(byIsin({ symbol: "WPLB" }, [dollar, sterling])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
     await expect(byIsin({})).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
