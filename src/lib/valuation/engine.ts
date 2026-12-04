@@ -889,7 +889,24 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     let kind: ValuationIssueKind | null = null;
     let severity: ValuationIssueSeverity = open ? "warn" : "info";
     let reason = "";
-    if (!link) {
+    // The user's own listing choice (WP28): existing kinds with their own reasons, so the
+    // snapshot format does not change.
+    const chosenSymbol = link?.symbol ?? symbol;
+    if (link?.origin === "USER_NO_MARKET_DATA") {
+      kind = "UNRESOLVED_SYMBOL";
+      severity = "info";
+      reason = "CHOSEN_NO_MARKET_DATA";
+    } else if (link?.origin === "USER_LISTING") {
+      if (!isMarketLink(link) || !link.quoteCurrency || !(inputs.prices.get(link.marketSymbolId)?.length)) {
+        kind = "UNRESOLVED_SYMBOL";
+        reason = "CHOSEN_LISTING_MISSING";
+      } else if (link.userPriceCheck === "FAILED") {
+        kind = "PRICE_CHECK_FAILED";
+        severity = "warn";
+        reason = "CHOSEN_LISTING_DISAGREES";
+      }
+      // A chosen listing no trade of the user's could check raises nothing: the user chose it.
+    } else if (!link) {
       kind = "UNRESOLVED_SYMBOL";
       reason = "NO_LINK";
     } else if (link.status === "UNRESOLVED") {
@@ -912,7 +929,13 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     if (!kind) continue;
     const label = instrumentLabel(instrumentId);
     const message =
-      reason === "NOT_CHECKED_AGAINST_YOUR_TRADES"
+      reason === "CHOSEN_NO_MARKET_DATA"
+        ? `${label} is valued from your own trade prices, as you chose.`
+        : reason === "CHOSEN_LISTING_MISSING"
+        ? `${label}: the listing you chose, ${chosenSymbol ?? "unknown"}, has no stored prices, so it is valued from ledger prices.`
+        : reason === "CHOSEN_LISTING_DISAGREES"
+        ? `${label} is valued from the listing you chose, ${chosenSymbol ?? "unknown"}, although your own trade prices do not match it.`
+        : reason === "NOT_CHECKED_AGAINST_YOUR_TRADES"
         ? `${label} is valued from its market listing, which has not been checked against your own trade prices: your ledger has no trade price it can be compared with.`
         : reason === "USER_PRICE_CHECK_FAILED"
         ? `${label}: the market listing it is linked to disagrees with your own trade prices, so it is valued from ledger prices (an estimate).`
@@ -929,7 +952,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
       accountId: null,
       instrumentId,
       date: null,
-      detail: { reason, linkStatus: link?.status ?? null, symbol, open, message }
+      detail: { reason, linkStatus: link?.status ?? null, symbol: link?.origin === "USER_LISTING" ? chosenSymbol : symbol, open, message }
     });
   }
 

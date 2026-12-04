@@ -2,13 +2,14 @@ import type { AccountType, MarketLinkStatus, Prisma, PrismaClient } from "@prism
 import type { LocalDate } from "@/lib/analytics/types";
 import { fromDbDate, todayIn, toDbDate, toLocalDate } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
-import { loadAccounts, loadPositionEvidence, loadTransactions, loadTransferDecisions } from "@/lib/ledger/loader";
+import { loadAccounts, loadListingChoices, loadPositionEvidence, loadTransactions, loadTransferDecisions } from "@/lib/ledger/loader";
 import { applicableLinks, cashRowsOf, reviewTransfers, type TransferReview } from "@/lib/ledger/transfer-links";
 import { crossCheckTrades } from "@/lib/market-data/cross-check";
 import type { PricedTrade } from "@/lib/market-data/facts";
 import { createEcbLookup } from "@/lib/market-data/fx";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
+import { applyListingChoices, chosenListingKey, type ChosenListing } from "@/lib/valuation/listing-choices";
 
 /** The default for users without a `UserAnalyticsSettings` row (TECH_PLAN 1.2). */
 export const DEFAULT_VALUATION_TIME_ZONE = "Europe/London";
@@ -46,6 +47,13 @@ export type ValuationLink = {
    * an information-level issue saying so. See `applyUserPriceChecks`.
    */
   userPriceCheck?: "FAILED" | "NOT_CHECKED";
+  /**
+   * Where the link comes from: the shared link (absent means `SHARED`), or this user's own
+   * listing choice (`applyListingChoices`): a chosen listing, or no market price. A chosen listing
+   * prices the position even when the user's own trades disagree with it (`userPriceCheck`
+   * `FAILED`, status kept `MANUAL`), with a warning.
+   */
+  origin?: "SHARED" | "USER_LISTING" | "USER_NO_MARKET_DATA";
 };
 
 export type ValuationInputs = {
@@ -131,11 +139,12 @@ export async function loadValuationInputs(
   const valuationDate = opts?.valuationDate ?? todayIn(timeZone);
   const priceCutoff = toDbDate(valuationDate);
 
-  const [rows, accountRows, evidenceRows, decisions] = await Promise.all([
+  const [rows, accountRows, evidenceRows, decisions, choices] = await Promise.all([
     loadTransactions(prisma, vault),
     loadAccounts(prisma, vault),
     loadPositionEvidence(prisma, vault),
-    loadTransferDecisions(prisma, vault)
+    loadTransferDecisions(prisma, vault),
+    loadListingChoices(prisma, vault)
   ]);
   // A link names its rows by account and dedupe key. One whose row is gone (rolled back and not
   // re-imported), or whose rows are no longer a withdrawal and a deposit of the same money (a
@@ -217,6 +226,11 @@ export async function loadValuationInputs(
     });
     if (link.marketSymbolId) exchangeTimeZones.set(link.marketSymbolId, link.marketSymbol?.exchangeTimezone ?? null);
   }
+  // The user's own choices replace the shared link for this user (docs/ARCHITECTURE.md "Listing
+  // Choices"); the chosen listings are shared reference data, looked up by provider and symbol.
+  const chosen = choices.filter((choice) => instruments.has(choice.instrumentId));
+  const chosenListings = await loadChosenListings(prisma, chosen);
+  for (const [listingId, zone] of applyListingChoices(links, chosen, chosenListings, new Set(instrumentIds)).exchangeTimeZones) exchangeTimeZones.set(listingId, zone);
 
   const listingIds = [
     ...new Set(
@@ -318,6 +332,21 @@ export async function loadValuationInputs(
   };
 }
 
+/** The stored listings the given choices name, keyed by `chosenListingKey`. */
+async function loadChosenListings(
+  prisma: PrismaClient | Prisma.TransactionClient,
+  choices: ReadonlyArray<{ choice: { kind: "LISTING"; provider: string; symbol: string } | { kind: "NO_MARKET_DATA" } }>
+): Promise<Map<string, ChosenListing>> {
+  const wanted = new Map<string, { provider: string; symbol: string }>();
+  for (const { choice } of choices) if (choice.kind === "LISTING") wanted.set(chosenListingKey(choice.provider, choice.symbol), { provider: choice.provider, symbol: choice.symbol });
+  if (wanted.size === 0) return new Map();
+  const rows = await prisma.marketSymbol.findMany({
+    where: { OR: [...wanted.values()].map(({ provider, symbol }) => ({ provider, symbol })) },
+    select: { id: true, provider: true, symbol: true, quoteCurrency: true, exchangeTimezone: true }
+  });
+  return new Map(rows.map((row) => [chosenListingKey(row.provider, row.symbol), { marketSymbolId: row.id, symbol: row.symbol, quoteCurrency: row.quoteCurrency, exchangeTimezone: row.exchangeTimezone }]));
+}
+
 /**
  * Review finding 4: a shared link is resolved once, by whichever user imported the instrument
  * first, and cross-checked against that user's trades only. So for every user it values, the
@@ -329,6 +358,10 @@ export async function loadValuationInputs(
  * (no priced trade, or none on a day the listing has a close) is valued from the link too, but
  * the link is marked `NOT_CHECKED` for them, so the valuation says so in an information-level
  * issue (remaining gap of review finding 4).
+ *
+ * A listing the user chose themselves (origin `USER_LISTING`) is checked the same way, but a
+ * failed check only marks it (`userPriceCheck` `FAILED`, status kept `MANUAL`): the user's
+ * explicit choice still prices the position, with a warning (WP28).
  *
  * Stored closes carry no session range, so each trade's deviation is its distance from the close
  * (the resolution check, with a provider's range, can only be more lenient).
@@ -372,7 +405,7 @@ export function applyUserPriceChecks(params: {
       timeZone: params.exchangeTimeZones.get(link.marketSymbolId) ?? "UTC",
       fx: (fx ??= createEcbLookup(params.fxRows))
     });
-    if (check.passed === false) params.links.set(instrumentId, { ...link, status: "PRICE_CHECK_FAILED", userPriceCheck: "FAILED" });
+    if (check.passed === false) params.links.set(instrumentId, link.origin === "USER_LISTING" ? { ...link, userPriceCheck: "FAILED" } : { ...link, status: "PRICE_CHECK_FAILED", userPriceCheck: "FAILED" });
     else if (check.anchors === 0) params.links.set(instrumentId, { ...link, userPriceCheck: "NOT_CHECKED" });
   }
 }

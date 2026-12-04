@@ -19,6 +19,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { accountAggregates, accountExists, listAccounts } from "@/lib/vault/repos/accounts";
 import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broker-evidence";
 import { listClassifications } from "@/lib/vault/repos/classifications";
+import { listingChoiceAggregates, listListingChoices, type VaultListingChoice } from "@/lib/vault/repos/listing-choices";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 import { firstTradeDates, hasInstrumentTransaction, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
 import { listTransferDecisions, transferDecisionAggregates, type VaultTransferDecision } from "@/lib/vault/repos/transfer-decisions";
@@ -201,10 +202,18 @@ export async function loadClassificationOverrides(db: Db, vault: VaultContext, i
 }
 
 /**
+ * The user's listing choices (all, or for the given instruments), decrypted: how they chose to
+ * price an instrument for themselves (docs/ARCHITECTURE.md "Listing Choices").
+ */
+export async function loadListingChoices(db: Db, vault: VaultContext, instrumentIds?: readonly string[]): Promise<VaultListingChoice[]> {
+  return listListingChoices(db, vault, instrumentIds);
+}
+
+/**
  * Cheap aggregates of the user's rows for the valuation fingerprint: counts and newest
  * timestamps only, which stay plaintext metadata under encryption. Any insert, update, or
- * delete of a transaction, account, broker snapshot set, or transfer decision changes one of
- * them. The user's
+ * delete of a transaction, account, broker snapshot set, transfer decision, or listing choice
+ * changes one of them. The user's
  * base currency and valuation time zone are preferences (metadata) and come along.
  */
 export type LedgerAggregates = {
@@ -215,6 +224,8 @@ export type LedgerAggregates = {
   evidence: string;
   /** Count and a digest of the ids of the user's transfer decisions (links and dismissals). */
   transferDecisions: string;
+  /** Count and a digest of the ids and revisions of the user's listing choices. */
+  listingChoices: string;
 };
 
 /**
@@ -223,7 +234,7 @@ export type LedgerAggregates = {
  */
 export async function loadLedgerAggregates(db: Db, owner: { userId: string }): Promise<LedgerAggregates> {
   const userId = owner.userId;
-  const [rows, transactions, accounts, evidence, transferDecisions] = await Promise.all([
+  const [rows, transactions, accounts, evidence, transferDecisions, listingChoices] = await Promise.all([
     db.$queryRaw<Array<Pick<LedgerAggregates, "baseCurrency" | "timeZone">>>(Prisma.sql`
     SELECT
       (SELECT "baseCurrency" FROM "User" WHERE id = ${userId}) AS "baseCurrency",
@@ -231,9 +242,10 @@ export async function loadLedgerAggregates(db: Db, owner: { userId: string }): P
     transactionAggregates(db, owner),
     accountAggregates(db, owner),
     snapshotSetAggregates(db, owner),
-    transferDecisionAggregates(db, owner)
+    transferDecisionAggregates(db, owner),
+    listingChoiceAggregates(db, owner)
   ]);
-  return { ...rows[0], transactions, accounts, evidence, transferDecisions };
+  return { ...rows[0], transactions, accounts, evidence, transferDecisions, listingChoices };
 }
 
 /** Each account's first trade date (metadata: trade dates stay plaintext). */

@@ -9,7 +9,8 @@
  * `rebuild` runs one build (the same rebuild the import and Update-now routes run) and stores
  * it. `status` shows the stored build, whether it is current, coverage on its last day, and its
  * issues. `explain` prints the price source chain for one instrument on one day, plus the
- * stored position-days for it. `verify` recomputes in memory (writes nothing) and checks the
+ * stored position-days for it, and says when the user's own listing choice (WP28) replaces the
+ * shared link. `verify` recomputes in memory (writes nothing) and checks the
  * daily identity, the last day against `getLedgerHoldings()`, and that the stored snapshot
  * equals the recomputation (its encoded bytes, and row by row).
  *
@@ -135,6 +136,15 @@ async function explain(email: string | undefined) {
 
   console.log(`${instrument.name} (${instrument.symbol ?? "no symbol"}) ${instrumentId} on ${date}`);
   console.log("Link:", show(explanation.link));
+  const origin = inputs.links.get(instrumentId)?.origin ?? "SHARED";
+  if (origin === "USER_LISTING") {
+    const link = inputs.links.get(instrumentId);
+    console.log(`  Priced from the user's own choice of listing ${link?.symbol ?? "-"}${link?.marketSymbolId ? "" : " (not stored: valued from ledger prices)"}${link?.userPriceCheck === "FAILED" ? "; their trade prices disagree with it" : ""}.`);
+  } else if (origin === "USER_NO_MARKET_DATA") {
+    console.log("  The user chose no market price: valued from their own trade prices.");
+  } else {
+    console.log("  From the shared link (no choice of the user's).");
+  }
   console.log("1. Market path:", show(explanation.market));
   console.log("2. Fallback chain:", show({ ...explanation.fallback, previous: undefined, next: undefined }));
   console.log("   previous anchor:", show(explanation.fallback?.previous));

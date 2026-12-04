@@ -27,6 +27,9 @@
  * - `brokerEvidence`: every snapshot set with its positions and cash balances.
  * - `reconciliationRuns`: the stored runs (the newest 20), each item naming its evidence set.
  * - `classificationOverrides`: the user's per-instrument overrides.
+ * - `listingChoices`: how the user chose to price an instrument: a listing (provider and
+ *   symbol, how it was found, and their own price check when chosen) or no market price, with
+ *   when and the revision. A choice of an instrument the ledger no longer holds is included.
  * - `transferDecisions`: the user's decisions about transfers between their own accounts, in the
  *   order made: each link or dismissal with both rows' account id and dedupe key, and the trade
  *   date, currency, and amount each row had when the decision was made.
@@ -44,6 +47,7 @@ import { listAccounts } from "@/lib/vault/repos/accounts";
 import { pageSnapshotSets } from "@/lib/vault/repos/broker-evidence";
 import { listClassifications } from "@/lib/vault/repos/classifications";
 import { listImportBatches, pageImportRows } from "@/lib/vault/repos/import-batches";
+import { listListingChoices } from "@/lib/vault/repos/listing-choices";
 import { getRawPayloadWithContent, listRawPayloadIds } from "@/lib/vault/repos/raw-payloads";
 import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { pageLedger, type LedgerCursor } from "@/lib/vault/repos/transactions";
@@ -157,6 +161,10 @@ export function streamUserExport(prisma: PrismaClient, vault: VaultContext, opti
     const classifications = await listClassifications(prisma, vault);
     for (const override of classifications) instrumentIds.add(override.instrumentId);
     yield ["classificationOverrides", classifications];
+    // One per instrument at most, so they are read whole.
+    const listingChoices = await listListingChoices(prisma, vault);
+    for (const choice of listingChoices) instrumentIds.add(choice.instrumentId);
+    yield ["listingChoices", listingChoices];
     // One small record per decision, at most one link per ledger row, so they are read whole.
     yield ["transferDecisions", (await listTransferDecisions(prisma, vault)).map(withoutOwner)];
     const ids = [...instrumentIds];

@@ -18,4 +18,6 @@
 // 10: each applied transfer stores the exact digest of both legs it was applied to (snapshot
 //    format 3), so the review can say a link is applied only when the figures apply it to the
 //    rows as they are now; older builds are rebuilt.
-export const VALUATION_ENGINE_VERSION = 10;
+// 11: a user's own listing choice replaces the shared link for that user (a chosen listing, or
+//    no market price), with its issue reasons; the fingerprint reads the choices (WP28).
+export const VALUATION_ENGINE_VERSION = 11;

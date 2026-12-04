@@ -78,6 +78,7 @@ export type VaultTable =
   | "BrokerSnapshotSet"
   | "ReconciliationRun"
   | "UserInstrumentClassification"
+  | "UserListingChoice"
   | "TransferDecision"
   | "ValuationSnapshot";
 

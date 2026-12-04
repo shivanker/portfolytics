@@ -50,7 +50,9 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
  *   newest `createdAt` of broker snapshot sets, count and a digest of the ids of transfer
  *   decisions (the ledger loader's `loadLedgerAggregates`); an insert, update, or delete of any
  *   of them changes one of these. Transfer decisions change which links the valuation applies
- *   and which pairs it suggests;
+ *   and which pairs it suggests; count and a digest of the ids and revisions of listing choices
+ *   (a choice replaces the shared link for that user, so saving, changing, or clearing one
+ *   changes it);
  * - the global market-data version above.
  *
  * Wherever the previous per-row fingerprint changed, this one changes too. It also changes
@@ -98,6 +100,7 @@ function fingerprintOf(valuationDate: LocalDate, ledger: LedgerAggregates, marke
     accounts: ledger.accounts,
     evidence: ledger.evidence,
     transferDecisions: ledger.transferDecisions,
+    listingChoices: ledger.listingChoices,
     marketData
   });
   return createHash("sha256").update(payload).digest("hex");
