@@ -207,7 +207,7 @@ function instrumentKeys(instrument: unknown): string[] {
  * How a statement's opening differs from the ending evidence of the account's previous statement
  * (cash and positions, each when both sides state it in full), one phrase per difference.
  */
-function openingDifferences(previous: StagedEvidence | undefined, opening: NonNullable<ParsedStatement["openingBalances"]>[number]): string[] {
+export function openingDifferences(previous: StagedEvidence | undefined, opening: NonNullable<ParsedStatement["openingBalances"]>[number]): string[] {
   if (!previous) return [];
   const differences: string[] = [];
   if (previous.cash && opening.cashComplete) {
@@ -221,13 +221,23 @@ function openingDifferences(previous: StagedEvidence | undefined, opening: NonNu
   }
   if (previous.positions && opening.positionsComplete) {
     const unmatched = previous.positions.map((position) => ({ keys: new Set(instrumentKeys(position.instrument)), quantity: D(position.quantity), label: positionLabel(position.instrument) }));
-    for (const position of opening.positions) {
-      const keys = instrumentKeys(position.instrument);
-      const index = unmatched.findIndex((entry) => keys.some((key) => entry.keys.has(key)));
-      const end = index === -1 ? D(0) : unmatched[index].quantity;
-      if (index !== -1) unmatched.splice(index, 1);
+    // The broker's own names for a position first (its aliases, a contract id among them), for
+    // every opening position, and only then the ISIN: two lines of one ISIN held side by side
+    // would otherwise be paired with each other's endings.
+    const ended = new Map<number, (typeof unmatched)[number] | null>();
+    const take = (index: number, keys: string[]) => {
+      const found = unmatched.findIndex((entry) => keys.some((key) => entry.keys.has(key)));
+      if (found === -1) return;
+      ended.set(index, unmatched[found]);
+      unmatched.splice(found, 1);
+    };
+    const opens = opening.positions.map((position) => instrumentKeys(position.instrument));
+    opens.forEach((keys, index) => take(index, keys.filter((key) => key.startsWith("alias\u0000"))));
+    opens.forEach((keys, index) => { if (!ended.has(index)) take(index, keys); });
+    opening.positions.forEach((position, index) => {
+      const end = ended.get(index)?.quantity ?? D(0);
       if (!end.eq(D(position.quantity))) differences.push(`${position.label} ended at ${end.toFixed()} and opens at ${D(position.quantity).toFixed()}`);
-    }
+    });
     for (const entry of unmatched) if (!entry.quantity.isZero()) differences.push(`${entry.label} ended at ${entry.quantity.toFixed()} and opens at 0`);
   }
   return differences;

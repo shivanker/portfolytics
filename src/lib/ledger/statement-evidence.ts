@@ -17,7 +17,7 @@ import { D, Decimal } from "@/lib/decimal";
 import type { StagedEvidence, StatementSummary, EvidenceOutcome } from "@/lib/import/statement-summary";
 import { readStatementSummary } from "@/lib/import/statement-summary";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
-import { findInstrumentByIdentity, resolveInstrument, type OwnInstruments } from "@/lib/ledger/instruments";
+import { findInstrumentByIdentity, resolveInstrument, type InstrumentLookupOptions, type OwnInstruments } from "@/lib/ledger/instruments";
 import { ownInstruments } from "@/lib/ledger/own-instruments";
 import { storeStatementEvidence } from "@/lib/ledger/snapshots";
 import type { CanonicalAccount, InstrumentIdentity } from "@/lib/ledger/types";
@@ -66,13 +66,15 @@ function sameContent(candidate: Candidate, set: VaultSnapshotSet): boolean {
  * Instrument ids for the staged positions: looked up only (preview) or created in the catalogue
  * when new (commit). Null when an instrument is not in the catalogue yet (preview only).
  */
-async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve", own: OwnInstruments): Promise<Position[] | null> {
+async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve", own: OwnInstruments, commit?: EvidenceCommit): Promise<Position[] | null> {
   const out: Position[] = [];
   for (const position of ev.positions ?? []) {
     const identity = position.instrument as InstrumentIdentity;
     let instrumentId: string | null = null;
     if (mode === "resolve") {
-      instrumentId = (await resolveInstrument(db as Prisma.TransactionClient, identity, { own }))?.id ?? null;
+      const options = { own, marked: commit?.marked };
+      instrumentId = (await resolveInstrument(db as Prisma.TransactionClient, identity, options))?.id ?? null;
+      if (instrumentId) commit?.resolved.set(`position:${JSON.stringify(identity)}`, { identity, options, instrumentId });
     } else {
       const lookup = await findInstrumentByIdentity(db, identity, { own });
       instrumentId = lookup.status === "RESOLVED" ? lookup.instrumentId : null;
@@ -87,6 +89,13 @@ async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve
   }
   return mergePositions(out);
 }
+
+/** What a commit shares with its batches' evidence (`CommitGroup` in ingestion.ts): the holdings before it, and where resolutions are remembered for its last check. */
+export type EvidenceCommit = {
+  own: OwnInstruments;
+  marked: Set<string>;
+  resolved: Map<string, { identity: InstrumentIdentity; options: InstrumentLookupOptions; instrumentId: string }>;
+};
 
 function candidateOf(ev: StagedEvidence, positions: Position[]): Candidate {
   return {
@@ -122,14 +131,14 @@ export async function classifyStagedEvidence(db: Db, vault: VaultContext, ev: St
  * with the batch's raw payload, and returns the summary with each outcome recorded. Runs inside
  * the commit's serializable transaction, after the batch's rows.
  */
-export async function commitStagedEvidence(tx: Prisma.TransactionClient, vault: VaultContext, batch: VaultImportBatch, summary: StatementSummary): Promise<StatementSummary> {
+export async function commitStagedEvidence(tx: Prisma.TransactionClient, vault: VaultContext, batch: VaultImportBatch, summary: StatementSummary, commit: EvidenceCommit): Promise<StatementSummary> {
   const evidence: StagedEvidence[] = [];
-  // As the batch's rows were resolved: by what the ledger held before this batch.
-  const own = ownInstruments(tx, vault, { exceptBatchId: batch.id });
+  // As the batch's rows were resolved: by what the ledger held before this commit.
+  const own = commit.own;
   for (const ev of summary.evidence) {
     const account = await resolveAccount(tx, vault, ev.account as CanonicalAccount);
     if (ledgerAccountKey(ev.account) !== ev.accountKey) throw new Error("Staged evidence names a different account than its key");
-    const positions = (await positionsOf(tx, ev, "resolve", own))!;
+    const positions = (await positionsOf(tx, ev, "resolve", own, commit))!;
     const candidate = candidateOf(ev, positions);
     const asOf = new Date(ev.asOf);
     const existing = await setsAt(tx, vault, account.id, asOf);

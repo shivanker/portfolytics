@@ -449,16 +449,16 @@ export async function instrumentIdForIndex(db: Db, vault: VaultContext, index: s
 
 /**
  * Which of these instruments the user has a transaction in (one query on the blind index).
- * `exceptBatchId` leaves one import batch's rows out: a commit asks what the ledger held before it.
+ * `exceptBatchIds` leaves those import batches' rows out: a commit asks what the ledger held before it.
  */
-export async function instrumentsWithTransactions(db: Db, vault: VaultContext, instrumentIds: readonly string[], options: { exceptBatchId?: string } = {}): Promise<Set<string>> {
+export async function instrumentsWithTransactions(db: Db, vault: VaultContext, instrumentIds: readonly string[], options: { exceptBatchIds?: readonly string[] } = {}): Promise<Set<string>> {
   const byIndex = new Map([...new Set(instrumentIds)].map((id) => [instrumentIndex(vault, id), id]));
   if (byIndex.size === 0) return new Set();
   const rows = await db.transaction.findMany({
     where: {
       userId: vault.userId,
       instrumentIndex: { in: [...byIndex.keys()] },
-      ...(options.exceptBatchId ? { OR: [{ importBatchId: null }, { importBatchId: { not: options.exceptBatchId } }] } : {})
+      ...(options.exceptBatchIds?.length ? { OR: [{ importBatchId: null }, { importBatchId: { notIn: [...options.exceptBatchIds] } }] } : {})
     },
     select: { instrumentIndex: true },
     distinct: ["instrumentIndex"]

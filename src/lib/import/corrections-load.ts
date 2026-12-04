@@ -16,7 +16,7 @@
 import { RawPayloadKind, TransactionSource, type PrismaClient } from "@prisma/client";
 import { CORRECTION_PROVIDER, mayAddInstrument, type parseCorrectionFile } from "@/lib/import/corrections";
 import { stageAndCommit, type LoaderCommitted } from "@/lib/import/loader-commit";
-import { classifyTransactions } from "@/lib/ledger/ingestion";
+import { classifyTransactions, lookupOptions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
 import { ownInstruments } from "@/lib/ledger/own-instruments";
 import type { VaultContext } from "@/lib/vault/context";
@@ -67,7 +67,8 @@ export async function checkCorrectionAgainstLedger(db: Db, vault: VaultContext, 
     if (dispositions[index] !== "NEW") problems.push(`${tx.externalId}: classified ${dispositions[index]}`);
     if (!tx.instrument) continue;
     // Corrections attach to instruments the ledger already knows; never mint a twin.
-    const lookup = await findInstrumentByIdentity(db, tx.instrument, { own: ownInstruments(db, vault) });
+    // Looked up as the commit will: by the user's own ledger for ties, and by what a row of this type can say about its line.
+    const lookup = await findInstrumentByIdentity(db, tx.instrument, lookupOptions(ownInstruments(db, vault), tx));
     if (lookup.status === "UNRESOLVED" && options.newInstruments && mayAddInstrument(tx.instrument)) {
       added.add(tx.instrument.isin ?? tx.instrument.figi ?? "");
     } else if (lookup.status !== "RESOLVED") {

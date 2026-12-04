@@ -7,7 +7,7 @@
 import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { classificationOptions } from "@/lib/analytics/classification/taxonomy";
 import { statRatio, moneyString } from "@/lib/analytics/math/boundary";
-import { concentration } from "@/lib/analytics/math/concentration";
+import { concentration, mergeLinesOfSecurities } from "@/lib/analytics/math/concentration";
 import { monthEndsAndEnd } from "@/lib/analytics/math/periods";
 import {
   ACCOUNT_LIKE,
@@ -247,8 +247,13 @@ async function computeDiversification(ctx: AnalyticsContext, dimension: Dimensio
   });
 
   data.concentration = await section(errors, "concentration", () => data.concentration, () => {
+    // One entry per security: the trading lines of one ISIN are one exposure.
+    const securities = mergeLinesOfSecurities(
+      [...merged.entries()].map(([instrumentId, m]) => ({ instrumentId, value: m.value, isin: instruments.get(instrumentId)?.isin ?? null, accountIds: m.accountIds }))
+    );
+    const accountsOf = new Map(securities.map((security) => [security.instrumentId, security.accountIds]));
     const result = concentration({
-      instruments: [...merged.entries()].map(([instrumentId, m]) => ({ instrumentId, value: m.value, isStock: instruments.get(instrumentId)?.vehicle === "STOCK" })),
+      instruments: securities.map((security) => ({ instrumentId: security.instrumentId, value: security.value, isStock: instruments.get(security.instrumentId)?.vehicle === "STOCK" })),
       cashValue,
       threshold
     });
@@ -264,7 +269,7 @@ async function computeDiversification(ctx: AnalyticsContext, dimension: Dimensio
       cashWeight: result.cashWeight,
       threshold,
       overThreshold: result.overThreshold.map((o) => ({ instrumentId: o.instrumentId, instrumentToken: instrumentToken(ctx.vault, o.instrumentId), name: name(o.instrumentId), symbol: symbol(o.instrumentId), weight: o.weight })),
-      instrumentCount: merged.size,
+      instrumentCount: securities.length,
       investedSecuritiesValue: moneyString(result.securitiesValue),
       portfolioValue: moneyString(result.portfolioValue),
       largest: result.ranked.slice(0, 10).map((r) => ({
@@ -272,7 +277,7 @@ async function computeDiversification(ctx: AnalyticsContext, dimension: Dimensio
         instrumentToken: instrumentToken(ctx.vault, r.instrumentId),
         name: name(r.instrumentId),
         symbol: symbol(r.instrumentId),
-        accountIds: [...(merged.get(r.instrumentId)?.accountIds ?? [])].sort(),
+        accountIds: [...(accountsOf.get(r.instrumentId) ?? [])].sort(),
         value: moneyString(r.value),
         weight: r.weight,
         securitiesWeight: r.securitiesWeight

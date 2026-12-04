@@ -1,7 +1,9 @@
 /**
  * Concentration (TECH_PLAN 6.4 with BUILD_NOTES rulings 9 and 25).
  *
- * - Instruments are merged across accounts before this runs (one economic exposure).
+ * - Instruments are merged across accounts before this runs (one economic exposure), and so are
+ *   the trading lines of one security (`mergeLinesOfSecurities`): the same fund held on its dollar
+ *   line and its sterling line is one exposure, not two.
  * - Effective number of holdings: 1 / Σ w², with weights normalised to positive security
  *   values only (cash excluded). null when there are no securities.
  * - Top 1/5/10, single-stock, fund, and cash weights are shares of total portfolio value
@@ -31,6 +33,30 @@ export type ConcentrationResult = {
   ranked: Array<{ instrumentId: string; value: Decimal; weight: number; securitiesWeight: number }>;
   overThreshold: Array<{ instrumentId: string; weight: number }>;
 };
+
+/**
+ * One entry per security: instruments that share an ISIN are trading lines of one security and
+ * are added together, under the id of the line with the greatest value (the lower id on a tie).
+ * An instrument without an ISIN stays on its own.
+ */
+export function mergeLinesOfSecurities<T extends { instrumentId: string; value: Decimal; isin: string | null; accountIds: Iterable<string> }>(
+  lines: T[]
+): Array<{ instrumentId: string; value: Decimal; accountIds: Set<string>; lineIds: string[] }> {
+  const groups = new Map<string, T[]>();
+  for (const line of lines) {
+    const key = line.isin ? `isin:${line.isin.toUpperCase()}` : `id:${line.instrumentId}`;
+    groups.set(key, [...(groups.get(key) ?? []), line]);
+  }
+  return [...groups.values()].map((group) => {
+    const lead = [...group].sort((a, b) => b.value.comparedTo(a.value) || a.instrumentId.localeCompare(b.instrumentId))[0];
+    return {
+      instrumentId: lead.instrumentId,
+      value: group.reduce((sum, line) => sum.plus(line.value), new Decimal(0)),
+      accountIds: new Set(group.flatMap((line) => [...line.accountIds])),
+      lineIds: group.map((line) => line.instrumentId).sort()
+    };
+  });
+}
 
 export function effectiveNumberOfHoldings(weights: number[]): number | null {
   const sumSquares = weights.reduce((s, w) => s + w * w, 0);
