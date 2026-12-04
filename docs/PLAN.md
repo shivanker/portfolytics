@@ -747,7 +747,11 @@ figure in any existing ledger, valuation, analytics, reconciliation, or snapshot
 Checklist from the security review (WP9 rulings 5 and 7), to do on the first preview
 deployment and record here:
 
-- [ ] **Rate limits** on the platform (Vercel Firewall or equivalent), per address and globally:
+- [x] **Rate limits** on the platform (Vercel Firewall or equivalent), per address and globally.
+      The owner published the rule of `docs/DEPLOYMENT.md` section 6 on 2026-12-04: the four
+      unauthenticated password routes, per address. Hobby allows no per-user rule, so the heavy
+      signed-in routes have none; that the rule answers 429 is not yet checked (check 12). As
+      asked:
       `POST /api/auth/login` first, then `POST /api/auth/signup` (in open or invite mode),
       `POST /api/auth/recover` and `POST /api/auth/recovery-code`; per user for the heavy
       signed-in routes `GET /api/export`, `POST /api/analytics/recompute`,
@@ -902,12 +906,17 @@ section 5 checks on production, with the owner's own account:
 - **Not done yet:** the cron run by hand and its first scheduled run (8; the production cron
   secret is held only by the platform); the streamed export above 4.5 MB and the commit time at
   the row cap (9, 10; they need a canary user and a synthetic file); the platform logging
-  canary and a preview with its own database branch (11; section 12); the rate-limit rule
-  (12; it is staged and its publication needs a person); a second user to confirm no page is
+  canary and a preview with its own database branch (11; section 12); that the rate-limit rule,
+  published by the owner on 2026-12-04, answers 429 (12); a second user to confirm no page is
   shared (4). Statements were loaded by the script loaders, so the upload form has not been
   used on the platform.
-- **Git integration** is not connected: the hosting account has no access to the repository's
-  owner on GitHub yet, so deployments are made from the command line.
+- **Git integration** is not connected, so deployments are made from the command line. It
+  cannot be connected as things stand: Vercel connects a repository owned by a personal GitHub
+  account only for that account's owner, never for a collaborator, and the hosting account is a
+  collaborator. A Hobby team also builds a private repository's commit only when its author is
+  the team's owner. Pushing to GitHub therefore deploys nothing; ways round it (a deploy
+  workflow in GitHub Actions with a Vercel token, or the repository and the hosting account
+  having one owner) are the owner's choice.
 - Each migration since has been additive and applied in the build of the deployment that
   carried it.
 
@@ -1160,8 +1169,8 @@ recorded here):
 
 ## Open questions for the owner
 
-Making the repository public is the owner's step to confirm. The first deployment was made
-on 2026-12-03 at the owner's request.
+Making the repository public is the owner's decision, and the owner will say when; do not ask.
+The first deployment was made on 2026-12-03 at the owner's request.
 
 ## WP11: dependency upgrade (done 2026-12-03)
 
