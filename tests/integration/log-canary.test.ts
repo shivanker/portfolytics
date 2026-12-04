@@ -701,11 +701,18 @@ async function run() {
   outcomes["listing lookup by ISIN"] = (await route("api/listings/lookup/route.ts", "POST", { json: { instrumentToken: token, query: ISIN } })).status;
   outcomes["listing lookup by ticker"] = (await route("api/listings/lookup/route.ts", "POST", { json: { instrumentToken: token, query: TICKER } })).status;
   outcomes["listing lookup not a ticker"] = (await route("api/listings/lookup/route.ts", "POST", { json: { instrumentToken: token, query: `${CANARY.malformed} !` } })).status;
-  outcomes["listing choice"] = (await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "LISTING", symbol: `${TICKER}.L`, origin: "LOOKUP", expectedRevision: null, acknowledgeMismatch: true } })).status;
-  if (outcomes["listing choice"] === 200) expect((await route("api/listings/choice/route.ts", "DELETE", { json: { instrumentToken: token, expectedRevision: 1 } })).status).toBe(200);
-  expect((await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null } })).status).toBe(200);
-  outcomes["listing choice stale revision"] = (await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: 9 } })).status;
-  expect((await route("api/listings/choice/route.ts", "DELETE", { json: { instrumentToken: token, expectedRevision: 1 } })).status).toBe(200);
+  // A new choice's revision is random (`firstRevision`): each clear sends the one its save answered.
+  const chosen = await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "LISTING", symbol: `${TICKER}.L`, origin: "LOOKUP", expectedRevision: null, acknowledgeMismatch: true } });
+  outcomes["listing choice"] = chosen.status;
+  if (chosen.status === 200) {
+    const revision = ((await chosen.json()) as { row: { choice: { revision: number } } }).row.choice.revision;
+    expect((await route("api/listings/choice/route.ts", "DELETE", { json: { instrumentToken: token, expectedRevision: revision } })).status).toBe(200);
+  }
+  const none = await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null } });
+  expect(none.status).toBe(200);
+  const noneRevision = ((await none.json()) as { row: { choice: { revision: number } } }).row.choice.revision;
+  outcomes["listing choice stale revision"] = (await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: noneRevision + 1 } })).status;
+  expect((await route("api/listings/choice/route.ts", "DELETE", { json: { instrumentToken: token, expectedRevision: noneRevision } })).status).toBe(200);
   outcomes["listing choice body malformed"] = (await route("api/listings/choice/route.ts", "PUT", { text: `{"instrumentToken": "${CANARY.malformed}", "kind": ` })).status;
   outcomes["listing check body malformed"] = (await route("api/listings/check/route.ts", "POST", { text: `{"instrumentToken": "${token}", "symbol": "${CANARY.malformed}"` })).status;
   outcomes["listing lookup wrong type"] = (await route("api/listings/lookup/route.ts", "POST", { text: JSON.stringify({ instrumentToken: token, query: CANARY.malformed }), contentType: "text/plain" })).status;
