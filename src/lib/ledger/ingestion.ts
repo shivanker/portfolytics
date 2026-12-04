@@ -41,7 +41,9 @@ import {
   findInstrumentByIdentity,
   isRetryableInstrumentResolutionError,
   resolveInstrument,
+  type OwnInstruments,
 } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import type { CanonicalTransaction, ClassifiedTransaction, IngestionCounts } from "@/lib/ledger/types";
 import { UNFINISHED_UPLOAD_MINUTES } from "@/lib/import/limits";
 import { recheckStatementPreview } from "@/lib/import/statement-commit";
@@ -124,7 +126,7 @@ async function compareInstrumentIdentity(
   const key = JSON.stringify(tx.instrument);
   let lookup = memo?.lookups.get(key);
   if (!lookup) {
-    lookup = await findInstrumentByIdentity(prisma, tx.instrument);
+    lookup = await findInstrumentByIdentity(prisma, tx.instrument, memo ? { own: memo.own } : undefined);
     memo?.lookups.set(key, lookup);
   }
   if (
@@ -150,10 +152,12 @@ type CommitMemo = {
   resolvedAccounts: Map<string, Awaited<ReturnType<typeof resolveAccount>>>;
   instruments: Map<string, Awaited<ReturnType<typeof resolveInstrument>>>;
   lookups: Map<string, Awaited<ReturnType<typeof findInstrumentByIdentity>>>;
+  /** Which instruments the user's ledger already holds, for the catalogue's ties (`ownInstruments`); a commit leaves its own batch out. */
+  own: OwnInstruments;
 };
 
-function newCommitMemo(): CommitMemo {
-  return { accounts: new Map(), identities: new Map(), resolvedAccounts: new Map(), instruments: new Map(), lookups: new Map() };
+function newCommitMemo(prisma: DbClient, vault: VaultContext, exceptBatchId?: string): CommitMemo {
+  return { accounts: new Map(), identities: new Map(), resolvedAccounts: new Map(), instruments: new Map(), lookups: new Map(), own: ownInstruments(prisma, vault, { exceptBatchId }) };
 }
 
 async function memoAccountByKey(prisma: DbClient, vault: VaultContext, key: string, memo?: CommitMemo) {
@@ -300,7 +304,7 @@ async function sameInstrument(prisma: DbClient, a: CanonicalTransaction, b: Cano
     const key = JSON.stringify(identity);
     let found = memo.lookups.get(key);
     if (!found) {
-      found = await findInstrumentByIdentity(prisma, identity);
+      found = await findInstrumentByIdentity(prisma, identity, { own: memo.own });
       memo.lookups.set(key, found);
     }
     return found;
@@ -315,7 +319,7 @@ async function sameInstrument(prisma: DbClient, a: CanonicalTransaction, b: Cano
  * row of the same list against that row. Reads only.
  */
 export async function classifyTransactions(prisma: DbClient, vault: VaultContext, transactions: CanonicalTransaction[]): Promise<ClassifiedTransaction[]> {
-  const memo = newCommitMemo();
+  const memo = newCommitMemo(prisma, vault);
   await prefetchIdentities(prisma, vault, memo, transactions);
   const classified: ClassifiedTransaction[] = [];
   for (const tx of transactions) classified.push(await classifyCanonicalTransaction(prisma, vault, tx, memo));
@@ -695,7 +699,7 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
   // market-data refresh can plan without reading anyone's ledger.
   const needs = emptyNeeds();
   const owner = await tx.user.findUnique({ where: { id: userId }, select: { baseCurrency: true } });
-  const memo = newCommitMemo();
+  const memo = newCommitMemo(tx, vault, batch.id);
   const staged = [...batch.rows].sort((a, b) => a.rowNumber - b.rowNumber);
   await prefetchIdentities(tx, vault, memo, staged.filter((row) => row.disposition !== ImportRowDisposition.INVALID).map((row) => reviveCanonical(row.canonical)));
   // Every row's commit-time classification, written in bulk after the loop.
@@ -791,7 +795,7 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
     const instrumentMemoKey = JSON.stringify(canonical.instrument ?? null);
     let instrument = memo.instruments.get(instrumentMemoKey);
     if (instrument === undefined) {
-      instrument = await resolveInstrument(tx, canonical.instrument);
+      instrument = await resolveInstrument(tx, canonical.instrument, { own: memo.own });
       memo.instruments.set(instrumentMemoKey, instrument);
       // Resolution can create the instrument or attach aliases: later lookups of this identity see it.
       if (canonical.instrument) memo.lookups.delete(instrumentMemoKey);
@@ -838,7 +842,7 @@ async function commitStagedBatch(tx: Prisma.TransactionClient, vault: VaultConte
   if ((await countSharedTickerMarkers(tx)) !== sharedTickersBefore) {
     for (const key of memo.instruments.keys()) {
       const identity = JSON.parse(key) as CanonicalTransaction["instrument"] | null;
-      if (identity) await assertIdentityStillResolves(tx, identity);
+      if (identity) await assertIdentityStillResolves(tx, identity, { own: memo.own });
     }
   }
 

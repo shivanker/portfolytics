@@ -23,6 +23,7 @@ import { SNOWBALL_PROVIDER, type CheckedSnowballExport } from "@/lib/import/snow
 import { planLoaderBatches, stageAndCommit } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import { signedQuantityDirection } from "@/lib/ledger/transaction-semantics";
 import type { InstrumentIdentity } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
@@ -131,7 +132,7 @@ async function checkAccountCoverage(prisma: Db, vault: VaultContext, checked: Ch
     const fileByInstrument = new Map<string, { label: string; quantity: Decimal }>();
     for (const position of parsed.handoff.positions) {
       const label = instrumentLabel(position.instrument);
-      const lookup = await findInstrumentByIdentity(prisma, position.instrument);
+      const lookup = await findInstrumentByIdentity(prisma, position.instrument, { own: ownInstruments(prisma, vault) });
       if (lookup.status !== "RESOLVED") {
         if (!position.quantity.isZero()) problems.push(`at the handoff (${through}) the file holds ${position.quantity.toFixed()} of ${label}, which the ledger has never held`);
         continue;
@@ -180,7 +181,7 @@ export async function checkSnowballAgainstLedger(prisma: Db, vault: VaultContext
   for (const tx of transactions) if (tx.instrument) identities.set(instrumentLabel(tx.instrument), tx.instrument);
   const instruments: SnowballLedgerCheck["instruments"] = [];
   for (const [label, identity] of identities) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED") {
       instruments.push({ label, status: "existing", adds: lookup.aliasesToAttach.map((alias) => `${alias.aliasType}=${alias.aliasValue}`) });
     } else if (lookup.status === "UNRESOLVED") {

@@ -18,6 +18,7 @@ import { AVIVA_STATEMENT_PROVIDER, avivaIdPrefix, avivaStatementsCover, endOfSta
 import { planLoaderBatches, rowsNoLongerWritten, stageAndCommit } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
@@ -98,7 +99,7 @@ export async function checkAvivaStatementsAgainstLedger(prisma: Db, vault: Vault
 
   const funds: AvivaLedgerCheck["funds"] = [];
   for (const [isin, identity] of checked.funds) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED") funds.push({ isin, name: identity.name ?? isin, status: "existing" });
     else if (lookup.status === "UNRESOLVED") funds.push({ isin, name: identity.name ?? isin, status: "new" });
     else problems.push(`fund ${isin} is ${lookup.status} in the instrument catalogue`);
@@ -160,7 +161,7 @@ export async function commitAvivaStatements(prisma: PrismaClient, vault: VaultCo
   if (!stored) throw new Error(`Account ${checked.accountKey} is missing after the commit`);
   const isinOf = new Map<string, string>();
   for (const [isin, identity] of checked.funds) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED") isinOf.set(lookup.instrumentId, isin);
   }
   const differences: string[] = [];

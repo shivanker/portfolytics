@@ -22,6 +22,7 @@ import { HARGREAVES_PROVIDER, hargreavesCovers, hargreavesIdPrefix, type Hargrea
 import { planLoaderBatches, rowsNoLongerWritten, stageAndCommit } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
@@ -131,7 +132,7 @@ export async function checkHargreavesAgainstLedger(prisma: Db, vault: VaultConte
   for (const tx of plan.transactions) if (tx.instrument?.isin) identities.set(tx.instrument.isin, tx.instrument);
   const instruments: HargreavesLedgerCheck["instruments"] = [];
   for (const [isin, identity] of [...identities].sort(([a], [b]) => a.localeCompare(b))) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED") instruments.push({ isin, name: identity.name, status: "existing" });
     else if (lookup.status === "UNRESOLVED") instruments.push({ isin, name: identity.name, status: "new" });
     else problems.push(`fund ${isin} is ${lookup.status} in the instrument catalogue`);

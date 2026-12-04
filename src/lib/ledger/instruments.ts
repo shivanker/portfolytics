@@ -33,6 +33,16 @@ export type InstrumentLookup =
   | { status: "AMBIGUOUS"; instrumentIds: string[]; sharedTicker?: string }
   | { status: "CONTRADICTORY"; fields: string[] };
 
+/**
+ * Which of the given catalogue instruments the importing user's own ledger already has rows on
+ * (`ownInstruments` in `own-instruments.ts`). It only ever breaks a tie the catalogue cannot: a
+ * ticker more than one instrument claims, or several lines of one ISIN in one currency. A user
+ * whose ledger holds one of them keeps resolving to it, whatever other users import later.
+ */
+export type OwnInstruments = (instrumentIds: string[]) => Promise<ReadonlySet<string>>;
+
+export type InstrumentLookupOptions = { own?: OwnInstruments };
+
 const strongIdentifierFields = ["isin", "cusip", "figi"] as const;
 type StrongIdentifierField = (typeof strongIdentifierFields)[number];
 
@@ -55,6 +65,16 @@ const CONTRACT_ID_ALIAS_TYPES: ReadonlySet<string> = new Set(["conid"]);
  * attached as an alias.
  */
 export const SHARED_TICKER_ALIAS_TYPE = "symbol-shared";
+
+/** Currency codes that are a minor unit of another: a line quoted in pence trades in pounds. */
+const LINE_CURRENCY_MAJOR: Readonly<Record<string, string>> = { GBX: "GBP", ZAC: "ZAR", ILA: "ILS" };
+
+/** The currency a trading line is compared by: upper-cased, a minor unit as its major currency; undefined when not stated. */
+export function lineCurrency(currency: string | null | undefined): string | undefined {
+  const code = currency?.trim().toUpperCase();
+  if (!code) return undefined;
+  return LINE_CURRENCY_MAJOR[code] ?? code;
+}
 
 function isSymbolAlias(alias: InstrumentAliasInput) {
   return alias.aliasType === "symbol";
@@ -151,10 +171,19 @@ function knownStrongValues(
 /**
  * Finds the catalogue instrument an identity names, without writing. In order:
  *
- * - Two instruments named by the identity's strong identifiers (ISIN, CUSIP, FIGI), or by its
- *   contract ids, are AMBIGUOUS.
+ * - An instrument is one trading line of a security: the ISIN names the security, and a security
+ *   may trade on several lines (one fund quoted in dollars and in pounds, each with its own
+ *   ticker, price, and position at the broker). Instruments that all hold the identity's ISIN are
+ *   its lines, and the identity is one of them or a new one: the line holding one of its contract
+ *   ids; failing that the line `pickLine` chooses (never a line holding another contract id of the
+ *   same broker; then the listing's FIGI or CUSIP or the broker's own ticker, then the currency
+ *   the line trades in, then the user's own ledger, the ticker, and age); and when no line can be
+ *   the identity's, a new instrument with the same ISIN.
+ * - Two instruments named by the identity's strong identifiers (ISIN, CUSIP, FIGI) that are not
+ *   all lines of its ISIN, or two named by its contract ids, are AMBIGUOUS.
  * - A strong identifier and a contract id that name two different instruments are CONTRADICTORY:
- *   the broker's own id says it is another instrument (WP22, review finding 1).
+ *   the broker's own id says it is another instrument (WP22, review finding 1). So is a contract
+ *   id that names an instrument which is no line of the identity's ISIN.
  * - A strong identifier names the instrument. Failing that, a contract id names it (WP22): an ISIN
  *   the catalogue does not know is attached when that instrument has none, and left off when it
  *   has another (an identifier change the broker's contract spans; the catalogue is not changed).
@@ -165,8 +194,11 @@ function knownStrongValues(
  *   the same broker: then it is another security that reuses the ticker, and a new instrument
  *   (WP22, review finding 2).
  * - Without strong identifiers or contract ids, a ticker of the identity that more than one
- *   instrument claims (a `SHARED_TICKER_ALIAS_TYPE` marker) is AMBIGUOUS with `sharedTicker`: the
- *   ticker alone cannot say which security the row is, and the row needs its ISIN.
+ *   instrument claims (a `SHARED_TICKER_ALIAS_TYPE` marker) names the one of them the user's own
+ *   ledger already holds (`options.own`), so a user's ticker-only rows stay where they were
+ *   whatever another user imports later. A user who holds none of them, or more than one, gets
+ *   AMBIGUOUS with `sharedTicker`: the ticker alone cannot say which security the row is, and the
+ *   row needs its ISIN.
  * - Strong identifiers that disagree with what the instrument already holds are CONTRADICTORY,
  *   except on an instrument found by a contract id alone, where they are left off (above).
  * - A catalogue broker's own ticker (a broker-scoped alias that is not a contract id) that belongs
@@ -187,10 +219,15 @@ function knownStrongValues(
  *
  * `aliasesToAttach` on RESOLVED is every alias of the identity no instrument holds yet, less those
  * left off.
+ *
+ * `options.own` is the importing user's own ledger (`ownInstruments`). It only breaks ties the
+ * catalogue cannot; without it those ties fall to the catalogue's own order or are AMBIGUOUS.
+ * Every caller that classifies or commits a user's rows passes it, so a check and its commit agree.
  */
 export async function findInstrumentByIdentity(
   prisma: DbClient,
   given: InstrumentIdentity,
+  options?: InstrumentLookupOptions,
 ): Promise<InstrumentLookup> {
   const identity = normalizeInstrumentIdentity(given);
   const strongAliases = directStrongAliases(identity);
@@ -236,17 +273,29 @@ export async function findInstrumentByIdentity(
       .map((match) => match.instrumentId),
   );
 
-  if (strongMatchedIds.size > 1) {
-    return { status: "AMBIGUOUS", instrumentIds: [...strongMatchedIds] };
-  }
   if (contractMatchedIds.size > 1) {
     return { status: "AMBIGUOUS", instrumentIds: [...contractMatchedIds] };
   }
-  const strongMatch = [...strongMatchedIds][0];
   const contractMatch = [...contractMatchedIds][0];
-  if (strongMatch && contractMatch && strongMatch !== contractMatch) {
-    return { status: "CONTRADICTORY", fields: [...new Set(contractAliases.map((alias) => alias.aliasType))] };
+  const contradictsContract = (): InstrumentLookup => ({ status: "CONTRADICTORY", fields: [...new Set(contractAliases.map((alias) => alias.aliasType))] });
+
+  let strongMatch: string | undefined;
+  if (strongMatchedIds.size) {
+    const lines = await linesOfIsin(prisma, [...strongMatchedIds], identity.isin, contractAliases);
+    if (!lines) {
+      // Not all lines of the identity's ISIN: strong identifiers that name two instruments cannot say which.
+      if (strongMatchedIds.size > 1) return { status: "AMBIGUOUS", instrumentIds: [...strongMatchedIds] };
+      strongMatch = [...strongMatchedIds][0];
+    } else if (contractMatch) {
+      // The broker's own id names the line; one that is no line of this ISIN contradicts it (below).
+      strongMatch = strongMatchedIds.has(contractMatch) ? contractMatch : lines[0].id;
+    } else {
+      // Undefined: the catalogue knows the ISIN but holds no line this identity can be, so it
+      // becomes a new line (the unknown-identifier path below, which also finds nothing).
+      strongMatch = await pickLine(lines, identity, contractAliases, aliasMatches, options?.own);
+    }
   }
+  if (strongMatch && contractMatch && strongMatch !== contractMatch) return contradictsContract();
 
   const owned = new Set(aliasMatches.map(aliasKey));
   const unowned = () => aliases.filter((alias) => !owned.has(aliasKey(alias)));
@@ -254,6 +303,8 @@ export async function findInstrumentByIdentity(
   let instrumentId: string | undefined;
   /** Found by a contract id alone: strong identifiers it already holds otherwise are left off, not a contradiction. */
   let byContractOnly = false;
+  /** Tickers the identity was resolved past because the user's own ledger says which instrument they mean. */
+  let sharedKeys: Set<string> | undefined;
   if (strongAliases.length) {
     instrumentId = strongMatch ?? contractMatch;
     byContractOnly = !strongMatch && Boolean(contractMatch);
@@ -280,22 +331,30 @@ export async function findInstrumentByIdentity(
               aliasType: SHARED_TICKER_ALIAS_TYPE,
               OR: symbolAliases.map((alias) => ({ source: alias.source, aliasValue: alias.aliasValue })),
             },
-            select: { aliasValue: true, instrumentId: true },
+            select: { source: true, aliasValue: true, instrumentId: true },
             orderBy: [{ source: "asc" }, { aliasValue: "asc" }],
           })
         : [];
       if (shared.length) {
-        return {
-          status: "AMBIGUOUS",
-          instrumentIds: [...new Set([...weakMatchedIds, ...shared.map((marker) => marker.instrumentId)])],
-          sharedTicker: shared[0].aliasValue.split(":")[0],
-        };
+        // The ticker alone cannot say which security the row is. The user's own ledger can: one
+        // that already holds exactly one of the instruments the ticker names keeps resolving to
+        // it, so what another user imported later changes nothing for this one.
+        const candidates = [...new Set([...weakMatchedIds, ...shared.map((marker) => marker.instrumentId)])];
+        const own = options?.own ? await options.own(candidates) : undefined;
+        const mine = own ? candidates.filter((id) => own.has(id)) : [];
+        if (mine.length !== 1) {
+          return { status: "AMBIGUOUS", instrumentIds: candidates, sharedTicker: shared[0].aliasValue.split(":")[0] };
+        }
+        instrumentId = mine[0];
+        sharedKeys = new Set(shared.map((marker) => aliasKey({ source: marker.source, aliasType: "symbol", aliasValue: marker.aliasValue })));
       }
     }
-    if (weakMatchedIds.size > 1) {
-      return { status: "AMBIGUOUS", instrumentIds: [...weakMatchedIds] };
+    if (!instrumentId) {
+      if (weakMatchedIds.size > 1) {
+        return { status: "AMBIGUOUS", instrumentIds: [...weakMatchedIds] };
+      }
+      instrumentId = [...weakMatchedIds][0];
     }
-    instrumentId = [...weakMatchedIds][0];
     if (!instrumentId) return { status: "UNRESOLVED", aliasesToAttach: unowned() };
     if (contractAliases.length) {
       // None of the identity's contract ids belongs to any instrument (else `contractMatch`), so a
@@ -315,8 +374,15 @@ export async function findInstrumentByIdentity(
 
   // A catalogue broker's ticker another instrument holds: when that instrument is another
   // security by an identifier, the identifier that found this one decides, and the ticker is left
-  // off and reported; otherwise it stays a conflict to review.
-  const tickers = await brokerTickersHeldElsewhere(prisma, aliasMatches, { strongAliases, strongKeys, contractAliases, contractKeys }, instrumentId);
+  // off and reported; otherwise it stays a conflict to review. A ticker marked as shared that the
+  // user's own ledger settled is no conflict: it stays where it is and is not attached here.
+  const settled = sharedKeys;
+  const tickers = await brokerTickersHeldElsewhere(
+    prisma,
+    settled ? aliasMatches.filter((match) => !settled.has(aliasKey(match))) : aliasMatches,
+    { strongAliases, strongKeys, contractAliases, contractKeys },
+    instrumentId,
+  );
   if (tickers.contradictory.length) return { status: "CONTRADICTORY", fields: tickers.contradictory };
   const { unattached } = tickers;
 
@@ -352,6 +418,118 @@ export async function findInstrumentByIdentity(
 
   const aliasesToAttach = aliases.filter((alias) => !aliasOwner.has(aliasKey(alias)) && !leftOff.has(aliasKey(alias)));
   return { status: "RESOLVED", instrumentId, aliasesToAttach, ...(unattached.length ? { unattached } : {}) };
+}
+
+type Line = {
+  id: string;
+  symbol: string | null;
+  currency: string | null;
+  figi: string | null;
+  cusip: string | null;
+  createdAt: Date;
+  aliases: Array<{ source: string; aliasType: string; aliasValue: string }>;
+};
+
+/**
+ * The instruments the identity's strong identifiers found, when every one of them is a line of
+ * the identity's ISIN (it holds that ISIN as its field or a canonical alias); null when the
+ * identity has no ISIN or one of them is not. One ISIN names one security, and a security can
+ * trade on several lines (the same fund quoted in dollars and in pounds, each with its own
+ * ticker, price, and broker position), so several instruments may share it.
+ */
+async function linesOfIsin(prisma: DbClient, instrumentIds: string[], givenIsin: string | undefined, contractAliases: InstrumentAliasInput[]): Promise<Line[] | null> {
+  const isin = normalizedStrongIdentifier(givenIsin);
+  if (!isin) return null;
+  const contractTypes = [...new Map(contractAliases.map((alias) => [`${alias.source}\u0000${alias.aliasType}`, alias])).values()];
+  const rows = await prisma.instrument.findMany({
+    where: { id: { in: instrumentIds } },
+    select: {
+      id: true,
+      symbol: true,
+      isin: true,
+      cusip: true,
+      figi: true,
+      currency: true,
+      createdAt: true,
+      aliases: {
+        where: {
+          OR: [
+            { source: "canonical", aliasType: { in: [...strongIdentifierFields, "symbol"] } },
+            ...contractTypes.map((alias) => ({ source: alias.source, aliasType: alias.aliasType })),
+          ],
+        },
+        select: { source: true, aliasType: true, aliasValue: true },
+      },
+    },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  const isLine = (row: (typeof rows)[number]) =>
+    knownStrongValues({ ...row, aliases: row.aliases.filter((alias) => alias.source === "canonical") }, "isin").has(isin);
+  return rows.length === instrumentIds.length && rows.every(isLine) ? rows : null;
+}
+
+/**
+ * Which line of its ISIN an identity without a matching contract id is, or undefined when it is
+ * none of them and becomes a new line. `lines` are oldest first.
+ *
+ * - A line that holds a contract id of a broker the identity names one of is another contract of
+ *   that broker (none of the identity's matched), so it is not this identity's line.
+ * - Of the rest, the one line that holds the identity's FIGI or CUSIP, or the broker's own ticker
+ *   for it (a broker's ticker names one line within that broker, whatever currency a row of it
+ *   states), is the line.
+ * - Otherwise the currency decides: the lines trading in the identity's currency (pence as
+ *   pounds, `lineCurrency`); when there is none, or the identity states no currency, the lines
+ *   whose currency is not known. No such line makes a new one.
+ * - Several lines left are told apart by the user's own ledger (the one it already holds), then
+ *   by the identity's ticker, and last by age: the oldest, which no later import can change.
+ */
+async function pickLine(
+  lines: Line[],
+  identity: InstrumentIdentity,
+  contractAliases: InstrumentAliasInput[],
+  aliasMatches: Array<InstrumentAliasInput & { instrumentId: string }>,
+  own: OwnInstruments | undefined,
+): Promise<string | undefined> {
+  const contractTypeKeys = new Set(contractAliases.map((alias) => `${alias.source}\u0000${alias.aliasType}`));
+  const eligible = lines.filter((line) => !line.aliases.some((alias) => contractTypeKeys.has(`${alias.source}\u0000${alias.aliasType}`)));
+  if (!eligible.length) return undefined;
+  const eligibleIds = new Set(eligible.map((line) => line.id));
+  const only = (ids: Iterable<string>) => {
+    const found = [...new Set(ids)].filter((id) => eligibleIds.has(id));
+    return found.length === 1 ? found[0] : undefined;
+  };
+
+  // The listing's own identifier, or the broker's own ticker for it.
+  const listingFields = (["figi", "cusip"] as const).flatMap((field) => {
+    const value = normalizedStrongIdentifier(identity[field]);
+    return value ? [{ field, value }] : [];
+  });
+  const byListing = only(
+    eligible
+      .filter((line) =>
+        listingFields.some(({ field, value }) => knownStrongValues({ isin: null, cusip: line.cusip, figi: line.figi, aliases: line.aliases.filter((alias) => alias.source === "canonical") }, field).has(value)),
+      )
+      .map((line) => line.id),
+  );
+  if (byListing) return byListing;
+  const byBrokerTicker = only(aliasMatches.filter((match) => match.source !== "canonical" && isSymbolAlias(match)).map((match) => match.instrumentId));
+  if (byBrokerTicker) return byBrokerTicker;
+
+  const currency = lineCurrency(identity.currency);
+  const inCurrency = currency ? eligible.filter((line) => lineCurrency(line.currency) === currency) : [];
+  const pool = inCurrency.length ? inCurrency : eligible.filter((line) => !currency || !lineCurrency(line.currency));
+  if (pool.length <= 1) return pool[0]?.id;
+
+  const poolIds = pool.map((line) => line.id);
+  if (own) {
+    const mine = await own(poolIds);
+    const held = poolIds.filter((id) => mine.has(id));
+    if (held.length === 1) return held[0];
+  }
+  const tickerHolders = new Set(aliasMatches.filter((match) => match.source === "canonical" && isSymbolAlias(match)).map((match) => match.instrumentId));
+  const byTicker = pool.filter((line) => tickerHolders.has(line.id) || (identity.symbol !== undefined && line.symbol === identity.symbol));
+  if (byTicker.length === 1) return byTicker[0].id;
+  return pool[0].id;
 }
 
 /**
@@ -569,16 +747,17 @@ export async function countSharedTickerMarkers(prisma: Prisma.TransactionClient)
  * is shared (a marker written inside the same transaction): the earlier resolution was made
  * before the marker and a remembered one never looks again.
  */
-export async function assertIdentityStillResolves(prisma: Prisma.TransactionClient, given: InstrumentIdentity): Promise<void> {
-  const found = await findInstrumentByIdentity(prisma, assertCatalogueIdentity(given));
+export async function assertIdentityStillResolves(prisma: Prisma.TransactionClient, given: InstrumentIdentity, options?: InstrumentLookupOptions): Promise<void> {
+  const found = await findInstrumentByIdentity(prisma, assertCatalogueIdentity(given), options);
   if (found.status === "AMBIGUOUS") throw ambiguousInstrumentError(found.sharedTicker);
 }
 
 export async function resolveInstrument(
   prisma: Prisma.TransactionClient,
   given: InstrumentIdentity | undefined,
+  options?: InstrumentLookupOptions,
 ): Promise<Instrument | null> {
-  return (await resolveInstrumentWithNotes(prisma, given)).instrument;
+  return (await resolveInstrumentWithNotes(prisma, given, options)).instrument;
 }
 
 /**
@@ -590,12 +769,13 @@ export async function resolveInstrument(
 export async function resolveInstrumentWithNotes(
   prisma: Prisma.TransactionClient,
   given: InstrumentIdentity | undefined,
+  options?: InstrumentLookupOptions,
 ): Promise<{ instrument: Instrument | null; unattached: UnattachedTicker[] }> {
   if (!given) return { instrument: null, unattached: [] };
   // Everything below uses the identity that passed the check, in the form it was checked in.
   const identity = assertCatalogueIdentity(given);
 
-  const initial = await findInstrumentByIdentity(prisma, identity);
+  const initial = await findInstrumentByIdentity(prisma, identity, options);
   if (initial.status === "AMBIGUOUS") throw ambiguousInstrumentError(initial.sharedTicker);
   if (initial.status === "CONTRADICTORY") {
     throw contradictoryInstrumentError(initial.fields);

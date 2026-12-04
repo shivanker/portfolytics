@@ -47,6 +47,7 @@ import { LoaderCommitRefused, stageAndCommit } from "@/lib/import/loader-commit"
 import { unstorableFields } from "@/lib/import/storable";
 import { classifyTransactions, MATCH_RECORD_KEY } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import { loadTransactions } from "@/lib/ledger/loader";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
@@ -385,7 +386,7 @@ export async function checkAvivaTradesAgainstLedger(prisma: Db, vault: VaultCont
   for (const tx of transactions) if (tx.instrument?.isin) identities.set(tx.instrument.isin, tx.instrument);
   const funds: AvivaTradesLedgerCheck["funds"] = [];
   for (const [isin, identity] of identities) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED") funds.push({ isin, name: identity.name ?? isin, status: "existing" });
     else if (lookup.status === "UNRESOLVED") funds.push({ isin, name: identity.name ?? isin, status: "new" });
     else problems.push(`fund ${isin} is ${lookup.status} in the instrument catalogue`);

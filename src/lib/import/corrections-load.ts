@@ -18,6 +18,7 @@ import { CORRECTION_PROVIDER, mayAddInstrument, type parseCorrectionFile } from 
 import { stageAndCommit, type LoaderCommitted } from "@/lib/import/loader-commit";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import type { VaultContext } from "@/lib/vault/context";
 import { findAccountByKey } from "@/lib/vault/repos/accounts";
 import type { Db } from "@/lib/vault/rows";
@@ -66,7 +67,7 @@ export async function checkCorrectionAgainstLedger(db: Db, vault: VaultContext, 
     if (dispositions[index] !== "NEW") problems.push(`${tx.externalId}: classified ${dispositions[index]}`);
     if (!tx.instrument) continue;
     // Corrections attach to instruments the ledger already knows; never mint a twin.
-    const lookup = await findInstrumentByIdentity(db, tx.instrument);
+    const lookup = await findInstrumentByIdentity(db, tx.instrument, { own: ownInstruments(db, vault) });
     if (lookup.status === "UNRESOLVED" && options.newInstruments && mayAddInstrument(tx.instrument)) {
       added.add(tx.instrument.isin ?? tx.instrument.figi ?? "");
     } else if (lookup.status !== "RESOLVED") {

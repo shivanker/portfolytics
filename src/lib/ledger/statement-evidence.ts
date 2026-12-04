@@ -17,7 +17,8 @@ import { D, Decimal } from "@/lib/decimal";
 import type { StagedEvidence, StatementSummary, EvidenceOutcome } from "@/lib/import/statement-summary";
 import { readStatementSummary } from "@/lib/import/statement-summary";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
-import { findInstrumentByIdentity, resolveInstrument } from "@/lib/ledger/instruments";
+import { findInstrumentByIdentity, resolveInstrument, type OwnInstruments } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import { storeStatementEvidence } from "@/lib/ledger/snapshots";
 import type { CanonicalAccount, InstrumentIdentity } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
@@ -65,15 +66,15 @@ function sameContent(candidate: Candidate, set: VaultSnapshotSet): boolean {
  * Instrument ids for the staged positions: looked up only (preview) or created in the catalogue
  * when new (commit). Null when an instrument is not in the catalogue yet (preview only).
  */
-async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve"): Promise<Position[] | null> {
+async function positionsOf(db: Db, ev: StagedEvidence, mode: "lookup" | "resolve", own: OwnInstruments): Promise<Position[] | null> {
   const out: Position[] = [];
   for (const position of ev.positions ?? []) {
     const identity = position.instrument as InstrumentIdentity;
     let instrumentId: string | null = null;
     if (mode === "resolve") {
-      instrumentId = (await resolveInstrument(db as Prisma.TransactionClient, identity))?.id ?? null;
+      instrumentId = (await resolveInstrument(db as Prisma.TransactionClient, identity, { own }))?.id ?? null;
     } else {
-      const lookup = await findInstrumentByIdentity(db, identity);
+      const lookup = await findInstrumentByIdentity(db, identity, { own });
       instrumentId = lookup.status === "RESOLVED" ? lookup.instrumentId : null;
     }
     if (!instrumentId) return null;
@@ -108,7 +109,7 @@ export async function classifyStagedEvidence(db: Db, vault: VaultContext, ev: St
   if (!account) return { disposition: "NEW" };
   const existing = await setsAt(db, vault, account.id, new Date(ev.asOf));
   if (existing.length === 0) return { disposition: "NEW" };
-  const positions = await positionsOf(db, ev, "lookup");
+  const positions = await positionsOf(db, ev, "lookup", ownInstruments(db, vault));
   if (positions) {
     const match = existing.find((set) => sameContent(candidateOf(ev, positions), set));
     if (match) return { disposition: "DUPLICATE", setId: match.id };
@@ -123,10 +124,12 @@ export async function classifyStagedEvidence(db: Db, vault: VaultContext, ev: St
  */
 export async function commitStagedEvidence(tx: Prisma.TransactionClient, vault: VaultContext, batch: VaultImportBatch, summary: StatementSummary): Promise<StatementSummary> {
   const evidence: StagedEvidence[] = [];
+  // As the batch's rows were resolved: by what the ledger held before this batch.
+  const own = ownInstruments(tx, vault, { exceptBatchId: batch.id });
   for (const ev of summary.evidence) {
     const account = await resolveAccount(tx, vault, ev.account as CanonicalAccount);
     if (ledgerAccountKey(ev.account) !== ev.accountKey) throw new Error("Staged evidence names a different account than its key");
-    const positions = (await positionsOf(tx, ev, "resolve"))!;
+    const positions = (await positionsOf(tx, ev, "resolve", own))!;
     const candidate = candidateOf(ev, positions);
     const asOf = new Date(ev.asOf);
     const existing = await setsAt(tx, vault, account.id, asOf);

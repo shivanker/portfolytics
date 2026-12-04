@@ -25,6 +25,7 @@ import { ledgerAccountKey } from "@/lib/ledger/accounts";
 import { computeLedgerHoldings, loadLedgerInputs } from "@/lib/ledger/holdings";
 import { classifyTransactions } from "@/lib/ledger/ingestion";
 import { findInstrumentByIdentity } from "@/lib/ledger/instruments";
+import { ownInstruments } from "@/lib/ledger/own-instruments";
 import type { CanonicalTransaction, InstrumentIdentity } from "@/lib/ledger/types";
 import { planLoaderBatches, rowsNoLongerWritten, stageAndCommit, type LoaderBatch } from "@/lib/import/loader-commit";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
@@ -124,7 +125,7 @@ export async function checkSchwabAgainstLedger(
 
   const instruments: SchwabLedgerCheck["instruments"] = [];
   for (const [symbol, identity] of identitiesOf(offline.parsed.transactions)) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED" || lookup.status === "UNRESOLVED") {
       instruments.push({ symbol, exchange: identity.exchange, figi: identity.figi, status: lookup.status === "RESOLVED" ? "existing" : "new" });
     } else {
@@ -227,7 +228,7 @@ async function ledgerDifferencesFromExpected(
   // The catalogue may know an instrument by another symbol; name it as the profile does.
   const symbols = new Map<string, string>();
   for (const [symbol, identity] of identitiesOf(check.parsed.transactions)) {
-    const lookup = await findInstrumentByIdentity(prisma, identity);
+    const lookup = await findInstrumentByIdentity(prisma, identity, { own: ownInstruments(prisma, vault) });
     if (lookup.status === "RESOLVED") symbols.set(lookup.instrumentId, symbol);
   }
 
