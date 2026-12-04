@@ -51,8 +51,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const H = vi.hoisted(() => {
   const random = (bytes: number) => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
-  const secrets = { auth: `auth-${random(32)}`, cron: `cron-${random(24)}` };
-  const names = ["NODE_ENV", "APP_URL", "AUTH_SECRET", "CRON_SECRET", "SIGNUP_MODE", "MARKET_DATA_ENABLED", "MARKET_DATA_ALLOW_NETWORK_IN_TESTS", "MARKET_DATA_MIN_INTERVAL_MS", "YAHOO_CHART_BASE_URL", "FRANKFURTER_BASE_URL", "OPENFIGI_BASE_URL", "ANALYTICS_DEMO_DATA"];
+  const secrets = { auth: `auth-${random(32)}`, cron: `cron-${random(24)}`, model: `sk-ant-synthetic-${random(24)}` };
+  const names = ["NODE_ENV", "APP_URL", "AUTH_SECRET", "CRON_SECRET", "SIGNUP_MODE", "MARKET_DATA_ENABLED", "MARKET_DATA_ALLOW_NETWORK_IN_TESTS", "MARKET_DATA_MIN_INTERVAL_MS", "YAHOO_CHART_BASE_URL", "FRANKFURTER_BASE_URL", "OPENFIGI_BASE_URL", "ANALYTICS_DEMO_DATA", "ANTHROPIC_API_KEY", "LISTING_SUGGESTIONS_DAILY_LIMIT"];
   const savedEnv = Object.fromEntries(names.map((name) => [name, process.env[name]]));
   Object.assign(process.env, {
     NODE_ENV: "production",
@@ -65,8 +65,10 @@ const H = vi.hoisted(() => {
     MARKET_DATA_MIN_INTERVAL_MS: "0",
     YAHOO_CHART_BASE_URL: "https://yahoo.example.invalid",
     FRANKFURTER_BASE_URL: "https://frankfurter.example.invalid",
-    OPENFIGI_BASE_URL: "https://openfigi.example.invalid"
+    OPENFIGI_BASE_URL: "https://openfigi.example.invalid",
+    ANTHROPIC_API_KEY: secrets.model
   });
+  delete process.env.LISTING_SUGGESTIONS_DAILY_LIMIT;
   delete process.env.ANALYTICS_DEMO_DATA;
   type Fault = { match: (model: string | undefined, operation: string) => boolean; error: () => unknown };
   type RawClient = { $queryRawUnsafe: (query: string, ...values: unknown[]) => Promise<unknown> };
@@ -286,6 +288,9 @@ function bodyText(body: unknown): string {
   return String(body);
 }
 
+/** The model provider's fixed host: the only one that is not a market-data provider's. */
+const MODEL_HOST = "api.anthropic.com";
+
 /** Answers like the providers: Yahoo has no such symbol, OpenFIGI finds nothing, Frankfurter has no rates. */
 async function fakeFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -300,6 +305,24 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
     return new Response(JSON.stringify(jobs.map(() => ({ warning: "No identifier found." }))), { status: 200 });
   }
   if (host.startsWith("frankfurter")) return new Response(JSON.stringify({ amount: 1, base: "EUR", rates: {} }), { status: 200 });
+  // The model provider (WP29): one synthetic suggestion, in the Messages API's shape.
+  if (host === MODEL_HOST) {
+    const message = {
+      id: "msg_01SyntheticRecorder",
+      type: "message",
+      role: "assistant",
+      model: "claude-haiku-5-5",
+      content: [
+        { type: "thinking", thinking: "", signature: "c3ludGhldGlj" },
+        { type: "text", text: JSON.stringify({ listings: [{ symbol: "SYNP.DE", exchange: "XETRA", currency: "EUR", confidence: "medium" }] }) }
+      ],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      stop_details: null,
+      usage: { input_tokens: 350, output_tokens: 61 }
+    };
+    return new Response(JSON.stringify(message), { status: 200, headers: { "content-type": "application/json", "request-id": "req_01SyntheticRecorder" } });
+  }
   return new Response("unexpected host", { status: 599 });
 }
 
@@ -661,6 +684,9 @@ async function run() {
   outcomes["listing choice body malformed"] = (await route("api/listings/choice/route.ts", "PUT", { text: `{"instrumentToken": "${CANARY.malformed}", "kind": ` })).status;
   outcomes["listing check body malformed"] = (await route("api/listings/check/route.ts", "POST", { text: `{"instrumentToken": "${token}", "symbol": "${CANARY.malformed}"` })).status;
   outcomes["listing lookup wrong type"] = (await route("api/listings/lookup/route.ts", "POST", { text: JSON.stringify({ instrumentToken: token, query: CANARY.malformed }), contentType: "text/plain" })).status;
+  outcomes["listing suggest"] = (await route("api/listings/suggest/route.ts", "POST", { json: { instrumentToken: token } })).status;
+  outcomes["listing suggest by catalogue id"] = (await route("api/listings/suggest/route.ts", "POST", { json: { instrumentToken: "AAAAAAAAAAAAAAAAAAAAAA" } })).status;
+  outcomes["listing suggest body malformed"] = (await route("api/listings/suggest/route.ts", "POST", { text: `{"instrumentToken": "${CANARY.malformed}"` })).status;
   expect(outcomes).toMatchObject({
     "listing summary of an unknown batch": 404,
     "listing check by catalogue id": 404,
@@ -668,7 +694,10 @@ async function run() {
     "listing choice stale revision": 409,
     "listing choice body malformed": 400,
     "listing check body malformed": 400,
-    "listing lookup wrong type": 415
+    "listing lookup wrong type": 415,
+    "listing suggest": 200,
+    "listing suggest by catalogue id": 404,
+    "listing suggest body malformed": 400
   });
 
   // Every page signed in.
@@ -679,6 +708,7 @@ async function run() {
     ["diversification/page.tsx", {}],
     ["holdings/page.tsx", {}],
     ["holdings/page.tsx", { searchParams: { status: "ALL" } }],
+    ["instruments/page.tsx", {}],
     ["holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: token } }],
     ["holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: "unknown-instrument" } }],
     ["holdings/[instrumentToken]/page.tsx", { params: { instrumentToken: "AAAAAAAAAAAAAAAAAAAAAA" } }],
@@ -743,7 +773,9 @@ async function run() {
     ["imports page", () => page("imports/page.tsx")],
     ["transfers route", () => route("api/transfers/route.ts", "POST", { json: { dismiss: [transferPair] } })],
     ["listing summary route", () => route("api/listings/summary/route.ts", "GET")],
-    ["listing choice route", () => route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null } })]
+    ["listing choice route", () => route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null } })],
+    ["listing suggest route", () => route("api/listings/suggest/route.ts", "POST", { json: { instrumentToken: token } })],
+    ["instruments page", () => page("instruments/page.tsx")]
   ];
   for (const [name, read] of readers) {
     failNext(ledgerCall, prismaFailure);
@@ -854,7 +886,8 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------------------
 
 const output = () => captured.join("");
-const outboundText = () => outbound.map((r) => `${r.via} ${r.method} ${r.url}\n${r.headers}\n${r.body}`).join("\n");
+const outboundText = (only: (request: (typeof outbound)[number]) => boolean = () => true) =>
+  outbound.filter(only).map((r) => `${r.via} ${r.method} ${r.url}\n${r.headers}\n${r.body}`).join("\n");
 
 describe("log canary", () => {
   it("drove every route method and page loader in src/app", async () => {
@@ -884,10 +917,14 @@ describe("log canary", () => {
     }
   });
 
-  it.each(Object.entries(CANARY))("no canary (%s) appears in any log line or outbound request", (_name, value) => {
+  // One exception, and only one: an instrument's name is a shared catalogue fact that a listing
+  // suggestion request carries to the model provider (WP29, docs/PRIVACY_MODEL.md rule 4). It
+  // still reaches no log line and no other host; every other canary reaches no host at all.
+  it.each(Object.entries(CANARY))("no canary (%s) appears in any log line or outbound request", (name, value) => {
+    const sent = name === "instrumentName" ? outboundText((r) => new URL(r.url).hostname !== MODEL_HOST) : outboundText();
     expect(output()).not.toContain(value);
-    expect(outboundText()).not.toContain(value);
-    expect(outboundText()).not.toContain(encodeURIComponent(value));
+    expect(sent).not.toContain(value);
+    expect(sent).not.toContain(encodeURIComponent(value));
   });
 
   it("no key bytes, cookie, recovery code, or server secret appears in any log line or outbound request", () => {
@@ -900,7 +937,18 @@ describe("log canary", () => {
 
   it("only market-data hosts were contacted, and only through fetch", () => {
     expect(outbound.filter((r) => r.via !== "fetch")).toEqual([]);
-    for (const r of outbound) expect(new URL(r.url).hostname).toMatch(/^(yahoo|frankfurter|openfigi)\.example\.invalid$/);
+    for (const r of outbound) expect(new URL(r.url).hostname).toMatch(/^((yahoo|frankfurter|openfigi)\.example\.invalid|api\.anthropic\.com)$/);
+  });
+
+  it("the model provider's key is sent to that provider alone, and never logged", () => {
+    expect(output().includes(H.secrets.model)).toBe(false);
+    const toModel = outbound.filter((r) => new URL(r.url).hostname === MODEL_HOST);
+    expect(toModel.length).toBeGreaterThan(0);
+    for (const r of outbound) {
+      const text = `${r.url}\n${r.headers}\n${r.body}`;
+      if (new URL(r.url).hostname === MODEL_HOST) expect(r.body.includes(H.secrets.model)).toBe(false);
+      else expect(text.includes(H.secrets.model)).toBe(false);
+    }
   });
 
   // Review finding 12: a catalogue instrument id resolves to a name through the shared catalogue,

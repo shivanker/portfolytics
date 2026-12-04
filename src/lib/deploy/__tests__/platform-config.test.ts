@@ -10,7 +10,8 @@ import { describe, expect, it } from "vitest";
 import { LEDGER_TRANSACTION_LIMITS } from "@/lib/ledger/ingestion";
 import { TRANSFER_TRANSACTION_LIMITS } from "@/lib/ledger/transfer-links";
 import { LISTING_CHOICE_TRANSACTION_LIMITS } from "@/lib/listings/choose";
-import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 
 const ROOT = process.cwd();
@@ -64,9 +65,8 @@ const EXPECTED: Record<string, number> = {
   // PUT and DELETE share the file's duration: the PUT's worst case covers the DELETE's (CHOICE_TX).
   "api/listings/choice/route.ts": Math.max(LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + CHOICE_TX, CHOICE_TX),
   "api/listings/lookup/route.ts": LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS,
-  // INTEGRATOR: WP29 (package D) adds "api/listings/suggest/route.ts":
-  // LISTING_SUGGEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + MARKET_TX, with
-  // MARKET_TX = TRANSACTION_OPTIONS.maxWait + TRANSACTION_OPTIONS.timeout (store.ts).
+  // The suggest budget, one provider request still running, and resolution's publication transaction.
+  "api/listings/suggest/route.ts": LISTING_SUGGEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + TRANSACTION_OPTIONS.maxWait + TRANSACTION_OPTIONS.timeout,
   // Streams for as long as the client downloads: the plan's maximum.
   "api/export/route.ts": HOBBY_MAX_DURATION_S * 1000
 };
