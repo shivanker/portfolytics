@@ -96,8 +96,8 @@ an unlocked script, never by an operator alone.
 | WP25 | Installable app: manifest and icons, no service worker | deployed 2026-12-04; the install itself on each device is still to check |
 | WP26 | An instrument is a trading line (ISIN and currency, contract id within a broker); a shared ticker follows the user's own ledger | done 2026-12-04 |
 | WP27 | The valuation updates by itself when an analytics page opens on an out-of-date build | done 2026-12-04 |
-| WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | planned |
-| WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | planned |
+| WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
+| WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1785,7 +1785,7 @@ force the rebuild; `force: false` does not; a malformed, mistyped, over-long, no
 extra-field body is refused. The log canary drives the unforced request and two malformed
 bodies carrying canary values. Not checked in a browser or on the deployment.
 
-## WP28: a user's own listing choice and the instrument review page (planned)
+## WP28: a user's own listing choice and the instrument review page (built 2026-12-04, not deployed)
 
 The owner asked (2026-12-04) for every instrument to be priced from one listing "for which we
 can fetch prices reliably and unambiguously", inferred automatically, then shown after an import
@@ -2313,8 +2313,35 @@ audit time an interest as resolution's do), "One listing per instrument" amended
   Update now, not at once.
 - Lookup and check let a signed-in user make provider requests on demand, bounded only by the
   budget per request and the firewall rule.
+- A holding's own page does not yet say that its listing is the user's choice (the service
+  answers `market.source`; no component reads it). The Instrument prices page says it.
 
-## WP29: model-suggested listings (planned)
+### As built
+
+Built by four builders as the packages below say and merged in the order given there. Where the
+build differs from the text above:
+
+- A 5xx answer of the listing routes carries no `code` (the import routes' rule: one redacted log
+  line, a fixed message). An unknown batch on the summary route is 404 `INVALID_REQUEST`.
+- `PUT` and `DELETE` on `/api/listings/choice` are one route file and share its `maxDuration`
+  (150 s); the delete makes no provider request.
+- Under "Want a look" a row the user settled in this visit stays in view, and the list's count
+  names it apart ("2 instruments, plus 1 that no longer wants a look").
+- While an instrument the user holds is still being matched, the page says "Nothing wants a look
+  so far" and does not say that every instrument is priced.
+
+**Checked in a browser** (a separate model, a development server and database, a synthetic
+import of five held instruments and one closed, 1280 and 390 px): sign-up, import, the
+post-import sentence and link, a check that disagrees and its acknowledgement, confirm, no
+market price, undo, a save from a second tab answered 409 and recovered, lookup by ticker and by
+ISIN and a refused query, Update now, the holding page's valuation note for a disagreeing
+choice, and the automatic update after a choice made the valuation stale. It found the three
+points fixed above and in the change panel (focus was dropped to the document after an action,
+so Escape no longer closed the panel). Not exercised: choosing a different passing alternative,
+a cross-currency alternative, a provider failure, market data switched off, a screen reader, and
+contrast. The app has no dark palette; that is not this package's.
+
+## WP29: model-suggested listings (built 2026-12-04, not deployed)
 
 When the identifier providers give nothing that passes the user's trades, ask Claude Haiku
 (`claude-haiku-5-5`) for candidate listings. **The model proposes; the price check decides.**
@@ -2452,6 +2479,20 @@ variables, Anthropic key handling), `README.md`, `.env.example`, `AGENTS.md`.
 - A suggestion found for a usable link (the user's own check failed) helps that user only.
 - The answer's quality is unmeasured; an evaluation set of synthetic instruments with known
   listings is a later step.
+- No request has been made to the real API: every test answers from a recorder. The first real
+  answers are to be read after the key is set (`scripts/market-data.ts resolve --suggest` asks for
+  one user's instruments and reports each one's outcome; the answers are in `ListingSuggestion`).
+
+### As built
+
+- The request sets no thinking parameter, so the model's default applies and any thinking counts
+  toward `max_tokens` (1,024). A truncated answer is handled as a failure and cached for a day.
+- "At most three listings" is asked for in the instructions and enforced again on the answer.
+- The review marks a row `suggestible` only when it wants a look for having no listing or a
+  failed price check, the shared link is not usable, and no fresh answer for its present facts
+  is cached; the summary names at most five such instruments.
+- The log canary allows the instrument's name in requests to the model's host and nowhere else
+  outbound; the model key may appear only in that host's request header.
 
 ## Builder packages for WP28 and WP29
 
