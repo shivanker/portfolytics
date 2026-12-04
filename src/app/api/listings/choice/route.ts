@@ -14,7 +14,8 @@ import { requireApiVault } from "@/lib/security/auth";
 export const maxDuration = 150;
 
 const token = z.string().max(64);
-const revision = z.number().int().positive();
+// The column is a 32-bit integer: a larger number names no stored revision and is refused here, not by the database.
+const revision = z.number().int().positive().max(2_147_483_647);
 const origin = z.enum(["CONFIRMED", "CANDIDATE", "LOOKUP", "SUGGESTION"]);
 
 const putSchema: z.ZodType<ChooseListingRequest> = z.union([

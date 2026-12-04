@@ -91,6 +91,7 @@ describe("listing routes", () => {
     for (const wrong of [
       { instrumentToken: TOKEN, kind: "LISTING", symbol: "ABC.L", origin: "ADMIN", expectedRevision: null },
       { instrumentToken: TOKEN, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: 0 },
+      { instrumentToken: TOKEN, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: 2_147_483_648 },
       { instrumentToken: TOKEN, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP" },
       { instrumentToken: TOKEN, kind: "NO_MARKET_DATA", symbol: "ABC.L", expectedRevision: null },
       { instrumentToken: TOKEN, kind: "SHARED", expectedRevision: null }
