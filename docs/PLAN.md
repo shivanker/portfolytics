@@ -1674,6 +1674,12 @@ file id in one file and across two, a changed pair of tickers, and a correction 
 add an instrument. A fresh load of the acceptance statements made exactly the lines the brokers
 show and changed no row otherwise.
 
+**Deployed** on 2026-12-04. The deployed instance, loaded by the earlier build, was split by the
+procedure in `docs/DEPLOYMENT.md` section 3 after a rehearsal on a restored copy of a backup
+taken first: the batches rolled back, the merged instruments' other aliases deleted, the files
+loaded again, and the new lines' listings resolved. Its ledger then equalled a fresh load row
+for row.
+
 **Known limits.**
 
 - A file with dividends or transfers of a line and no trade of it, loaded before any file that
