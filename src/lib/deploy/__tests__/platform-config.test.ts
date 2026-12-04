@@ -10,9 +10,12 @@ import { describe, expect, it } from "vitest";
 import { LEDGER_TRANSACTION_LIMITS } from "@/lib/ledger/ingestion";
 import { TRANSFER_TRANSACTION_LIMITS } from "@/lib/ledger/transfer-links";
 import { LISTING_CHOICE_TRANSACTION_LIMITS } from "@/lib/listings/choose";
-import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
 import { TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
+import { SUGGESTION_TIMEOUT_MS } from "@/lib/market-data/providers/anthropic";
+import { MAX_CANDIDATES } from "@/lib/market-data/resolution";
+import { SUGGESTION_MIN_REMAINING_MS, SUGGESTION_RESERVATION_LIMITS } from "@/lib/market-data/suggestions";
 
 const ROOT = process.cwd();
 const APP = path.join(ROOT, "src/app");
@@ -44,6 +47,33 @@ const PARSE_ALLOWANCE_MS = 60_000;
 const CHOICE_TX = LISTING_CHOICE_TRANSACTION_LIMITS.maxWaitMs + LISTING_CHOICE_TRANSACTION_LIMITS.timeoutMs;
 /** Reading the user's ledger and the shared listings it names for the listing summary, with no provider request. */
 const SUMMARY_READ_ALLOWANCE_MS = 20_000;
+/** Resolution's publication (or keep) transaction, waiting for a connection and then running to its timeout. */
+const PUBLICATION_TX = TRANSACTION_OPTIONS.maxWait + TRANSACTION_OPTIONS.timeout;
+
+/**
+ * The suggest route's worst case (WP29). The budget starts when the route has read the user's
+ * facts; every provider request after it starts only while more than the reserve is left
+ * (`resolveInstrumentLinks` checks before each candidate fetch, the suggestion source before the
+ * model call, `checkListing` before its fetch). So the last request starts by budget less reserve
+ * (45 - 20 = 25 s), and what can still be running at the deadline is one unit:
+ *
+ * - a candidate fetch, and the run's one FX request that its check may make, each a whole
+ *   provider unit (2 x 32.5 s), then resolution's publication transaction (30 + 120 s):
+ *   25 + 65 + 150 = 240 s; or, on the path for a usable link, the same fetch and FX request in
+ *   `checkListing` and its transaction (25 + 65 + 65 = 155 s);
+ * - the model call: it starts only with 25 s left (by 20 s), after its reservation transaction
+ *   (2 + 5 s), and ends by its 20 s timeout, by 47 s; no fetch starts after it, since less than the
+ *   reserve is left, so the publication transaction follows (47 + 150 = 197 s).
+ *
+ * The fallback transaction after a listing's currency changed (`CurrencyChanged`) is not counted:
+ * it follows a publication transaction that stopped early by throwing.
+ */
+const SUGGEST_LAST_START_MS = LISTING_SUGGEST_BUDGET_MS - LISTING_SUGGEST_RESERVE_MS;
+const SUGGEST_WORST_MS = Math.max(
+  SUGGEST_LAST_START_MS + 2 * PROVIDER_UNIT_MS + PUBLICATION_TX,
+  SUGGEST_LAST_START_MS + 2 * PROVIDER_UNIT_MS + CHOICE_TX,
+  LISTING_SUGGEST_BUDGET_MS - SUGGESTION_MIN_REMAINING_MS + SUGGESTION_RESERVATION_LIMITS.maxWait + SUGGESTION_RESERVATION_LIMITS.timeout + SUGGESTION_TIMEOUT_MS + PUBLICATION_TX
+);
 
 function maxDurationOf(route: string): number | null {
   const source = fs.readFileSync(path.join(APP, route), "utf8");
@@ -65,8 +95,8 @@ const EXPECTED: Record<string, number> = {
   // PUT and DELETE share the file's duration: the PUT's worst case covers the DELETE's (CHOICE_TX).
   "api/listings/choice/route.ts": Math.max(LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + CHOICE_TX, CHOICE_TX),
   "api/listings/lookup/route.ts": LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS,
-  // The suggest budget, one provider request still running, and resolution's publication transaction.
-  "api/listings/suggest/route.ts": LISTING_SUGGEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + TRANSACTION_OPTIONS.maxWait + TRANSACTION_OPTIONS.timeout,
+  // See SUGGEST_WORST_MS: the last provider request starts by budget less reserve.
+  "api/listings/suggest/route.ts": SUGGEST_WORST_MS,
   // Streams for as long as the client downloads: the plan's maximum.
   "api/export/route.ts": HOBBY_MAX_DURATION_S * 1000
 };
@@ -83,6 +113,22 @@ describe("function durations", () => {
     // Listings are fetched one at a time at least MARKET_DATA_MIN_INTERVAL_MS (default 1.5 s) apart.
     const listingsPerRun = Math.floor((CRON_BUDGET_MS - BUDGET_RESERVE_MS) / 1_500);
     expect(listingsPerRun).toBeGreaterThanOrEqual(120);
+  });
+
+  it("one prepare call has time for one instrument's whole identifier pass at the providers' pace", () => {
+    // Resolution leaves an instrument whose candidates were not all fetched due, and the next call
+    // starts it again: a call that cannot finish one would never resolve it. The search and every
+    // candidate are price requests at least MARKET_DATA_MIN_INTERVAL_MS (1.5 s) apart; allow 2 s for
+    // the OpenFIGI request before them and 1 s for the FX request a check may make.
+    const pass = MAX_CANDIDATES * 1_500 + 2_000 + 1_000;
+    expect(pass).toBeLessThanOrEqual(PREPARE_BUDGET_MS - BUDGET_RESERVE_MS);
+  });
+
+  it("the suggest route starts its last provider request in time to fetch a model's suggestions", () => {
+    // The model call starts only with SUGGESTION_MIN_REMAINING_MS left; a candidate fetch only with
+    // more than the reserve. A model answer within that gap leaves time to fetch a suggestion.
+    expect(SUGGESTION_MIN_REMAINING_MS - LISTING_SUGGEST_RESERVE_MS).toBeGreaterThanOrEqual(5_000);
+    expect(SUGGESTION_MIN_REMAINING_MS).toBeGreaterThan(SUGGESTION_TIMEOUT_MS);
   });
 
   it("no route asks for more than the Hobby plan allows", () => {

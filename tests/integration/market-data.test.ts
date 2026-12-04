@@ -2014,7 +2014,7 @@ describe("market-data jobs", () => {
     const deps = { prisma, providers, now: () => NOW_1, clock };
     const facts = await factsOf(context);
 
-    // 8 s budget, 4 s reserve, 20 s per fetch: one unit of provider work per call.
+    // 16 s budget, 4 s reserve, 20 s per fetch: one unit of provider work per call.
     const first = await prepareMarketData(deps, facts);
     expect(first).toMatchObject({ status: "WORKING", instrumentsPending: 0, listingsPending: 4 });
     expect((await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).status).toBe(MarketLinkStatus.RESOLVED);

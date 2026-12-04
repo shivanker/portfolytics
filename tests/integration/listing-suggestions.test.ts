@@ -256,6 +256,51 @@ describe("the suggestion source", () => {
     expect(await createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 0 }).suggest((await makeInstrument()).id, undefined)).toEqual({ kind: "unavailable", reason: "daily_limit" });
   });
 
+  it("reserves its place under the cap before it calls the model, so concurrent requests one below the limit make exactly one call", async () => {
+    const instruments = [];
+    for (let index = 0; index < 5; index += 1) instruments.push(await makeInstrument());
+    // One request already made today; the limit is two.
+    await prisma.marketDataFetch.create({
+      data: { provider: "anthropic", requestKey: "suggest -", url: ANTHROPIC_MESSAGES_URL, outcome: MarketDataFetchOutcome.OK, startedAt: new Date("2024-02-01T01:00:00Z"), durationMs: 1 }
+    });
+    const calls: unknown[] = [];
+    const provider: ListingSuggestionProvider = {
+      async suggest(facts) {
+        calls.push(facts);
+        // Slow enough that every request has counted before any answer comes back.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return okResult([{ symbol: "SYNX.DE" }]);
+      }
+    };
+    const answers = await Promise.all(instruments.map((instrument) => createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 2 }).suggest(instrument.id, undefined)));
+    expect(calls).toHaveLength(1);
+    expect(answers.filter((answer) => answer.kind === "suggested")).toHaveLength(1);
+    expect(answers.filter((answer) => answer.kind === "unavailable" && answer.reason === "daily_limit")).toHaveLength(4);
+    // The reservation became the request's audit row: two rows today, the new one with its answer.
+    const rows = await prisma.marketDataFetch.findMany({ where: { provider: "anthropic" }, orderBy: { startedAt: "asc" } });
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ outcome: "OK", httpStatus: 200, errorMessage: null });
+    expect(rows[1].report).not.toHaveProperty("pending");
+  });
+
+  it("keeps a reservation counted when its request never records an answer", async () => {
+    const [first, second] = [await makeInstrument(), await makeInstrument()];
+    const crashing: ListingSuggestionProvider = {
+      async suggest() {
+        throw new Error("the process stopped mid-request");
+      }
+    };
+    await expect(createSuggestionSource({ prisma, provider: crashing, now: () => NOW, dailyLimit: 1 }).suggest(first.id, undefined)).rejects.toThrow("mid-request");
+    const [reserved] = await prisma.marketDataFetch.findMany({ where: { provider: "anthropic" } });
+    expect(reserved).toMatchObject({ requestKey: `suggest ${first.symbol}`, outcome: "NETWORK_ERROR", httpStatus: null, errorMessage: "pending", responseGzip: null });
+    expect(reserved.report).toMatchObject({ purpose: "listing-suggestion", pending: true });
+    // The cap counts it: the next request at a limit of one is refused without a call.
+    const { provider, calls } = fakeProvider(() => okResult([{ symbol: "SYNX.DE" }]));
+    expect(await createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 1 }).suggest(second.id, undefined)).toEqual({ kind: "unavailable", reason: "daily_limit" });
+    expect(calls).toHaveLength(0);
+    expect(await prisma.listingSuggestion.count({ where: { instrumentId: { in: [first.id, second.id] } } })).toBe(0);
+  });
+
   it("starts a model request only with 25 s left on the budget", async () => {
     const instrument = await makeInstrument();
     const { provider, calls } = fakeProvider(() => okResult([{ symbol: "SYNX.DE" }]));
@@ -490,5 +535,141 @@ describe.skipIf(!B_LANDED)("resolution's second pass", () => {
     const { link } = await resolveWith(vault, instrument.id, ["SYNP.DE"]);
     expect(link?.method).not.toBe("model_suggestion");
     expect(link?.status).toBe(status);
+  });
+
+  // A usable link whose listing no identifier provider named this time: the model suggesting that
+  // same listing, and its check failing, is no verdict on the link.
+  it.each([
+    ["the provider has no data for it", "SYNK", "SYNK.L"],
+    ["its price check fails", "SYNF", "SYNF.DE"]
+  ])("keeps a usable link when only a model's suggestion of its listing is rejected (%s)", async (_case, ticker, linked) => {
+    const instrument = await makeInstrument({ symbol: ticker });
+    const listing = await prisma.marketSymbol.upsert({ where: { provider_symbol: { provider: "yahoo", symbol: linked } }, update: {}, create: { provider: "yahoo", symbol: linked, quoteCurrency: "USD", providerCurrencyRaw: "USD" } });
+    await prisma.instrumentMarketLink.create({
+      data: { instrumentId: instrument.id, marketSymbolId: listing.id, status: MarketLinkStatus.RESOLVED, method: "openfigi_isin", neededFrom: new Date("2024-01-01T00:00:00Z"), priceCheckPassed: true, candidates: [], checkedAt: new Date("2024-01-20T00:00:00Z") }
+    });
+    const { vault } = await makeHolder(`kept-${ticker.toLowerCase()}@example.test`, instrument.id);
+    const { report, calls, link } = await resolveWith(vault, instrument.id, [linked]);
+    expect(calls).toHaveLength(1);
+    // The model's listing was evaluated and rejected...
+    expect(report.results[0].evaluations.find((item) => item.symbol === linked)).toMatchObject({ method: "model_suggestion" });
+    expect(report.results[0].evaluations.find((item) => item.symbol === linked)?.priceCheck?.passed ?? false).toBe(false);
+    // ...and the link stays for every holder.
+    expect(report.results[0]).toMatchObject({ publication: "kept", status: MarketLinkStatus.RESOLVED, symbol: linked });
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, marketSymbolId: listing.id, method: "openfigi_isin" });
+  });
+
+  it("still lets an identifier provider's rejection of the linked listing replace the link", async () => {
+    const instrument = await makeInstrument({ symbol: "SYNM" });
+    const listing = await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "SYNM", quoteCurrency: "USD", providerCurrencyRaw: "USD" } });
+    await prisma.instrumentMarketLink.create({
+      data: { instrumentId: instrument.id, marketSymbolId: listing.id, status: MarketLinkStatus.RESOLVED, method: "ledger_symbol", neededFrom: new Date("2024-01-01T00:00:00Z"), priceCheckPassed: true, candidates: [], checkedAt: new Date("2024-01-20T00:00:00Z") }
+    });
+    const { vault } = await makeHolder("replaced@example.test", instrument.id);
+    // The file's ticker (the linked listing) now has no data, and the model's guess fails too.
+    const { report, link } = await resolveWith(vault, instrument.id, ["SYNF.DE"]);
+    expect(report.results[0]).toMatchObject({ publication: "published", status: MarketLinkStatus.UNRESOLVED });
+    expect(link).toMatchObject({ status: MarketLinkStatus.UNRESOLVED, marketSymbolId: null });
+  });
+});
+
+// ---- A budget that runs out inside an instrument's first pass ---------------------------------
+
+describe.skipIf(!B_LANDED)("a budget spent inside an instrument's identifier pass", () => {
+  const SEARCHED = ["SYNB1.DE", "SYNB2.DE", "SYNB3.DE", "SYNB4.DE"];
+
+  /** The search lists four listings; each price fetch moves the budget clock 10 s. */
+  function searchedMarketData(series: Record<string, { currency: string; close: string }>) {
+    const base = fakeMarketData(series);
+    const clock = { elapsed: 0 };
+    const fetched: string[] = [];
+    const providers: MarketDataProviders = {
+      ...base,
+      prices: {
+        id: "yahoo",
+        async searchIsin() {
+          return { kind: "ok", matches: SEARCHED.map((symbol) => ({ symbol, fund: false })), raw: raw(200, "{}") };
+        },
+        async fetchDaily(symbol, range) {
+          fetched.push(symbol);
+          clock.elapsed += 10_000;
+          return base.prices.fetchDaily(symbol, range);
+        }
+      }
+    };
+    // 30 s with a 4 s reserve: fetches start at 0, 10, and 20 s; the fourth would start at 30 s.
+    const budget = () => timeBudget(30_000, { reserveMs: 4_000, now: () => clock.elapsed });
+    return { providers, fetched, clock, budget };
+  }
+
+  async function setup(email: string) {
+    const instrument = await makeInstrument({ isin: ISIN, symbol: `SYNB${sequence + 1}` });
+    const { vault } = await makeHolder(email, instrument.id);
+    return { instrument, vault, facts: await loadUserInstrumentFacts(prisma, vault) };
+  }
+
+  it("leaves an instrument without a usable link unwritten and due, asks no model, and the next run finishes it", async () => {
+    const { instrument, facts } = await setup("cut-unlinked@example.test");
+    const { providers, fetched, budget } = searchedMarketData({ "SYNP.DE": { currency: "USD", close: "40" } });
+    const { provider, calls } = fakeProvider(() => okResult([{ symbol: "SYNP.DE" }]));
+    const suggest = createSuggestionSource({ prisma, provider, now: () => NOW });
+
+    const report = await resolution.resolveInstrumentLinks({ prisma, providers, now: NOW, instrumentIds: [instrument.id], facts, suggest, budget: budget() });
+    expect(fetched).toEqual(SEARCHED.slice(0, 3));
+    expect(report).toMatchObject({ budgetExhausted: true, deferred: 1, published: 0, results: [] });
+    expect(calls).toHaveLength(0);
+    // Nothing says the instrument has no listing: it has no link yet and is still due.
+    expect(await prisma.instrumentMarketLink.findUnique({ where: { instrumentId: instrument.id } })).toBeNull();
+    const { pendingInstruments } = await import("@/lib/market-data/jobs");
+    expect(await pendingInstruments(prisma, facts, NOW)).toBe(1);
+
+    // A run with time compares every candidate (and asks the model) and records the outcome.
+    fetched.length = 0;
+    const next = await resolution.resolveInstrumentLinks({ prisma, providers, now: NOW, facts, suggest });
+    expect(fetched).toEqual([...SEARCHED, "SYNP.DE"]);
+    expect(next.results[0]).toMatchObject({ publication: "published", status: MarketLinkStatus.RESOLVED, symbol: "SYNP.DE" });
+  });
+
+  it("leaves a link that is not usable as it was, still due", async () => {
+    const { instrument, facts } = await setup("cut-unresolved@example.test");
+    const before = await prisma.instrumentMarketLink.create({
+      data: { instrumentId: instrument.id, status: MarketLinkStatus.UNRESOLVED, neededFrom: new Date("2024-01-01T00:00:00Z"), candidates: [], checkedAt: new Date("2024-01-20T00:00:00Z"), nextAttemptAt: new Date("2024-01-27T00:00:00Z") }
+    });
+    const { providers, budget } = searchedMarketData({});
+    const report = await resolution.resolveInstrumentLinks({ prisma, providers, now: NOW, facts, budget: budget() });
+    expect(report).toMatchObject({ budgetExhausted: true, deferred: 1, results: [] });
+    expect(await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).toMatchObject({ revision: before.revision, nextAttemptAt: before.nextAttemptAt, status: MarketLinkStatus.UNRESOLVED });
+  });
+
+  it("keeps a usable link and retries the next day, as after a provider failure", async () => {
+    const { instrument, vault } = await setup("cut-usable@example.test");
+    const listing = await prisma.marketSymbol.upsert({ where: { provider_symbol: { provider: "yahoo", symbol: "SYNB0.L" } }, update: {}, create: { provider: "yahoo", symbol: "SYNB0.L", quoteCurrency: "USD", providerCurrencyRaw: "USD" } });
+    await prisma.instrumentMarketLink.create({
+      data: { instrumentId: instrument.id, marketSymbolId: listing.id, status: MarketLinkStatus.RESOLVED, method: "openfigi_isin", neededFrom: new Date("2024-01-01T00:00:00Z"), priceCheckPassed: true, candidates: [], checkedAt: new Date("2024-01-20T00:00:00Z") }
+    });
+    // The facts carry the link revision the decision is made over: read them with the link in place.
+    const facts = await loadUserInstrumentFacts(prisma, vault);
+    const { providers, budget } = searchedMarketData({});
+    const report = await resolution.resolveInstrumentLinks({ prisma, providers, now: NOW, instrumentIds: [instrument.id], facts, budget: budget() });
+    expect(report.budgetExhausted).toBe(true);
+    expect(report.results[0]).toMatchObject({ publication: "kept", symbol: "SYNB0.L" });
+    expect(await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).toMatchObject({
+      status: MarketLinkStatus.RESOLVED,
+      marketSymbolId: listing.id,
+      nextAttemptAt: resolution.retryDay(NOW, 1)
+    });
+  });
+
+  it("publishes a listing that passed before the budget ran out, and retries the next day", async () => {
+    const { instrument, facts } = await setup("cut-passed@example.test");
+    const { providers, fetched, budget } = searchedMarketData({ "SYNB2.DE": { currency: "USD", close: "40" } });
+    const report = await resolution.resolveInstrumentLinks({ prisma, providers, now: NOW, facts, budget: budget() });
+    expect(fetched).toEqual(SEARCHED.slice(0, 3));
+    expect(report).toMatchObject({ budgetExhausted: true, published: 1 });
+    expect(await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id }, include: { marketSymbol: true } })).toMatchObject({
+      status: MarketLinkStatus.RESOLVED,
+      marketSymbol: { symbol: "SYNB2.DE" },
+      nextAttemptAt: resolution.retryDay(NOW, 1)
+    });
   });
 });

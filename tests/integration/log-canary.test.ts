@@ -290,14 +290,38 @@ function bodyText(body: unknown): string {
 
 /** The model provider's fixed host: the only one that is not a market-data provider's. */
 const MODEL_HOST = "api.anthropic.com";
+/** The listing the recorder's model answer suggests (synthetic), and the only one Yahoo has a chart for. */
+const SUGGESTED_SYMBOL = "SYNP.L";
 
-/** Answers like the providers: Yahoo has no such symbol, OpenFIGI finds nothing, Frankfurter has no rates. */
+/** A daily chart in Yahoo's shape: a flat close on every weekday of the requested period, in pounds. */
+function suggestedChart(url: URL): Response {
+  const from = Number(url.searchParams.get("period1"));
+  const to = Number(url.searchParams.get("period2"));
+  const timestamp: number[] = [];
+  for (let stamp = from - (from % 86_400) + 14 * 3_600; stamp <= to; stamp += 86_400) {
+    const weekday = new Date(stamp * 1_000).getUTCDay();
+    if (weekday !== 0 && weekday !== 6) timestamp.push(stamp);
+  }
+  const result = {
+    meta: { currency: "GBP", symbol: SUGGESTED_SYMBOL, exchangeName: "LSE", exchangeTimezoneName: "Europe/London", instrumentType: "EQUITY", priceHint: 2 },
+    timestamp,
+    indicators: { quote: [{ close: timestamp.map(() => 1.5) }] }
+  };
+  return new Response(JSON.stringify({ chart: { result: [result], error: null } }), { status: 200 });
+}
+
+/**
+ * Answers like the providers: Yahoo has no such symbol (except the model's suggested listing),
+ * OpenFIGI finds nothing, Frankfurter has no rates.
+ */
 async function fakeFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
   outbound.push({ via: "fetch", url, method: init?.method ?? "GET", headers: JSON.stringify([...headers]), body: bodyText(init?.body) });
   const host = new URL(url).hostname;
   if (host.startsWith("yahoo")) {
+    const parsed = new URL(url);
+    if (decodeURIComponent(parsed.pathname.split("/").pop() ?? "") === SUGGESTED_SYMBOL) return suggestedChart(parsed);
     return new Response(JSON.stringify({ chart: { result: null, error: { code: "Not Found", description: "No data found, symbol may be delisted" } } }), { status: 404 });
   }
   if (host.startsWith("openfigi")) {
@@ -314,7 +338,8 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
       model: "claude-haiku-5-5",
       content: [
         { type: "thinking", thinking: "", signature: "c3ludGhldGlj" },
-        { type: "text", text: JSON.stringify({ listings: [{ symbol: "SYNP.DE", exchange: "XETRA", currency: "EUR", confidence: "medium" }] }) }
+        // The contracted shape (`providers/anthropic.ts` checks each entry): a synthetic listing.
+        { type: "text", text: JSON.stringify({ listings: [{ yahooSymbol: SUGGESTED_SYMBOL, exchange: null, quoteCurrency: "GBP", confidence: "medium" }] }) }
       ],
       stop_reason: "end_turn",
       stop_sequence: null,
@@ -684,7 +709,14 @@ async function run() {
   outcomes["listing choice body malformed"] = (await route("api/listings/choice/route.ts", "PUT", { text: `{"instrumentToken": "${CANARY.malformed}", "kind": ` })).status;
   outcomes["listing check body malformed"] = (await route("api/listings/check/route.ts", "POST", { text: `{"instrumentToken": "${token}", "symbol": "${CANARY.malformed}"` })).status;
   outcomes["listing lookup wrong type"] = (await route("api/listings/lookup/route.ts", "POST", { text: JSON.stringify({ instrumentToken: token, query: CANARY.malformed }), contentType: "text/plain" })).status;
-  outcomes["listing suggest"] = (await route("api/listings/suggest/route.ts", "POST", { json: { instrumentToken: token } })).status;
+  const suggested = await route("api/listings/suggest/route.ts", "POST", { json: { instrumentToken: token } });
+  outcomes["listing suggest"] = suggested.status;
+  // The model's answer survived parsing and its listing was checked against the user's trades.
+  const suggestion = (await suggested.json()) as { answer: string; alternatives: Array<{ symbol: string; origin: string; evidence: { outcome: string } }> };
+  expect(suggestion.answer).toBe("SUGGESTED");
+  expect(suggestion.alternatives.map(({ symbol, origin }) => ({ symbol, origin }))).toEqual([{ symbol: SUGGESTED_SYMBOL, origin: "SUGGESTION" }]);
+  expect(["PASSED", "FAILED"]).toContain(suggestion.alternatives[0].evidence.outcome);
+  expect(outbound.some((r) => new URL(r.url).hostname.startsWith("yahoo") && new URL(r.url).pathname.endsWith(`/${SUGGESTED_SYMBOL}`))).toBe(true);
   outcomes["listing suggest by catalogue id"] = (await route("api/listings/suggest/route.ts", "POST", { json: { instrumentToken: "AAAAAAAAAAAAAAAAAAAAAA" } })).status;
   outcomes["listing suggest body malformed"] = (await route("api/listings/suggest/route.ts", "POST", { text: `{"instrumentToken": "${CANARY.malformed}"` })).status;
   expect(outcomes).toMatchObject({
