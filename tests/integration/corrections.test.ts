@@ -54,7 +54,7 @@ const ARRIVAL = {
   instrument: { symbol: "SYNA", exchange: "LSE", isin: ISIN, name: "Synthetic Alpha", currency: "GBP" }
 };
 
-async function commitElsewhere(vault: VaultContext, account: typeof ACCOUNT, instrument?: Record<string, string>) {
+async function commitElsewhere(vault: VaultContext, account: typeof ACCOUNT, instrument?: Record<string, string>, dividend = false) {
   const raw = await storeRawPayload({ prisma, vault, kind: RawPayloadKind.CSV_TEXT, provider: "elsewhere", sourceRef: "elsewhere.csv", content: `synthetic ${Math.random()}`, metadata: {} });
   const batch = await createImportPreview({
     prisma,
@@ -67,12 +67,13 @@ async function commitElsewhere(vault: VaultContext, account: typeof ACCOUNT, ins
       {
         source: TransactionSource.CSV,
         account,
-        // A purchase when it names an instrument: a trade states the currency its line trades in.
-        type: instrument ? TransactionType.BUY : TransactionType.INTEREST,
+        // A purchase when it names an instrument: a trade states the currency its line trades in
+        // (a dividend does not).
+        type: dividend ? TransactionType.DIVIDEND : instrument ? TransactionType.BUY : TransactionType.INTEREST,
         tradeDate: new Date("2024-01-15T12:00:00Z"),
         currency: "GBP",
-        amount: instrument ? "-1.00" : "1.00",
-        ...(instrument ? { quantity: "1", price: "1.00" } : {}),
+        amount: instrument && !dividend ? "-1.00" : "1.00",
+        ...(instrument && !dividend ? { quantity: "1", price: "1.00" } : {}),
         externalId: `elsewhere:${Math.random()}`,
         ...(instrument ? { instrument } : {})
       }
@@ -143,6 +144,24 @@ describe.sequential("correction files through the vault", () => {
     expect(refusal).toBeInstanceOf(LoaderCommitRefused);
     expect((refusal as LoaderCommitRefused).problems).toEqual([expect.stringMatching(/^correction:arrival:1: instrument SYNA /)]);
     expect((await listLedger(prisma, vault)).map((tx) => tx.type)).toEqual([TransactionType.BUY]);
+  });
+
+  it("adds no instrument without leave to, even when every row passes the check on its own", async () => {
+    const { vault } = await createVaultUser(prisma, { email: "corrections-two-lines@example.com" });
+    await seedAccount(prisma, vault, { ...ACCOUNT, durableKey: "trading212:corrections-test" });
+    // The catalogue knows the security from a dividend: one line, whose currency no trade has stated.
+    await commitElsewhere(vault, ACCOUNT, ARRIVAL.instrument, true);
+    expect(await prisma.instrument.findMany({ where: { isin: ISIN }, select: { currency: true } })).toEqual([{ currency: null }]);
+
+    // Two purchases under the one ticker, in pounds and in dollars. Each on its own would claim
+    // the line; together the second needs a line of its own, which this file may not add.
+    const dollars = { ...ARRIVAL, externalId: "correction:arrival:2", currency: "USD", instrument: { ...ARRIVAL.instrument, currency: "USD" } };
+    const { content, parsed } = correction([DEPOSIT, ARRIVAL, dollars]);
+    expect(await checkCorrectionAgainstLedger(prisma, vault, parsed, { newInstruments: false })).toMatchObject({ problems: [], added: [] });
+    const refusal = await commitCorrection(prisma, vault, { filename: "fix.json", content, parsed, newInstruments: false }).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(LoaderCommitRefused);
+    expect((await listLedger(prisma, vault)).map((tx) => tx.type)).toEqual([TransactionType.DIVIDEND]);
+    expect(await prisma.instrument.findMany({ where: { isin: ISIN }, select: { currency: true } })).toEqual([{ currency: null }]);
   });
 
   it("refuses an account that does not exist, before anything is stored", async () => {

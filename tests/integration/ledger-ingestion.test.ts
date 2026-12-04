@@ -506,6 +506,24 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(committed.rows[0].disposition).toBe("DUPLICATE");
   });
 
+  it("adds nothing to the catalogue for a row that repeats an earlier row's file id and ends as a conflict", async () => {
+    const user = await createUser("repeat-reference@example.com");
+    const fixtureRow = transactions()[0];
+    // One file, two trades under one file id. The first names its instrument by ticker alone and
+    // is stored; the second names a security the catalogue does not know by its ISIN and
+    // conflicts with the first, so its instrument is never created (the pass that resolves
+    // traded lines by ISIN first must not reach the catalogue for it).
+    const original = { ...fixtureRow, instrument: { name: fixtureRow.instrument?.name, symbol: fixtureRow.instrument?.symbol, currency: fixtureRow.instrument?.currency, aliases: fixtureRow.instrument?.aliases } };
+    expect(original.type).toBe("BUY");
+    const other = { name: "Repeated reference", symbol: "RPTD", isin: "GB00REPEAT10", currency: "GBP" };
+    const staged = await stageImport({ vault: user.vault, canonical: [original, { ...original, instrument: other }] });
+    expect(staged.rows.map((row) => row.disposition)).toEqual(["NEW", "CONFLICT"]);
+    const committed = await commitImportBatch(prisma, user.vault, staged.id);
+    expect(committed).toMatchObject({ insertedCount: 1, conflictCount: 1 });
+    expect(await prisma.instrument.count({ where: { OR: [{ isin: "GB00REPEAT10" }, { symbol: "RPTD" }] } })).toBe(0);
+    expect(await prisma.instrument.count()).toBe(1);
+  });
+
   it("rejects contradictory strong identifiers even when a weak alias matches", async () => {
     const user = await createUser("strong-identifier-conflict@example.com");
     const fixtureTransaction = transactions()[0];

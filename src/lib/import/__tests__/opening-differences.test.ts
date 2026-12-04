@@ -35,4 +35,9 @@ describe("a statement's opening against the previous statement's ending", () => 
     expect(openingDifferences(previous, opens([[{ isin: ISIN, symbol: "LINA" }, "5"], [sterling, "7"]]))).toEqual([]);
     expect(openingDifferences(previous, opens([[sterling, "7"]]))).toEqual(["LINA ended at 5 and opens at 0"]);
   });
+
+  it("does not pair an ending under one contract id with an opening under another by their ISIN", () => {
+    // The dollar line was closed and the sterling line opened with as many units: two differences, not none.
+    expect(openingDifferences(ended([[dollar, "5"]]), opens([[sterling, "5"]]))).toEqual(["LINB ended at 0 and opens at 5", "LINA ended at 5 and opens at 0"]);
+  });
 });

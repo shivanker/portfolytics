@@ -60,4 +60,15 @@ describe("mergeLinesOfSecurities", () => {
     expect(result.top1).toBe(0.625);
     expect(result.overThreshold).toEqual([{ instrumentId: "sterling", weight: 0.625 }]);
   });
+
+  it("keeps each line's own classification when the lines of a security are classified differently", () => {
+    const merged = mergeLinesOfSecurities([
+      { instrumentId: "larger", value: D(600), isin: "IE0000WPLN05", accountIds: ["x"], isStock: false },
+      { instrumentId: "smaller", value: D(400), isin: "IE0000WPLN05", accountIds: ["x"], isStock: true }
+    ]);
+    expect(merged.map((m) => [m.instrumentId, m.value.toFixed(), m.stockValue.toFixed()])).toEqual([["larger", "1000", "400"]]);
+    const result = concentration({ instruments: merged.map((m) => ({ instrumentId: m.instrumentId, value: m.value, isStock: false, stockValue: m.stockValue })), cashValue: D(0), threshold: 0.5 });
+    expect(result.singleStockWeight).toBe(0.4);
+    expect(result.fundWeight).toBe(0.6);
+  });
 });
