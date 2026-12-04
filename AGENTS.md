@@ -528,6 +528,29 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;
   the post-import backfill; `prepareMarketData` behind `POST /api/market-data/prepare`), and
   `budget.ts` the time budgets they run under.
+- Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
+  instrument, which wins over the shared link for that user and never writes it.
+  `src/lib/listings/types.ts` is the review's DTOs (exactly the plan's text); `review.ts` builds the
+  review rows, the summary (`loadListingSummary`, over the ledger or one committed batch), and one
+  row (`loadReviewRow`) from the user's ledger, choices, and stored closes, with no provider
+  request; `review-state.ts` (`reviewStateOf`: the first rule that holds; `TO_REVIEW` asks for
+  attention only while held) and `evidence.ts` (`evidenceOf`: the check's sentence) are pure;
+  `choose.ts` has `checkListing`, `chooseListing`, and `clearListingChoice` (one transaction under
+  `LISTING_CHOICE_TRANSACTION_LIMITS` that locks only the listing row, refuses a changed currency,
+  stores fetched closes, lowers the listing's `ListingNeed` with `lowerListingNeed`
+  (`src/lib/market-data/listing-needs.ts`), and writes the choice against its revision);
+  `lookup.ts` looks up a ticker or an ISIN and fetches at most three listings without storing
+  them; `errors.ts` is the routes' error answers and body reader; `flags.ts` turns model
+  suggestions on (WP29). Routes: `src/app/api/listings/{summary,check,choice,lookup}/route.ts`.
+  Provider work runs under `LISTING_REQUEST_BUDGET_MS` (`jobs.ts`). A user's lookup
+  (`user_lookup`) and a model's suggestion (`model_suggestion`) are candidate sources outside
+  `TRUSTED_SOURCES` (`resolution.ts`): never taken unverified or as the own listing.
+  `resolveInstrumentLinks({ suggest })` takes a `SuggestionSource`
+  (`src/lib/market-data/suggestion-source.ts`) and returns every evaluation it made; planning
+  refreshes a listing a `ListingNeed` names like a linked one.
+  <!-- INTEGRATOR: package A's text (the `UserListingChoice` repository, `loadListingChoices`, the
+  valuation's use of a choice) and package D's (WP29: `suggestions.ts`, the Anthropic provider, the
+  suggest route) go here. -->
 - `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
   `rebuildValuation` (lease-guarded build of the snapshot) and `getValuationState`;

@@ -742,6 +742,9 @@ detail outside production, and in production only for a user whose debug window 
   no catalogue instrument id may appear in any request path, query string, or rendered link.
   The test's header explains how to add a route.
 
+<!-- INTEGRATOR: package A's text for the `UserListingChoice` repository
+(`src/lib/vault/repos/listing-choices.ts`) goes in this list. -->
+
 ## Authentication And Sessions
 
 `src/lib/security/` turns a password into a signed-in request with the user's keys, as
@@ -983,6 +986,7 @@ classification overrides, the decisions about transfers between their own accoun
 catalogue instruments and aliases they refer to. Money and
 quantities are exact decimal strings. The derived valuation snapshot, key material, and
 sign-in throttling state are left out.
+<!-- INTEGRATOR: package A's text (the export's `listingChoices` and their instruments) goes here. -->
 
 The export is streamed, never held whole: `streamUserExport` writes the document piece by piece
 (`src/lib/export/json-stream.ts`), reading the ledger (`pageLedger`, in ledger order), each
@@ -1084,6 +1088,22 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   admin), `PRICE_CHECK_FAILED`, `UNRESOLVED`, or `NO_MARKET_DATA` (stop retrying). A symbol two
   sources gave is tried once and keeps every source (`Candidate.sources`), and the rules above
   ("an identifier provider gave", "the search alone found") read all of them, not only the first.
+  "An identifier provider or the file's symbol" is `TRUSTED_SOURCES` in `resolution.ts`
+  (`openfigi_figi`, `openfigi_isin`, `ledger_symbol`, `exchange_suffix`, and an admin's `manual`).
+  A listing a user looked up on the review page (`user_lookup`) and one a model suggested
+  (`model_suggestion`, WP29) are treated as the search is: never taken unverified, never preferred
+  as the own listing, so each wins only by passing the trades and agreeing most closely.
+- **Model-suggested listings** (WP29; `SuggestionSource` in `suggestion-source.ts`). When a caller
+  passes `resolveInstrumentLinks({ suggest })` and no candidate of an instrument passed, the source
+  is asked once, while the budget admits it, and up to `MAX_SUGGESTED_CANDIDATES` (2) of its
+  ticker-shaped symbols not already tried are evaluated with the source `model_suggestion`, after
+  the catalogue's candidates. The choice is then made over every evaluation. A suggestion that
+  passes is published only over a link that is not usable; over a usable one it is reported
+  (`evaluated`) and the link is kept. A suggestion that fails the check does not make the link
+  `PRICE_CHECK_FAILED`: the status still comes from the catalogue's candidates. Each result lists
+  every evaluation with this user's check (`LinkResolutionResult.evaluations`, request-only
+  figures, never stored), from which the suggest route builds its evidence without fetching again.
+  <!-- INTEGRATOR: WP29 (package D) adds the suggestion cache, the daily cap, and the provider here. -->
 - **Retry days** (`nextAttemptAt`). An incomplete comparison is retried the next day, even when a
   listing was taken: OpenFIGI or the search failed, a candidate's fetch failed transiently, or a
   listing that needed conversion had trades it could not convert. Each skipped conversion records
@@ -1187,9 +1207,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   serializable transaction, for the rows it inserted; resolution sets a new link's need from the
   importing user's first trade year. Needs are never raised (a rollback leaves them). They are
   shared and plaintext and carry no user id; the privacy model lists the year as a residual leak.
-- **Planning.** A refresh fetches each listing with a usable link from 30 days before its
-  earliest `neededFrom`, and benchmarks and FX from 30 days before the earliest need of any
-  link or currency. Listings go benchmarks first, then stalest first. Resolution fetches a
+- **Planning.** A refresh fetches each listing with a usable link, and each listing a user chose
+  or confirmed (`ListingNeed`, see "Listing Choices"), from 30 days before the earliest of its
+  links' `neededFrom` and its `ListingNeed`, and benchmarks and FX from 30 days before the earliest
+  need of any link or currency. Listings go benchmarks first, then stalest first. Resolution fetches a
   candidate over the same range, so an accepted listing's history already covers its plan.
   FX (`refreshFx`, planned by `planFx` in `fx.ts`) fetches that whole range when a needed currency
   is unfilled: it has no stored rates, or its stored rates begin more than a week after the range
@@ -1236,12 +1257,14 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   states one. Resolution never relies on such a currency (`candidateCurrency`). A resolution that read a candidate in the listing's recorded
   currency does not publish if that currency changed before its transaction (see publication
   above).
-- **One shared link per instrument.** The first resolving user's trades choose among listings
-  that pass, so another holder who trades the same security on another venue is valued from the
-  listing the first chose (their own cross-check still runs, and a failure values their position
-  from ledger prices). The link reveals nothing beyond that choice (see the privacy model's "Pass
-  or fail"). The operator's remedy is a manual link; removing the limit would need a per-holder
-  listing preference, which the shared link cannot hold.
+- **One shared link per instrument, as the default; a user's own choice overrides it for that
+  user.** The first resolving user's trades choose among listings that pass, and that listing is
+  every holder's default: another holder who trades the same security on another venue is valued
+  from it unless they choose their own (their own cross-check still runs, and a failure values
+  their position from ledger prices). The link reveals nothing beyond that choice (see the privacy
+  model's "Pass or fail"). A holder for whom the default is wrong chooses a listing, or no market
+  price, on the review page ("Listing Choices"); the choice is a sealed row of their own and never
+  writes the shared link. The operator's remedy for everyone is still a manual link.
 - **The fetch audit's keys name no user's figures.** OpenFIGI's audit row has the fixed key
   `openfigi mapping`, not a count of the identifiers asked about (its stored request body still
   lists them, which is what was sent).
@@ -1259,6 +1282,62 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   (short for request-scoped callers, long for the CLI).
 - `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run]`,
   `refresh [--full]`, `link`, `no-market-data`, `prune`.
+
+### Listing Choices
+
+WP28 (`docs/PLAN.md`). The shared link is one of two sources of an instrument's listing; the other
+is the user's own choice, which wins for that user.
+
+- **The model.** `UserListingChoice` (sealed, one per user and instrument, found by the
+  instrument's blind index; `src/lib/vault/repos/listing-choices.ts`) holds either a listing
+  (provider and symbol) or "no market price", how the user came to it (`origin`: confirmed the
+  current listing, a candidate, a lookup, a suggestion), the check's outcome when they chose it
+  (`checkAtChoice`), and a revision. It names its instrument by blind index, never by catalogue id,
+  and survives a rollback and re-import of the rows. The valuation reads it through the ledger
+  loader (`loadListingChoices`).
+  <!-- INTEGRATOR: package A's text on the valuation (fingerprint, engine version 11, the
+  `YOUR_CHOICE` price source) goes here or in "Valuation Snapshot". -->
+- **`ListingNeed`** (shared, no user id): the listing's symbol and 1 January of the earliest year
+  some user's choice needs it from, lowered only (`lowerListingNeed` in
+  `src/lib/market-data/listing-needs.ts`), never raised or removed. Planning refreshes a listing it
+  names like one with a usable link, so a chosen listing keeps getting closes.
+- **The review** (`src/lib/listings/review.ts`, `loadInstrumentReview`, `loadListingSummary`,
+  `loadReviewRow`) builds one row per instrument the user has traded: the file's identity, the
+  effective listing (the choice, else the usable shared link, labelled `YOUR_CHOICE`, `ADMIN`, or
+  `AUTOMATIC`), this user's evidence for it from stored closes (`evidenceOf` in `evidence.ts`; no
+  request), the link's other candidates, and a state (`reviewStateOf` in `review-state.ts`: the
+  first of its rules that holds; `TO_REVIEW` asks for attention only while the position is held).
+  Counts are of held instruments only. A row names its instrument by token, never by catalogue id.
+- **Check** (`checkListing` in `choose.ts`, `POST /api/listings/check`) fetches one listing and
+  answers this user's evidence; a listing that fetched with a provider's currency has its closes
+  stored (shared, as resolution's are). It writes no link, need, or choice.
+- **Choose** (`chooseListing`, `PUT /api/listings/choice`). "No market price" writes only the
+  user's row. A listing is fetched only when its stored history does not cover the user's need
+  (from 30 days before the need's start to five days before today, with a provider's or an
+  admin's currency); a listing with no data, no currency, or no closes for the days the user held
+  it is refused (422 `NO_DATA`, `NO_CURRENCY`, `NO_BARS_IN_RANGE`). A listing the trades disagree
+  with needs `acknowledgeMismatch` (else 422 `MISMATCH_NOT_ACKNOWLEDGED`, with the evidence), and
+  the valuation then labels its prices. `CONFIRMED` names only the listing that prices the row now
+  (else 400 `CONFIRM_NOT_CURRENT`). The write is one transaction under
+  `LISTING_CHOICE_TRANSACTION_LIMITS`: the listing row is taken `FOR UPDATE` (created if new),
+  its currency fields must still be those the check read (else 409 `LISTING_CURRENCY_CHANGED`),
+  the fetched closes are stored, the `ListingNeed` is lowered, and the user's row is written
+  against `expectedRevision` (else 409 `REVISION_CONFLICT`). The user cannot state a currency.
+  `DELETE /api/listings/choice` clears the choice (`clearListingChoice`). Neither rebuilds the
+  valuation: the answer says `valuationStale` and the page offers Update now.
+- **Lookup** (`lookupListings` in `lookup.ts`, `POST /api/listings/lookup`): an ISIN goes to the
+  search and OpenFIGI and its listings are ordered as resolution orders them (`candidateSymbols`);
+  a ticker gives itself and its exchange-suffix rewrites; anything else is 400
+  `NOT_A_TICKER_OR_ISIN` with no request. At most three are fetched (`LOOKUP_EVALUATED`), their
+  closes not stored; lookup writes only the fetch audit.
+- **Lock order.** Choose takes only the listing row; it never locks an instrument or a link, so it
+  cannot deadlock with resolution's instrument → link → listing order.
+- **Routes and budgets.** `GET /api/listings/summary[?batch=<id>]` (counts over the ledger or one
+  committed batch), and the three above. Each is signed in, reads a JSON body of at most 4 KiB,
+  answers `ListingErrorBody` with a code on a refusal, and logs a 5xx once as `safeError`
+  (`src/lib/listings/errors.ts`). Provider work runs under `LISTING_REQUEST_BUDGET_MS` (30 s) with
+  the interactive HTTP policy; `maxDuration` is in `docs/DEPLOYMENT.md`.
+  <!-- INTEGRATOR: WP29 (package D) adds `POST /api/listings/suggest` here. -->
 
 ### Price Resolution
 
@@ -1289,6 +1368,9 @@ no rate at all for a currency, the rate a broker recorded on its own converted t
 used and flagged.
 
 ### Valuation Snapshot
+
+<!-- INTEGRATOR: package A's text (the fingerprint reads the user's listing choices; engine
+version 11) goes in this section. -->
 
 `rebuildValuation()` (`src/lib/valuation/persist.ts`) replays a user's whole ledger day by day
 through `LedgerStepper` (the same stepper `computeLedgerHoldings()` runs on, so holdings rules

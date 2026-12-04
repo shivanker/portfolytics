@@ -304,6 +304,11 @@ derives each route's worst case from the code's own limits and checks it fits.
 | `POST /api/transfers` | 120 | one transaction recording the decisions (5 s wait + 30 s) and the rebuild | not measured; at most 100 decisions of each kind |
 | `POST /api/market-data/prepare` | 120 | one 8 s step, one provider request, then the rebuild | not measured separately |
 | `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
+| `GET /api/listings/summary` | 30 | one read of the user's ledger and the listings it names (a 20 s allowance); no provider request | not measured |
+| `POST /api/listings/check` | 150 | the 30 s listing budget, its 4 s reserve, one provider request still running (32.5 s), and the choice transaction (5 s wait + 60 s) | not measured |
+| `PUT` and `DELETE /api/listings/choice` | 150 | the PUT as the check; the DELETE needs only the choice transaction (65 s), and one file has one duration | not measured |
+| `POST /api/listings/lookup` | 90 | the 30 s listing budget, its 4 s reserve, and one provider request still running; it writes only the fetch audit | not measured |
+<!-- INTEGRATOR: WP29 (package D) adds `POST /api/listings/suggest` (240 s) here. -->
 
 Every other route keeps the platform default of 300 s.
 
@@ -651,6 +656,14 @@ Pro (more rules), add a second rule:
 
 The import form calls `prepare` about every 8 s while it works, so 30 a minute leaves room.
 
+The listing routes (`/api/listings/`, WP28) let a signed-in user make price-provider requests on
+demand: a check, a choice, and a lookup each fetch up to a few listings within a 30 s budget.
+They are bounded by that budget and by the providers' own pace in each function instance, not by
+a platform limit, while Hobby's one rule covers the password routes. The second rule above, when
+there is room for it, should cover them too: add the path prefix `/api/listings/` (methods POST,
+PUT, and DELETE; key IP; window 60 s; limit 30 requests). The review page makes one request per
+action the user takes, so 30 a minute leaves room.
+
 ## 7. Backups and restore
 
 The database holds ciphertext for everything a user owns. A dump is therefore a dump of
@@ -774,6 +787,10 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
     `npx tsx scripts/valuation.ts rebuild --user <email>` from the host, any import or rollback,
     or Update now where it still renders. The account and position series stay at format 2, so
     what reads only them keeps working.
+- **Listing choices (WP28).** The migration `20261207010000_listing_choices` only creates tables,
+  so the older code runs against it unchanged. After rolling the application back past WP28, the
+  users' listing choices and the listings' `ListingNeed` rows are ignored (valuation falls back to
+  the shared link) and apply again on the next deploy; nothing fails.
 
 ## 11. When a migration fails
 
