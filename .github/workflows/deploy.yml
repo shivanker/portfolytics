@@ -76,12 +76,15 @@ jobs:
               exit 1
             fi
           done
-          # This log is public. The CLI prints the deployment's addresses, so its output is shown
-          # with every address taken out; the build log stays in the Vercel dashboard.
+          # This log is public, and the CLI prints the deployment's addresses and the whole build
+          # log. None of its output is shown here: on a failure only its own error lines, with
+          # every address taken out. The rest is in the Vercel dashboard.
           status=0
           vercel deploy --prod --yes --token "$VERCEL_TOKEN" > deploy.out 2> deploy.err || status=$?
-          sed -E 's#https?://[^[:space:]]+#<address withheld>#g' deploy.err
           if [ "$status" -ne 0 ]; then
+            grep -E '^Error' deploy.err | head -n 5 \
+              | sed -E 's#https?://[^[:space:]]+#<address withheld>#g; s#[^[:space:]]*\.vercel\.app[^[:space:]]*#<address withheld>#g' \
+              || true
             echo "::error::The deployment failed. Read its build log in the Vercel dashboard."
             exit "$status"
           fi
