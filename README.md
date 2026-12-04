@@ -145,6 +145,19 @@ refreshes shared market data only, and deletes expired session rows. Finding a n
 it happens in that user's request after an import (the import form drives
 `POST /api/market-data/prepare`), or with `npx tsx scripts/market-data.ts resolve --user <email>`.
 
+Model-suggested listings are optional and off by default. With `ANTHROPIC_API_KEY` set (and
+`MARKET_DATA_ENABLED=true`), an instrument whose providers give no listing that passes the
+user's trade prices can ask Claude Haiku for up to three candidate listings
+(`POST /api/listings/suggest`, from the Listings review page). A suggestion is only ever a
+candidate: it is fetched and checked against the user's trades like any other, and nothing is
+used that does not pass. The request carries one instrument's shared catalogue facts (its name,
+ticker, ISIN, currency, exchange code, asset type, and the catalogue brokers that name it),
+never a user's accounts, amounts, dates, or identity. Answers are cached for every user for 30
+days (a failure for one day), and `LISTING_SUGGESTIONS_DAILY_LIMIT` (default 500) caps model
+requests per UTC day across the deployment. Give the deployment a key of its own with a spend
+limit set in the Anthropic Console; it is sent as a request header only and never logged or
+stored. Leave the key unset to turn the feature off.
+
 ## Checks
 
 ```bash
