@@ -278,8 +278,10 @@ It needs three repository secrets (**Settings → Secrets and variables → Acti
 The token can deploy to the team and read its projects' environment variables, so treat it as
 you treat `AUTH_SECRET`; revoke it under **Account Settings → Tokens** and set a new one when it
 expires or leaks. A pull request from a fork cannot start the workflow and is never given the
-secrets. The workflow's log is public when the repository is: it prints the CLI's output with
-every address removed and never the build log, which stays in the Vercel dashboard.
+secrets. The workflow's log is public when the repository is, and the CLI prints the deployment's
+addresses and the whole build log, so the workflow shows none of the CLI's output: on a failure
+only the CLI's own error lines with every address removed. The build log is in the Vercel
+dashboard.
 
 ### Function durations
 
