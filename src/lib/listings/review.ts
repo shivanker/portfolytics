@@ -27,6 +27,7 @@ import { buildInstrumentFacts, type PricedTrade } from "@/lib/market-data/facts"
 import { createEcbLookup, loadEcbRows, type EcbLookup } from "@/lib/market-data/fx";
 import type { CandidateMethod, CandidateRecord } from "@/lib/market-data/resolution";
 import { listingCurrencyOrigin, YAHOO } from "@/lib/market-data/store";
+import { suggestionFactsOf, suggestionIsFresh, suggestionRequestDigest } from "@/lib/market-data/suggestions";
 import { evidenceOf } from "@/lib/listings/evidence";
 import { ListingRouteError } from "@/lib/listings/errors";
 import { listingSuggestionsEnabled } from "@/lib/listings/flags";
@@ -41,6 +42,8 @@ import { transactionIdsOfBatch } from "@/lib/vault/repos/transactions";
 /** A trade on a day with no close is compared with the close at most this many days before (`CROSS_CHECK_CLOSE_CARRY_DAYS`), and its exchange-local day can differ from its UTC day by one. */
 const CLOSE_WINDOW_BEFORE_DAYS = 5;
 const CLOSE_WINDOW_AFTER_DAYS = 1;
+/** The post-import summary names at most this many instruments the client may ask the model about. */
+const MAX_SUMMARY_SUGGESTIBLE = 5;
 
 /** The fixed text a link candidate's source is shown with (`ListingAlternative.foundBy`). */
 export function foundByOf(method: CandidateMethod | string | null): string {
@@ -231,6 +234,8 @@ async function buildReview(prisma: PrismaClient, vault: VaultContext, options: {
   };
 
   const rows: Array<{ row: InstrumentReviewRow; id: string; name: string }> = [];
+  const suggestionsOn = listingSuggestionsEnabled();
+  const askable: Array<{ id: string; row: InstrumentReviewRow }> = [];
   for (const instrument of instruments) {
     const id = instrument.id;
     const entry = facts.get(id)!;
@@ -328,10 +333,22 @@ async function buildReview(prisma: PrismaClient, vault: VaultContext, options: {
           ? { kind: choice.choice.kind, origin: choice.origin, revision: choice.revision, chosenAt: choice.chosenAt.toISOString() }
           : null,
         alternatives,
-        // INTEGRATOR: WP29 (package D) fills this from `listingSuggestionsEnabled()` and the suggestion cache.
+        // Filled below, for the rows the model may be asked about (WP29).
         suggestible: false
       }
     });
+    const row = rows[rows.length - 1].row;
+    if (suggestionsOn && row.attention && (reason === "NO_LISTING" || reason === "PRICE_CHECK_FAILED") && (!link || link.status === "UNRESOLVED" || link.status === "PRICE_CHECK_FAILED")) askable.push({ id, row });
+  }
+
+  // A row is suggestible while the shared cache holds no fresh answer for its catalogue facts.
+  if (askable.length > 0) {
+    const cached = new Map((await prisma.listingSuggestion.findMany({ where: { instrumentId: { in: askable.map((entry) => entry.id) } } })).map((entry) => [entry.instrumentId, entry]));
+    for (const entry of askable) {
+      const answer = cached.get(entry.id);
+      const fresh = answer !== undefined && suggestionIsFresh(answer, options.now) && answer.requestDigest === suggestionRequestDigest(await suggestionFactsOf(prisma, entry.id));
+      entry.row.suggestible = !fresh;
+    }
   }
 
   const group = (row: InstrumentReviewRow): number => (row.attention ? 0 : row.state === "PENDING" ? 1 : row.held ? 2 : 3);
@@ -387,8 +404,7 @@ export async function loadListingSummary(prisma: PrismaClient, vault: VaultConte
     matched: counts.total - counts.attention - counts.pending,
     attention: counts.attention,
     pending: counts.pending,
-    // INTEGRATOR: WP29 (package D) fills this (at most 5 tokens).
-    suggestible: []
+    suggestible: rows.filter((row) => row.suggestible).slice(0, MAX_SUMMARY_SUGGESTIBLE).map((row) => row.instrumentToken)
   };
 }
 

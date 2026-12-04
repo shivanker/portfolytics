@@ -2,7 +2,7 @@
  * Market-data operations (docs/analytics/TECH_PLAN.md section 2.8).
  *
  *   npx tsx scripts/market-data.ts status [--all] [--user <email>]
- *   npx tsx scripts/market-data.ts resolve --user <email> [--dry-run] [--all] [--instrument <id|symbol>]...
+ *   npx tsx scripts/market-data.ts resolve --user <email> [--dry-run] [--all] [--suggest] [--instrument <id|symbol>]...
  *   npx tsx scripts/market-data.ts refresh [--full] [--symbol <yahooSymbol>]... [--user <email>]
  *   npx tsx scripts/market-data.ts link <instrumentId|symbol> <yahooSymbol> [--currency <code>] [--note <text>] [--force] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts no-market-data <instrumentId|symbol>... [--note <text>] [--as <adminEmail>]
@@ -24,6 +24,10 @@
  * statement (marked `*` in the CCY column, as is any currency no provider stated); automatic
  * resolution never takes such a listing.
  *
+ * `resolve --suggest` asks Claude Haiku for candidate listings when no provider listing passes
+ * (it needs ANTHROPIC_API_KEY); the request carries one instrument's shared catalogue facts, and
+ * each suggestion must still pass the price check.
+ *
  * `resolve` prints, per instrument, what happened to its link (WRITTEN): `published`, `kept` (the
  * existing usable link stays, its retry day moved), or `skipped` (another decision was recorded,
  * or the facts or the listing's currency changed, while this one was made: nothing written). A
@@ -39,7 +43,10 @@ import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { summarizeRefresh } from "@/lib/market-data/jobs";
 import { refreshMarketData } from "@/lib/market-data/refresh";
 import { describePriceCheck, resolveInstrumentLinks, type LinkResolutionResult, type PriceCheck } from "@/lib/market-data/resolution";
+import type { SuggestionSource } from "@/lib/market-data/suggestion-source";
+import { createDefaultSuggestionProvider, createSuggestionSource } from "@/lib/market-data/suggestions";
 import { prisma } from "@/lib/prisma";
+import { ScriptRefusal } from "@/lib/script-errors";
 import { unlockScriptVault } from "@/lib/vault/context";
 
 type Args = { positional: string[]; flags: Set<string>; values: Map<string, string[]> };
@@ -240,7 +247,14 @@ async function commandResolve(args: Args) {
   const dryRun = args.flags.has("dry-run");
   const started = Date.now();
   const facts = (await userFacts(args, true))!;
-  const report = await resolveInstrumentLinks({ prisma, providers: providers(), now: new Date(), dryRun, instrumentIds, all: args.flags.has("all"), facts });
+  let suggest: SuggestionSource | undefined;
+  if (args.flags.has("suggest")) {
+    const provider = createDefaultSuggestionProvider();
+    if (!provider) throw new ScriptRefusal("--suggest needs ANTHROPIC_API_KEY and MARKET_DATA_ENABLED=true");
+    suggest = createSuggestionSource({ prisma, provider });
+  }
+  // No budget: the command line has no deadline.
+  const report = await resolveInstrumentLinks({ prisma, providers: providers(), now: new Date(), dryRun, instrumentIds, all: args.flags.has("all"), facts, suggest });
   printResolution(report.results);
   console.log(
     `\n${dryRun ? "DRY RUN (nothing written): " : ""}considered ${report.considered}; resolved ${report.resolved}; unverified ${report.unverified}; ` +
