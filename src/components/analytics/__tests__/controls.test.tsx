@@ -188,7 +188,7 @@ describe("Ledger menu", () => {
     });
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     const links = screen.getAllByRole("link");
-    expect(links.map((l) => l.getAttribute("href"))).toEqual(["/imports", "/transactions", "/reconciliation", "/settings"]);
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(["/imports", "/transactions", "/reconciliation", "/instruments", "/settings"]);
     expect(links[0]).toHaveFocus();
     const current = screen.getByRole("link", { name: /Reconciliation \(current page\)/ });
     expect(current).toHaveAttribute("aria-current", "page");
