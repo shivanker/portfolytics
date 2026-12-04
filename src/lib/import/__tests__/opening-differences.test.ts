@@ -40,4 +40,15 @@ describe("a statement's opening against the previous statement's ending", () => 
     // The dollar line was closed and the sterling line opened with as many units: two differences, not none.
     expect(openingDifferences(ended([[dollar, "5"]]), opens([[sterling, "5"]]))).toEqual(["LINB ended at 0 and opens at 5", "LINA ended at 5 and opens at 0"]);
   });
+
+  it("does not pair two contract ids by another name the two positions share", () => {
+    // Both positions also carry the broker's ticker, which a broker can give to a second contract.
+    const shared = { source: "ibkr", aliasType: "symbol", aliasValue: "LINA" };
+    const first = { ...dollar, aliases: [...dollar.aliases, shared] };
+    const second = { ...sterling, symbol: "LINA", aliases: [...sterling.aliases, shared] };
+    expect(openingDifferences(ended([[first, "5"]]), opens([[second, "5"]]))).toEqual(["LINA ended at 0 and opens at 5", "LINA ended at 5 and opens at 0"]);
+    // The same contract under a ticker the broker changed is still one position.
+    const renamed = { ...dollar, symbol: "LINZ", aliases: [...dollar.aliases, { ...shared, aliasValue: "LINZ" }] };
+    expect(openingDifferences(ended([[first, "5"]]), opens([[renamed, "5"]]))).toEqual([]);
+  });
 });

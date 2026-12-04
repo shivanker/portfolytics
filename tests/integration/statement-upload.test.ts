@@ -44,7 +44,7 @@ const GENERIC = fixture("generic-2025.csv");
 const T212_SMALL = fs.readFileSync(path.join(process.cwd(), "tests/fixtures/trading212.csv"), "utf8");
 const ACCOUNT_KEY = "ibkr:num:U9000001";
 const EMAIL_PREFIX = "statement-upload-";
-const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE", "ZZMIXED", "ZZOWNED", "ZZLINEA", "ZZLINEB", "ZZSPLITA", "ZZSPLITB"];
+const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE", "ZZMIXED", "ZZOWNED", "ZZLINEA", "ZZLINEB", "ZZSPLITA", "ZZSPLITB", "ZZOVLAPA", "ZZOVLAPB", "ZZKEEPA", "ZZKEEPB", "ZZKEEPX", "ZZSIBA", "ZZSIBB", "ZZSIBX"];
 
 let vault: VaultContext;
 let userCounter = 0;
@@ -550,6 +550,85 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     const whole = [header, "2025-02-03,Dividend,ZZSPLITA,XS0ZZSPLIT19,,,1.00,USD,S-2", "2025-02-04,Sell,ZZSPLITA,XS0ZZSPLIT19,1,10,10.00,USD,S-3"].join("\n");
     expect(await commitImportBatch(prisma, vault, (await upload(whole, "whole.csv", { account })).id)).toMatchObject({ insertedCount: 2 });
     expect(new Set((await listLedger(prisma, vault)).map((tx) => tx.instrumentId)).size).toBe(1);
+  });
+
+  it("refuses the split when the row that names the ticker with its ISIN is already in the ledger and the file repeats it", async () => {
+    const header = "Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference";
+    // Another user's ledger knows the security under another ticker.
+    await commitImportBatch(prisma, vault, (await upload([header, "2025-01-03,Buy,ZZOVLAPB,XS0ZZOVLAP17,1,10,10.00,USD,O-1"].join("\n"), "known.csv", { account })).id);
+
+    // This user's first export: a distribution under a new ticker, with the ISIN.
+    vault = await freshUser();
+    const dividend = "2025-02-03,Dividend,ZZOVLAPA,XS0ZZOVLAP17,,,1.00,USD,O-2";
+    await commitImportBatch(prisma, vault, (await upload([header, dividend].join("\n"), "first.csv", { account })).id);
+    const [{ accountId, instrumentId }] = await listLedger(prisma, vault);
+    const existing = { account: { mode: "existing" as const, accountId } };
+
+    // The next export repeats that row and adds a sale under the ticker alone: the sale would make
+    // a second instrument for the one holding, although the file itself gives the ticker its ISIN.
+    const cumulative = [header, dividend, "2025-02-04,Sell,ZZOVLAPA,,1,10,10.00,USD,O-3"].join("\n");
+    await expect(commitImportBatch(prisma, vault, (await upload(cumulative, "cumulative.csv", existing)).id)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/ticker ZZOVLAPA is named in this import with an identifier.*need their ISIN/)
+    });
+    expect((await listLedger(prisma, vault)).map((tx) => tx.instrumentId)).toEqual([instrumentId]);
+    expect(await prisma.instrument.count({ where: { symbol: "ZZOVLAPA" } })).toBe(0);
+  });
+
+  it("keeps a distribution on the line its user holds when another user's import attaches its ticker to a sibling line", async () => {
+    const header = "Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference";
+    const isin = "XS0ZZKEEPS11";
+    // Another user trades the dollar line.
+    const other = vault;
+    await commitImportBatch(prisma, other, (await upload([header, `2025-01-03,Buy,ZZKEEPA,${isin},1,10,10.00,USD,K-1`].join("\n"), "dollar.csv", { account })).id);
+    const [{ instrumentId: dollarLine, accountId: otherAccount }] = await listLedger(prisma, other);
+
+    // This user holds only the sterling line, and is paid a distribution under a ticker no line is known by.
+    vault = await freshUser();
+    await commitImportBatch(prisma, vault, (await upload([header, `2025-01-06,Buy,ZZKEEPB,${isin},1,10,10.00,GBP,K-2`].join("\n"), "sterling.csv", { account })).id);
+    const [{ instrumentId: sterlingLine, accountId }] = await listLedger(prisma, vault);
+    expect(sterlingLine).not.toBe(dollarLine);
+    const existing = { account: { mode: "existing" as const, accountId } };
+    const paid = [header, `2025-02-03,Dividend,ZZKEEPX,${isin},,,1.00,USD,K-3`].join("\n");
+    await commitImportBatch(prisma, vault, (await upload(paid, "paid.csv", existing)).id);
+    const lineOn = async (day: string) => (await listLedger(prisma, vault)).find((tx) => tx.tradeDate.toISOString().startsWith(day))?.instrumentId;
+    expect(await lineOn("2025-02-03")).toBe(sterlingLine);
+
+    // The other user then trades the dollar line under that ticker, which attaches it there.
+    const mine = vault;
+    vault = other;
+    await commitImportBatch(prisma, other, (await upload([header, `2025-02-10,Buy,ZZKEEPX,${isin},1,10,10.00,USD,K-4`].join("\n"), "dollar-again.csv", { account: { mode: "existing", accountId: otherAccount } })).id);
+    vault = mine;
+    expect(await prisma.instrumentAlias.count({ where: { instrumentId: dollarLine as string, source: "canonical", aliasType: "symbol", aliasValue: "ZZKEEPX" } })).toBe(1);
+
+    // Nothing changed for this user: the same file is the same row, and the next distribution goes where the last did.
+    const again = await upload(paid, "paid-again.csv", existing);
+    expect(again.counts).toMatchObject({ new: 0, duplicate: 1, conflict: 0 });
+    expect(await commitImportBatch(prisma, vault, again.id)).toMatchObject({ insertedCount: 0, duplicateCount: 1, conflictCount: 0 });
+    await commitImportBatch(prisma, vault, (await upload([header, `2025-03-03,Dividend,ZZKEEPX,${isin},,,1.00,USD,K-5`].join("\n"), "next.csv", existing)).id);
+    expect(await lineOn("2025-03-03")).toBe(sterlingLine);
+  });
+
+  it("stores a distribution of a security the user holds one line of, in a file that buys its older line, where the same file finds it again", async () => {
+    const header = "Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference";
+    const isin = "XS0ZZSIBLG10";
+    // The older, dollar line is another user's.
+    await commitImportBatch(prisma, vault, (await upload([header, `2025-01-03,Buy,ZZSIBA,${isin},1,10,10.00,USD,G-1`].join("\n"), "older.csv", { account })).id);
+    // This user holds only the newer, sterling line.
+    vault = await freshUser();
+    await commitImportBatch(prisma, vault, (await upload([header, `2025-01-06,Buy,ZZSIBB,${isin},1,10,10.00,GBP,G-2`].join("\n"), "newer.csv", { account })).id);
+    const [{ accountId }] = await listLedger(prisma, vault);
+    const existing = { account: { mode: "existing" as const, accountId } };
+
+    // A distribution under a ticker of neither line, and the user's first purchase of the older line.
+    const file = [header, `2025-02-03,Dividend,ZZSIBX,${isin},,,1.00,USD,G-3`, `2025-02-04,Buy,ZZSIBA,${isin},1,10,10.00,USD,G-4`].join("\n");
+    expect(await commitImportBatch(prisma, vault, (await upload(file, "both.csv", existing)).id)).toMatchObject({ insertedCount: 2, conflictCount: 0 });
+    const before = (await listLedger(prisma, vault)).map((tx) => [tx.externalId, tx.instrumentId]);
+    // The ledger now holds both lines; the file must still be the rows it stored.
+    const again = await upload(file, "both-again.csv", existing);
+    expect(again.counts).toMatchObject({ new: 0, duplicate: 2, conflict: 0 });
+    expect(await commitImportBatch(prisma, vault, again.id)).toMatchObject({ insertedCount: 0, duplicateCount: 2, conflictCount: 0 });
+    expect((await listLedger(prisma, vault)).map((tx) => [tx.externalId, tx.instrumentId])).toEqual(before);
   });
 
 });

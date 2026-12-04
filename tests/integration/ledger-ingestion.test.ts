@@ -13,9 +13,12 @@ import { getLedgerHoldings } from "@/lib/ledger/holdings";
 import {
   classifyCanonicalTransaction,
   commitImportBatch,
+  commitImportBatches,
+  CommitRefused,
   createImportPreview,
   rollbackImportBatch
 } from "@/lib/ledger/ingestion";
+import { resolveInstrument } from "@/lib/ledger/instruments";
 import type { CanonicalTransaction } from "@/lib/ledger/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
@@ -522,6 +525,42 @@ describe.sequential("ledger ingestion against Postgres", () => {
     expect(committed).toMatchObject({ insertedCount: 1, conflictCount: 1 });
     expect(await prisma.instrument.count({ where: { OR: [{ isin: "GB00REPEAT10" }, { symbol: "RPTD" }] } })).toBe(0);
     expect(await prisma.instrument.count()).toBe(1);
+  });
+
+  it("adds nothing to the catalogue for a row of a second file that repeats a file id of the first, in one commit", async () => {
+    const user = await createUser("repeat-across-files@example.com");
+    const fixtureRow = transactions()[0];
+    // The first file's trade names its instrument by ticker alone; the second file repeats the
+    // file id with the same ticker and an ISIN the catalogue does not know. Resolved first, the
+    // second row would create that instrument and the first would then land on it.
+    const tickerOnly = { name: fixtureRow.instrument?.name, symbol: fixtureRow.instrument?.symbol, currency: fixtureRow.instrument?.currency };
+    const original = { ...fixtureRow, instrument: tickerOnly };
+    expect(original.type).toBe("BUY");
+    const first = await stageImport({ vault: user.vault, canonical: [original], filename: "first.csv", content: "first" });
+    const second = await stageImport({ vault: user.vault, canonical: [{ ...original, instrument: { ...tickerOnly, isin: "XS0ZZBATCH17" } }], filename: "second.csv", content: "second" });
+    await expect(commitImportBatches(prisma, user.vault, [first.id, second.id], { expect: "NEW_OR_DUPLICATE" })).rejects.toBeInstanceOf(CommitRefused);
+    expect(await prisma.instrument.count()).toBe(0);
+    expect(await listLedger(prisma, user.vault)).toEqual([]);
+  });
+
+  it("calls a stored row changed when the file now gives it two tickers that name no instrument in common", async () => {
+    const user = await createUser("disjoint-tickers@example.com");
+    const fixtureRow = transactions()[0];
+    const original = { ...fixtureRow, instrument: { name: "Ticker Only", symbol: "NFND", currency: fixtureRow.instrument?.currency } };
+    await commitImportBatch(prisma, user.vault, (await stageImport({ vault: user.vault, canonical: [original] })).id);
+    const [{ instrumentId: stored }] = await listLedger(prisma, user.vault);
+    // A broker's ticker that two other securities claim.
+    const broker = [{ source: "trading212", aliasType: "symbol", aliasValue: "SHRD" }];
+    const others = await prisma.$transaction(async (tx) => [
+      (await resolveInstrument(tx, { symbol: "ONEA", name: "First", isin: "US0000WPRT01", currency: "USD", aliases: broker }))!.id,
+      (await resolveInstrument(tx, { symbol: "TWOB", name: "Second", isin: "GB0000WPAB07", currency: "USD", aliases: broker }))!.id
+    ]);
+    expect(others).not.toContain(stored);
+    // The same file id, now under the stored row's ticker and that broker ticker: the two name no
+    // instrument in common, so this is a changed row, not the stored one again.
+    const replay = await stageImport({ vault: user.vault, canonical: [{ ...original, instrument: { ...original.instrument, aliases: broker } }], filename: "replay.csv", content: "replay" });
+    expect(replay.rows.map((row) => row.disposition)).toEqual(["CONFLICT"]);
+    expect(await commitImportBatch(prisma, user.vault, replay.id)).toMatchObject({ insertedCount: 0, duplicateCount: 0, conflictCount: 1 });
   });
 
   it("rejects contradictory strong identifiers even when a weak alias matches", async () => {
