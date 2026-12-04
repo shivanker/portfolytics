@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { TransferNotice } from "@/components/analytics/shared/TransferNotice";
+import { PostImportListings } from "@/components/listings/PostImportListings";
 import type { StatementPreview } from "@/lib/import/statements";
 import { MAX_COMPRESSED_BYTES, MAX_INFLATED_BYTES } from "@/lib/import/limits";
 
@@ -71,6 +72,8 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
   const [accountMode, setAccountMode] = useState<"existing" | "new">(accounts.length ? "existing" : "new");
   const [acknowledged, setAcknowledged] = useState(false);
   const [committed, setCommitted] = useState<CommitResult | null>(null);
+  /** The committed batch whose instruments the post-import step summarises, once market data is prepared. */
+  const [listingsBatch, setListingsBatch] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
@@ -78,6 +81,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
     setError(null);
     setPreview(null);
     setCommitted(null);
+    setListingsBatch(null);
     setAcknowledged(false);
     const form = new FormData(event.currentTarget);
     if (!file || file.size === 0) {
@@ -119,7 +123,9 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
 
   async function commit() {
     if (!preview) return;
+    const batchId = preview.id;
     setLoading("Committing...");
+    setListingsBatch(null);
     setError(null);
     try {
       const response = await fetch(`/api/imports/${preview.id}/commit`, {
@@ -137,6 +143,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
       setCommitted({ insertedCount: json.insertedCount, duplicateCount: json.duplicateCount, conflictCount: json.conflictCount, evidence, transfersToReview });
       setPreview(null);
       await prepareMarketData();
+      setListingsBatch(batchId);
       router.refresh();
     } finally {
       setLoading(null);
@@ -311,6 +318,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
         </p>
       ) : null}
       {committed ? <TransferNotice count={committed.transfersToReview} className="mt-2" /> : null}
+      {committed && listingsBatch ? <PostImportListings key={listingsBatch} batchId={listingsBatch} className="mt-2" /> : null}
 
       {preview ? <PreviewPanel preview={preview} /> : null}
       {preview ? (

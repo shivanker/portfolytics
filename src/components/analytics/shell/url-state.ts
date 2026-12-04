@@ -25,6 +25,7 @@ export const LEDGER_ROUTES = [
   { href: "/imports", label: "Imports", description: "CSV imports and sync batches" },
   { href: "/transactions", label: "Transactions", description: "Every ledger entry" },
   { href: "/reconciliation", label: "Reconciliation", description: "Broker evidence and mismatches" },
+  { href: "/instruments", label: "Instrument prices", description: "Which market listing prices each instrument" },
   { href: "/settings", label: "Settings", description: "Accounts, export and preferences" }
 ] as const;
 
