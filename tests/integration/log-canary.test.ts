@@ -570,6 +570,11 @@ async function run() {
   expect((await route("api/analytics/settings/route.ts", "GET")).status).toBe(200);
   expect((await route("api/analytics/settings/route.ts", "PUT", { json: { timeZone: "Europe/London", concentrationThreshold: 0.2 } })).status).toBe(200);
   expect((await route("api/analytics/recompute/route.ts", "POST")).status).toBe(200);
+  // The automatic update a page starts when it opens: unforced, so the build just stored is kept.
+  expect((await route("api/analytics/recompute/route.ts", "POST", { json: { force: false } })).status).toBe(200);
+  outcomes["malformed recompute"] = (await route("api/analytics/recompute/route.ts", "POST", { text: `{"force": "${CANARY.malformed}"` })).status;
+  outcomes["recompute body with an extra field"] = (await route("api/analytics/recompute/route.ts", "POST", { json: { force: false, note: CANARY.malformed } })).status;
+  expect(outcomes).toMatchObject({ "malformed recompute": 400, "recompute body with an extra field": 400 });
   expect((await route("api/analytics/status/route.ts", "GET")).status).toBe(200);
   // An activity statement: its evidence is stored with its batch, after the user confirms the
   // failed self-check (the first commit, without confirmation, is refused).

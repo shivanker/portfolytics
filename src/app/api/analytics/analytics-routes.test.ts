@@ -44,6 +44,11 @@ const params = (instrumentId: string) => {
   return { params: Promise.resolve({ instrumentToken }) };
 };
 
+/** A recompute request as the pages send it: no body (the manual button) or a JSON body. */
+function recomputeRequest(body?: string, contentType = "application/json") {
+  return new Request("http://localhost/api/analytics/recompute", { method: "POST", ...(body === undefined ? {} : { headers: { "Content-Type": contentType }, body }) });
+}
+
 function jsonRequest(body: unknown, contentType = "application/json") {
   return new Request("http://localhost/api/analytics/x", { method: "PUT", headers: { "Content-Type": contentType }, body: typeof body === "string" ? body : JSON.stringify(body) });
 }
@@ -64,7 +69,7 @@ describe("analytics routes: authentication", () => {
     mocks.requireApiVault.mockRejectedValue(unauthorized());
     const responses = await Promise.all([
       getStatus(),
-      POST(),
+      POST(recomputeRequest()),
       PUT(jsonRequest({ sector: "ENERGY" }), params("ins-1")),
       DELETE(new Request("http://localhost", { method: "DELETE" }), params("ins-1")),
       getSettings(),
@@ -93,16 +98,54 @@ describe("POST /api/analytics/recompute", () => {
   it("rebuilds inline for the session user and answers the result with the valuation state, uncached", async () => {
     const answer = { result: { status: "BUILT", runId: "run-2" }, valuation: { state: "CURRENT", runId: "run-2", builtAt: "2026-11-21T10:15:45.000Z", valuationDate: "2026-11-21", latestPriceDate: null } };
     mocks.recomputeValuation.mockResolvedValue(answer);
-    const response = await POST();
+    const response = await POST(recomputeRequest());
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
-    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), vault);
+    // The manual button sends no body: the rebuild is forced, as before.
+    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.objectContaining({ prisma: mocks.prisma, getValuationStatus: mocks.getValuationStatus, demo: false }), vault, { force: true });
     expect(await response.json()).toEqual(answer);
+  });
+
+  it("rebuilds only when the inputs changed when the body says force: false (the automatic update)", async () => {
+    const answer = { result: { status: "SKIPPED_UNCHANGED", runId: "run-2" }, valuation: { state: "CURRENT", runId: "run-2", builtAt: "2026-11-21T10:15:45.000Z", valuationDate: "2026-11-21", latestPriceDate: null } };
+    mocks.recomputeValuation.mockResolvedValue(answer);
+    const response = await POST(recomputeRequest(JSON.stringify({ force: false })));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.anything(), vault, { force: false });
+    expect(await response.json()).toEqual(answer);
+  });
+
+  it("forces the rebuild for an empty body, an empty object, or force: true", async () => {
+    mocks.recomputeValuation.mockResolvedValue({ result: { status: "BUILT", runId: "run-2" }, valuation: null });
+    for (const body of ["", "{}", JSON.stringify({ force: true })]) {
+      mocks.recomputeValuation.mockClear();
+      expect((await POST(recomputeRequest(body))).status).toBe(200);
+      expect(mocks.recomputeValuation).toHaveBeenCalledWith(expect.anything(), vault, { force: true });
+    }
+  });
+
+  it("refuses a malformed body before building anything", async () => {
+    const refused = [
+      [recomputeRequest("{not json"), 400],
+      [recomputeRequest(JSON.stringify({ force: "no" })), 400],
+      [recomputeRequest(JSON.stringify({ force: false, userId: "user-2" })), 400],
+      [recomputeRequest(JSON.stringify([false])), 400],
+      [recomputeRequest("null"), 400],
+      [recomputeRequest(JSON.stringify({ force: false }), "text/plain"), 415],
+      [recomputeRequest(JSON.stringify({ force: false, pad: "x".repeat(400) })), 413]
+    ] as const;
+    for (const [request, status] of refused) {
+      const response = await POST(request);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+    }
+    expect(mocks.recomputeValuation).not.toHaveBeenCalled();
   });
 
   it("does not leak build failures", async () => {
     mocks.recomputeValuation.mockRejectedValue(new Error("Decimal 123.45 in row xyz"));
-    const response = await POST();
+    const response = await POST(recomputeRequest());
     expect(response.status).toBe(500);
     expect(await response.text()).not.toContain("123.45");
   });

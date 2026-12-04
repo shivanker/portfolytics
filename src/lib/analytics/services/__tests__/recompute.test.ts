@@ -22,9 +22,22 @@ describe("recomputeValuation", () => {
   it("forces a rebuild for the user inside the request and answers the new valuation state", async () => {
     const now = new Date("2026-11-21T10:15:42.000Z");
     mocks.rebuildValuation.mockResolvedValue({ status: "BUILT", runId: "run-2" });
-    expect(await recomputeValuation({ prisma, getValuationStatus }, vault, now)).toEqual({ result: { status: "BUILT", runId: "run-2" }, valuation: current });
+    expect(await recomputeValuation({ prisma, getValuationStatus }, vault, { now })).toEqual({ result: { status: "BUILT", runId: "run-2" }, valuation: current });
     expect(mocks.rebuildValuation).toHaveBeenCalledWith(prisma, vault, { force: true, now });
     expect(getValuationStatus).toHaveBeenCalledWith(vault);
+  });
+
+  it("rebuilds only when the inputs changed when not forced (the automatic update)", async () => {
+    const now = new Date("2026-11-21T10:15:42.000Z");
+    mocks.rebuildValuation.mockResolvedValue({ status: "SKIPPED_UNCHANGED", runId: "run-2" });
+    expect(await recomputeValuation({ prisma, getValuationStatus }, vault, { force: false, now })).toEqual({ result: { status: "SKIPPED_UNCHANGED", runId: "run-2" }, valuation: current });
+    expect(mocks.rebuildValuation).toHaveBeenCalledWith(prisma, vault, { force: false, now });
+  });
+
+  it("forces the rebuild when no option says otherwise", async () => {
+    mocks.rebuildValuation.mockResolvedValue({ status: "BUILT", runId: "run-2" });
+    await recomputeValuation({ prisma, getValuationStatus }, vault);
+    expect(mocks.rebuildValuation).toHaveBeenCalledWith(prisma, vault, expect.objectContaining({ force: true }));
   });
 
   it("answers BUSY when another build is running, without starting one", async () => {
