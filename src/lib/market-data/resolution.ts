@@ -1004,7 +1004,8 @@ async function currentIdentifiers(tx: Prisma.TransactionClient, instrument: Inst
  * stated no currency for it); or another listing was accepted while the comparison was incomplete
  * and its own listing was not rejected (the winner might have lost to the listing whose
  * comparison could not be made). A listing is rejected when its check failed or the provider has
- * no data for it.
+ * no data for it, as a candidate an identifier provider, the search, or the file named: a listing
+ * evaluated only because a model suggested it rejects no link.
  *
  * A decision is published only over the link revision the facts were read with (or, without one,
  * the revision read before the provider requests), while the catalogue's ISIN and FIGI are still
@@ -1215,6 +1216,9 @@ export async function resolveInstrumentLinks(p: {
     const existingRejected =
       existingSymbol !== null &&
       evaluations.some((evaluation) => {
+        // A listing evaluated only because a model suggested it is no verdict on the link: the
+        // identifier providers did not name it this time (WP29: a suggestion never removes a link).
+        if (evaluation.sources.every((source) => source === "model_suggestion")) return false;
         const symbol = evaluation.accepted ? evaluation.result.symbol || evaluation.record.symbol : evaluation.record.symbol;
         if (symbol !== existingSymbol || evaluation.accepted) return false;
         // A check that failed on the trades it could convert, while others were skipped for a
