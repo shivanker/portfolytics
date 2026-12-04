@@ -18,7 +18,7 @@ import type { JsonValue } from "@/lib/vault/repos/json";
 import { getSnapshotSet, insertSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { createReconciliationRun, listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { deleteClassification, getClassification, listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
-import { deleteListingChoice, getListingChoice, ListingChoiceConflict, listingChoiceAggregates, listListingChoices, saveListingChoice } from "@/lib/vault/repos/listing-choices";
+import { deleteListingChoice, FIRST_REVISION_MAX, getListingChoice, ListingChoiceConflict, listingChoiceAggregates, listListingChoices, saveListingChoice } from "@/lib/vault/repos/listing-choices";
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
@@ -81,6 +81,11 @@ function json(r: Random, depth = 0): JsonValue {
   if (kind === 3) return null;
   if (kind === 4) return Array.from({ length: int(r, 4) }, () => json(r, depth + 1));
   return Object.fromEntries(Array.from({ length: int(r, 4) }, () => [pick(r, ["a", "$b", "$$c", "__proto__x", "nested key", "ü"]) + digits(r, 2), json(r, depth + 1)]));
+}
+
+/** A new choice's revision: a whole number from 1 to `FIRST_REVISION_MAX` (random, `firstRevision`). */
+function expectFirstRevision(revision: number) {
+  expect(Number.isInteger(revision) && revision >= 1 && revision <= FIRST_REVISION_MAX).toBe(true);
 }
 
 function sameDecimal(actual: Decimal | null, expected: string | null) {
@@ -348,8 +353,13 @@ describe("listing choices round-trip exactly", () => {
         chosenAt: instant(r),
         expectedRevision: before?.revision ?? null
       });
-      expect(saved).toMatchObject({ instrumentId, choice, revision: (before?.revision ?? 0) + 1 });
-      if (before) expect(saved.id).toBe(before.id);
+      expect(saved).toMatchObject({ instrumentId, choice });
+      if (before) {
+        expect(saved.id).toBe(before.id);
+        expect(saved.revision).toBe(before.revision + 1);
+      } else {
+        expectFirstRevision(saved.revision);
+      }
       expect(await getListingChoice(prisma, vault, instrumentId)).toEqual(saved);
       expected.set(instrumentId, saved);
     }
@@ -361,7 +371,7 @@ describe("listing choices round-trip exactly", () => {
     expect(await listListingChoices(prisma, vault, [])).toEqual([]);
     await deleteListingChoice(prisma, vault, first, expected.get(first)!.revision);
     expect(await getListingChoice(prisma, vault, first)).toBeNull();
-    await expect(deleteListingChoice(prisma, vault, first, 1)).rejects.toBeInstanceOf(ListingChoiceConflict);
+    await expect(deleteListingChoice(prisma, vault, first, expected.get(first)!.revision)).rejects.toBeInstanceOf(ListingChoiceConflict);
   });
 
   it("refuses a stale revision and a second create, and the fingerprint aggregate follows every write", async () => {
@@ -376,16 +386,38 @@ describe("listing choices round-trip exactly", () => {
     // A refused save inside a transaction leaves the transaction usable (no failed statement).
     await prisma.$transaction(async (tx) => {
       await expect(saveListingChoice(tx, vault, { ...input, expectedRevision: null })).rejects.toBeInstanceOf(ListingChoiceConflict);
-      expect((await getListingChoice(tx, vault, instrument.id))?.revision).toBe(1);
+      expect((await getListingChoice(tx, vault, instrument.id))?.revision).toBe(created.revision);
     });
     const changed = await saveListingChoice(prisma, vault, { ...input, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null, expectedRevision: created.revision });
-    expect(changed).toMatchObject({ id: created.id, revision: 2, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null });
+    expect(changed).toMatchObject({ id: created.id, revision: created.revision + 1, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null });
     const afterChange = await listingChoiceAggregates(prisma, { userId: vault.userId });
     expect(afterChange).not.toBe(afterCreate);
     await expect(saveListingChoice(prisma, vault, { ...input, expectedRevision: created.revision })).rejects.toBeInstanceOf(ListingChoiceConflict);
     await expect(deleteListingChoice(prisma, vault, instrument.id, created.revision)).rejects.toBeInstanceOf(ListingChoiceConflict);
     await deleteListingChoice(prisma, vault, instrument.id, changed.revision);
-    expect(await listingChoiceAggregates(prisma, { userId: vault.userId })).not.toBe(afterChange);
+    const afterDelete = await listingChoiceAggregates(prisma, { userId: vault.userId });
+    expect(afterDelete).not.toBe(afterChange);
+    // Created again: a new row and a new revision, so the fingerprint moves once more.
+    await saveListingChoice(prisma, vault, { ...input, expectedRevision: null });
+    expect(await listingChoiceAggregates(prisma, { userId: vault.userId })).not.toBe(afterDelete);
+  });
+
+  it("a revision read before a choice was cleared and created again does not match the new choice", async () => {
+    const instrument = await prisma.instrument.create({ data: { name: "Listing choice generations", currency: "GBP" } });
+    const input = { instrumentId: instrument.id, choice: { kind: "LISTING" as const, provider: "yahoo" as const, symbol: "ABC.L" }, origin: "LOOKUP" as const, checkAtChoice: "PASSED" as const, chosenAt: new Date("2024-05-02T09:00:00.000Z") };
+    // Window A reads the first choice.
+    const readByA = await saveListingChoice(prisma, vault, { ...input, expectedRevision: null });
+    expectFirstRevision(readByA.revision);
+    // Window B clears it and makes a different choice.
+    await deleteListingChoice(prisma, vault, instrument.id, readByA.revision);
+    const replacement = await saveListingChoice(prisma, vault, { ...input, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null, expectedRevision: null });
+    expectFirstRevision(replacement.revision);
+    expect(replacement.id).not.toBe(readByA.id);
+    expect(replacement.revision).not.toBe(readByA.revision);
+    // Window A's stale save and stale clear are both refused, and the replacement stays as B left it.
+    await expect(saveListingChoice(prisma, vault, { ...input, choice: { kind: "LISTING", provider: "yahoo", symbol: "XYZ" }, expectedRevision: readByA.revision })).rejects.toBeInstanceOf(ListingChoiceConflict);
+    await expect(deleteListingChoice(prisma, vault, instrument.id, readByA.revision)).rejects.toBeInstanceOf(ListingChoiceConflict);
+    expect(await getListingChoice(prisma, vault, instrument.id)).toEqual(replacement);
   });
 });
 

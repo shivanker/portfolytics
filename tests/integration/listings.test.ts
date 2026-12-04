@@ -28,7 +28,7 @@ import type {
 } from "@/lib/market-data/providers/types";
 import { storeRawPayload } from "@/lib/raw-payloads";
 import type { VaultContext } from "@/lib/vault/context";
-import { getListingChoice } from "@/lib/vault/repos/listing-choices";
+import { FIRST_REVISION_MAX, getListingChoice } from "@/lib/vault/repos/listing-choices";
 import { resetReferenceData } from "./helpers/reference-data";
 import { seedAccount, seedCommittedBatch, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
@@ -59,6 +59,8 @@ class FakeYahoo implements DailyPriceProvider {
   readonly isinMatches = new Map<string, IsinMatch[]>();
   rateLimited = new Set<string>();
   transient = new Set<string>();
+  /** Runs once, before the next chart answer: something another request commits while the chart is fetched. */
+  beforeAnswer: (() => Promise<void>) | null = null;
 
   set(symbol: string, close: string, options: { currency?: string | null; from?: LocalDate; to?: LocalDate; timeZone?: string } = {}) {
     const days = weekdays(options.from ?? "2023-11-01", options.to ?? "2024-01-10");
@@ -73,6 +75,11 @@ class FakeYahoo implements DailyPriceProvider {
 
   async fetchDaily(symbol: string, range: { from: LocalDate; to: LocalDate }): Promise<DailyBarsResult> {
     this.calls.push(symbol);
+    if (this.beforeAnswer) {
+      const run = this.beforeAnswer;
+      this.beforeAnswer = null;
+      await run();
+    }
     if (this.rateLimited.has(symbol)) return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429", raw: raw(429, "Too Many Requests") };
     if (this.transient.has(symbol)) return { kind: "error", retryable: true, rateLimited: false, message: "HTTP 503", raw: raw(503, "unavailable") };
     const series = this.series.get(symbol);
@@ -186,6 +193,14 @@ async function failure(promise: Promise<unknown>): Promise<ListingRouteError> {
   return error as ListingRouteError;
 }
 
+/** A new choice's revision as the row reports it: a whole number from 1 to `FIRST_REVISION_MAX` (`firstRevision`, random). */
+function newRevision(choice: { revision: number } | null): number {
+  expect(choice).not.toBeNull();
+  const revision = choice!.revision;
+  expect(Number.isInteger(revision) && revision >= 1 && revision <= FIRST_REVISION_MAX).toBe(true);
+  return revision;
+}
+
 async function linkRow(instrumentId: string) {
   return prisma.instrumentMarketLink.findUnique({ where: { instrumentId } });
 }
@@ -295,7 +310,8 @@ describe("choosing a listing", () => {
 
     const first = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
     expect(prices.calls).toEqual(["ABC.L"]);
-    expect(first.row).toMatchObject({ state: "CHOSEN", reason: null, listing: { symbol: "ABC.L", source: "YOUR_CHOICE", quoteCurrency: "GBP" }, choice: { kind: "LISTING", origin: "LOOKUP", revision: 1 } });
+    expect(first.row).toMatchObject({ state: "CHOSEN", reason: null, listing: { symbol: "ABC.L", source: "YOUR_CHOICE", quoteCurrency: "GBP" }, choice: { kind: "LISTING", origin: "LOOKUP" } });
+    const firstRevision = newRevision(first.row.choice);
     expect(first.row.evidence?.outcome).toBe("PASSED");
     // The shared link's listing is offered back as an alternative.
     expect(first.row.alternatives.map((alternative) => alternative.symbol)).toContain("ABC.DE");
@@ -304,9 +320,9 @@ describe("choosing a listing", () => {
     expect(await getListingChoice(prisma, context.vault, instrument.id)).toMatchObject({ choice: { kind: "LISTING", provider: "yahoo", symbol: "ABC.L" }, origin: "LOOKUP", checkAtChoice: "PASSED" });
 
     // The history now covers the need: confirming it makes no request.
-    const second = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "CONFIRMED", expectedRevision: 1 });
+    const second = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "CONFIRMED", expectedRevision: firstRevision });
     expect(prices.calls).toEqual(["ABC.L"]);
-    expect(second.row.choice).toMatchObject({ origin: "CONFIRMED", revision: 2 });
+    expect(second.row.choice).toMatchObject({ origin: "CONFIRMED", revision: firstRevision + 1 });
     expect(await linkRow(instrument.id)).toEqual(before);
   });
 
@@ -314,10 +330,30 @@ describe("choosing a listing", () => {
     const { prices, providers } = fakes();
     const { context, token } = await setup();
     prices.set("ABC.L", "100");
-    await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
+    const created = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
+    const revision = newRevision(created.row.choice);
     expect(await failure(chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
-    expect(await failure(chooseListing(deps(null), context.vault, { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: 7 }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
-    expect(await failure(clearListingChoice(deps(null), context.vault, { instrumentToken: token, expectedRevision: 2 }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
+    expect(await failure(chooseListing(deps(null), context.vault, { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: revision + 1 }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
+    expect(await failure(clearListingChoice(deps(null), context.vault, { instrumentToken: token, expectedRevision: revision + 1 }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
+  });
+
+  it("refuses a save and a clear read before the choice was cleared and made again in another window", async () => {
+    const { prices, providers } = fakes();
+    const { context, instrument, token } = await setup();
+    prices.set("ABC.L", "100");
+    // Window A reads the user's first choice.
+    const readByA = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
+    const staleRevision = newRevision(readByA.row.choice);
+    // Window B clears it and records a different choice.
+    await clearListingChoice(deps(null), context.vault, { instrumentToken: token, expectedRevision: staleRevision });
+    const madeByB = await chooseListing(deps(null), context.vault, { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null });
+    expect(newRevision(madeByB.row.choice)).not.toBe(staleRevision);
+    const replacement = await getListingChoice(prisma, context.vault, instrument.id);
+    // Window A's save and clear, sent with the revision it read, are both conflicts.
+    expect(await failure(chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: staleRevision }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
+    expect(await failure(clearListingChoice(deps(null), context.vault, { instrumentToken: token, expectedRevision: staleRevision }))).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
+    expect(await getListingChoice(prisma, context.vault, instrument.id)).toEqual(replacement);
+    expect(replacement?.choice).toEqual({ kind: "NO_MARKET_DATA" });
   });
 
   it("needs the user's acknowledgement for a listing their trades disagree with, then prices from it, labelled", async () => {
@@ -361,8 +397,8 @@ describe("choosing a listing", () => {
     await setLink(instrument.id, { status: MarketLinkStatus.UNRESOLVED });
     const before = await linkRow(instrument.id);
     const none = await chooseListing(deps(null), context.vault, { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null });
-    expect(none.row).toMatchObject({ state: "NO_MARKET_PRICE", listing: null, choice: { kind: "NO_MARKET_DATA", origin: null, revision: 1 }, attention: false });
-    const cleared = await clearListingChoice(deps(null), context.vault, { instrumentToken: token, expectedRevision: 1 });
+    expect(none.row).toMatchObject({ state: "NO_MARKET_PRICE", listing: null, choice: { kind: "NO_MARKET_DATA", origin: null }, attention: false });
+    const cleared = await clearListingChoice(deps(null), context.vault, { instrumentToken: token, expectedRevision: newRevision(none.row.choice) });
     expect(cleared.row).toMatchObject({ state: "TO_REVIEW", reason: "NO_LISTING", choice: null, attention: true });
     expect(await linkRow(instrument.id)).toEqual(before);
     expect(await prisma.listingNeed.count()).toBe(0);
@@ -387,11 +423,121 @@ describe("choosing a listing", () => {
     const { prices, providers } = fakes();
     const { context, instrument, token } = await setup();
     prices.set("ABC.L", "100");
-    await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
+    const chosen = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
     await prisma.transaction.deleteMany({ where: { userId: context.vault.userId } });
     await expect(loadReviewRow(prisma, context.vault, instrument.id)).rejects.toMatchObject({ code: "INSTRUMENT_NOT_FOUND" });
     await trade(context, instrument.id, "2024-01-03", "BUY", "10", "100.5");
-    expect((await loadReviewRow(prisma, context.vault, instrument.id)).choice).toMatchObject({ kind: "LISTING", revision: 1 });
+    expect((await loadReviewRow(prisma, context.vault, instrument.id)).choice).toMatchObject({ kind: "LISTING", revision: newRevision(chosen.row.choice) });
+  });
+});
+
+describe("a currency an admin stated for a listing whose provider states none", () => {
+  // The admin's statement: a currency with no provider text, not inferred (`listingCurrencyOrigin` "admin").
+  const ADMIN_GBP = { quoteCurrency: "GBP", providerCurrencyRaw: null, currencyInferred: false };
+  // An earlier build's inference from one user's trades: never a currency.
+  const TRADE_INFERRED_GBP = { quoteCurrency: "GBP", providerCurrencyRaw: null, currencyInferred: true };
+  const listingRow = (symbol: string) => prisma.marketSymbol.findUniqueOrThrow({ where: { provider_symbol: { provider: "yahoo", symbol } } });
+
+  it("is read when a check must fetch the listing's history", async () => {
+    const { prices, providers } = fakes();
+    const { context, token } = await setup();
+    prices.set("ABC.L", "100", { currency: null });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", ...ADMIN_GBP } });
+    const { alternative } = await checkListing(deps(providers), context.vault, { instrumentToken: token, symbol: "ABC.L" });
+    expect(prices.calls).toEqual(["ABC.L"]);
+    expect(alternative).toMatchObject({ symbol: "ABC.L", quoteCurrency: "GBP", evidence: { outcome: "PASSED", anchors: 2 } });
+    // The closes are stored, and the listing's currency stays the admin's.
+    const listing = await listingRow("ABC.L");
+    expect(listing).toMatchObject(ADMIN_GBP);
+    expect(await prisma.marketPrice.count({ where: { marketSymbolId: listing.id } })).toBeGreaterThan(20);
+  });
+
+  it("is read when a choice must fetch the listing's history, and the choice is made", async () => {
+    const { prices, providers } = fakes();
+    const { context, instrument, token } = await setup();
+    prices.set("ABC.L", "100", { currency: null });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", ...ADMIN_GBP } });
+    const chosen = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
+    expect(prices.calls).toEqual(["ABC.L"]);
+    expect(chosen.row).toMatchObject({ state: "CHOSEN", listing: { symbol: "ABC.L", source: "YOUR_CHOICE", quoteCurrency: "GBP" }, evidence: { outcome: "PASSED" } });
+    expect(await getListingChoice(prisma, context.vault, instrument.id)).toMatchObject({ choice: { kind: "LISTING", symbol: "ABC.L" }, checkAtChoice: "PASSED" });
+    const listing = await listingRow("ABC.L");
+    expect(listing).toMatchObject(ADMIN_GBP);
+    expect(await prisma.marketPrice.count({ where: { marketSymbolId: listing.id } })).toBeGreaterThan(20);
+    expect(await prisma.listingNeed.count()).toBe(1);
+  });
+
+  it("is read by a lookup, which still stores nothing", async () => {
+    const { prices, providers } = fakes();
+    const { context, token } = await setup();
+    prices.set("ABC.L", "100", { currency: null });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", ...ADMIN_GBP } });
+    const answer = await lookupListings(deps(providers), context.vault, { instrumentToken: token, query: "ABC" });
+    expect(answer.alternatives.find((alternative) => alternative.symbol === "ABC.L")).toMatchObject({ quoteCurrency: "GBP", evidence: { outcome: "PASSED" } });
+    expect(await prisma.marketPrice.count()).toBe(0);
+  });
+
+  it("is not a trade-inferred currency, which still answers no currency", async () => {
+    const { prices, providers } = fakes();
+    const { context, instrument, token } = await setup();
+    prices.set("ABC.L", "100", { currency: null });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", ...TRADE_INFERRED_GBP } });
+    const { alternative } = await checkListing(deps(providers), context.vault, { instrumentToken: token, symbol: "ABC.L" });
+    expect(alternative).toMatchObject({ quoteCurrency: null, evidence: { outcome: "NO_CURRENCY" } });
+    expect(await failure(chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null }))).toMatchObject({ status: 422, code: "NO_CURRENCY" });
+    const lookedUp = await lookupListings(deps(providers), context.vault, { instrumentToken: token, query: "ABC" });
+    expect(lookedUp.alternatives.find((alternative) => alternative.symbol === "ABC.L")?.evidence.outcome).toBe("NO_CURRENCY");
+    expect(await getListingChoice(prisma, context.vault, instrument.id)).toBeNull();
+    expect(await listingRow("ABC.L")).toMatchObject(TRADE_INFERRED_GBP);
+    expect(await prisma.marketPrice.count()).toBe(0);
+  });
+
+  it("gives way to a currency the chart states, as before", async () => {
+    const { prices, providers } = fakes();
+    const { context, token } = await setup();
+    // The admin said USD; the chart now says GBP, and the closes are read in the chart's.
+    prices.set("ABC.L", "100", { currency: "GBP" });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", quoteCurrency: "USD", providerCurrencyRaw: null, currencyInferred: false } });
+    const { alternative } = await checkListing(deps(providers), context.vault, { instrumentToken: token, symbol: "ABC.L" });
+    expect(alternative).toMatchObject({ quoteCurrency: "GBP", evidence: { outcome: "PASSED", anchors: 2 } });
+    expect(await listingRow("ABC.L")).toMatchObject({ quoteCurrency: "GBP", providerCurrencyRaw: "GBP", currencyInferred: false });
+    await prisma.marketPrice.deleteMany();
+    await prisma.marketSymbol.update({ where: { provider_symbol: { provider: "yahoo", symbol: "ABC.L" } }, data: { quoteCurrency: "USD", providerCurrencyRaw: null, historyFrom: null, historyTo: null } });
+    const chosen = await chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null });
+    expect(prices.calls).toEqual(["ABC.L", "ABC.L"]);
+    expect(chosen.row).toMatchObject({ state: "CHOSEN", listing: { quoteCurrency: "GBP" }, evidence: { outcome: "PASSED" } });
+    expect(await listingRow("ABC.L")).toMatchObject({ quoteCurrency: "GBP", providerCurrencyRaw: "GBP", currencyInferred: false });
+  });
+
+  it("refuses the choice when the admin's currency changes between the check and the write", async () => {
+    const { prices, providers } = fakes();
+    const { context, instrument, token } = await setup();
+    prices.set("ABC.L", "100", { currency: null });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", ...ADMIN_GBP } });
+    const racing = beforeNextTransaction(async () => {
+      await prisma.marketSymbol.update({ where: { provider_symbol: { provider: "yahoo", symbol: "ABC.L" } }, data: { quoteCurrency: "USD" } });
+    });
+    expect(await failure(chooseListing(deps(providers, racing), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null }))).toMatchObject({ status: 409, code: "LISTING_CURRENCY_CHANGED" });
+    expect(await getListingChoice(prisma, context.vault, instrument.id)).toBeNull();
+    expect(await prisma.marketPrice.count()).toBe(0);
+  });
+
+  it("answers no currency when the admin's statement is withdrawn while the chart is fetched", async () => {
+    const { prices, providers } = fakes();
+    const { context, instrument, token } = await setup();
+    prices.set("ABC.L", "100", { currency: null });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ABC.L", ...ADMIN_GBP } });
+    const withdraw = async () => {
+      await prisma.marketSymbol.update({ where: { provider_symbol: { provider: "yahoo", symbol: "ABC.L" } }, data: { quoteCurrency: null } });
+    };
+    prices.beforeAnswer = withdraw;
+    expect(await failure(chooseListing(deps(providers), context.vault, { instrumentToken: token, kind: "LISTING", symbol: "ABC.L", origin: "LOOKUP", expectedRevision: null }))).toMatchObject({ status: 422, code: "NO_CURRENCY" });
+    expect(await getListingChoice(prisma, context.vault, instrument.id)).toBeNull();
+    await prisma.marketSymbol.update({ where: { provider_symbol: { provider: "yahoo", symbol: "ABC.L" } }, data: ADMIN_GBP });
+    prices.beforeAnswer = withdraw;
+    const { alternative } = await checkListing(deps(providers), context.vault, { instrumentToken: token, symbol: "ABC.L" });
+    expect(alternative).toMatchObject({ quoteCurrency: null, evidence: { outcome: "NO_CURRENCY" } });
+    expect(await prisma.marketPrice.count()).toBe(0);
   });
 });
 
