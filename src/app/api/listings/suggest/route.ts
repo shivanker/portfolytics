@@ -14,15 +14,15 @@ import { createDefaultSuggestionProvider, createSuggestionSource } from "@/lib/m
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
 import type { VaultContext } from "@/lib/vault/context";
-import { checkListing } from "@/lib/wp29-stubs/listings/choose";
-import { ListingRouteError } from "@/lib/wp29-stubs/listings/errors";
-import { evidenceOf } from "@/lib/wp29-stubs/listings/evidence";
-import { listingSuggestionsEnabled } from "@/lib/wp29-stubs/listings/flags";
-import { loadReviewRow } from "@/lib/wp29-stubs/listings/review";
-import type { ListingAlternative, ListingErrorBody, SuggestListingsResponse } from "@/lib/wp29-stubs/listings/types";
-import { BUDGET_RESERVE_MS, LISTING_SUGGEST_BUDGET_MS } from "@/lib/wp29-stubs/market-data/jobs";
-import { resolveInstrumentLinks, type LinkResolutionResult } from "@/lib/wp29-stubs/market-data/resolution";
-import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/wp29-stubs/market-data/suggestion-source";
+import { checkListing } from "@/lib/listings/choose";
+import { ListingRouteError } from "@/lib/listings/errors";
+import { evidenceOf } from "@/lib/listings/evidence";
+import { listingSuggestionsEnabled } from "@/lib/listings/flags";
+import { loadReviewRow } from "@/lib/listings/review";
+import type { ListingAlternative, ListingErrorBody, SuggestListingsResponse } from "@/lib/listings/types";
+import { BUDGET_RESERVE_MS, LISTING_SUGGEST_BUDGET_MS } from "@/lib/market-data/jobs";
+import { resolveInstrumentLinks, type LinkResolutionResult } from "@/lib/market-data/resolution";
+import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/market-data/suggestion-source";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the

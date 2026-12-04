@@ -29,7 +29,7 @@ import { log, safeError } from "@/lib/log";
 import { normalizeQuoteCurrency } from "@/lib/market-data/currency";
 import { YAHOO_SYMBOL_PATTERN } from "@/lib/market-data/links";
 import type { SuggestionFacts } from "@/lib/market-data/suggestions";
-import type { SuggestedListing } from "@/lib/wp29-stubs/market-data/suggestion-source";
+import type { SuggestedListing } from "@/lib/market-data/suggestion-source";
 
 export const SUGGESTION_MODEL = "claude-haiku-5-5";
 export const ANTHROPIC_API_BASE_URL = "https://api.anthropic.com";

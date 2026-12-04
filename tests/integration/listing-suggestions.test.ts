@@ -22,8 +22,8 @@ import { ANTHROPIC_MESSAGES_URL, createAnthropicSuggestionProvider, SUGGESTION_P
 import type { DailyBarsResult, MarketDataProviders, RawExchange } from "@/lib/market-data/providers/types";
 import { createSuggestionSource, suggestionFactsOf, suggestionRequestDigest } from "@/lib/market-data/suggestions";
 import type { VaultContext } from "@/lib/vault/context";
-import type { SuggestListingsResponse } from "@/lib/wp29-stubs/listings/types";
-import * as resolution from "@/lib/wp29-stubs/market-data/resolution";
+import type { SuggestListingsResponse } from "@/lib/listings/types";
+import * as resolution from "@/lib/market-data/resolution";
 import { seedAccount, seedTransaction } from "./helpers/ledger-seed";
 import { resetReferenceData } from "./helpers/reference-data";
 import { createVaultUser } from "./helpers/vault-user";

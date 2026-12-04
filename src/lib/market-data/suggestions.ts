@@ -40,7 +40,7 @@ import {
   type ListingSuggestionResult
 } from "@/lib/market-data/providers/anthropic";
 import { compressBody } from "@/lib/market-data/store";
-import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/wp29-stubs/market-data/suggestion-source";
+import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/market-data/suggestion-source";
 
 export type SuggestionFacts = { name: string; symbol: string | null; isin: string | null; currency: string | null; exchange: string | null; assetType: string | null; brokers: string[] };
 
