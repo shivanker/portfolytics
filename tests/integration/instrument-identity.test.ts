@@ -31,7 +31,9 @@ const AB = { isin: "GB0000WPAB07", conid: "920011" };
 const RT = { isin: "US0000WPRT01", conid: "920021" };
 const CH = { oldIsin: "US0000WPCH02", newIsin: "US0000WPCJ00", oldConid: "920031", newConid: "920032" };
 const RU = { first: "920041", second: "920042" };
-const SYMBOLS = ["WPXA", "WPAB.B", "WPAB B", "WPRT", "WPCH", "20250401WPCH", "WPRU", "WPOT", "WPNF"];
+const SYMBOLS = ["WPXA", "WPAB.B", "WPAB B", "WPRT", "WPCH", "20250401WPCH", "WPRU", "WPOT", "WPNF", "WPLA", "WPLB", "WPLC"];
+// One fund on two lines: a dollar line and a sterling line, each with its own ticker and contract id.
+const LN = { isin: "IE0000WPLN05", usdConid: "930001", gbpConid: "930002", otherConid: "930003" };
 
 let vault: VaultContext;
 let userCounter = 0;
@@ -545,5 +547,116 @@ describe.sequential("one security, one instrument across brokers (WP22)", () => 
       });
     }
     expect({ instruments: await prisma.instrument.count(), aliases: await prisma.instrumentAlias.count() }).toEqual(before);
+  });
+});
+
+describe.sequential("one ISIN, several trading lines", () => {
+  const resolve = (identity: InstrumentIdentity, options?: Parameters<typeof resolveInstrument>[2]) =>
+    prisma.$transaction(async (tx) => (await resolveInstrument(tx, identity, options))!.id);
+  const conid = (value: string) => [{ source: "ibkr", aliasType: "conid", aliasValue: value }];
+  const name = "WP22 Lines Fund";
+  const usdLine: InstrumentIdentity = { symbol: "WPLA", name, isin: LN.isin, exchange: "LSEETF", currency: "USD", aliases: conid(LN.usdConid) };
+  const gbpLine: InstrumentIdentity = { symbol: "WPLB", name, isin: LN.isin, exchange: "LSEETF", currency: "GBP", aliases: conid(LN.gbpConid) };
+  /** Another broker's row for the sterling line: its own ticker, quoted in pence, no contract id. */
+  const penceRow: InstrumentIdentity = { symbol: "WPLB", name, isin: LN.isin, currency: "GBX", aliases: [{ source: "trading212", aliasType: "symbol", aliasValue: "WPLB" }] };
+
+  for (const order of [["dollar", "sterling"], ["sterling", "dollar"]] as const) {
+    it(`keeps two contracts of one ISIN at one broker as two instruments, ${order.join(" line first, then the ")} line, and finds each again`, async () => {
+      const made: Record<string, string> = {};
+      for (const line of order) made[line] = await resolve(line === "dollar" ? usdLine : gbpLine);
+      expect(made.dollar).not.toBe(made.sterling);
+      expect(await instrumentsWithIsin(LN.isin)).toHaveLength(2);
+      expect(await aliasesOf(made.dollar)).toContain(`ibkr/conid/${LN.usdConid}`);
+      expect(await aliasesOf(made.sterling)).toContain(`ibkr/conid/${LN.gbpConid}`);
+      // A replay finds each line by its contract id and attaches nothing.
+      await expect(findInstrumentByIdentity(prisma, usdLine)).resolves.toEqual({ status: "RESOLVED", instrumentId: made.dollar, aliasesToAttach: [] });
+      await expect(findInstrumentByIdentity(prisma, gbpLine)).resolves.toEqual({ status: "RESOLVED", instrumentId: made.sterling, aliasesToAttach: [] });
+      // No ticker of one line was left off the other, so nothing is marked as shared.
+      expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", instrumentId: { in: Object.values(made) } } })).toBe(0);
+    });
+  }
+
+  const orders = [
+    ["dollar", "sterling", "pence"],
+    ["dollar", "pence", "sterling"],
+    ["pence", "dollar", "sterling"],
+    ["pence", "sterling", "dollar"],
+    ["sterling", "pence", "dollar"]
+  ] as const;
+  for (const order of orders) {
+    it(`joins another broker's rows quoted in pence to the sterling line and never to the dollar line, imported ${order.join(", ")}`, async () => {
+      const made: Record<string, string> = {};
+      for (const each of order) made[each] = await resolve(each === "dollar" ? usdLine : each === "sterling" ? gbpLine : penceRow);
+      expect(made.pence).toBe(made.sterling);
+      expect(made.dollar).not.toBe(made.sterling);
+      expect(await instrumentsWithIsin(LN.isin)).toHaveLength(2);
+      expect(await aliasesOf(made.sterling)).toEqual(expect.arrayContaining([`ibkr/conid/${LN.gbpConid}`, "trading212/symbol/WPLB"]));
+      expect(await aliasesOf(made.dollar)).not.toContain(`ibkr/conid/${LN.gbpConid}`);
+    });
+  }
+
+  it("keeps a broker's own ticker on its line whatever currency a later row of it states", async () => {
+    const dollar = await resolve(usdLine);
+    const sterling = await resolve(penceRow);
+    expect(sterling).not.toBe(dollar);
+    // The same broker's row for the same ticker, stating dollars (a distribution paid in the fund's currency).
+    await expect(resolve({ ...penceRow, currency: "USD" })).resolves.toBe(sterling);
+    expect(await instrumentsWithIsin(LN.isin)).toHaveLength(2);
+  });
+
+  it("makes a third line for a third contract of the broker, even in a currency a line already trades in", async () => {
+    const dollar = await resolve(usdLine);
+    const sterling = await resolve(gbpLine);
+    const third = await resolve({ symbol: "WPLC", name, isin: LN.isin, exchange: "AEB", currency: "USD", aliases: conid(LN.otherConid) });
+    expect(new Set([dollar, sterling, third]).size).toBe(3);
+    expect(await instrumentsWithIsin(LN.isin)).toHaveLength(3);
+  });
+
+  it("tells lines in one currency apart by the user's own ledger, then by the ticker, then by age, and makes a new line for a currency no line trades in", async () => {
+    const dollar = await resolve(usdLine);
+    const sterling = await resolve(gbpLine);
+    const second = await resolve({ symbol: "WPLC", name, isin: LN.isin, exchange: "AEB", currency: "USD", aliases: conid(LN.otherConid) });
+    const byIsin = (extra: Partial<InstrumentIdentity>, own?: string[]) =>
+      findInstrumentByIdentity(prisma, { isin: LN.isin, name, ...extra }, own ? { own: async (ids) => new Set(ids.filter((id) => own.includes(id))) } : undefined);
+
+    // The currency decides between the dollar lines and the sterling line.
+    await expect(byIsin({ currency: "GBP" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
+    await expect(byIsin({ currency: "GBX" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
+    // Two dollar lines: the user's own ledger says which, whatever the ticker; without it the ticker; without that the older.
+    await expect(byIsin({ currency: "USD", symbol: "WPLA" }, [second])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
+    await expect(byIsin({ currency: "USD", symbol: "WPLC" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
+    await expect(byIsin({ currency: "USD", symbol: "WPLC" }, [dollar, second])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: second });
+    await expect(byIsin({ currency: "USD" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
+    // What the user holds in another currency does not settle it.
+    await expect(byIsin({ currency: "USD" }, [sterling])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
+    // No currency stated: every line is a candidate, and the same order of tie-breaks applies.
+    await expect(byIsin({}, [sterling])).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
+    await expect(byIsin({ symbol: "WPLB" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: sterling });
+    await expect(byIsin({})).resolves.toMatchObject({ status: "RESOLVED", instrumentId: dollar });
+    // A currency no line trades in is a line the catalogue does not have yet.
+    await expect(byIsin({ currency: "EUR" })).resolves.toMatchObject({ status: "UNRESOLVED" });
+    const euro = await resolve({ isin: LN.isin, name, currency: "EUR" });
+    expect([dollar, sterling, second]).not.toContain(euro);
+    await expect(byIsin({ currency: "EUR" })).resolves.toMatchObject({ status: "RESOLVED", instrumentId: euro });
+    expect(await instrumentsWithIsin(LN.isin)).toHaveLength(4);
+  });
+
+  it("still refuses a contract id that names an instrument which is no line of the ISIN", async () => {
+    await resolve(usdLine);
+    await resolve({ symbol: "WPOT", name: "WP22 Other Corp", isin: RT.isin, exchange: "NYSE", currency: "USD", aliases: conid(RT.conid) });
+    await expect(findInstrumentByIdentity(prisma, { ...gbpLine, aliases: conid(RT.conid) })).resolves.toEqual({ status: "CONTRADICTORY", fields: ["conid"] });
+  });
+
+  it("imports two statements that buy two contracts of one ISIN as two holdings", async () => {
+    await importIbkr(ibkr("January 1, 2025 - March 31, 2025", "2025-01-06", { symbols: "WPLA", conid: LN.usdConid, securityId: LN.isin, exchange: "LSEETF", description: "WP22 LINES FUND" }, 5), "dollar.csv");
+    const other = ibkr("January 1, 2025 - March 31, 2025", "2025-01-07", { symbols: "WPLC", conid: LN.otherConid, securityId: LN.isin, exchange: "AEB", description: "WP22 LINES FUND" }, 3).replaceAll("U9200001", "U9200003");
+    await importIbkr(other, "other.csv");
+    const ids = await ledgerInstrumentIds();
+    expect(ids).toHaveLength(2);
+    expect((await instrumentsWithIsin(LN.isin)).map((instrument) => instrument.id).sort()).toEqual([...ids].sort());
+    // The same files again write nothing: each row finds its own line.
+    const again = await importIbkr(other, "other-again.csv");
+    expect(again.insertedCount).toBe(0);
+    expect(await ledgerInstrumentIds()).toHaveLength(2);
   });
 });

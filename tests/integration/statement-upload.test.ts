@@ -44,7 +44,7 @@ const GENERIC = fixture("generic-2025.csv");
 const T212_SMALL = fs.readFileSync(path.join(process.cwd(), "tests/fixtures/trading212.csv"), "utf8");
 const ACCOUNT_KEY = "ibkr:num:U9000001";
 const EMAIL_PREFIX = "statement-upload-";
-const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE"];
+const SYMBOLS = ["XMPL", "SMPL", "GNRC", "VWRP", "ZZPROBE", "ZZMIXED", "ZZOWNED"];
 
 let vault: VaultContext;
 let userCounter = 0;
@@ -425,6 +425,48 @@ describe("one ticker, two identifiers, two users: the shared catalogue (review 2
     expect(await listLedger(prisma, vault)).toEqual([]);
     expect(await prisma.instrument.count({ where: { symbol: "ZZMIXED" } })).toBe(1);
     expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: { startsWith: "ZZMIXED" } } })).toBe(0);
+  });
+
+  it("keeps a user's ticker-only rows on the instrument their own ledger holds, whatever another user imports later", async () => {
+    const row = (isin: string | null, reference: string, date = "2025-01-03") =>
+      ["Date,Action,Symbol,ISIN,Quantity,Price,Amount,Currency,Reference", `${date},Buy,ZZOWNED,${isin ?? ""},1,10,10.00,GBP,${reference}`].join("\n");
+    const commit = async (who: VaultContext, content: string, name: string) => {
+      vault = who;
+      const preview = await upload(content, `${name}.csv`, { account: { ...account, name } });
+      return commitImportBatch(prisma, who, preview.id);
+    };
+    const instrumentsOf = async (who: VaultContext) => [...new Set((await listLedger(prisma, who)).map((tx) => tx.instrumentId))];
+
+    // The first user knows the share by its ticker alone; the second names another security by the same ticker.
+    const first = vault;
+    await commit(first, row(null, "A-1"), "First");
+    const [firstInstrument] = await instrumentsOf(first);
+    const second = await freshUser();
+    await commit(second, row("XS0ZZOWNED14", "B-1"), "Second");
+    const [secondInstrument] = await instrumentsOf(second);
+    expect(secondInstrument).not.toBe(firstInstrument);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: "ZZOWNED" } })).toBe(1);
+
+    // Each user's later ticker-only file goes where that user's ledger already is; a preview says the same.
+    vault = first;
+    const again = await upload(row(null, "A-2", "2025-02-03"), "first-again.csv", { account: { ...account, name: "First again" } });
+    expect(again.counts).toMatchObject({ new: 1, conflict: 0 });
+    expect((await commitImportBatch(prisma, first, again.id)).insertedCount).toBe(1);
+    expect(await instrumentsOf(first)).toEqual([firstInstrument]);
+    expect((await commit(second, row(null, "B-2", "2025-02-03"), "Second again")).insertedCount).toBe(1);
+    expect(await instrumentsOf(second)).toEqual([secondInstrument]);
+    // The ticker stays with its first holder, and nothing more was marked.
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol", aliasValue: "ZZOWNED" } })).toBe(1);
+    expect(await prisma.instrumentAlias.count({ where: { aliasType: "symbol-shared", aliasValue: "ZZOWNED" } })).toBe(1);
+
+    // A user who holds neither cannot say which is meant, and neither can one who holds both.
+    const third = await freshUser();
+    await expect(commit(third, row(null, "C-1"), "Third")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/ticker ZZOWNED .*needs its ISIN/) });
+    expect(await listLedger(prisma, third)).toEqual([]);
+    await commit(first, row("XS0ZZOWNED14", "A-3", "2025-03-03"), "First both");
+    expect((await instrumentsOf(first)).sort()).toEqual([firstInstrument, secondInstrument].sort());
+    await expect(commit(first, row(null, "A-4", "2025-04-03"), "First refused")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/ticker ZZOWNED .*needs its ISIN/) });
+    expect(await instrumentsOf(first)).toHaveLength(2);
   });
 });
 
