@@ -258,6 +258,14 @@ transition navigation with the old-scope label (provided by the shell).
 **`PlaceholderPage`** — the temporary `/performance`, `/diversification`, `/holdings` pages.
 Delete your route's use of it when your page lands.
 
+`/instruments` (Instrument prices) is a Ledger page in `FallbackShell` (`Nav`, `main.page-shell`,
+h1, subtitle) built from the shared primitives: `MetricStrip`, `SegmentedControl` with
+`useLocalParam("show")`, a `data-table is-flush pin-first` in a flush panel, `EmptyState`,
+`SectionErrorState`, and `UpdateNowButton`. On phones each row's evidence and actions wrap under
+the identity in a `sm:hidden` row of their own (`max-sm:!static max-sm:!max-w-none` lifts the
+pinned column's 152px cap), and the desktop cells are `max-sm:hidden`. The text filter lives in
+component state and session storage (`portfolytics:instrument-prices-search`), never in the URL.
+
 ### Frames and states
 
 **`Panel`, `PanelHeader`** (`shared/Panel.tsx`) — panel surfaces and the h2 + subtitle +

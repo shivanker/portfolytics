@@ -134,6 +134,9 @@ Ledger:
   single-batch commit. A rollback is refused while another committed batch's match record
   (`MATCH_RECORD_KEY`) names one of its rows of another source; roll back the named match batch
   first.
+- A user's listing choice never writes the shared market link; it overrides it for that user's
+  valuation only. A model's suggested listing is only ever a candidate: it must pass the price
+  check against a user's trades or be picked by the user.
 - Analytics services cache only on the request's loaded rows, never in module-level state
   (`no-module-cache.test.ts`).
 - Avoid adding Python unless a specific future connector or analytics job clearly needs it.
@@ -154,7 +157,9 @@ Privacy (details and rationale in `docs/PRIVACY_MODEL.md`):
 - Which listing resolution chooses never depends on whether FX rates happen to be stored when
   the instrument's own listing in the trades' currency passes.
 - Market prices and FX are shared reference data. Only tickers, FIGI or ISIN identifiers,
-  currency codes, and date ranges leave the host; nothing user-identifying does.
+  currency codes, and date ranges leave the host; nothing user-identifying does. A listing
+  suggestion request (only with `ANTHROPIC_API_KEY` set) carries one instrument's shared
+  catalogue facts, its name included, and nothing of any user's.
 - No per-user broker or aggregator API keys (no "bring your own key"). A future live
   connection uses platform credentials; see `docs/PRIVACY_MODEL.md` "Future live connections".
 
@@ -548,9 +553,25 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `resolveInstrumentLinks({ suggest })` takes a `SuggestionSource`
   (`src/lib/market-data/suggestion-source.ts`) and returns every evaluation it made; planning
   refreshes a listing a `ListingNeed` names like a linked one.
-  <!-- INTEGRATOR: package A's text (the `UserListingChoice` repository, `loadListingChoices`, the
-  valuation's use of a choice) and package D's (WP29: `suggestions.ts`, the Anthropic provider, the
-  suggest route) go here. -->
+- `src/lib/vault/repos/listing-choices.ts`: a user's own listing choice per instrument (sealed;
+  `saveListingChoice` with `expectedRevision`, null to create; a conflict is
+  `ListingChoiceConflict` and never aborts the caller's transaction; `listingChoiceAggregates` for
+  the fingerprint). The ledger loader reads them (`loadListingChoices`).
+- `src/lib/valuation/listing-choices.ts`: `applyListingChoices`, the user's choices over the
+  shared links in their valuation (`ValuationLink.origin`).
+- `src/lib/market-data/providers/anthropic.ts` and `suggestions.ts`: model-suggested listings. The
+  provider sends Claude Haiku one instrument's shared catalogue facts and checks at most three
+  listings it answers; the source caches answers for every user (`ListingSuggestion`, by
+  `suggestionRequestDigest`), audits each request as a `MarketDataFetch`, and enforces the daily
+  cap and the 25 s budget floor. A suggestion is only a candidate that must pass the price check.
+  `POST /api/listings/suggest` (`src/app/api/listings/suggest/route.ts`) drives it for one
+  instrument, and `scripts/market-data.ts resolve --suggest` for a user's. Off unless
+  `ANTHROPIC_API_KEY` is set.
+- `src/app/instruments/page.tsx` and `src/components/listings/`: the Instrument prices page.
+  `InstrumentReview` (page body, filters, counts, automatic suggestions), `ReviewTable`,
+  `ChangePanel` (alternatives, check, lookup, suggest, acknowledgement, 409 reload, undo),
+  `EvidenceLine`, `PostImportListings` (the import form's summary after the prepare loop),
+  `api.ts`, and `review-model.ts`; fixtures are in `src/lib/listings/fixtures.ts`.
 - `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
   `rebuildValuation` (lease-guarded build of the snapshot) and `getValuationState`;

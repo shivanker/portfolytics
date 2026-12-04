@@ -661,6 +661,7 @@ client or transaction; callers never see ciphertext.
 | `BrokerSnapshotSet` (`broker-evidence.ts`) | id, userId, accountId, rawPayloadId, source, asOf, positionsComplete, cashComplete, createdAt | every position (instrument id, quantity, market value, currency) and cash balance (currency, balance) (`payload`) | | accountId, source, asOf, both completeness flags |
 | `ReconciliationRun` (`reconciliation-runs.ts`) | id, userId, status, asOf, createdAt | tolerance and every item, each naming the snapshot set that supplied its evidence and the day the ledger was taken as of (`payload`) | | status, asOf |
 | `UserInstrumentClassification` (`classifications.ts`) | id, userId, updatedAt (the editor's version) | instrument id and the five override fields (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
+| `UserListingChoice` (`listing-choices.ts`) | id, userId, revision (the editor's version), createdAt, updatedAt | instrument id, the choice (`LISTING` with provider and symbol, or `NO_MARKET_DATA`), origin, the user's check at choice, chosenAt (`payload`) | `instrumentIndex` (unique per user) | the index is recomputed |
 | `TransferDecision` (`transfer-decisions.ts`) | id, userId, kind (`LINK` or `DISMISSAL`), createdAt | for each end, the row's account id and dedupe key and the trade date, currency, and amount it had when the decision was made; a copy of the kind (`payload`) | a link: `outEndIndex` and `inEndIndex` (each unique per user); a dismissal: `pairIndex` (unique per user) | kind; every index is recomputed from the sealed names |
 | `ValuationSnapshot` (`valuation-snapshots.ts`) | userId, buildId, engineVersion, build and compute times, the build lease, lastFailedAt | base currency, time zone, date range (`meta`); the three blobs (`summary`, `accountDays`, `positionDays`), each its own column, bound to the build id | `inputsHash`: the keyed inputs fingerprint | engineVersion and inputsHash (in `meta`; a build without the inputsHash copy reads as stale) |
 
@@ -741,9 +742,6 @@ detail outside production, and in production only for a user whose debug window 
   every line must be a structured log line, every API response must be private, no-store, and
   no catalogue instrument id may appear in any request path, query string, or rendered link.
   The test's header explains how to add a route.
-
-<!-- INTEGRATOR: package A's text for the `UserListingChoice` repository
-(`src/lib/vault/repos/listing-choices.ts`) goes in this list. -->
 
 ## Authentication And Sessions
 
@@ -986,7 +984,9 @@ classification overrides, the decisions about transfers between their own accoun
 catalogue instruments and aliases they refer to. Money and
 quantities are exact decimal strings. The derived valuation snapshot, key material, and
 sign-in throttling state are left out.
-<!-- INTEGRATOR: package A's text (the export's `listingChoices` and their instruments) goes here. -->
+`listingChoices` holds each of the user's listing choices (instrument id, choice, origin, check at
+choice, `chosenAt`, revision, `updatedAt`), including choices of instruments the ledger no longer
+holds; their instruments join `instruments`.
 
 The export is streamed, never held whole: `streamUserExport` writes the document piece by piece
 (`src/lib/export/json-stream.ts`), reading the ledger (`pageLedger`, in ledger order), each
@@ -1103,7 +1103,18 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `PRICE_CHECK_FAILED`: the status still comes from the catalogue's candidates. Each result lists
   every evaluation with this user's check (`LinkResolutionResult.evaluations`, request-only
   figures, never stored), from which the suggest route builds its evidence without fetching again.
-  <!-- INTEGRATOR: WP29 (package D) adds the suggestion cache, the daily cap, and the provider here. -->
+- **Model-suggested listings (WP29).** The `SuggestionSource` is
+  `src/lib/market-data/suggestions.ts`. It sends Claude Haiku (`providers/anthropic.ts`) one
+  instrument's shared catalogue facts (name, ticker, ISIN, currency, exchange code, asset type, and
+  the catalogue brokers whose aliases name it) and reads at most three shape-checked listings. A
+  suggestion is only a candidate: it is fetched and cross-checked like any other, and publishes
+  only by passing (method `model_suggestion`). Answers are cached for every user in the shared
+  `ListingSuggestion` by the digest of the facts and the prompt version: 30 days, a failure one
+  day, a rate limit not at all. Each request is audited as a `MarketDataFetch` (provider
+  `anthropic`), and the count of those per UTC day enforces `LISTING_SUGGESTIONS_DAILY_LIMIT`. A
+  model request starts only with 25 s of budget left, so the prepare step and the post-import
+  backfill never make one. With `ANTHROPIC_API_KEY` unset nothing is sent
+  (`listingSuggestionsEnabled` in `src/lib/listings/flags.ts`).
 - **Retry days** (`nextAttemptAt`). An incomplete comparison is retried the next day, even when a
   listing was taken: OpenFIGI or the search failed, a candidate's fetch failed transiently, or a
   listing that needed conversion had trades it could not convert. Each skipped conversion records
@@ -1295,8 +1306,18 @@ is the user's own choice, which wins for that user.
   (`checkAtChoice`), and a revision. It names its instrument by blind index, never by catalogue id,
   and survives a rollback and re-import of the rows. The valuation reads it through the ledger
   loader (`loadListingChoices`).
-  <!-- INTEGRATOR: package A's text on the valuation (fingerprint, engine version 11, the
-  `YOUR_CHOICE` price source) goes here or in "Valuation Snapshot". -->
+- **In the valuation.** `loadValuationInputs` reads the choices inside the build's
+  `readLedgerSnapshot`, and `applyListingChoices` (`src/lib/valuation/listing-choices.ts`) replaces
+  the shared link for that user only. A stored chosen listing is `MANUAL` with origin
+  `USER_LISTING` and prices the position even when the user's trades disagree
+  (`applyUserPriceChecks` marks `userPriceCheck: "FAILED"` and keeps the status; issue
+  `PRICE_CHECK_FAILED` with reason `CHOSEN_LISTING_DISAGREES`, a warning). A chosen listing that is
+  not stored, or is stored without closes or a currency, leaves the position on ledger prices
+  (`UNRESOLVED_SYMBOL` with reason `CHOSEN_LISTING_MISSING`). `NO_MARKET_DATA` values it from trade
+  prices (`UNRESOLVED_SYMBOL` with reason `CHOSEN_NO_MARKET_DATA`, information). A chosen listing
+  no trade could check raises nothing. A choice of an instrument the ledger no longer holds is
+  kept, ignored, and exported. The shared `InstrumentMarketLink` is never written by a choice.
+  `loadInstruments` lays the choice over `market` with `market.source` `SHARED` or `YOUR_CHOICE`.
 - **`ListingNeed`** (shared, no user id): the listing's symbol and 1 January of the earliest year
   some user's choice needs it from, lowered only (`lowerListingNeed` in
   `src/lib/market-data/listing-needs.ts`), never raised or removed. Planning refreshes a listing it
@@ -1337,7 +1358,15 @@ is the user's own choice, which wins for that user.
   answers `ListingErrorBody` with a code on a refusal, and logs a 5xx once as `safeError`
   (`src/lib/listings/errors.ts`). Provider work runs under `LISTING_REQUEST_BUDGET_MS` (30 s) with
   the interactive HTTP policy; `maxDuration` is in `docs/DEPLOYMENT.md`.
-  <!-- INTEGRATOR: WP29 (package D) adds `POST /api/listings/suggest` here. -->
+  `POST /api/listings/suggest` (WP29) asks the suggestion source for one instrument. When the
+  shared link is missing, `UNRESOLVED`, or `PRICE_CHECK_FAILED` it runs
+  `resolveInstrumentLinks({ suggest })`, so a suggestion is published only through resolution's
+  check; for a usable link it only checks each suggestion for the user (`checkListing`) and
+  publishes nothing. It answers 503 `SUGGESTIONS_DISABLED` when suggestions are not configured, and
+  runs under `LISTING_SUGGEST_BUDGET_MS` (45 s). A review row is `suggestible`, and the summary
+  names up to five such instruments, while suggestions are on, the row wants a look for want of a
+  listing or a failed check, the shared link is not usable, and the cache holds no fresh answer for
+  its facts; the page and the import form then ask for them one at a time.
 
 ### Price Resolution
 
@@ -1368,9 +1397,6 @@ no rate at all for a currency, the rate a broker recorded on its own converted t
 used and flagged.
 
 ### Valuation Snapshot
-
-<!-- INTEGRATOR: package A's text (the fingerprint reads the user's listing choices; engine
-version 11) goes in this section. -->
 
 `rebuildValuation()` (`src/lib/valuation/persist.ts`) replays a user's whole ledger day by day
 through `LedgerStepper` (the same stepper `computeLedgerHoldings()` runs on, so holdings rules
@@ -1450,6 +1476,9 @@ count of FX rows). The stored build keeps it only as a keyed hash (above), so co
 the user's index key. It changes wherever the previous per-row fingerprint did, and also when
 market data the user does not hold changes, so a valuation can be reported stale without a
 figure moving.
+It also reads the user's listing choices (their count and a digest of each row's id and revision,
+`listingChoiceAggregates`), so saving, changing, or clearing a choice makes the stored build
+stale. Engine version 11.
 
 - A rebuild of a few thousand transactions takes well under a second. It is whole-user;
   incremental rebuild is deferred.

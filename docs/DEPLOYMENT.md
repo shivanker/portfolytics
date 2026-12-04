@@ -308,7 +308,7 @@ derives each route's worst case from the code's own limits and checks it fits.
 | `POST /api/listings/check` | 150 | the 30 s listing budget, its 4 s reserve, one provider request still running (32.5 s), and the choice transaction (5 s wait + 60 s) | not measured |
 | `PUT` and `DELETE /api/listings/choice` | 150 | the PUT as the check; the DELETE needs only the choice transaction (65 s), and one file has one duration | not measured |
 | `POST /api/listings/lookup` | 90 | the 30 s listing budget, its 4 s reserve, and one provider request still running; it writes only the fetch audit | not measured |
-<!-- INTEGRATOR: WP29 (package D) adds `POST /api/listings/suggest` (240 s) here. -->
+| `POST /api/listings/suggest` | 240 | the 45 s suggest budget, its 4 s reserve, one provider request still running (32.5 s), and resolution's publication transaction (30 s wait + 120 s) | not measured; the model's latency from Vercel is unverified, and its client timeout is 20 s |
 
 Every other route keeps the platform default of 300 s.
 
@@ -452,6 +452,8 @@ change, so redeploy after changing one [docs: https://vercel.com/docs/environmen
 | `SIGNUP_INVITE_CODE` | only with `invite` | `openssl rand -base64 24` | At least 16 characters; shorter behaves as closed. |
 | `MARKET_DATA_ENABLED` | Production, Preview | `true` | `false` values everything from ledger trade prices (labelled estimates) and sends nothing to providers. |
 | `OPENFIGI_API_KEY` | optional | your OpenFIGI key | Raises OpenFIGI's limits. Sent only as a header. |
+| `ANTHROPIC_API_KEY` | optional, Production only | a key of its own, with a spend limit set in the Anthropic Console | Turns on model-suggested listings. Sensitive. Unset means off: nothing is sent and `POST /api/listings/suggest` answers 503. Sent only as the request's authorisation header; never logged or stored. |
+| `LISTING_SUGGESTIONS_DAILY_LIMIT` | optional | `500` (the default) | Model requests per UTC day across the whole deployment, counted from the fetch audit. `0` stops them. |
 | `YAHOO_CHART_BASE_URL`, `YAHOO_USER_AGENT`, `FRANKFURTER_BASE_URL`, `OPENFIGI_BASE_URL`, `MARKET_DATA_MIN_INTERVAL_MS` | leave unset | built-in defaults | Change only to work around a provider problem. |
 
 Do not set `ANALYTICS_DEMO_DATA` (production refuses it) or `NODE_ENV` (Vercel sets it).
