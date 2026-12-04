@@ -6,7 +6,7 @@
  *
  * Stored layout. Plaintext: `id`, `userId`, `instrumentIndex` (the instrument blind index,
  * unique per user: one choice per instrument), `revision` (the version an editor sends back, so a
- * stale save is refused), and the times. Sealed in `payload`: the instrument id, the choice, its
+ * stale save is refused; see `firstRevision`), and the times. Sealed in `payload`: the instrument id, the choice, its
  * origin, the user's own price check when it was made, and when. On every read the instrument
  * index is recomputed from the decrypted id and compared with the stored one, so a choice moved
  * to another instrument is detected.
@@ -16,7 +16,7 @@
  * There is no foreign key to the catalogue: a choice whose instrument the user no longer holds
  * stays stored, is ignored by the valuation, and is exported.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { isTickerSymbol } from "@/lib/ledger/identifiers";
@@ -117,10 +117,28 @@ export async function getListingChoice(db: Db, vault: VaultContext, instrumentId
   return row ? decode(vault, row) : null;
 }
 
+/** The largest revision a new choice starts at: 2^30, so a choice can be saved 2^30 times more before the `Int` column (2^31 - 1) overflows. */
+export const FIRST_REVISION_MAX = 2 ** 30;
+
+/**
+ * The revision a new choice starts at: a random integer from 1 to `FIRST_REVISION_MAX`, never a
+ * fixed one. Clearing a choice deletes its row, so with a fixed start a choice cleared and created
+ * again in another window would carry the revision the first one had, and a stale save or clear
+ * read from the first would land on its replacement. A random start makes a revision read from one
+ * generation of a choice match a later generation's only by a one in 2^30 (about one in a billion)
+ * collision. That is acceptable because the revision is a guard between one user's own windows
+ * against a lost update, not a security boundary: whoever sends it can already save or clear the
+ * choice outright.
+ */
+export function firstRevision(): number {
+  return randomInt(1, FIRST_REVISION_MAX + 1);
+}
+
 /**
  * Creates or replaces the user's choice for one instrument. `expectedRevision` null: no choice
- * may exist (one that does, or one created meanwhile, is a conflict); otherwise the stored choice
- * must have exactly that revision, and the update is conditional on it (revision + 1). A conflict
+ * may exist (one that does, or one created meanwhile, is a conflict), and the new one starts at
+ * `firstRevision()`; otherwise the stored choice must have exactly that revision, and the update
+ * is conditional on it (revision + 1). A conflict
  * throws `ListingChoiceConflict` and writes nothing; it never aborts the caller's transaction (no
  * statement here fails on a unique violation).
  */
@@ -142,7 +160,7 @@ export async function saveListingChoice(
   if (input.expectedRevision === null) {
     const id = newRowId();
     const sealed = sealColumn(vault, LISTING_CHOICE_PAYLOAD, column(id), payload);
-    const created = await db.userListingChoice.createMany({ data: [{ id, userId: vault.userId, instrumentIndex: index, payload: sealed }], skipDuplicates: true });
+    const created = await db.userListingChoice.createMany({ data: [{ id, userId: vault.userId, instrumentIndex: index, revision: firstRevision(), payload: sealed }], skipDuplicates: true });
     if (created.count !== 1) throw new ListingChoiceConflict();
     const row = await db.userListingChoice.findUnique({ where: { id }, select: SELECT });
     if (!row) throw new ListingChoiceConflict();
@@ -164,7 +182,11 @@ export async function saveListingChoice(
   return decode(vault, row);
 }
 
-/** Deletes the user's choice for one instrument when its revision is `expectedRevision`; a conflict when it is missing or changed. */
+/**
+ * Deletes the user's choice for one instrument when its revision is `expectedRevision`; a conflict
+ * when it is missing or changed. A choice created again afterwards starts at a new random revision
+ * (`firstRevision`), so a revision read before the delete does not match it.
+ */
 export async function deleteListingChoice(db: Db, vault: VaultContext, instrumentId: string, expectedRevision: number): Promise<void> {
   const deleted = await db.userListingChoice.deleteMany({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId), revision: expectedRevision } });
   if (deleted.count !== 1) throw new ListingChoiceConflict();

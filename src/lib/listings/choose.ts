@@ -3,7 +3,7 @@
  * "Choosing, checking, lookup"). A choice is the user's own sealed row; it never writes the shared
  * market link (Decision 5).
  *
- * - **Check** fetches one listing (`evaluateCandidate`) and answers this user's evidence. It stores
+ * - **Check** fetches one listing (`evaluateForUser`) and answers this user's evidence. It stores
  *   the fetched closes when it read them in a currency (shared reference data, so the choice that
  *   usually follows makes no second request), under the listing lock below; no link, no need, no
  *   choice.
@@ -44,9 +44,10 @@ import {
   storeAcceptedListing,
   type CandidateEvaluation,
   type CandidateMethod,
-  type CandidateRecord
+  type CandidateRecord,
+  type ResolutionContext
 } from "@/lib/market-data/resolution";
-import { lastFullFetchFrom, sameListingCurrency, YAHOO, type ListingCurrency } from "@/lib/market-data/store";
+import { lastFullFetchFrom, listingCurrencyOrigin, sameListingCurrency, YAHOO, type ListingCurrency } from "@/lib/market-data/store";
 import { evidenceOf, type EvidenceFailure } from "@/lib/listings/evidence";
 import { ListingRouteError } from "@/lib/listings/errors";
 import { checkOutcomeOf, closeWindowDays, foundByOf, fxQuotesFor, loadClosesOnDays, loadReviewRow, usableCurrency } from "@/lib/listings/review";
@@ -135,13 +136,72 @@ async function lockListing(tx: Prisma.TransactionClient, symbol: string): Promis
   return { id: row.id, currency: { quoteCurrency: row.quoteCurrency, providerCurrencyRaw: row.providerCurrencyRaw, currencyInferred: row.currencyInferred } };
 }
 
+/**
+ * The currency an admin stated for a stored listing whose provider states none
+ * (`listingCurrencyOrigin` "admin"), or null. A provider's currency needs no statement (the
+ * evaluation reads it itself), and an earlier build's trade inference is never used.
+ */
+export function adminCurrencyOf(listing: ListingCurrency | null | undefined): string | null {
+  return listing && listingCurrencyOrigin(listing) === "admin" ? listing.quoteCurrency : null;
+}
+
+const LISTING_CURRENCY_SELECT = { quoteCurrency: true, providerCurrencyRaw: true, currencyInferred: true } as const;
+
+/**
+ * Evaluates one listing for a user's check, choice, or lookup. Automatic resolution reads a chart
+ * that states no currency only in a provider's earlier answer; a user's own check also accepts the
+ * currency an admin stated for the stored listing (`adminCurrency`, from `adminCurrencyOf`), as the
+ * check from stored closes does (`usableCurrency`), whether or not the closes must be fetched. A
+ * chart that states a currency still wins. The admin's currency counts only while the listing row
+ * the evaluation read (the chart's own symbol, `currencyRead`) still records it as an admin's:
+ * otherwise the evaluation answers no currency, so closes are never read in a currency the listing
+ * they are stored under does not record. Resolution's own calls are unchanged.
+ */
+export async function evaluateForUser(ctx: ResolutionContext, facts: InstrumentFacts, symbol: string, method: CandidateMethod, adminCurrency: string | null): Promise<CandidateEvaluation> {
+  const evaluation = await evaluateCandidate(ctx, facts, symbol, method, { statedCurrency: adminCurrency });
+  return withHeldAdminCurrency(evaluation, adminCurrency);
+}
+
+/** An evaluation that read its closes in an admin's currency the listing row it read does not hold as `adminCurrency`, answered as no currency. */
+function withHeldAdminCurrency(evaluation: CandidateEvaluation, adminCurrency: string | null): CandidateEvaluation {
+  // Only a pass or a failed check read closes in the currency; a listing with no closes in range is refused before it.
+  if (!evaluation.accepted && evaluation.failure !== "price_check") return evaluation;
+  const fetched = evaluation.accepted ? evaluation : evaluation.fetched;
+  if (!fetched || fetched.currencySource !== "admin") return evaluation;
+  const read = fetched.currencyRead;
+  if (adminCurrency !== null && read !== null && adminCurrencyOf(read) === adminCurrency) return evaluation;
+  const record: CandidateRecord = {
+    symbol: evaluation.record.symbol,
+    method: evaluation.record.method,
+    outcome: "no_currency",
+    detail: "provider stated no quote currency, and the listing no longer records the one an admin stated"
+  };
+  return {
+    accepted: false,
+    failure: "data",
+    priceCheck: null,
+    record,
+    sources: evaluation.sources,
+    sharedRecord: record,
+    fxSkips: [],
+    fetched: { result: fetched.result, processed: fetched.processed, range: fetched.range, fetchId: fetched.fetchId, quoteCurrency: null, currencySource: null, currencyInferred: false, currencyRead: read }
+  };
+}
+
 /** Runs one evaluation under the request's budget, turning a rate limit into the route's error. */
-async function evaluate(deps: ListingDeps, providers: MarketDataProviders, facts: InstrumentFacts, symbol: string, method: CandidateMethod): Promise<CandidateEvaluation> {
+async function evaluate(
+  deps: ListingDeps,
+  providers: MarketDataProviders,
+  facts: InstrumentFacts,
+  symbol: string,
+  method: CandidateMethod,
+  adminCurrency: string | null
+): Promise<CandidateEvaluation> {
   const budget = budgetOf(deps);
   if (!hasTimeFor(budget)) throw new ListingRouteError("There was no time left to fetch prices. Try again.", 503, "PROVIDER_ERROR");
   const ctx = createResolutionContext({ prisma: deps.prisma, providers, now: deps.now ?? new Date() });
   try {
-    return await evaluateCandidate(ctx, facts, symbol, method);
+    return await evaluateForUser(ctx, facts, symbol, method, adminCurrency);
   } catch (error) {
     if (error instanceof RateLimitedAbort) throw new ListingRouteError("The price provider is busy. Try again in a few minutes.", 503, "PROVIDER_RATE_LIMITED");
     throw error;
@@ -165,7 +225,8 @@ export async function checkListing(deps: ListingDeps, vault: VaultContext, req: 
   const { instrumentId, facts } = await instrumentOf(deps, vault, req.instrumentToken);
   if (!deps.providers) throw new ListingRouteError("Market data is turned off, so listings cannot be checked.", 503, "MARKET_DATA_DISABLED");
   const method = await methodOf(deps.prisma, instrumentId, symbol);
-  const evaluation = await evaluate(deps, deps.providers, facts, symbol, method);
+  const stored = await deps.prisma.marketSymbol.findUnique({ where: { provider_symbol: { provider: YAHOO, symbol } }, select: LISTING_CURRENCY_SELECT });
+  const evaluation = await evaluate(deps, deps.providers, facts, symbol, method, adminCurrencyOf(stored));
   // A transport failure is the provider's, not the listing's: the user is asked to try again.
   if (!evaluation.accepted && (evaluation.failure === "transient" || evaluation.failure === "error")) throw refusal("error", facts);
   const bars = fetchedBars(evaluation);
@@ -279,7 +340,8 @@ export async function chooseListing(deps: ListingDeps, vault: VaultContext, req:
 
 /**
  * Whether the listing can be checked from stored closes (its history covers the need and it has a
- * provider's or an admin's currency), else fetches it. Refuses a listing with no data, no
+ * provider's or an admin's currency), else fetches it (reading a chart that states no currency in
+ * the admin's, `evaluateForUser`). Refuses a listing with no data, no
  * currency, or no closes for the held dates (422), and a provider failure (502).
  */
 async function decide(deps: ListingDeps, facts: InstrumentFacts, symbol: string, method: CandidateMethod): Promise<Decided> {
@@ -307,7 +369,7 @@ async function decide(deps: ListingDeps, facts: InstrumentFacts, symbol: string,
     return { listingSymbol: stored.symbol, check, store: null, storedCurrency: { quoteCurrency: stored.quoteCurrency, providerCurrencyRaw: stored.providerCurrencyRaw, currencyInferred: stored.currencyInferred } };
   }
   if (!deps.providers) throw new ListingRouteError("Market data is turned off, so this listing's prices cannot be fetched.", 503, "MARKET_DATA_DISABLED");
-  const evaluation = await evaluate(deps, deps.providers, facts, symbol, method);
+  const evaluation = await evaluate(deps, deps.providers, facts, symbol, method, adminCurrencyOf(stored));
   const failure = failureOf(evaluation);
   if (failure) throw refusal(failure, facts);
   const bars = fetchedBars(evaluation);

@@ -20,9 +20,9 @@ import { RateLimitedAbort } from "@/lib/market-data/http";
 import { BUDGET_RESERVE_MS, LISTING_REQUEST_BUDGET_MS } from "@/lib/market-data/jobs";
 import { YAHOO_SYMBOL_PATTERN } from "@/lib/market-data/links";
 import type { FigiListing } from "@/lib/market-data/providers/types";
-import { candidateSymbols, createResolutionContext, evaluateCandidate, figiJobFor, searchIsinMatches } from "@/lib/market-data/resolution";
+import { candidateSymbols, createResolutionContext, figiJobFor, searchIsinMatches } from "@/lib/market-data/resolution";
 import { fetchOutcome, recordFetch, YAHOO } from "@/lib/market-data/store";
-import { evaluationEvidence, instrumentOf, type ListingDeps } from "@/lib/listings/choose";
+import { adminCurrencyOf, evaluateForUser, evaluationEvidence, instrumentOf, type ListingDeps } from "@/lib/listings/choose";
 import { evidenceOf } from "@/lib/listings/evidence";
 import { ListingRouteError } from "@/lib/listings/errors";
 import { usableCurrency } from "@/lib/listings/review";
@@ -104,7 +104,7 @@ export async function lookupListings(deps: ListingDeps, vault: VaultContext, req
         alternatives.push({ ...base, evidence: evidenceOf({ check: null, failure: "not_fetched", pricedTrades: facts.trades.length }) });
         continue;
       }
-      const evaluation = await evaluateCandidate(ctx, facts, symbol, "user_lookup");
+      const evaluation = await evaluateForUser(ctx, facts, symbol, "user_lookup", adminCurrencyOf(listing));
       const fetched = evaluation.accepted ? evaluation : evaluation.fetched;
       alternatives.push({
         ...base,
