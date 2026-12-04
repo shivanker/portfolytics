@@ -13,6 +13,7 @@ import {
 import {
   ROW_CHOSEN,
   ROW_CHOSEN_DISAGREES,
+  ROW_CLOSED_ADMIN,
   ROW_CLOSED_NO_PRICES,
   ROW_MATCHED,
   ROW_NO_LISTING,
@@ -64,9 +65,30 @@ describe("filters", () => {
 describe("counts after a change", () => {
   it("moves one row from its old bucket to its new one", () => {
     const after = { ...ROW_PENCE, state: "CHOSEN" as const, reason: null, attention: false };
-    expect(countsAfterChange(demoInstrumentReview.counts, ROW_PENCE, after)).toEqual({ total: 10, attention: 2, matched: 2, chosen: 3, noMarketPrice: 1, pending: 1 });
+    expect(countsAfterChange(demoInstrumentReview.counts, ROW_PENCE, after)).toEqual({ total: 8, attention: 2, matched: 1, chosen: 3, noMarketPrice: 1, pending: 1 });
     const undone = { ...ROW_CHOSEN, state: "MATCHED" as const, choice: null };
-    expect(countsAfterChange(demoInstrumentReview.counts, ROW_CHOSEN, undone)).toMatchObject({ matched: 3, chosen: 1 });
+    expect(countsAfterChange(demoInstrumentReview.counts, ROW_CHOSEN, undone)).toMatchObject({ matched: 2, chosen: 1 });
+  });
+
+  it("leaves the counts alone when a closed position changes: they count held instruments only", () => {
+    const chosen = { ...ROW_CLOSED_NO_PRICES, state: "CHOSEN" as const, reason: null };
+    expect(countsAfterChange(demoInstrumentReview.counts, ROW_CLOSED_NO_PRICES, chosen)).toEqual(demoInstrumentReview.counts);
+    const unmatched = { ...ROW_CLOSED_ADMIN, state: "NO_MARKET_PRICE" as const, listing: null };
+    expect(countsAfterChange(demoInstrumentReview.counts, ROW_CLOSED_ADMIN, unmatched)).toEqual(demoInstrumentReview.counts);
+  });
+
+  it("the fixture pages count as the server does: instruments held, each once in its state", () => {
+    for (const page of [demoInstrumentReview, allMatchedInstrumentReview]) {
+      const held = page.rows.filter((row) => row.held);
+      expect(page.counts).toEqual({
+        total: held.length,
+        attention: held.filter((row) => row.attention).length,
+        matched: held.filter((row) => row.state === "MATCHED").length,
+        chosen: held.filter((row) => row.state === "CHOSEN").length,
+        noMarketPrice: held.filter((row) => row.state === "NO_MARKET_PRICE").length,
+        pending: held.filter((row) => row.state === "PENDING").length
+      });
+    }
   });
 });
 

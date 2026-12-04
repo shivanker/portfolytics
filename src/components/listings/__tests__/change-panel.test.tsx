@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InstrumentReview } from "@/components/listings/InstrumentReview";
 import type { InstrumentReviewPage, InstrumentReviewRow } from "@/lib/listings/types";
-import { ROW_CHOSEN, ROW_PENCE, ROW_UNVERIFIED, alternative, demoInstrumentReview, failedEvidence, passedEvidence } from "@/lib/listings/fixtures";
+import { ROW_CHOSEN, ROW_NO_LISTING, ROW_PENCE, ROW_UNVERIFIED, alternative, demoInstrumentReview, failedEvidence, passedEvidence } from "@/lib/listings/fixtures";
 import { actionsOf, bodiesOf, json, rowOf, routeFetch, type Handler } from "./harness";
 
 const nav = vi.hoisted(() => ({ search: "", listeners: new Set<() => void>(), refresh: vi.fn() }));
@@ -271,6 +271,62 @@ describe("the change panel", () => {
     await waitFor(() => expect(bodiesOf(fetchMock, "PUT /api/listings/choice")).toHaveLength(2));
     expect(bodiesOf(fetchMock, "PUT /api/listings/choice")[1]).toEqual({ instrumentToken: "tok-fernhollow", kind: "NO_MARKET_DATA", expectedRevision: 3 });
     expect(await screen.findByText("Saved. Fernhollow Sustainable Bond Fund is now valued from your own trade prices.")).toBeInTheDocument();
+  });
+
+  it("after a stale save, when another window chose the picked listing, shows it as the choice and offers nothing to save", async () => {
+    serve({
+      "POST /api/listings/lookup": () =>
+        json({ query: "TICKER", incomplete: false, alternatives: [alternative("HGEU.DE", { exchange: "XETRA", quoteCurrency: "EUR", origin: "LOOKUP", foundBy: "your search", evidence: passedEvidence(9, 9) })] }),
+      "PUT /api/listings/choice": () => json({ error: "Your choice for this instrument changed in another window.", code: "REVISION_CONFLICT" }, 409)
+    });
+    const view = show();
+    openPanel(HARBOURLINE);
+    fireEvent.change(within(panel()).getByLabelText("Find a listing"), { target: { value: "HGEU.DE" } });
+    fireEvent.click(within(panel()).getByRole("button", { name: "Look up" }));
+    await waitFor(() => expect(within(panel()).getByRole("radio", { name: /HGEU\.DE/ })).toBeChecked());
+    fireEvent.click(within(panel()).getByRole("button", { name: "Use this listing" }));
+    expect(await within(panel()).findByRole("alert")).toHaveTextContent("changed in another window");
+
+    // The reload brings the row as the other window left it: HGEU.DE is now the listing in use.
+    const reloaded = chosen("HGEU.DE", "LOOKUP");
+    view.rerender(<InstrumentReview page={{ ...demoInstrumentReview, rows: demoInstrumentReview.rows.map((row) => (row.instrumentToken === reloaded.instrumentToken ? reloaded : row)) }} />);
+    const current = within(panel()).getByRole("radio", { name: /HGEU\.DE/ });
+    expect(current).toBeChecked();
+    expect(within(panel()).getAllByRole("radio", { name: /HGEU\.DE/ })).toHaveLength(1);
+    expect(within(panel()).getByText("In use now")).toBeInTheDocument();
+    expect(within(panel()).getByRole("button", { name: "Already your choice" })).toBeDisabled();
+    expect(bodiesOf(fetchMock, "PUT /api/listings/choice")).toHaveLength(1);
+  });
+
+  it("after a reload that drops the listing in use, asks for a listing to be chosen again", () => {
+    const view = show();
+    openPanel(HARBOURLINE);
+    expect(within(panel()).getByRole("radio", { name: /HGEI\.L/ })).toBeChecked();
+    const reloaded: InstrumentReviewRow = { ...ROW_PENCE, listing: null, evidence: null, state: "TO_REVIEW", reason: "NO_LISTING", alternatives: [] };
+    view.rerender(<InstrumentReview page={{ ...demoInstrumentReview, rows: demoInstrumentReview.rows.map((row) => (row.instrumentToken === reloaded.instrumentToken ? reloaded : row)) }} />);
+    expect(within(panel()).queryByRole("radio", { name: /HGEI\.L/ })).not.toBeInTheDocument();
+    expect(within(panel()).getByRole("button", { name: "Choose a listing" })).toBeDisabled();
+  });
+
+  it("shows the changes bar when a suggestion the user asked for was published for the instrument", async () => {
+    const matched: InstrumentReviewRow = {
+      ...ROW_NO_LISTING,
+      suggestible: false,
+      listing: { symbol: "QFRB", exchange: "NasdaqGS", quoteCurrency: "USD", source: "AUTOMATIC", lastCloseDate: "2026-12-03" },
+      evidence: passedEvidence(3, 3),
+      state: "MATCHED",
+      reason: null,
+      attention: false
+    };
+    serve({ "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: true, alternatives: [], row: matched }) });
+    // Not suggestible, so the page asks nothing by itself.
+    const rows = demoInstrumentReview.rows.map((row) => (row.instrumentToken === ROW_NO_LISTING.instrumentToken ? { ...row, suggestible: false } : row));
+    show({ ...demoInstrumentReview, rows, suggestionsEnabled: true });
+    openPanel(ROW_NO_LISTING.file.name);
+    expect(screen.queryByText("Your changes apply at the next valuation build.")).not.toBeInTheDocument();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Suggest listings" }));
+    expect(await screen.findByText("Your changes apply at the next valuation build.")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("undoes the user's choice with the revision it read", async () => {

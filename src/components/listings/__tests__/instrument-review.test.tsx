@@ -69,7 +69,7 @@ describe("InstrumentReview page states", () => {
     const strip = screen.getByRole("region", { name: "How your instruments are priced" });
     const figure = (label: string) => within(strip).getByText(label).parentElement!.nextElementSibling;
     expect(figure("Want a look")).toHaveTextContent("3");
-    expect(figure("Matched")).toHaveTextContent("2");
+    expect(figure("Matched")).toHaveTextContent("1");
     expect(figure("Your choices")).toHaveTextContent("2");
     expect(figure("Ledger prices")).toHaveTextContent("1");
     expect(screen.getByRole("button", { name: "Want a look (3)" })).toHaveAttribute("aria-pressed", "true");
@@ -170,6 +170,28 @@ describe("suggestions", () => {
     fireEvent.click(actionsOf("Quillfield Robotics Inc.").getByRole("button", { name: /^Change listing/ }));
     expect(screen.getByText("Found by model suggestion · high confidence")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Suggest listings" })).toBeInTheDocument();
+  });
+});
+
+describe("a suggestion published while the page is open", () => {
+  it("shows the changes bar, because the stored valuation predates the new listing", async () => {
+    const matched = {
+      ...ROW_NO_LISTING,
+      suggestible: false,
+      listing: { symbol: "QFRB", exchange: "NasdaqGS", quoteCurrency: "USD", source: "AUTOMATIC" as const, lastCloseDate: "2026-12-03" },
+      evidence: passedEvidence(5, 5),
+      state: "MATCHED" as const,
+      reason: null,
+      attention: false
+    };
+    vi.stubGlobal("fetch", routeFetch({ "POST /api/listings/suggest": () => json({ answer: "SUGGESTED", unavailableReason: null, published: true, row: matched, alternatives: [] }) }));
+    show({ ...demoInstrumentReview, suggestionsEnabled: true });
+    expect(screen.queryByText("Your changes apply at the next valuation build.")).not.toBeInTheDocument();
+    expect(await screen.findByText("Your changes apply at the next valuation build.")).toBeInTheDocument();
+    // The row left "Want a look" and joined the matched instruments the user holds.
+    const strip = screen.getByRole("region", { name: "How your instruments are priced" });
+    expect(within(strip).getByText("Want a look").parentElement!.nextElementSibling).toHaveTextContent("2");
+    expect(within(strip).getByText("Matched").parentElement!.nextElementSibling).toHaveTextContent("2");
   });
 });
 

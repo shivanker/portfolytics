@@ -199,7 +199,8 @@ export const ROW_CLOSED_ADMIN = row({
 
 /** The demo page: attention first, then pending, then held, then closed; by name within each. */
 export const demoInstrumentReview: InstrumentReviewPage = {
-  counts: { total: 10, attention: 3, matched: 2, chosen: 2, noMarketPrice: 1, pending: 1 },
+  // Counts are over the eight instruments held; the two closed positions are listed and not counted.
+  counts: { total: 8, attention: 3, matched: 1, chosen: 2, noMarketPrice: 1, pending: 1 },
   rows: [ROW_PENCE, ROW_NO_LISTING, ROW_UNVERIFIED, ROW_PENDING, ROW_MATCHED, ROW_CHOSEN, ROW_CHOSEN_DISAGREES, ROW_NO_MARKET_PRICE, ROW_CLOSED_ADMIN, ROW_CLOSED_NO_PRICES],
   marketDataEnabled: true,
   suggestionsEnabled: false,
@@ -208,7 +209,7 @@ export const demoInstrumentReview: InstrumentReviewPage = {
 
 /** Every held instrument is fine. */
 export const allMatchedInstrumentReview: InstrumentReviewPage = {
-  counts: { total: 3, attention: 0, matched: 2, chosen: 1, noMarketPrice: 0, pending: 0 },
+  counts: { total: 2, attention: 0, matched: 1, chosen: 1, noMarketPrice: 0, pending: 0 },
   rows: [ROW_MATCHED, ROW_CHOSEN, ROW_CLOSED_ADMIN],
   marketDataEnabled: true,
   suggestionsEnabled: false,
