@@ -1639,14 +1639,22 @@ concentration adds each line under its own classification.
 A third reading found five more, in rows that name a security without saying which line. They
 were fixed with tests and have not been read by the reviewer again. Of several lines, those the
 user holds (and, for a row that is no trade, those the commit's own trades name) now come
-before the ticker, so a ticker another user's import attached to a sibling line never moves a
-user's later rows; the second review's case (a dividend before its line's first trade) is met
-by counting the lines the commit trades. A stored row that is no trade and names its security
-by ISIN alone is the same row again on whichever line of that ISIN it sits. A guess by age
+before the ticker, so a ticker another user's import attached to a sibling line does not move
+the later rows of a user who holds one line; the second review's case (a dividend before its line's first trade) is met
+by counting the lines the commit trades. A guess by age
 writes no shared-ticker marker. The split-holding refusal also reads rows the ledger already
 has that the file repeats. The pass that resolves traded lines notes every file's row
 identities. A statement's opening is never paired with an ending under another contract id,
 whatever else the two share.
+
+A fourth reading, of those fixes, found four more, also fixed with tests and not read again.
+A stored row is no longer taken for the same row because it sits on a line of the same ISIN,
+which let a corrected ticker pass a strict commit as a duplicate: a row whose import identity
+is in the ledger is the stored row when the catalogue resolves it there, or when the file names
+its instrument exactly as the import row that stored it did. A trade's ticker again decides
+between lines in its currency before the user's holdings (a purchase is how a line comes to be
+held). A repeated row's tickers are noted against the line it is stored on. A ticker named
+alone that goes to a sibling line holding that ticker is not refused.
 
 **Checked.** Twenty integration tests for lines (both orders of two contracts, five orders of
 two brokers and two lines, a broker's ticker over a row's currency, a third contract, the
@@ -1659,7 +1667,9 @@ duplicates, three claimants of one ticker, a holder's own mixed file, a dividend
 line's trade in one file for a user who holds the sibling line, a ticker named with and without
 its ISIN in one file and across an export that repeats the first row, a distribution kept on
 the user's line after another user's import attached its ticker to a sibling, a distribution in
-a file that buys the security's older line), and one each for a two-file commit, a repeated
+a file that buys the security's older line, an unchanged row after the user's holdings changed
+beside a corrected ticker and a split, a ticker named alone that belongs to a sibling line), and
+one each for a two-file commit, a repeated
 file id in one file and across two, a changed pair of tickers, and a correction that may not
 add an instrument. A fresh load of the acceptance statements made exactly the lines the brokers
 show and changed no row otherwise.
@@ -1674,6 +1684,14 @@ show and changed no row otherwise.
   they are; uploaded again they are the same rows, not conflicts.
 - Two files in one commit that each buy a line of one ISIN in one currency, with nothing but
   the order to tell the lines apart, are resolved in the order given.
+- A user who holds two lines of a security and is paid under a ticker neither is known by gets
+  the row on the older line; once any user's trade attaches that ticker to the other line, later
+  rows go there. A broker's own ticker for a line names that line for every user of the broker,
+  whatever they hold.
+- A distribution that names a sibling line's ticker stays on the line the user holds when the
+  file's trade of the sibling gives no ISIN (the trade itself goes to the sibling).
+- A row stored by a build before this one whose format has since changed how it names the
+  instrument is compared by where the catalogue resolves it today.
 - An identity with a contract id and a ticker but no ISIN, CUSIP, or FIGI still joins the
   instrument its ticker names when that instrument holds no contract id of the broker, as
   before lines, and its contract id is attached there.

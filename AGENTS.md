@@ -278,13 +278,16 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   ISIN, or two currencies, are two instruments that share the ISIN (`linesOfIsin`, `pickLine`).
   Only a `BUY` or `SELL` row says what a line trades in; the commit passes
   `lineCurrency: null` for every other row (`lookupOptions` in `ingestion.ts`) and resolves its
-  trades' lines first (`resolveTradedLines`). Among several candidate lines those the user holds
-  come first (their ledger's, and for a row that is no trade the lines the commit's trades
-  name, `commitLines`), told apart by the row's ticker; with none held the ticker, then the
-  oldest. A line chosen by the user's own ledger, by age, or by default is `tentative`: no alias
-  of the identity is attached (and for the user's own ledger or age nothing is written at all).
-  A stored row that is no trade and names its security by ISIN alone is the same row again on
-  any line of that ISIN (`isLineOfNamedSecurity`), so a changed choice never makes a conflict. A FIGI or CUSIP another
+  trades' lines first (`resolveTradedLines`). Among several lines in a trade's currency the
+  trade's ticker decides, then the user's holdings, then age. For a row that states no currency
+  the lines the user holds come first (their ledger's, and the lines the commit's trades name,
+  `commitLines`), told apart by the row's ticker; with none held the ticker, then the oldest. A
+  line chosen by the user's own ledger, by age, or by default is `tentative`: no alias of the
+  identity is attached (and for the user's own ledger or age nothing is written at all). A row
+  whose import identity is in the ledger is the stored row when the catalogue resolves it to
+  that row's instrument, or when the file names its instrument exactly as the import row that
+  stored it did (`statesStoredInstrument` in `ingestion.ts`); a corrected ticker that resolves
+  elsewhere is a conflict. A FIGI or CUSIP another
   instrument holds than the one chosen is a contradiction. `CommitOptions.noNewInstruments`
   refuses a commit that would add an instrument (corrections without `--new-instruments`).
   A broker's contract id

@@ -433,18 +433,24 @@ commit leaves it and after the statement's evidence is stored (`recheckResolutio
   the ticker-only rows could not be told apart again (a file whose rows all go to the one
   instrument the user holds commits);
 - when a ticker is named with an identifier in one row, for an instrument that does not hold the
-  ticker (a tentative choice), and alone in another row that went to a different instrument:
-  one holding would be split in two. The row with the identifier counts whether the commit
-  stores it or the ledger already has it (an export that repeats earlier rows);
+  ticker (a tentative choice), and alone in another row that went to an instrument which is not
+  a line of the same security: one holding would be split in two. The row with the identifier
+  counts whether the commit stores it or the ledger already has it (an export that repeats
+  earlier rows). A ticker-only row on a sibling line that holds the ticker is that line's row
+  and is not refused;
 - when a statement names one position twice and the two fit different lines.
 
 A stored row is still recognised when the same file is uploaded again after its ticker became
 shared: the row with the same import identity is on an instrument every ticker of the row names,
-so it is a duplicate, not a conflict. So is a stored row that is no trade and names its security
-by ISIN alone (no FIGI, CUSIP, or contract id) when it sits on another line of that ISIN than
-the catalogue would choose today (`isLineOfNamedSecurity`): which line such a row is of is the
-catalogue's choice, not something the file states, and the choice can change when the user comes
-to hold another line or a ticker is attached. The row stays where it was stored.
+so it is a duplicate, not a conflict. More generally, a row whose import identity is in the
+ledger is compared by what the file states, not by what the catalogue would choose today: when
+the catalogue would put it on another instrument than the stored row's, it is still that row
+again if it names its instrument exactly as the import row that stored the transaction did
+(`statesStoredInstrument`, read from that row's staged copy; keys, alias order, and empty fields
+aside). The catalogue's choice can change when the user comes to hold another line, a ticker is
+attached, or a ticker becomes shared; the file did not change, and the row stays where it was
+stored. A row that names its instrument differently (a corrected ticker) and resolves elsewhere
+is a conflict.
 
 An instrument is one trading line of a security (WP26, replacing WP22's "one security, one
 instrument"). An ISIN names a security, not a listing: one fund is often listed twice on one
@@ -475,15 +481,18 @@ it trades in, and within a broker that gives contract ids, by the contract id:
   so a line that later states its currency cannot draw away rows stored earlier.
 - An instrument that states no currency learns it from the first row that says what it trades
   in and names it on evidence (not from a tentative choice).
+- Several lines in a trade's currency are told apart by the ticker the trade names (a trade is
+  how a line comes to be held), then by the one line the user holds, then by age.
 - With no currency stated, every line that can be the identity's is a candidate, and a
   security's one candidate is the line. Of several, the lines the user holds come first: those
-  their ledger already has rows on, and, for a row that is no trade, those the commit's own
-  trades name (`commitLines`: a dividend that comes before its line's first trade in one file
-  finds that line). A row that states no line is of a line its user holds, so a ticker that
-  names a line they do not hold decides nothing while they hold another; another user's import
-  may have attached it since. The ticker tells the held lines apart, or all of the lines when
-  the user holds none; then the single held line; then age (the oldest, which no later import
-  can change).
+  their ledger already has rows on, and those the commit's own trades name by ISIN
+  (`commitLines`: a dividend that comes before its line's first trade in one file finds that
+  line). A row that states no line is of a line its user holds, so a ticker that names a line
+  they do not hold decides nothing while they hold one line; another user's import may have
+  attached it since. The ticker tells the held lines apart, or all of the lines when the user
+  holds none; then the single held line; then age (the oldest, which no later import can
+  change). A broker's own ticker for a line comes before all of this, for every user of that
+  broker.
 - An identity with a contract id that matched nothing joins a line only on evidence of that line
   (the listing's identifier, the broker's own ticker for it, or the single line in its stated
   currency); otherwise it is a new line, because its contract id would be attached and names
