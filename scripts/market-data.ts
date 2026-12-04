@@ -2,7 +2,7 @@
  * Market-data operations (docs/analytics/TECH_PLAN.md section 2.8).
  *
  *   npx tsx scripts/market-data.ts status [--all] [--user <email>]
- *   npx tsx scripts/market-data.ts resolve --user <email> [--dry-run] [--all] [--suggest] [--instrument <id|symbol>]...
+ *   npx tsx scripts/market-data.ts resolve --user <email> [--dry-run | --suggest] [--all] [--instrument <id|symbol>]...
  *   npx tsx scripts/market-data.ts refresh [--full] [--symbol <yahooSymbol>]... [--user <email>]
  *   npx tsx scripts/market-data.ts link <instrumentId|symbol> <yahooSymbol> [--currency <code>] [--note <text>] [--force] [--as <adminEmail>]
  *   npx tsx scripts/market-data.ts no-market-data <instrumentId|symbol>... [--note <text>] [--as <adminEmail>]
@@ -26,7 +26,8 @@
  *
  * `resolve --suggest` asks Claude Haiku for candidate listings when no provider listing passes
  * (it needs ANTHROPIC_API_KEY); the request carries one instrument's shared catalogue facts, and
- * each suggestion must still pass the price check.
+ * each suggestion must still pass the price check. It is refused with `--dry-run`: a model request
+ * is paid for and writes its audit row and the shared suggestion cache, so it cannot be a dry run.
  *
  * `resolve` prints, per instrument, what happened to its link (WRITTEN): `published`, `kept` (the
  * existing usable link stays, its retry day moved), or `skipped` (another decision was recorded,
@@ -242,9 +243,13 @@ async function commandStatus(args: Args) {
 }
 
 async function commandResolve(args: Args) {
+  const dryRun = args.flags.has("dry-run");
+  // Before anything is read or asked: a model request writes its audit row and the shared cache.
+  if (dryRun && args.flags.has("suggest")) {
+    throw new ScriptRefusal("--suggest asks the model and records its answer, so it cannot run with --dry-run: drop one of the two flags");
+  }
   const references = args.values.get("instrument") ?? [];
   const instrumentIds = references.length ? (await Promise.all(references.map(findInstrumentIds))).flat() : undefined;
-  const dryRun = args.flags.has("dry-run");
   const started = Date.now();
   const facts = (await userFacts(args, true))!;
   let suggest: SuggestionSource | undefined;
