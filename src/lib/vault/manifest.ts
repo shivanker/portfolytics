@@ -263,6 +263,19 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       updatedAt: metadata("timestamp: the version an editor sends back, so a stale save is refused")
     }
   },
+  UserListingChoice: {
+    kind: "private",
+    reason: "one user's choice of how one instrument is priced (src/lib/vault/repos/listing-choices.ts)",
+    fields: {
+      id: ROW_ID,
+      userId: OWNER,
+      instrumentIndex: index("instrument: one choice per user and instrument (unique per user)"),
+      revision: metadata("the version an editor sends back, so a stale save is refused"),
+      payload: sealedColumn("instrumentId", "choice", "origin", "checkAtChoice", "chosenAt"),
+      createdAt: metadata("timestamp"),
+      updatedAt: metadata("timestamp")
+    }
+  },
   TransferDecision: {
     kind: "private",
     reason: "one user's decision that a withdrawal and a deposit are, or are not, one movement between their own accounts (src/lib/vault/repos/transfer-decisions.ts)",
@@ -347,6 +360,14 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   }),
   InstrumentMarketNeed: sharedModel("instruments some ledger needs prices for, by year, recorded at import before any link exists", {
     instrumentId: "system", neededFrom: null
+  }),
+  // Says that some user chose or confirmed a listing, and the year its need starts (the "chosen
+  // listing" leak the privacy model records); never which user or which instrument.
+  ListingNeed: sharedModel("listings some user's own choice needs prices for, by year", { marketSymbolId: "system", neededFrom: null }),
+  // WP29: built from the instrument's shared catalogue facts only; what the model answered,
+  // shape-checked (src/lib/market-data/suggestions.ts).
+  ListingSuggestion: sharedModel("the newest model answer for an instrument's catalogue facts", {
+    instrumentId: "system", requestDigest: "system", askedOn: null, model: "system", outcome: "system", suggestions: "provider", fetchId: "system"
   }),
   FxCurrencyNeed: sharedModel("currencies some ledger needs, by year", { currency: "need", neededFrom: null }),
   Benchmark: sharedModel("benchmark catalogue", {

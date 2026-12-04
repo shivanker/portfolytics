@@ -142,6 +142,7 @@ model User {
   valuationSnapshot         ValuationSnapshot?
   sessions                  Session[]
   transferDecisions         TransferDecision[]
+  listingChoices            UserListingChoice[]
 }
 
 /// One signed-in browser session (docs/PRIVACY_MODEL.md "Session"; src/lib/security/session-store.ts).
@@ -195,22 +196,23 @@ model Account {
 }
 
 model Instrument {
-  id         String                @id @default(cuid())
-  name       String
-  symbol     String?
-  isin       String?
-  cusip      String?
-  figi       String?
-  exchange   String?
-  currency   String?
-  assetType  String?
+  id                String                @id @default(cuid())
+  name              String
+  symbol            String?
+  isin              String?
+  cusip             String?
+  figi              String?
+  exchange          String?
+  currency          String?
+  assetType         String?
   /// Day-granular, as on every catalogue row: a shared row's creation time could be matched
   /// with one user's import (docs/PRIVACY_MODEL.md "Known residual leaks"). The row has no
   /// update time for the same reason.
-  createdAt  DateTime              @default(dbgenerated("CURRENT_DATE")) @db.Date
-  aliases    InstrumentAlias[]
-  marketLink InstrumentMarketLink?
-  marketNeed InstrumentMarketNeed?
+  createdAt         DateTime              @default(dbgenerated("CURRENT_DATE")) @db.Date
+  aliases           InstrumentAlias[]
+  marketLink        InstrumentMarketLink?
+  marketNeed        InstrumentMarketNeed?
+  listingSuggestion ListingSuggestion?
 
   @@index([symbol, exchange])
   @@index([isin])
@@ -479,6 +481,7 @@ model MarketSymbol {
   links               InstrumentMarketLink[]
   benchmarks          Benchmark[]
   fetches             MarketDataFetch[]
+  listingNeed         ListingNeed?
 
   @@unique([provider, symbol])
   @@index([status, nextAttemptAt])
@@ -586,6 +589,29 @@ model InstrumentMarketNeed {
   instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
 }
 
+/// A listing some user's own choice needs prices for, from 1 January of a year
+/// (src/lib/market-data/listing-needs.ts). No user id and no instrument: the cron reads it to
+/// keep chosen listings fresh. Only ever lowered, never deleted.
+model ListingNeed {
+  marketSymbolId String       @id
+  neededFrom     DateTime     @db.Date
+  marketSymbol   MarketSymbol @relation(fields: [marketSymbolId], references: [id], onDelete: Cascade)
+}
+
+/// WP29: the newest model answer for an instrument's shared catalogue facts (no user data;
+/// src/lib/market-data/suggestions.ts). Fresh while `requestDigest` is unchanged and the answer is
+/// young enough.
+model ListingSuggestion {
+  instrumentId  String     @id
+  requestDigest String
+  askedOn       DateTime   @db.Date
+  model         String
+  outcome       String // SUGGESTED | NONE | REFUSED | FAILED
+  suggestions   Json // [{ symbol, exchange, quoteCurrency, confidence }], shape-checked
+  fetchId       String?
+  instrument    Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+}
+
 /// A currency some user's ledger needs ECB rates for, and from when (1 January of the
 /// earliest year). Recorded by import commits so the FX refresh reads no user's rows.
 model FxCurrencyNeed {
@@ -652,6 +678,26 @@ model UserInstrumentClassification {
   instrumentIndex String
   /// Sealed: instrument id, asset class, vehicle, sector, region, country.
   payload         Bytes
+  updatedAt       DateTime @updatedAt
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, instrumentIndex])
+}
+
+/// One user's choice of how an instrument is priced (src/lib/vault/repos/listing-choices.ts).
+/// Plaintext: ids, the instrument blind index (one choice per instrument), the revision an editor
+/// sends back, and times. Sealed: the instrument id, the choice, its origin, the user's check
+/// outcome when it was made, and when.
+model UserListingChoice {
+  id              String   @id
+  userId          String
+  /// Blind index of the instrument id.
+  instrumentIndex String
+  /// The version an editor sends back, so a stale save is refused.
+  revision        Int      @default(1)
+  /// Sealed: instrument id, choice, origin, check at choice, chosen at.
+  payload         Bytes
+  createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 

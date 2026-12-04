@@ -112,6 +112,7 @@ describe("vault manifest", () => {
       "Transaction",
       "TransferDecision",
       "UserInstrumentClassification",
+      "UserListingChoice",
       "ValuationSnapshot"
     ]);
   });
@@ -148,6 +149,8 @@ describe("vault manifest", () => {
       "InstrumentAlias",
       "InstrumentMarketLink",
       "InstrumentMarketNeed",
+      "ListingNeed",
+      "ListingSuggestion",
       "MarketDataFetch",
       "MarketPrice",
       "MarketSplit",
