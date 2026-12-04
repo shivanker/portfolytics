@@ -24,7 +24,8 @@ import type {
 } from "@/lib/market-data/providers/types";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { refreshMarketData } from "@/lib/market-data/refresh";
-import { resolveInstrumentLinks } from "@/lib/market-data/resolution";
+import { MAX_SUGGESTED_CANDIDATES, resolveInstrumentLinks } from "@/lib/market-data/resolution";
+import type { SuggestedListing, SuggestionAnswer, SuggestionSource } from "@/lib/market-data/suggestion-source";
 import { resolveInstrument } from "@/lib/ledger/instruments";
 import { backfillNewInstruments, BUDGET_RESERVE_MS, pendingInstruments, prepareMarketData, runScheduledMarketData } from "@/lib/market-data/jobs";
 import { resetReferenceData, SEEDED_BENCHMARKS } from "./helpers/reference-data";
@@ -2068,5 +2069,113 @@ describe("market-data jobs", () => {
       ["GBP", "2021-01-01"],
       ["USD", "2024-01-01"]
     ]);
+  });
+});
+
+describe("listing needs and model suggestions (WP28, WP29)", () => {
+  const flat = (close: string, from: LocalDate = "2023-12-01", to: LocalDate = "2024-01-10") => Object.fromEntries(weekdays(from, to).map((date) => [date, close]));
+  const NOW_2 = new Date("2024-01-11T23:00:00Z");
+  const linkOf = (instrumentId: string) => prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId }, include: { marketSymbol: true } });
+
+  /** A suggestion source that answers from a list and records which instruments it was asked about. */
+  function fakeSuggestions(listings: Array<Pick<SuggestedListing, "symbol">>): SuggestionSource & { asked: string[] } {
+    const asked: string[] = [];
+    return {
+      asked,
+      async suggest(instrumentId): Promise<SuggestionAnswer> {
+        asked.push(instrumentId);
+        return { kind: "suggested", cached: false, listings: listings.map((listing) => ({ exchange: null, quoteCurrency: null, confidence: "medium", ...listing })) };
+      }
+    };
+  }
+
+  it("refreshes a listing only a user's listing need names, from the need's year, and leaves a listing nothing needs alone", async () => {
+    const { prices, providers } = fakeProviders();
+    const needed = await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "LNE.L", quoteCurrency: "GBP", providerCurrencyRaw: "GBP" } });
+    await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ORP.L", quoteCurrency: "GBP", providerCurrencyRaw: "GBP" } });
+    await prisma.listingNeed.create({ data: { marketSymbolId: needed.id, neededFrom: toDbDate("2023-01-01") } });
+    prices.set("LNE.L", flat("100", "2022-11-01"), { currency: "GBP", timeZone: "Europe/London" });
+    prices.set("ORP.L", flat("100", "2022-11-01"), { currency: "GBP", timeZone: "Europe/London" });
+
+    await refreshMarketData({ prisma, providers, now: NOW_1 });
+    const call = prices.calls.find((entry) => entry.symbol === "LNE.L");
+    expect(call).toBeDefined();
+    expect(call!.from <= "2023-01-01").toBe(true);
+    expect(prices.calls.some((entry) => entry.symbol === "ORP.L")).toBe(false);
+    const stored = await storedCloses(needed.id);
+    expect(stored.get("2023-01-03")?.close).toBe("100");
+    expect(stored.get("2024-01-10")?.close).toBe("100");
+  });
+
+  it("asks for suggestions only when no candidate passed, fetches at most two new ones, and publishes one that passes over an unresolved link", async () => {
+    const { prices, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SGA", exchange: null });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "20");
+    await trade(context, instrument.id, "2024-01-09", "BUY", "10", "20.2");
+    // The file's own ticker has no data; the model's second suggestion is the right listing.
+    const suggest = fakeSuggestions([{ symbol: "SGA" }, { symbol: "SGB.TO" }, { symbol: "SGA.TO" }, { symbol: "SGC.TO" }]);
+    prices.set("SGB.TO", flat("31"), { currency: "USD" });
+    prices.set("SGA.TO", flat("20.1"), { currency: "USD" });
+
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context), suggest });
+    expect(suggest.asked).toEqual([instrument.id]);
+    // The already-tried ticker is not fetched again, and only two suggestions are fetched.
+    expect(MAX_SUGGESTED_CANDIDATES).toBe(2);
+    expect(prices.calls.map((entry) => entry.symbol).filter((symbol) => symbol.startsWith("SG"))).toEqual(["SGA", "SGB.TO", "SGA.TO"]);
+    expect(report.results[0]).toMatchObject({ status: MarketLinkStatus.RESOLVED, symbol: "SGA.TO", method: "model_suggestion", publication: "published", written: true });
+    expect(report.results[0].evaluations.map((evaluation) => [evaluation.symbol, evaluation.method, evaluation.failure, evaluation.priceCheck?.passed ?? null])).toEqual([
+      ["SGA", "ledger_symbol", "not_found", null],
+      ["SGB.TO", "model_suggestion", null, false],
+      ["SGA.TO", "model_suggestion", null, true]
+    ]);
+    const link = await linkOf(instrument.id);
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "model_suggestion" });
+    expect(link.marketSymbol?.symbol).toBe("SGA.TO");
+  });
+
+  it("does not ask when a candidate passed, and a failing suggestion leaves an unresolved link unresolved", async () => {
+    const { prices, providers } = fakeProviders();
+    const context = await createContext();
+    const passing = await createInstrument({ symbol: "SGD", exchange: null });
+    const missing = await createInstrument({ symbol: "SGF", exchange: null });
+    await trade(context, passing.id, "2024-01-03", "BUY", "10", "20");
+    await trade(context, missing.id, "2024-01-03", "BUY", "10", "20");
+    prices.set("SGD", flat("20"));
+    prices.set("SGF.TO", flat("2000"), { currency: "USD" });
+    const suggest = fakeSuggestions([{ symbol: "SGF.TO" }]);
+
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context), suggest });
+    expect(suggest.asked).toEqual([missing.id]);
+    expect(await linkOf(passing.id)).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "ledger_symbol" });
+    const link = await linkOf(missing.id);
+    expect(link).toMatchObject({ status: MarketLinkStatus.UNRESOLVED, marketSymbolId: null });
+    expect((link.candidates as Array<{ symbol: string; method: string; outcome: string }>).map((candidate) => `${candidate.symbol}:${candidate.method}:${candidate.outcome}`)).toEqual([
+      "SGF:ledger_symbol:not_found",
+      "SGF.TO:model_suggestion:price_check_failed"
+    ]);
+    expect(await prisma.marketSymbol.count({ where: { symbol: "SGF.TO" } })).toBe(0);
+  });
+
+  it("never lets a listing only a model suggested replace a usable link", async () => {
+    const { prices, providers } = fakeProviders();
+    const context = await createContext();
+    const instrument = await createInstrument({ symbol: "SGK", exchange: null });
+    await trade(context, instrument.id, "2024-01-03", "BUY", "10", "20");
+    prices.set("SGK", flat("20"));
+    await resolveInstrumentLinks({ prisma, providers, now: NOW_1, facts: await factsOf(context) });
+    expect((await linkOf(instrument.id)).marketSymbol?.symbol).toBe("SGK");
+
+    // The ticker now has no data, and a suggested listing passes: the link stays.
+    prices.series.delete("SGK");
+    prices.set("SGK.TO", flat("20"), { currency: "USD" });
+    const suggest = fakeSuggestions([{ symbol: "SGK.TO" }]);
+    const report = await resolveInstrumentLinks({ prisma, providers, now: NOW_2, instrumentIds: [instrument.id], facts: await factsOf(context), suggest });
+    expect(suggest.asked).toEqual([instrument.id]);
+    expect(report.results[0]).toMatchObject({ symbol: "SGK", publication: "kept", written: false });
+    expect(report.results[0].evaluated).toMatchObject({ symbol: "SGK.TO", method: "model_suggestion", priceCheck: { passed: true } });
+    const link = await linkOf(instrument.id);
+    expect(link).toMatchObject({ status: MarketLinkStatus.RESOLVED, method: "ledger_symbol" });
+    expect(link.marketSymbol?.symbol).toBe("SGK");
   });
 });

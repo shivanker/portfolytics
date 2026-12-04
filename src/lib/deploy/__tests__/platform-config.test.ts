@@ -9,7 +9,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { LEDGER_TRANSACTION_LIMITS } from "@/lib/ledger/ingestion";
 import { TRANSFER_TRANSACTION_LIMITS } from "@/lib/ledger/transfer-links";
-import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { LISTING_CHOICE_TRANSACTION_LIMITS } from "@/lib/listings/choose";
+import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 
 const ROOT = process.cwd();
@@ -38,6 +39,10 @@ const ONE_LEDGER_TRANSACTION_MS = LEDGER_TRANSACTION_LIMITS.maxWaitMs + LEDGER_T
 const REBUILD_ALLOWANCE_MS = 60_000;
 /** Inflating, parsing, sealing, and staging a file at the row cap: about 10 s measured; allowed six times that. */
 const PARSE_ALLOWANCE_MS = 60_000;
+/** A listing check's or choice's transaction (storing a listing's whole history of closes), waiting for a connection and then running to its timeout. */
+const CHOICE_TX = LISTING_CHOICE_TRANSACTION_LIMITS.maxWaitMs + LISTING_CHOICE_TRANSACTION_LIMITS.timeoutMs;
+/** Reading the user's ledger and the shared listings it names for the listing summary, with no provider request. */
+const SUMMARY_READ_ALLOWANCE_MS = 20_000;
 
 function maxDurationOf(route: string): number | null {
   const source = fs.readFileSync(path.join(APP, route), "utf8");
@@ -54,6 +59,14 @@ const EXPECTED: Record<string, number> = {
   "api/analytics/recompute/route.ts": REBUILD_ALLOWANCE_MS,
   "api/transfers/route.ts": TRANSFER_TRANSACTION_LIMITS.maxWaitMs + TRANSFER_TRANSACTION_LIMITS.timeoutMs + REBUILD_ALLOWANCE_MS,
   "api/market-data/prepare/route.ts": PREPARE_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + REBUILD_ALLOWANCE_MS,
+  "api/listings/summary/route.ts": SUMMARY_READ_ALLOWANCE_MS,
+  "api/listings/check/route.ts": LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + CHOICE_TX,
+  // PUT and DELETE share the file's duration: the PUT's worst case covers the DELETE's (CHOICE_TX).
+  "api/listings/choice/route.ts": Math.max(LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + CHOICE_TX, CHOICE_TX),
+  "api/listings/lookup/route.ts": LISTING_REQUEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS,
+  // INTEGRATOR: WP29 (package D) adds "api/listings/suggest/route.ts":
+  // LISTING_SUGGEST_BUDGET_MS + BUDGET_RESERVE_MS + PROVIDER_UNIT_MS + MARKET_TX, with
+  // MARKET_TX = TRANSACTION_OPTIONS.maxWait + TRANSACTION_OPTIONS.timeout (store.ts).
   // Streams for as long as the client downloads: the plan's maximum.
   "api/export/route.ts": HOBBY_MAX_DURATION_S * 1000
 };

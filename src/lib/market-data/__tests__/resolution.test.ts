@@ -29,7 +29,9 @@ import {
   isinSearchFor,
   linkIsDue,
   MAX_CANDIDATES,
+  TRUSTED_SOURCES,
   type CandidateEvaluation,
+  type CandidateMethod,
   type PriceCheck
 } from "@/lib/market-data/resolution";
 import { processDailyBars } from "@/lib/market-data/store";
@@ -423,6 +425,34 @@ describe("choosing among candidates", () => {
     const classB = { symbol: "QRS.B", exchange: "NYSE" };
     expect(pick([converted("QRS", "openfigi_isin", check("0", "0.012"), false), converted("QRS-B.DE", "openfigi_isin", check("0", "0.001"), true)], classB)).toBe("QRS-B.DE");
     expect(pick([converted("QRS-B", "openfigi_isin", check("0", "0.012"), false), converted("QRS.DE", "openfigi_isin", check("0", "0.001"), true)], classB)).toBe("QRS-B");
+  });
+
+  it("never takes a listing only a user's lookup or a model suggested unverified, nor prefers it as the own listing", () => {
+    const unverified = check(null, null, null);
+    const from = (symbol: string, sources: CandidateMethod[], priceCheck: PriceCheck) =>
+      ({ ...evaluation(symbol, "openfigi_isin", priceCheck), record: { symbol, method: sources[0], outcome: priceCheck.passed ? "passed" : "unverified", detail: null }, sources }) as CandidateEvaluation;
+    for (const method of ["user_lookup", "model_suggestion"] as const) {
+      expect(TRUSTED_SOURCES.has(method), method).toBe(false);
+      // Unverified: never the fallback, whether alone or after another guess.
+      expect(chosen([from("ABC.L", [method], unverified)]), method).toBeNull();
+      expect(chosen([evaluation("0P0000ZZZ1", "yahoo_isin", unverified), from("ABC.L", [method], unverified)]), method).toBeNull();
+      // An identifier provider's unverified listing is still the fallback over it.
+      expect(chosen([from("ABC.L", [method], unverified), evaluation("ABC.DE", "openfigi_isin", unverified)]), method).toBe("ABC.DE");
+      // Passing: it can win by agreeing most closely.
+      expect(chosen([evaluation("ABC.DE", "openfigi_isin", check("0", "0.02")), from("ABC.L", [method], check("0", "0.001"))]), method).toBe("ABC.L");
+      // ...but it is never kept as the own listing over a closer one.
+      const own = ownListingTest({ symbol: "ABC", exchange: "LSEETF" })!;
+      expect(chooseCandidate([evaluation("ABC.DE", "openfigi_isin", check("0", "0.001")), from("ABC.L", [method], check("0", "0.003"))], own)?.record.symbol, method).toBe("ABC.DE");
+      // Nor does it switch on the rule that the own listing in the trades' currency wins outright.
+      const on = { symbol: "ABC", exchange: "LSEETF" };
+      const ownLine = { ...from("ABC.L", [method], check("0", "0.012")), needsConversion: false } as CandidateEvaluation;
+      const euroLine = { ...evaluation("ABC.DE", "openfigi_isin", check("0", "0.001")), needsConversion: true } as CandidateEvaluation;
+      expect(chooseCandidate([ownLine, euroLine], ownListingTest(on), ownListingInTradeCurrencyTest(on))?.record.symbol, method).toBe("ABC.DE");
+      // A listing a trusted source also named keeps that source's standing.
+      expect(chosen([from("ABC.L", [method, "openfigi_isin"], unverified)]), method).toBe("ABC.L");
+      expect(chosen([from("ABC.L", [method, "ledger_symbol"], unverified)]), method).toBe("ABC.L");
+    }
+    expect([...TRUSTED_SOURCES].sort()).toEqual(["exchange_suffix", "ledger_symbol", "manual", "openfigi_figi", "openfigi_isin"]);
   });
 
   it("makes a link due by its status and retry day", () => {

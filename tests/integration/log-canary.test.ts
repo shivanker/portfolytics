@@ -643,6 +643,34 @@ async function run() {
   expect((await route("api/cron/market-data/route.ts", "GET")).status).toBe(401);
   expect((await route("api/cron/market-data/route.ts", "GET", { headers: { authorization: `Bearer ${H.secrets.cron}` } })).status).toBe(200);
 
+  // A user's own listing choice (WP28): the summary, check, lookup, and choice routes. The
+  // instrument travels as its token, in the body; a check and a lookup reach the fake providers.
+  expect((await route("api/listings/summary/route.ts", "GET")).status).toBe(200);
+  expect((await route("api/listings/summary/route.ts", "GET", { query: `?batch=${statementBatchId}` })).status).toBe(200);
+  outcomes["listing summary of an unknown batch"] = (await route("api/listings/summary/route.ts", "GET", { query: `?batch=${CANARY.malformed}` })).status;
+  outcomes["listing check"] = (await route("api/listings/check/route.ts", "POST", { json: { instrumentToken: token, symbol: `${TICKER}.L` } })).status;
+  outcomes["listing check by catalogue id"] = (await route("api/listings/check/route.ts", "POST", { json: { instrumentToken: "AAAAAAAAAAAAAAAAAAAAAA", symbol: `${TICKER}.L` } })).status;
+  outcomes["listing lookup by ISIN"] = (await route("api/listings/lookup/route.ts", "POST", { json: { instrumentToken: token, query: ISIN } })).status;
+  outcomes["listing lookup by ticker"] = (await route("api/listings/lookup/route.ts", "POST", { json: { instrumentToken: token, query: TICKER } })).status;
+  outcomes["listing lookup not a ticker"] = (await route("api/listings/lookup/route.ts", "POST", { json: { instrumentToken: token, query: `${CANARY.malformed} !` } })).status;
+  outcomes["listing choice"] = (await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "LISTING", symbol: `${TICKER}.L`, origin: "LOOKUP", expectedRevision: null, acknowledgeMismatch: true } })).status;
+  if (outcomes["listing choice"] === 200) expect((await route("api/listings/choice/route.ts", "DELETE", { json: { instrumentToken: token, expectedRevision: 1 } })).status).toBe(200);
+  expect((await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null } })).status).toBe(200);
+  outcomes["listing choice stale revision"] = (await route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: 9 } })).status;
+  expect((await route("api/listings/choice/route.ts", "DELETE", { json: { instrumentToken: token, expectedRevision: 1 } })).status).toBe(200);
+  outcomes["listing choice body malformed"] = (await route("api/listings/choice/route.ts", "PUT", { text: `{"instrumentToken": "${CANARY.malformed}", "kind": ` })).status;
+  outcomes["listing check body malformed"] = (await route("api/listings/check/route.ts", "POST", { text: `{"instrumentToken": "${token}", "symbol": "${CANARY.malformed}"` })).status;
+  outcomes["listing lookup wrong type"] = (await route("api/listings/lookup/route.ts", "POST", { text: JSON.stringify({ instrumentToken: token, query: CANARY.malformed }), contentType: "text/plain" })).status;
+  expect(outcomes).toMatchObject({
+    "listing summary of an unknown batch": 404,
+    "listing check by catalogue id": 404,
+    "listing lookup not a ticker": 400,
+    "listing choice stale revision": 409,
+    "listing choice body malformed": 400,
+    "listing check body malformed": 400,
+    "listing lookup wrong type": 415
+  });
+
   // Every page signed in.
   const pages: Array<[string, Parameters<typeof page>[1]]> = [
     ["page.tsx", {}],
@@ -713,7 +741,9 @@ async function run() {
     ["reconciliation page", () => page("reconciliation/page.tsx")],
     ["settings page", () => page("settings/page.tsx")],
     ["imports page", () => page("imports/page.tsx")],
-    ["transfers route", () => route("api/transfers/route.ts", "POST", { json: { dismiss: [transferPair] } })]
+    ["transfers route", () => route("api/transfers/route.ts", "POST", { json: { dismiss: [transferPair] } })],
+    ["listing summary route", () => route("api/listings/summary/route.ts", "GET")],
+    ["listing choice route", () => route("api/listings/choice/route.ts", "PUT", { json: { instrumentToken: token, kind: "NO_MARKET_DATA", expectedRevision: null } })]
   ];
   for (const [name, read] of readers) {
     failNext(ledgerCall, prismaFailure);
@@ -838,7 +868,7 @@ describe("log canary", () => {
 
   it("captured real output and real outbound requests (positive controls)", () => {
     const events = new Set(captured.flatMap((chunk) => chunk.split("\n")).filter(Boolean).map((line) => (JSON.parse(line) as { event: string }).event));
-    for (const event of ["auth.sign_up", "auth.sign_in", "ledger.follow_up", "valuation.recompute", "market_data.cron_run", "market_data.cron_refused", "analytics.page_failed", "console.redacted", "security.origin_rejected"]) {
+    for (const event of ["auth.sign_up", "auth.sign_in", "ledger.follow_up", "valuation.recompute", "market_data.cron_run", "market_data.cron_refused", "analytics.page_failed", "console.redacted", "security.origin_rejected", "listings.summary_failed"]) {
       expect(events, event).toContain(event);
     }
     expect(outbound.filter((r) => r.via === "fetch").length).toBeGreaterThan(0);
