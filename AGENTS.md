@@ -546,6 +546,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `maxDuration` to the Hobby limits and the code's own budgets.
 - `vercel.json`: the build command, the function region, and the daily cron. Each heavy route
   sets `export const maxDuration` itself.
+- `src/app/manifest.ts`: the web app manifest that makes the app installable (its own window
+  and icon; no service worker and nothing kept on the device, which a test in
+  `src/components/__tests__/app-icon.test.ts` holds). `src/lib/ui/app-icons.ts` lists the PNG
+  icons (`public/icons/` and the App Router's `src/app/apple-icon.png`), and
+  `scripts/make-app-icons.ts` renders them from `src/app/icon.svg`; run it after changing the
+  mark. See `docs/ARCHITECTURE.md` "Installable App".
 - `src/lib/api/response.ts`: `noStoreJson`, `jsonError`, and `PRIVATE_NO_STORE`; every API
   response is `Cache-Control: private, no-store`.
 - `src/lib/analytics/math/`: XIRR, TWR, periods, shadow benchmark, waterfall, drawdown,

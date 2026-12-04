@@ -93,6 +93,7 @@ an unlocked script, never by an operator alone.
 | WP22 | One security, one instrument across brokers | done |
 | WP23 | Fixes from the re-check of WP20 | done |
 | WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
+| WP25 | Installable app: manifest and icons, no service worker | done; installing from the deployment is still to check |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1535,3 +1536,36 @@ are recorded under the known limits; these last fixes have not been read by the 
   reads them. `docs/DEPLOYMENT.md` has the read-only check to run before upgrading and what to
   do with a hit; this project's database had none.
 - The time-weighted return keeps its convention for a day with money both in and out.
+
+## WP25: installable app (done 2026-12-04)
+
+The app can be installed to a phone's home screen or a desktop dock, where it opens in its own
+window. This is the smallest version: a web app manifest, PNG icons drawn from the brand mark,
+and the home-screen metadata iOS reads (`docs/ARCHITECTURE.md` "Installable App").
+
+- Nothing is kept on the device. There is no service worker; pages render per request and are
+  sent `private, no-store` as before, so the installed app needs the network. A unit test
+  fails if a service worker is added.
+- Checked locally on a production build: the manifest, the four icons, and the page's link
+  and meta tags are served; the manifest and icons are static and skip the proxy. Four unit tests
+  cover the manifest, the icons' sizes, and the absence of a service worker.
+- Not checked: installing from the deployment on a desktop, Android, and iOS
+  (`docs/DEPLOYMENT.md` section 5, check 13). That needs the change deployed.
+- `sharp` is now a development dependency, for `scripts/make-app-icons.ts` only. Next.js
+  already installed the same version, so no package was added to the tree.
+
+**Later, not planned: reading offline behind the device's lock.** The owner raised it; nothing
+is decided. What whoever takes it up should know:
+
+- A service worker's page cache would store decrypted pages, which rule 2 of the privacy model
+  forbids. An offline copy has to be ciphertext on the device, under a key the device releases
+  only after its own check of the user (Face ID, Touch ID, a fingerprint).
+- A web page reaches that check through a passkey, not directly. WebAuthn's PRF extension
+  returns a secret tied to the passkey after the user is verified; a key derived from it could
+  seal a copy of the valuation snapshot in the browser's storage. Which browsers and passkey
+  providers support PRF has to be checked at the time.
+- Pages are rendered on the server today, so reading offline also needs a read-only view that
+  runs in the browser over the unsealed copy.
+- It adds a key and a place where private data rests, so it needs its own section in
+  `docs/PRIVACY_MODEL.md` and a security review before it ships. Signing out, signing out
+  everywhere, and a password change must each leave the device's copy unreadable.

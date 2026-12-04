@@ -521,6 +521,14 @@ in as the canary user.
     `for i in $(seq 1 15); do curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Origin:
     <base>" -H "Content-Type: application/json" -d '{"email":"nobody@example.invalid","password":"x"}'
     <base>/api/auth/login; done`. Expect the last responses to be 429 from the platform.
+13. **Installing the app.** On production (a preview behind deployment protection refuses the
+    manifest request). In Chrome or Edge on a desktop, open `<base>` and use the install button
+    in the address bar; on Android, the browser menu's "Install app" or "Add to Home screen";
+    on an iPhone or iPad, Safari's Share menu, "Add to Home Screen". Expect the app's name and
+    icon, a window of its own with no address bar, and sign-in that is still there after the
+    app is closed and opened again. Expect nothing offline: with the network off, the app shows
+    the browser's offline page. In Chrome's developer tools, Application, Manifest, expect no
+    warnings.
 
 Afterwards, delete the canary user from a database you keep. Run `DELETE FROM "User" WHERE
 email = '<canary-email>';` over the direct connection. A user's rows go with the user row.

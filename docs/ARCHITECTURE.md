@@ -805,6 +805,32 @@ documentation, which locally, and which only the first deployment can confirm.
   buffered response is bounded (lists at most 500 rows, the preview at most 500 rows and 500
   held-out rows, the commit and rollback their outcome) and the export streams.
 
+## Installable App
+
+A browser can install the app to a home screen or a dock, where it opens in its own window
+with the app's icon. That is all installing does.
+
+- **Manifest.** `src/app/manifest.ts` is served at `/manifest.webmanifest` and linked from every
+  page by Next.js. It gives the name, `display: standalone`, the start URL and scope `/`, the
+  page and header colours, and three PNG icons (192 and 512 pixels, and a 512 pixel maskable
+  one). It names nothing about a user and declares no shortcuts, share target, or file handlers.
+- **Icons.** `src/lib/ui/app-icons.ts` lists them; `scripts/make-app-icons.ts` renders them from
+  the brand mark in `src/app/icon.svg` into `public/icons/` and `src/app/apple-icon.png` (the
+  home-screen icon on iOS, opaque to every edge). The files are committed; run the script
+  after changing the mark or its colours.
+- **iOS.** The root layout's `appleWebApp` metadata gives the home-screen name and the default
+  status bar, and its `viewport` export the bar's colour.
+- **No service worker, no offline.** Every page still renders per request and is sent
+  `private, no-store`; an installed app without a network shows the browser's offline page. A
+  service worker that cached a page or an API response would keep decrypted figures on the
+  device, against `docs/PRIVACY_MODEL.md` "Rules for code" 2. A unit test fails if source code
+  mentions `serviceWorker` or `public/` holds anything but the icons.
+- **Sessions.** An installed app on iOS has its own cookies, separate from Safari's, so the
+  user signs in once more there. The session cookie has an expiry, so it survives closing the
+  app.
+- The proxy does not run on the manifest or the icons (`src/proxy.ts`); the static security
+  headers of `next.config.mjs` still apply to them.
+
 ## User Export
 
 `GET /api/export` (`src/lib/export/user-export.ts`) gives the signed-in user everything they
