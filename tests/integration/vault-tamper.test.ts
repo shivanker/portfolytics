@@ -22,11 +22,13 @@ import type { VaultContext } from "@/lib/vault/context";
 import { convertedPrivateModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
 import { getSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { getImportBatch, getImportBatchWithRows } from "@/lib/vault/repos/import-batches";
+import { getListingChoice, listListingChoices, saveListingChoice } from "@/lib/vault/repos/listing-choices";
 import { getRawPayload } from "@/lib/vault/repos/raw-payloads";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
 import { getTransaction } from "@/lib/vault/repos/transactions";
 import { insertTransferLinks, listTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 import { D } from "@/lib/decimal";
+import { instrumentIndex } from "@/lib/vault/indexes";
 import { VaultIntegrityError } from "@/lib/vault/rows";
 import { seedSnapshotSet } from "./helpers/evidence-seed";
 import { seedAccount } from "./helpers/ledger-seed";
@@ -239,5 +241,36 @@ describe("tamper cases generated from the manifest's authenticated copies", () =
     );
     expect(failure, `${model}.${field}`).toBeInstanceOf(VaultIntegrityError);
     expect(failure).toMatchObject({ table: model, field });
+  });
+});
+
+// A listing choice has no authenticated copy; its plaintext instrument index (one choice per
+// instrument) is recomputed from the sealed instrument id on every read.
+describe("a listing choice's instrument index", () => {
+  const choose = (instrumentId: string, symbol: string) =>
+    saveListingChoice(prisma, f.vault, { instrumentId, choice: { kind: "LISTING", provider: "yahoo", symbol }, origin: "LOOKUP", checkAtChoice: "PASSED", chosenAt: new Date("2024-01-05T12:00:00.000Z"), expectedRevision: null });
+
+  it("moved to another instrument fails the read", async () => {
+    const instrument = await prisma.instrument.findFirstOrThrow({ where: { isin: ISIN } });
+    const choice = await choose(instrument.id, "TMPR.L");
+    await expect(getListingChoice(prisma, f.vault, instrument.id)).resolves.toMatchObject({ id: choice.id });
+    await prisma.userListingChoice.update({ where: { id: choice.id }, data: { instrumentIndex: instrumentIndex(f.vault, "another-instrument") } });
+    const failure = await listListingChoices(prisma, f.vault).then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(VaultIntegrityError);
+    expect(failure).toMatchObject({ table: "UserListingChoice", field: "instrumentIndex" });
+  });
+
+  it("a payload moved to another choice row does not open", async () => {
+    const instrument = await prisma.instrument.findFirstOrThrow({ where: { isin: ISIN } });
+    const first = await choose(instrument.id, "TMPR.L");
+    const second = await choose("tamper-other-instrument", "OTHR");
+    const stored = await prisma.userListingChoice.findUniqueOrThrow({ where: { id: first.id } });
+    // The payload is bound to its row id, so it does not open on another row.
+    await prisma.userListingChoice.update({ where: { id: second.id }, data: { payload: stored.payload } });
+    await expect(getListingChoice(prisma, f.vault, "tamper-other-instrument")).rejects.toThrow();
+    await expect(getListingChoice(prisma, f.vault, instrument.id)).resolves.toMatchObject({ id: first.id });
   });
 });

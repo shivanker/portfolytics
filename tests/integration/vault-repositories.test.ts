@@ -18,6 +18,7 @@ import type { JsonValue } from "@/lib/vault/repos/json";
 import { getSnapshotSet, insertSnapshotSet } from "@/lib/vault/repos/broker-evidence";
 import { createReconciliationRun, listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { deleteClassification, getClassification, listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
+import { deleteListingChoice, getListingChoice, ListingChoiceConflict, listingChoiceAggregates, listListingChoices, saveListingChoice } from "@/lib/vault/repos/listing-choices";
 import { createRawPayload, failRawPayload, getRawPayload, getRawPayloadWithContent } from "@/lib/vault/repos/raw-payloads";
 import { getTransaction, insertTransactions, listLedger, type NewTransaction } from "@/lib/vault/repos/transactions";
 import { storedNumeric } from "@/lib/vault/rows";
@@ -326,6 +327,65 @@ describe("classification overrides round-trip exactly", () => {
     expect(await deleteClassification(prisma, vault, first)).toBe(true);
     expect(await getClassification(prisma, vault, first)).toBeNull();
     expect(await deleteClassification(prisma, vault, first)).toBe(false);
+  });
+});
+
+describe("listing choices round-trip exactly", () => {
+  it("random choices, replaced by revision and deleted by instrument", async () => {
+    const r = rng(47);
+    const instruments = await Promise.all([0, 1, 2, 3].map((i) => prisma.instrument.create({ data: { name: `Listing choice round trip ${i}`, currency: "GBP" } })));
+    const expected = new Map<string, Awaited<ReturnType<typeof saveListingChoice>>>();
+    for (let i = 0; i < 20; i += 1) {
+      const instrumentId = pick(r, instruments).id;
+      const listing = r() < 0.7;
+      const choice = listing ? { kind: "LISTING" as const, provider: "yahoo" as const, symbol: pick(r, ["ABC.L", "XYZ", "BRK B", "RR.", "VWRP.L"]) } : { kind: "NO_MARKET_DATA" as const };
+      const before = expected.get(instrumentId) ?? null;
+      const saved = await saveListingChoice(prisma, vault, {
+        instrumentId,
+        choice,
+        origin: listing ? pick(r, ["CONFIRMED", "CANDIDATE", "LOOKUP", "SUGGESTION"] as const) : null,
+        checkAtChoice: listing ? pick(r, ["PASSED", "FAILED", "NOT_CHECKED"] as const) : null,
+        chosenAt: instant(r),
+        expectedRevision: before?.revision ?? null
+      });
+      expect(saved).toMatchObject({ instrumentId, choice, revision: (before?.revision ?? 0) + 1 });
+      if (before) expect(saved.id).toBe(before.id);
+      expect(await getListingChoice(prisma, vault, instrumentId)).toEqual(saved);
+      expected.set(instrumentId, saved);
+    }
+    const all = await listListingChoices(prisma, vault);
+    expect(new Map(all.map((choice) => [choice.instrumentId, choice]))).toEqual(expected);
+    expect(all).toHaveLength(expected.size);
+    const [first] = expected.keys();
+    expect((await listListingChoices(prisma, vault, [first])).map((c) => c.instrumentId)).toEqual([first]);
+    expect(await listListingChoices(prisma, vault, [])).toEqual([]);
+    await deleteListingChoice(prisma, vault, first, expected.get(first)!.revision);
+    expect(await getListingChoice(prisma, vault, first)).toBeNull();
+    await expect(deleteListingChoice(prisma, vault, first, 1)).rejects.toBeInstanceOf(ListingChoiceConflict);
+  });
+
+  it("refuses a stale revision and a second create, and the fingerprint aggregate follows every write", async () => {
+    const instrument = await prisma.instrument.create({ data: { name: "Listing choice conflict", currency: "GBP" } });
+    const input = { instrumentId: instrument.id, choice: { kind: "LISTING" as const, provider: "yahoo" as const, symbol: "ABC.L" }, origin: "CANDIDATE" as const, checkAtChoice: "PASSED" as const, chosenAt: new Date("2024-05-01T09:00:00.000Z") };
+    const empty = await listingChoiceAggregates(prisma, { userId: vault.userId });
+    const created = await saveListingChoice(prisma, vault, { ...input, expectedRevision: null });
+    const afterCreate = await listingChoiceAggregates(prisma, { userId: vault.userId });
+    expect(afterCreate).not.toBe(empty);
+    await expect(saveListingChoice(prisma, vault, { ...input, expectedRevision: null })).rejects.toBeInstanceOf(ListingChoiceConflict);
+    await expect(saveListingChoice(prisma, vault, { ...input, expectedRevision: created.revision + 1 })).rejects.toBeInstanceOf(ListingChoiceConflict);
+    // A refused save inside a transaction leaves the transaction usable (no failed statement).
+    await prisma.$transaction(async (tx) => {
+      await expect(saveListingChoice(tx, vault, { ...input, expectedRevision: null })).rejects.toBeInstanceOf(ListingChoiceConflict);
+      expect((await getListingChoice(tx, vault, instrument.id))?.revision).toBe(1);
+    });
+    const changed = await saveListingChoice(prisma, vault, { ...input, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null, expectedRevision: created.revision });
+    expect(changed).toMatchObject({ id: created.id, revision: 2, choice: { kind: "NO_MARKET_DATA" }, origin: null, checkAtChoice: null });
+    const afterChange = await listingChoiceAggregates(prisma, { userId: vault.userId });
+    expect(afterChange).not.toBe(afterCreate);
+    await expect(saveListingChoice(prisma, vault, { ...input, expectedRevision: created.revision })).rejects.toBeInstanceOf(ListingChoiceConflict);
+    await expect(deleteListingChoice(prisma, vault, instrument.id, created.revision)).rejects.toBeInstanceOf(ListingChoiceConflict);
+    await deleteListingChoice(prisma, vault, instrument.id, changed.revision);
+    expect(await listingChoiceAggregates(prisma, { userId: vault.userId })).not.toBe(afterChange);
   });
 });
 

@@ -22,6 +22,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedCommittedBatch, seedTransaction } from "./helpers/ledger-seed";
 import { createVaultUser } from "./helpers/vault-user";
 import { deleteAccountIfEmpty } from "@/lib/vault/repos/accounts";
+import { deleteListingChoice, listListingChoices, saveListingChoice, type ListingChoiceValue } from "@/lib/vault/repos/listing-choices";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) {
@@ -424,6 +425,120 @@ describe.sequential("valuation against Postgres", () => {
     const secondBlobs = (await readSnapshotBlobs(prisma, user.vault, second.runId!))!;
     for (const blob of ["summary", "accountDays", "positionDays"] as const) expect(secondBlobs[blob].equals(firstBlobs[blob])).toBe(true);
     expect(decodeAllRows(secondBlobs)).toEqual(decodeAllRows(firstBlobs));
+  });
+
+  // WP28: a user's own listing choice replaces the shared link for that user only.
+  it("values a user from their own listing choice, never writes the shared link, and changes the fingerprint on every save", async () => {
+    const shared = await createInstrument("CHSN", "GBP");
+    const days = { "2024-01-02": "100", "2024-01-03": "101", "2024-01-04": "102", "2024-01-05": "103", "2024-01-08": "104", "2024-01-09": "105" };
+    await createListing("test-wp28-mkt-SHARED", "CHSN.L", "GBP", days);
+    await createListing("test-wp28-mkt-ALT", "CHSNA.L", "GBP", { "2024-01-02": "250", "2024-01-03": "252", "2024-01-04": "254", "2024-01-05": "256", "2024-01-08": "258", "2024-01-09": "260" });
+    await linkInstrument(shared.id, "test-wp28-mkt-SHARED");
+    const linkBefore = await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: shared.id } });
+    const user = await createUser("chooser@example.com");
+    const account = await createT212Account(user.vault);
+    const base = { vault: user.vault, accountId: account.id };
+    await addTransaction({ ...base, type: "DEPOSIT", date: "2024-01-02", amount: "5000" });
+    // The user's trade price disagrees with the shared listing and agrees with the other one.
+    await addTransaction({ ...base, instrumentId: shared.id, type: "BUY", date: "2024-01-03", quantity: "10", price: "252.5", amount: "-2525" });
+    const lastDay = async () => {
+      const result = await rebuildValuation(prisma, user.vault, { now: NOW });
+      expect(result.status).toBe("BUILT");
+      const rows = (await storedRows(user.vault, result.runId))!;
+      const issues = rows.issues.filter((issue) => issue.instrumentId === shared.id && ["UNRESOLVED_SYMBOL", "PRICE_CHECK_FAILED", "PRICE_NOT_CHECKED"].includes(issue.kind));
+      return { position: rows.positions.filter((row) => row.instrumentId === shared.id).at(-1)!, issues };
+    };
+    const hash = () => computeValuationInputsHash(prisma, user.id, "2024-01-10");
+    const initial = await hash();
+    const hashes = new Set<string>([initial]);
+    let revision: number | null = null;
+    const choose = async (choice: ListingChoiceValue) => {
+      const saved = await saveListingChoice(prisma, user.vault, {
+        instrumentId: shared.id,
+        choice,
+        origin: choice.kind === "LISTING" ? "LOOKUP" : null,
+        checkAtChoice: choice.kind === "LISTING" ? "NOT_CHECKED" : null,
+        chosenAt: NOW,
+        expectedRevision: revision
+      });
+      revision = saved.revision;
+      const next = await hash();
+      expect(hashes.has(next)).toBe(false);
+      hashes.add(next);
+    };
+
+    // Without a choice: the shared listing fails this user's check, so ledger prices.
+    const before = await lastDay();
+    expect(before.position.priceSource).not.toBe("MARKET");
+    expect(before.issues.map((issue) => issue.detail.reason)).toEqual(["USER_PRICE_CHECK_FAILED"]);
+
+    // A chosen listing the trades agree with prices the position, with no issue.
+    await choose({ kind: "LISTING", provider: "yahoo", symbol: "CHSNA.L" });
+    const agrees = await lastDay();
+    expect(agrees.position).toMatchObject({ priceSource: "MARKET" });
+    expect(agrees.position.price?.toString()).toBe("260");
+    expect(agrees.issues).toEqual([]);
+
+    // The shared listing chosen explicitly: it prices the position although the trades disagree, with a warning.
+    await choose({ kind: "LISTING", provider: "yahoo", symbol: "CHSN.L" });
+    const disagrees = await lastDay();
+    expect(disagrees.position).toMatchObject({ priceSource: "MARKET" });
+    expect(disagrees.position.price?.toString()).toBe("105");
+    expect(disagrees.issues).toEqual([expect.objectContaining({ kind: "PRICE_CHECK_FAILED", severity: "warn", detail: expect.objectContaining({ reason: "CHOSEN_LISTING_DISAGREES", symbol: "CHSN.L" }) })]);
+
+    // A listing that is not stored: ledger prices, with an issue naming it.
+    await choose({ kind: "LISTING", provider: "yahoo", symbol: "CHSNX.L" });
+    const missing = await lastDay();
+    expect(missing.position.priceSource).not.toBe("MARKET");
+    expect(missing.issues).toEqual([expect.objectContaining({ kind: "UNRESOLVED_SYMBOL", detail: expect.objectContaining({ reason: "CHOSEN_LISTING_MISSING", symbol: "CHSNX.L" }) })]);
+
+    // No market price: valued from the user's own trade prices, as information.
+    await choose({ kind: "NO_MARKET_DATA" });
+    const none = await lastDay();
+    expect(none.position.priceSource).not.toBe("MARKET");
+    expect(none.position.price?.toString()).toBe("252.5");
+    expect(none.issues).toEqual([expect.objectContaining({ kind: "UNRESOLVED_SYMBOL", severity: "info", detail: expect.objectContaining({ reason: "CHOSEN_NO_MARKET_DATA" }) })]);
+
+    // Clearing the choice returns to the shared link, and to the fingerprint of no choice.
+    const withChoice = await hash();
+    await deleteListingChoice(prisma, user.vault, shared.id, revision!);
+    expect(await hash()).not.toBe(withChoice);
+    expect(await hash()).toBe(initial);
+    expect((await lastDay()).issues.map((issue) => issue.detail.reason)).toEqual(["USER_PRICE_CHECK_FAILED"]);
+
+    // No choice ever wrote the shared link.
+    expect(await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: shared.id } })).toEqual(linkBefore);
+  });
+
+  it("keeps a choice through a rollback and re-import of its rows: ignored while the ledger holds none, applied again after", async () => {
+    const user = await createUser("choice-rollback@example.com");
+    const account = await createT212Account(user.vault);
+    const fund = await createInstrument("RLBK", "GBP");
+    await createListing("test-wp28-mkt-RLBK", "RLBK.L", "GBP", { "2024-01-02": "10", "2024-01-09": "11" });
+    const base = { vault: user.vault, accountId: account.id };
+    await addTransaction({ ...base, type: "DEPOSIT", date: "2024-01-02", amount: "1000" });
+    const importRows = async () => {
+      const raw = await storeRawPayload({ prisma, vault: user.vault, kind: RawPayloadKind.CSV_TEXT, provider: "test", content: `rlbk-${dedup}` });
+      const batch = await seedCommittedBatch(prisma, user.vault, raw.id);
+      await addTransaction({ ...base, instrumentId: fund.id, type: "BUY", date: "2024-01-02", quantity: "5", price: "10", amount: "-50", importBatchId: batch.id });
+      return batch;
+    };
+    const batch = await importRows();
+    await saveListingChoice(prisma, user.vault, { instrumentId: fund.id, choice: { kind: "LISTING", provider: "yahoo", symbol: "RLBK.L" }, origin: "LOOKUP", checkAtChoice: "PASSED", chosenAt: NOW, expectedRevision: null });
+    const priced = async () => {
+      const result = await rebuildValuation(prisma, user.vault, { now: NOW });
+      return (await storedRows(user.vault, result.runId))!.positions.filter((row) => row.instrumentId === fund.id);
+    };
+    expect((await priced()).at(-1)).toMatchObject({ priceSource: "MARKET" });
+
+    await rollbackImportBatch(prisma, user.vault, batch.id);
+    expect(await listListingChoices(prisma, user.vault)).toEqual([expect.objectContaining({ instrumentId: fund.id, choice: { kind: "LISTING", provider: "yahoo", symbol: "RLBK.L" } })]);
+    expect(await priced()).toEqual([]);
+    expect((await loadValuationInputs(prisma, user.vault, { valuationDate: "2024-01-10" })).links.has(fund.id)).toBe(false);
+
+    await importRows();
+    expect((await priced()).at(-1)).toMatchObject({ priceSource: "MARKET" });
+    expect((await loadValuationInputs(prisma, user.vault, { valuationDate: "2024-01-10" })).links.get(fund.id)).toMatchObject({ origin: "USER_LISTING", status: "MANUAL" });
   });
 
   it("rebuilds after an import batch is rolled back, with its rows gone", async () => {

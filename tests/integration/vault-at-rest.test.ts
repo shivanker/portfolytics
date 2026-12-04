@@ -18,6 +18,8 @@
  *   dump can see a value). The institution slug the user gave appears in no table at all, and
  *   no catalogue row carries a time finer than a day. The valuation issues name the
  *   instrument, so this also covers issue text.
+ * - A listing choice (WP28): the chosen listing's symbol appears only in the shared tables (the
+ *   listing row), and the listing's need (`ListingNeed`) carries no user id and day dates only.
  * - Every private table holds rows, so none is checked vacuously.
  *
  * All values are synthetic.
@@ -41,6 +43,7 @@ import { isCatalogueInstitution } from "@/lib/ledger/institutions";
 import { sharedModels, VAULT_MANIFEST } from "@/lib/vault/manifest";
 import { listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
 import { listClassifications, saveClassification } from "@/lib/vault/repos/classifications";
+import { listListingChoices, saveListingChoice } from "@/lib/vault/repos/listing-choices";
 import { listReconciliationRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { createVaultUser } from "./helpers/vault-user";
 import { seedTransaction } from "./helpers/ledger-seed";
@@ -94,6 +97,9 @@ const PRIVATE = {
   // A withdrawal matching the statement's deposit, linked as a transfer between the accounts.
   transferDedupKey: "canary-transfer-dedup-5b3e"
 };
+
+/** A listing the user chose for the uploaded instrument (shared reference data: a provider symbol). */
+const CHOSEN_SYMBOL = "CNRYCHS.L";
 
 const STATEMENT_INSTRUMENT = { name: "Canary Statement Holding 9c04", symbol: "CNRYSTM", isin: "XS0CANARY022" };
 
@@ -250,6 +256,12 @@ beforeAll(async () => {
 
   await saveClassification(prisma, vault, instrumentId, { assetClass: null, vehicle: null, sector: PRIVATE.overrideSector, region: PRIVATE.overrideRegion, country: null });
   await updateAnalyticsSettings(prisma, vault.userId, { timeZone: "Europe/London" });
+  // The user's own listing choice, its listing, and the listing's shared need, as the choose
+  // route writes them (the listing has no closes, so the valuation names it in a sealed issue).
+  await prisma.marketSymbol.deleteMany({ where: { provider: "yahoo", symbol: CHOSEN_SYMBOL } });
+  const chosenListing = await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: CHOSEN_SYMBOL, quoteCurrency: "GBP" } });
+  await prisma.listingNeed.create({ data: { marketSymbolId: chosenListing.id, neededFrom: new Date("2024-01-01T00:00:00.000Z") } });
+  await saveListingChoice(prisma, vault, { instrumentId, choice: { kind: "LISTING", provider: "yahoo", symbol: CHOSEN_SYMBOL }, origin: "LOOKUP", checkAtChoice: "NOT_CHECKED", chosenAt: new Date("2024-03-07T10:11:12.000Z"), expectedRevision: null });
   // A transfer between the two accounts: the upload's account sends what the statement's
   // account receives; the pair is linked, and a second withdrawal of the same amount is
   // dismissed as its match, so both decision kinds (and the link's ends) are stored.
@@ -287,6 +299,8 @@ beforeAll(async () => {
   derived.valuationPositionValue = lastPosition.value.toFixed();
   for (const [name, value] of Object.entries(derived)) expect(distinctive(value), `${name} = ${value}`).toBe(true);
   issueText = JSON.stringify(rows.summary.issues);
+  expect((await listListingChoices(prisma, vault))[0].choice).toEqual({ kind: "LISTING", provider: "yahoo", symbol: CHOSEN_SYMBOL });
+  expect(issueText).toContain(CHOSEN_SYMBOL);
 
   // A signed-in session (review finding 9): its row holds the data key wrapped under a session
   // key that exists only in the cookie; neither key may appear at rest.
@@ -304,6 +318,7 @@ afterAll(async () => {
   await prisma.instrument.deleteMany({ where: { symbol: STATEMENT_INSTRUMENT.symbol } });
   await prisma.instrument.deleteMany({ where: { aliases: { some: { source: "ibkr", aliasType: "conid", aliasValue: OPTION_CONID } } } });
   await prisma.institution.deleteMany({ where: { slug: INSTITUTION } });
+  await prisma.marketSymbol.deleteMany({ where: { provider: "yahoo", symbol: CHOSEN_SYMBOL } });
   await prisma.$disconnect();
 });
 
@@ -330,6 +345,20 @@ describe("at rest", () => {
       const found = tablesContaining(dump, value);
       expect(found.length, value).toBeGreaterThan(0);
       expect(found.filter((table) => !shared.has(table)), value).toEqual([]);
+    }
+  });
+
+  it("a chosen listing's symbol appears only in the shared tables, and its need names no user and no time of day", () => {
+    const shared = new Set(sharedModels());
+    const found = tablesContaining(dump, CHOSEN_SYMBOL);
+    expect(found).toContain("MarketSymbol");
+    expect(found.filter((table) => !shared.has(table))).toEqual([]);
+    const needs = dump.get("ListingNeed") ?? [];
+    expect(needs.length).toBeGreaterThan(0);
+    for (const row of needs) {
+      expect(row).not.toContain(vault.userId);
+      expect(row).not.toContain(instrumentId);
+      expect(row).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
     }
   });
 
