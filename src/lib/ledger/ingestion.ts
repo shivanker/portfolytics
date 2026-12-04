@@ -38,7 +38,9 @@ import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/n
 import {
   assertIdentityStillResolves,
   findInstrumentByIdentity,
+  isLineOfNamedSecurity,
   isRetryableInstrumentResolutionError,
+  noteTentativeTickers,
   resolveInstrument,
   type InstrumentLookupOptions,
   type OwnInstruments,
@@ -122,9 +124,14 @@ function establishesLine(tx: Pick<CanonicalTransaction, "type">): boolean {
   return tx.type === "BUY" || tx.type === "SELL";
 }
 
-/** How a row's instrument is looked up in the catalogue: by the user's own ledger for ties, and by what the row can say about its line. */
-export function lookupOptions(own: OwnInstruments, tx: Pick<CanonicalTransaction, "type">): InstrumentLookupOptions {
-  return establishesLine(tx) ? { own } : { own, lineCurrency: null };
+/**
+ * How a row's instrument is looked up in the catalogue: by the user's own ledger for ties, and by
+ * what the row can say about its line. A row that states no line is also taken to be of a line
+ * the commit's own trades name (`commitLines`); a trade's tie is never settled by another row of
+ * its commit.
+ */
+export function lookupOptions(own: OwnInstruments, tx: Pick<CanonicalTransaction, "type">, commitLines?: ReadonlySet<string>): InstrumentLookupOptions {
+  return establishesLine(tx) ? { own } : { own, lineCurrency: null, ...(commitLines ? { commitLines } : {}) };
 }
 
 /** The memo key of a row's instrument: its identity and whether the row establishes the line's currency (the two are looked up differently). */
@@ -146,7 +153,7 @@ async function compareInstrumentIdentity(
   const key = instrumentMemoKeyOf(tx);
   let lookup = memo?.lookups.get(key);
   if (!lookup) {
-    lookup = await findInstrumentByIdentity(prisma, tx.instrument, lookupOptions(memo?.own ?? ownInstruments(prisma, vault), tx));
+    lookup = await findInstrumentByIdentity(prisma, tx.instrument, lookupOptions(memo?.own ?? ownInstruments(prisma, vault), tx, memo?.commitLines));
     memo?.lookups.set(key, lookup);
   }
   // A ticker named alone that names several instruments cannot say which the row is, but the
@@ -156,12 +163,18 @@ async function compareInstrumentIdentity(
   if (lookup.status === "AMBIGUOUS" && lookup.sharedTicker && existing.instrumentId !== null && lookup.compatibleIds?.includes(existing.instrumentId)) {
     return [];
   }
-  if (
-    lookup.status !== "RESOLVED" ||
-    lookup.instrumentId !== existing.instrumentId
-  ) {
-    return ["instrumentId"];
+  if (lookup.status !== "RESOLVED") return ["instrumentId"];
+  if (lookup.instrumentId !== existing.instrumentId) {
+    // A row that is no trade and names its security by ISIN alone does not say which line it is
+    // of; the catalogue chose one when the row was stored and may choose another now. The stored
+    // row on a line of that ISIN is this row again, not a changed one.
+    const sameSecurity = existing.instrumentId !== null && !establishesLine(tx) && (await isLineOfNamedSecurity(prisma, tx.instrument, existing.instrumentId));
+    return sameSecurity ? [] : ["instrumentId"];
   }
+  // The row is in the ledger already, on an instrument that does not hold a ticker the row gives
+  // with its identifier: a later row of this commit that names the ticker alone must not go
+  // elsewhere (the commit's last check).
+  noteTentativeTickers(tx.instrument, lookup, memo?.tentativeTickers);
   return [];
 }
 
@@ -181,6 +194,9 @@ type CommitMemo = {
   lookups: Map<string, Awaited<ReturnType<typeof findInstrumentByIdentity>>>;
   /** Which instruments the user's ledger already holds, for the catalogue's ties (`ownInstruments`); a commit leaves its own batches out. */
   own: OwnInstruments;
+  /** A commit's `CommitGroup.tradedLines` and `tentativeTickers`; absent in a preview. */
+  commitLines?: ReadonlySet<string>;
+  tentativeTickers?: Map<string, string>;
 };
 
 /**
@@ -201,6 +217,8 @@ export type CommitGroup = {
   tentativeTickers: Map<string, string>;
   /** The import identities (account and dedupe key) already seen by the pass that resolves traded lines, across the commit's batches. */
   seen: Set<string>;
+  /** The instruments that pass resolved: the lines this commit's new trades name by ISIN (`InstrumentLookupOptions.commitLines`). */
+  tradedLines: Set<string>;
   /** The caller may not add an instrument to the catalogue (`CommitOptions.noNewInstruments`). */
   noNewInstruments: boolean;
 };
@@ -213,12 +231,21 @@ function newCommitGroup(tx: Prisma.TransactionClient, vault: VaultContext, batch
     resolved: new Map(),
     tentativeTickers: new Map(),
     seen: new Set(),
+    tradedLines: new Set(),
     noNewInstruments: options.noNewInstruments === true
   };
 }
 
 function newCommitMemo(prisma: DbClient, vault: VaultContext, group?: CommitGroup): CommitMemo {
-  return { accounts: new Map(), identities: new Map(), resolvedAccounts: new Map(), instruments: group?.instruments ?? new Map(), lookups: new Map(), own: group?.own ?? ownInstruments(prisma, vault) };
+  return {
+    accounts: new Map(),
+    identities: new Map(),
+    resolvedAccounts: new Map(),
+    instruments: group?.instruments ?? new Map(),
+    lookups: new Map(),
+    own: group?.own ?? ownInstruments(prisma, vault),
+    ...(group ? { commitLines: group.tradedLines, tentativeTickers: group.tentativeTickers } : {})
+  };
 }
 
 /** Resolves a row's instrument once per commit, creating it in the catalogue when it is new, and remembers it for the last check. */
@@ -226,7 +253,11 @@ async function resolveRowInstrument(tx: Prisma.TransactionClient, row: Canonical
   const key = instrumentMemoKeyOf(row);
   let instrument = memo.instruments.get(key);
   if (instrument === undefined) {
-    const options: InstrumentLookupOptions = { ...lookupOptions(group.own, row), tentativeTickers: group.tentativeTickers, ...(group.noNewInstruments ? { create: false as const } : {}) };
+    const options: InstrumentLookupOptions = {
+      ...lookupOptions(group.own, row, group.tradedLines),
+      tentativeTickers: group.tentativeTickers,
+      ...(group.noNewInstruments ? { create: false as const } : {})
+    };
     instrument = await resolveInstrument(tx, row.instrument, options);
     memo.instruments.set(key, instrument);
     if (row.instrument && instrument) group.resolved.set(key, { identity: row.instrument, options, instrumentId: instrument.id, row: true });
@@ -250,8 +281,9 @@ async function resolveTradedLines(tx: Prisma.TransactionClient, vault: VaultCont
     .sort((a, b) => a.rowNumber - b.rowNumber)
     .filter((row) => row.disposition !== ImportRowDisposition.INVALID)
     .map((row) => reviveCanonical(row.canonical));
-  if (!rows.some((canonical) => canonical.instrument?.isin && establishesLine(canonical))) return;
-  await prefetchIdentities(tx, vault, memo, rows);
+  // Every row's import identity is noted even when this file has no such trade: a later file of
+  // the commit may repeat one of its rows.
+  if (rows.some((canonical) => canonical.instrument?.isin && establishesLine(canonical))) await prefetchIdentities(tx, vault, memo, rows);
   // Only a row the commit will store: one the ledger already has, or that repeats the import
   // identity of an earlier row of the commit (any row, in any of its files), is never resolved
   // by the commit either, so it must not reach the catalogue from here.
@@ -264,7 +296,8 @@ async function resolveTradedLines(tx: Prisma.TransactionClient, vault: VaultCont
     if (repeat || !canonical.instrument?.isin || !establishesLine(canonical)) continue;
     const classified = await classifyCanonicalTransaction(tx, vault, canonical, memo);
     if (classified.disposition !== "NEW") continue;
-    await resolveRowInstrument(tx, canonical, memo, group);
+    const line = await resolveRowInstrument(tx, canonical, memo, group);
+    if (line) group.tradedLines.add(line.id);
   }
 }
 
@@ -276,7 +309,7 @@ async function recheckResolutions(tx: Prisma.TransactionClient, group: CommitGro
   // The instruments the commit stored ledger rows on: with what the ledger held before, what it holds after.
   const stored = new Set([...group.resolved.values()].filter((entry) => entry.row).map((entry) => entry.instrumentId));
   for (const { identity, options, instrumentId } of group.resolved.values()) {
-    await assertIdentityStillResolves(tx, identity, { instrumentId, stored, tentativeTickers: group.tentativeTickers }, { own: options.own, lineCurrency: options.lineCurrency });
+    await assertIdentityStillResolves(tx, identity, { instrumentId, stored, tentativeTickers: group.tentativeTickers }, { own: options.own, lineCurrency: options.lineCurrency, commitLines: options.commitLines });
   }
 }
 

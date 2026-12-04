@@ -46,6 +46,7 @@ import { institutionNames } from "@/lib/ledger/institutions";
 import { classifyStagedEvidence } from "@/lib/ledger/statement-evidence";
 import type { CanonicalAccount, CanonicalTransaction } from "@/lib/ledger/types";
 import type { VaultContext } from "@/lib/vault/context";
+import { CONTRACT_ID_ALIAS_TYPES } from "@/lib/ledger/instruments";
 import { findAccountByKey, getAccount, getAccounts, listAccounts } from "@/lib/vault/repos/accounts";
 import { countStagedImportBatches, listImportBatches, type VaultImportBatchWithRows } from "@/lib/vault/repos/import-batches";
 import type { JsonValue } from "@/lib/vault/repos/json";
@@ -225,16 +226,32 @@ export function openingDifferences(previous: StagedEvidence | undefined, opening
     // every opening position, and only then the ISIN: two lines of one ISIN held side by side
     // would otherwise be paired with each other's endings.
     const ended = new Map<number, (typeof unmatched)[number] | null>();
-    const take = (index: number, keys: string[]) => {
-      const found = unmatched.findIndex((entry) => keys.some((key) => entry.keys.has(key)));
-      if (found === -1) return;
-      ended.set(index, unmatched[found]);
-      unmatched.splice(found, 1);
-    };
     const opens = opening.positions.map((position) => instrumentKeys(position.instrument));
     const aliasKeys = (keys: Iterable<string>) => [...keys].filter((key) => key.startsWith("alias\u0000"));
     /** The kinds of alias (source and type) among these keys: `alias`, source, type, value. */
     const aliasKinds = (keys: string[]) => new Set(keys.map((key) => key.split("\u0000").slice(1, 3).join("\u0000")));
+    /** The contract ids among these keys, by kind: a broker's exact name for one position. */
+    const contractIds = (keys: Iterable<string>) => {
+      const byKind = new Map<string, Set<string>>();
+      for (const key of aliasKeys(keys)) {
+        const [, source, type] = key.split("\u0000");
+        if (!CONTRACT_ID_ALIAS_TYPES.has(type)) continue;
+        const kind = `${source}\u0000${type}`;
+        byKind.set(kind, (byKind.get(kind) ?? new Set()).add(key));
+      }
+      return byKind;
+    };
+    /** False when both sides give a contract id of one broker and share none: two positions, whatever else they share (a ticker). */
+    const sameContract = (left: Iterable<string>, right: Iterable<string>) => {
+      const theirs = contractIds(right);
+      return [...contractIds(left)].every(([kind, ids]) => !theirs.has(kind) || [...ids].some((id) => theirs.get(kind)!.has(id)));
+    };
+    const take = (index: number, keys: string[]) => {
+      const found = unmatched.findIndex((entry) => keys.some((key) => entry.keys.has(key)) && sameContract(opens[index], entry.keys));
+      if (found === -1) return;
+      ended.set(index, unmatched[found]);
+      unmatched.splice(found, 1);
+    };
     opens.forEach((keys, index) => take(index, aliasKeys(keys)));
     opens.forEach((keys, index) => {
       if (ended.has(index)) return;
