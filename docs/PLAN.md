@@ -93,7 +93,7 @@ an unlocked script, never by an operator alone.
 | WP22 | One security, one instrument across brokers | done |
 | WP23 | Fixes from the re-check of WP20 | done |
 | WP24 | Fixes from the second re-check | done; what stays open is listed in its section |
-| WP25 | Installable app: manifest and icons, no service worker | done; installing from the deployment is still to check |
+| WP25 | Installable app: manifest and icons, no service worker | deployed 2026-12-04; the install itself on each device is still to check |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -1549,8 +1549,11 @@ and the home-screen metadata iOS reads (`docs/ARCHITECTURE.md` "Installable App"
 - Checked locally on a production build: the manifest, the four icons, and the page's link
   and meta tags are served; the manifest and icons are static and skip the proxy. Four unit tests
   cover the manifest, the icons' sizes, and the absence of a service worker.
-- Not checked: installing from the deployment on a desktop, Android, and iOS
-  (`docs/DEPLOYMENT.md` section 5, check 13). That needs the change deployed.
+- Deployed to production on 2026-12-04 at the owner's request, from the command line; the build
+  carried no migration. On production the manifest, the four icons, and the page's link and
+  meta tags are served, health answers, and a page is still `private, no-store`.
+- Not checked: the install itself on a desktop, Android, and iOS (`docs/DEPLOYMENT.md`
+  section 5, check 13). It needs a person with each device.
 - `sharp` is now a development dependency, for `scripts/make-app-icons.ts` only. Next.js
   already installed the same version, so no package was added to the tree.
 
