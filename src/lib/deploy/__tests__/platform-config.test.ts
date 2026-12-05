@@ -15,7 +15,7 @@ import { REQUEST_TRANSACTION_OPTIONS, TRANSACTION_OPTIONS } from "@/lib/market-d
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { SUGGESTION_TIMEOUT_MS } from "@/lib/market-data/providers/anthropic";
 import { MAX_CANDIDATES } from "@/lib/market-data/resolution";
-import { SUGGESTION_MIN_REMAINING_MS, SUGGESTION_RESERVATION_LIMITS } from "@/lib/market-data/suggestions";
+import { SUGGESTION_MIN_REMAINING_MS } from "@/lib/market-data/suggestions";
 
 const ROOT = process.cwd();
 const APP = path.join(ROOT, "src/app");
@@ -73,15 +73,15 @@ const RESOLUTION_TAIL_MS = CHECK_TAIL_MS + 2 * MARKET_TX;
  *   of provider requests and three transactions of 5 + 30 s): 25 + 170 = 195 s; or, on the path
  *   for a usable link, the same check in `checkListing` and its own transaction
  *   (25 + 100 + 65 = 190 s);
- * - the model call: it starts only with 25 s left (by 20 s), after its reservation transaction
- *   (2 + 5 s), and ends by its 20 s timeout, by 47 s; no fetch starts after it, since less than the
- *   reserve is left, so the publication and its fallback follow (47 + 70 = 117 s).
+ * - the model call: it starts only with 25 s left (by 20 s) and ends by its 20 s timeout, by 40 s;
+ *   no fetch starts after it, since less than the reserve is left, so the publication and its
+ *   fallback follow (40 + 70 = 110 s).
  */
 const SUGGEST_LAST_START_MS = LISTING_SUGGEST_BUDGET_MS - LISTING_SUGGEST_RESERVE_MS;
 const SUGGEST_WORST_MS = Math.max(
   SUGGEST_LAST_START_MS + RESOLUTION_TAIL_MS,
   SUGGEST_LAST_START_MS + CHECK_TAIL_MS + CHOICE_TX,
-  LISTING_SUGGEST_BUDGET_MS - SUGGESTION_MIN_REMAINING_MS + SUGGESTION_RESERVATION_LIMITS.maxWait + SUGGESTION_RESERVATION_LIMITS.timeout + SUGGESTION_TIMEOUT_MS + 2 * MARKET_TX
+  LISTING_SUGGEST_BUDGET_MS - SUGGESTION_MIN_REMAINING_MS + SUGGESTION_TIMEOUT_MS + 2 * MARKET_TX
 );
 /** A budgeted run's last provider request starts while more than the reserve is left. */
 const PREPARE_LAST_START_MS = PREPARE_BUDGET_MS - BUDGET_RESERVE_MS;

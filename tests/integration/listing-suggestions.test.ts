@@ -1,7 +1,7 @@
 /**
  * Model-suggested listings against Postgres (docs/PLAN.md WP29 "Tests"): the shared cache (one
  * answer per instrument for every user, asked again when a catalogue fact or the day says so),
- * the platform-wide daily cap, the audit row, what the model request carries (none of the user's
+ * no limit on requests per day, the audit row, what the model request carries (none of the user's
  * canaries, no catalogue id), the suggest route, and resolution's second pass (a passing
  * suggestion is published only over a link that is not usable).
  *
@@ -10,7 +10,7 @@
  * Messages API's documented shape (every other host gets a 404). All values are synthetic.
  */
 import { gunzipSync } from "node:zlib";
-import { MarketDataFetchOutcome, MarketLinkStatus, PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
+import { MarketLinkStatus, PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eachDay } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
@@ -134,7 +134,7 @@ const modelRequests = () => outbound.filter((request) => request.url === ANTHROP
 const savedEnv = { ...env };
 function enableSuggestions(options: { withKey?: boolean } = {}) {
   const key = options.withKey === false ? undefined : "sk-ant-synthetic-test-key-0001";
-  Object.assign(env, { MARKET_DATA_ENABLED: true, MARKET_DATA_ALLOW_NETWORK_IN_TESTS: true, MARKET_DATA_MIN_INTERVAL_MS: 0, ANTHROPIC_API_KEY: key, LISTING_SUGGESTIONS_DAILY_LIMIT: 500 });
+  Object.assign(env, { MARKET_DATA_ENABLED: true, MARKET_DATA_ALLOW_NETWORK_IN_TESTS: true, MARKET_DATA_MIN_INTERVAL_MS: 0, ANTHROPIC_API_KEY: key });
 }
 
 async function reset() {
@@ -237,68 +237,30 @@ describe("the suggestion source", () => {
     expect(calls).toHaveLength(4);
   });
 
-  it("stops at the daily cap, counted from the audit per UTC day", async () => {
-    const [a, b, c] = [await makeInstrument(), await makeInstrument(), await makeInstrument()];
-    const { provider, calls } = fakeProvider(() => okResult([{ symbol: "SYNX.DE" }]));
-    // A request made yesterday does not count.
-    await prisma.marketDataFetch.create({
-      data: { provider: "anthropic", requestKey: "suggest -", url: ANTHROPIC_MESSAGES_URL, outcome: MarketDataFetchOutcome.OK, startedAt: new Date("2024-01-31T23:59:00Z"), durationMs: 1 }
-    });
-    const source = createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 2 });
-    await source.suggest(a.id, undefined);
-    await source.suggest(b.id, undefined);
-    expect(await source.suggest(c.id, undefined)).toEqual({ kind: "unavailable", reason: "daily_limit" });
-    expect(calls).toHaveLength(2);
-    // A cached answer is still served at the cap.
-    expect(await source.suggest(a.id, undefined)).toMatchObject({ kind: "suggested", cached: true });
-    // The next UTC day starts a new count.
-    expect(await createSuggestionSource({ prisma, provider, now: () => new Date("2024-02-02T00:01:00Z"), dailyLimit: 2 }).suggest(c.id, undefined)).toMatchObject({ kind: "suggested" });
-    expect(await createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 0 }).suggest((await makeInstrument()).id, undefined)).toEqual({ kind: "unavailable", reason: "daily_limit" });
-  });
-
-  it("reserves its place under the cap before it calls the model, so concurrent requests one below the limit make exactly one call", async () => {
+  it("sets no limit on requests per day, and writes the audit row after the call", async () => {
     const instruments = [];
-    for (let index = 0; index < 5; index += 1) instruments.push(await makeInstrument());
-    // One request already made today; the limit is two.
-    await prisma.marketDataFetch.create({
-      data: { provider: "anthropic", requestKey: "suggest -", url: ANTHROPIC_MESSAGES_URL, outcome: MarketDataFetchOutcome.OK, startedAt: new Date("2024-02-01T01:00:00Z"), durationMs: 1 }
-    });
-    const calls: unknown[] = [];
-    const provider: ListingSuggestionProvider = {
-      async suggest(facts) {
-        calls.push(facts);
-        // Slow enough that every request has counted before any answer comes back.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        return okResult([{ symbol: "SYNX.DE" }]);
-      }
-    };
-    const answers = await Promise.all(instruments.map((instrument) => createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 2 }).suggest(instrument.id, undefined)));
-    expect(calls).toHaveLength(1);
-    expect(answers.filter((answer) => answer.kind === "suggested")).toHaveLength(1);
-    expect(answers.filter((answer) => answer.kind === "unavailable" && answer.reason === "daily_limit")).toHaveLength(4);
-    // The reservation became the request's audit row: two rows today, the new one with its answer.
-    const rows = await prisma.marketDataFetch.findMany({ where: { provider: "anthropic" }, orderBy: { startedAt: "asc" } });
-    expect(rows).toHaveLength(2);
-    expect(rows[1]).toMatchObject({ outcome: "OK", httpStatus: 200, errorMessage: null });
-    expect(rows[1].report).not.toHaveProperty("pending");
-  });
-
-  it("keeps a reservation counted when its request never records an answer", async () => {
-    const [first, second] = [await makeInstrument(), await makeInstrument()];
+    for (let index = 0; index < 6; index += 1) instruments.push(await makeInstrument());
+    const { provider, calls } = fakeProvider(() => okResult([{ symbol: "SYNX.DE" }]));
+    const source = createSuggestionSource({ prisma, provider, now: () => NOW });
+    const answers = await Promise.all(instruments.map((instrument) => source.suggest(instrument.id, undefined)));
+    expect(answers.every((answer) => answer.kind === "suggested")).toBe(true);
+    expect(calls).toHaveLength(6);
+    const rows = await prisma.marketDataFetch.findMany({ where: { provider: "anthropic" } });
+    expect(rows).toHaveLength(6);
+    for (const row of rows) {
+      expect(row).toMatchObject({ outcome: "OK", httpStatus: 200, errorMessage: null, url: ANTHROPIC_MESSAGES_URL });
+      expect(row.report).not.toHaveProperty("pending");
+    }
+    // A request that never answers leaves no audit row and no cached answer.
     const crashing: ListingSuggestionProvider = {
       async suggest() {
         throw new Error("the process stopped mid-request");
       }
     };
-    await expect(createSuggestionSource({ prisma, provider: crashing, now: () => NOW, dailyLimit: 1 }).suggest(first.id, undefined)).rejects.toThrow("mid-request");
-    const [reserved] = await prisma.marketDataFetch.findMany({ where: { provider: "anthropic" } });
-    expect(reserved).toMatchObject({ requestKey: `suggest ${first.symbol}`, outcome: "NETWORK_ERROR", httpStatus: null, errorMessage: "pending", responseGzip: null });
-    expect(reserved.report).toMatchObject({ purpose: "listing-suggestion", pending: true });
-    // The cap counts it: the next request at a limit of one is refused without a call.
-    const { provider, calls } = fakeProvider(() => okResult([{ symbol: "SYNX.DE" }]));
-    expect(await createSuggestionSource({ prisma, provider, now: () => NOW, dailyLimit: 1 }).suggest(second.id, undefined)).toEqual({ kind: "unavailable", reason: "daily_limit" });
-    expect(calls).toHaveLength(0);
-    expect(await prisma.listingSuggestion.count({ where: { instrumentId: { in: [first.id, second.id] } } })).toBe(0);
+    const unanswered = await makeInstrument();
+    await expect(createSuggestionSource({ prisma, provider: crashing, now: () => NOW }).suggest(unanswered.id, undefined)).rejects.toThrow("mid-request");
+    expect(await prisma.marketDataFetch.count({ where: { provider: "anthropic" } })).toBe(6);
+    expect(await prisma.listingSuggestion.count({ where: { instrumentId: unanswered.id } })).toBe(0);
   });
 
   it("starts a model request only with 25 s left on the budget", async () => {
@@ -454,19 +416,6 @@ describe("POST /api/listings/suggest", () => {
     expect(modelRequests()).toHaveLength(1);
     const link = await prisma.instrumentMarketLink.findUnique({ where: { instrumentId: instrument.id } });
     expect(link?.method).not.toBe("model_suggestion");
-  });
-
-  it("answers UNAVAILABLE daily_limit at the cap, with no model request", async () => {
-    enableSuggestions();
-    Object.assign(env, { LISTING_SUGGESTIONS_DAILY_LIMIT: 0 });
-    const instrument = await makeInstrument();
-    const listing = await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: `SYNX${sequence}.L`, quoteCurrency: "USD" } });
-    await prisma.instrumentMarketLink.create({ data: { instrumentId: instrument.id, marketSymbolId: listing.id, status: MarketLinkStatus.MANUAL, method: "manual", neededFrom: new Date("2024-01-01T00:00:00Z"), candidates: [], checkedAt: new Date("2024-02-01T00:00:00Z") } });
-    const { vault } = await makeHolder("cap@example.test", instrument.id);
-    const { status, json } = await postSuggest(vault, { instrumentToken: instrumentToken(vault, instrument.id) });
-    expect(status).toBe(200);
-    expect(json).toMatchObject({ answer: "UNAVAILABLE", unavailableReason: "daily_limit", published: false, alternatives: [] });
-    expect(modelRequests()).toEqual([]);
   });
 });
 

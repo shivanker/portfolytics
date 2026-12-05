@@ -52,7 +52,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 const H = vi.hoisted(() => {
   const random = (bytes: number) => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
   const secrets = { auth: `auth-${random(32)}`, cron: `cron-${random(24)}`, model: `sk-ant-synthetic-${random(24)}` };
-  const names = ["NODE_ENV", "APP_URL", "AUTH_SECRET", "CRON_SECRET", "SIGNUP_MODE", "MARKET_DATA_ENABLED", "MARKET_DATA_ALLOW_NETWORK_IN_TESTS", "MARKET_DATA_MIN_INTERVAL_MS", "YAHOO_CHART_BASE_URL", "FRANKFURTER_BASE_URL", "OPENFIGI_BASE_URL", "ANALYTICS_DEMO_DATA", "ANTHROPIC_API_KEY", "LISTING_SUGGESTIONS_DAILY_LIMIT"];
+  const names = ["NODE_ENV", "APP_URL", "AUTH_SECRET", "CRON_SECRET", "SIGNUP_MODE", "MARKET_DATA_ENABLED", "MARKET_DATA_ALLOW_NETWORK_IN_TESTS", "MARKET_DATA_MIN_INTERVAL_MS", "YAHOO_CHART_BASE_URL", "FRANKFURTER_BASE_URL", "OPENFIGI_BASE_URL", "ANALYTICS_DEMO_DATA", "ANTHROPIC_API_KEY"];
   const savedEnv = Object.fromEntries(names.map((name) => [name, process.env[name]]));
   Object.assign(process.env, {
     NODE_ENV: "production",
@@ -68,7 +68,6 @@ const H = vi.hoisted(() => {
     OPENFIGI_BASE_URL: "https://openfigi.example.invalid",
     ANTHROPIC_API_KEY: secrets.model
   });
-  delete process.env.LISTING_SUGGESTIONS_DAILY_LIMIT;
   delete process.env.ANALYTICS_DEMO_DATA;
   type Fault = { match: (model: string | undefined, operation: string) => boolean; error: () => unknown };
   type RawClient = { $queryRawUnsafe: (query: string, ...values: unknown[]) => Promise<unknown> };
