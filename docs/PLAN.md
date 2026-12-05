@@ -2082,7 +2082,7 @@ export type LookupListingsResponse = { query: "TICKER" | "ISIN"; alternatives: L
 export type SuggestListingsRequest = { instrumentToken: string };
 export type SuggestListingsResponse = {
   answer: "SUGGESTED" | "NONE" | "UNAVAILABLE";
-  unavailableReason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" | null;
+  unavailableReason: "disabled" | "rate_limited" | "error" | "no_time" | null;
   /** A model candidate that passed the user's check was published to the shared link (WP29 rule). */
   published: boolean;
   row: InstrumentReviewRow;
@@ -2395,9 +2395,8 @@ When the identifier providers give nothing that passes the user's trades, ask Cl
    is unchanged. A rate-limited call is not cached.
 5. **Off unless configured:** with `ANTHROPIC_API_KEY` unset (or `MARKET_DATA_ENABLED` false)
    nothing is sent, `listingSuggestionsEnabled()` is false, the button is hidden, and the route
-   answers 503 `SUGGESTIONS_DISABLED`. A platform-wide daily cap
-   (`LISTING_SUGGESTIONS_DAILY_LIMIT`, default 500 model requests per UTC day, counted from the
-   audit) answers `UNAVAILABLE`, `daily_limit`.
+   answers 503 `SUGGESTIONS_DISABLED`. The app sets no limit on requests per day (the plan's daily
+   cap was built and then removed; see "As built"): the spend limit belongs on the API key.
 
 ### The call
 
@@ -2427,7 +2426,7 @@ export type SuggestedListing = { symbol: string; exchange: string | null; quoteC
 export type SuggestionAnswer =
   | { kind: "suggested"; listings: SuggestedListing[]; cached: boolean }
   | { kind: "none"; cached: boolean } // no answer, or refused
-  | { kind: "unavailable"; reason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" };
+  | { kind: "unavailable"; reason: "disabled" | "rate_limited" | "error" | "no_time" };
 export interface SuggestionSource {
   /** One instrument, from the shared catalogue only; at most one model request; never throws for a provider failure. */
   suggest(instrumentId: string, budget: TimeBudget | undefined): Promise<SuggestionAnswer>;
@@ -2473,7 +2472,7 @@ it and the cache.
   anything recorded), validation drops malformed entries, refusal and truncation and each error
   class; `chooseCandidate` never takes a model-only or lookup-only candidate unverified or as own
   listing; the digest changes with the prompt version and each fact.
-- Postgres: cache reused across two users and refreshed when a fact changes; daily cap; a passing
+- Postgres: cache reused across two users and refreshed when a fact changes; a passing
   suggestion published with method `model_suggestion` over an `UNRESOLVED` link, never over
   `MANUAL`, `NO_MARKET_DATA`, or a usable link; a failing one only offered; audit row content.
 - Guardrails: the privacy test asserts the model request carries no canary of the user's (account
@@ -2496,7 +2495,7 @@ variables, Anthropic key handling), `README.md`, `.env.example`, `AGENTS.md`.
 
 - Prepare and the post-import backfill never ask the model (their budgets are too short); the
   client's automatic requests and the CLI do.
-- Two requests for one instrument at the same moment may both call the model; the cap counts both.
+- Two requests for one instrument at the same moment may both call the model.
 - A suggestion found for a usable link (the user's own check failed) helps that user only.
 - The answer's quality is unmeasured; an evaluation set of synthetic instruments with known
   listings is a later step.
@@ -2524,6 +2523,12 @@ variables, Anthropic key handling), `README.md`, `.env.example`, `AGENTS.md`.
 - The suggest sum is the last start (25 s), a check's two provider requests and FX store, and
   the publication and its fallback transaction, each under a request's limits: 195 s of the
   route's 240 s.
+- The daily cap (`LISTING_SUGGESTIONS_DAILY_LIMIT`, 500 requests per UTC day, with a reservation
+  under an advisory lock) was removed at the maintainer's decision on 2026-12-05, with its
+  setting, its `daily_limit` answer, and the reservation. The cache is the only bound left in the
+  app: one request per instrument and set of facts while its answer is fresh. The audit row is
+  written after the call, so a request that died mid-call leaves none. Set the spend limit on the
+  key in the Anthropic Console.
 
 **Review.** The points of the same review that belong here, all fixed:
 
@@ -2533,6 +2538,7 @@ variables, Anthropic key handling), `README.md`, `.env.example`, `AGENTS.md`.
 - The daily cap counted finished requests, so requests at the same moment could all pass it and a
   request that died was never counted. A request now reserves its place first: under one advisory
   lock it counts the day's audit rows and inserts its own, and completes that row after the call.
+  (The cap was removed later; see "As built".)
 - Resolution looked at its time budget only between instruments, so one admitted instrument could
   run the search, five fetches, the model, and two more fetches past the deadline, and the suggest
   route could outrun its 240 s. It now starts no candidate fetch once the budget is spent. An

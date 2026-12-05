@@ -1125,13 +1125,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   suggestion is only a candidate: it is fetched and cross-checked like any other, and publishes
   only by passing (method `model_suggestion`). Answers are cached for every user in the shared
   `ListingSuggestion` by the digest of the facts and the prompt version: 30 days, a failure one
-  day, a rate limit not at all. Each request is audited as a `MarketDataFetch` (provider
-  `anthropic`), and the count of those per UTC day enforces `LISTING_SUGGESTIONS_DAILY_LIMIT`. A
-  request reserves its place before calling the model: in one short transaction it takes the cap's
-  advisory lock (one fixed key, the only lock that transaction takes), counts today's rows, and
-  below the limit inserts its own audit row, which it completes with the answer after the call. So
-  concurrent requests never pass the count together, and a reservation whose request died stays
-  counted (outcome `NETWORK_ERROR`, `errorMessage` "pending", `report.pending`). A
+  day, a rate limit not at all. Each request that answered or failed is audited as a
+  `MarketDataFetch` (provider `anthropic`), written after the call. The app sets no limit on
+  requests per day: the cache bounds them to one per instrument and set of facts while its answer
+  is fresh, and the spend limit belongs on the API key. A
   model request starts only with 25 s of budget left, so the prepare step and the post-import
   backfill never make one. With `ANTHROPIC_API_KEY` unset nothing is sent
   (`listingSuggestionsEnabled` in `src/lib/listings/flags.ts`).

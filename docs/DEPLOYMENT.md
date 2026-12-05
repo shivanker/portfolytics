@@ -465,7 +465,6 @@ change, so redeploy after changing one [docs: https://vercel.com/docs/environmen
 | `MARKET_DATA_ENABLED` | Production, Preview | `true` | `false` values everything from ledger trade prices (labelled estimates) and sends nothing to providers. |
 | `OPENFIGI_API_KEY` | optional | your OpenFIGI key | Raises OpenFIGI's limits. Sent only as a header. |
 | `ANTHROPIC_API_KEY` | optional, Production only | a key of its own, with a spend limit set in the Anthropic Console | Turns on model-suggested listings. Sensitive. Unset means off: nothing is sent and `POST /api/listings/suggest` answers 503. Sent only as the request's authorisation header; never logged or stored. |
-| `LISTING_SUGGESTIONS_DAILY_LIMIT` | optional | `500` (the default) | Model requests per UTC day across the whole deployment, counted from the fetch audit; each request reserves its audit row before it calls the model, so concurrent requests cannot exceed it, and one that died mid-call stays counted. `0` stops them. |
 | `YAHOO_CHART_BASE_URL`, `YAHOO_USER_AGENT`, `FRANKFURTER_BASE_URL`, `OPENFIGI_BASE_URL`, `MARKET_DATA_MIN_INTERVAL_MS` | leave unset | built-in defaults | Change only to work around a provider problem. |
 
 Do not set `ANALYTICS_DEMO_DATA` (production refuses it) or `NODE_ENV` (Vercel sets it).

@@ -572,9 +572,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/lib/market-data/providers/anthropic.ts` and `suggestions.ts`: model-suggested listings. The
   provider sends Claude Haiku one instrument's shared catalogue facts and checks at most three
   listings it answers; the source caches answers for every user (`ListingSuggestion`, by
-  `suggestionRequestDigest`), audits each request as a `MarketDataFetch`, and enforces the daily
-  cap (a request reserves its audit row under an advisory lock before the model call,
-  `reserveSuggestionRequest`) and the 25 s budget floor. A suggestion is only a candidate that must
+  `suggestionRequestDigest`), audits each request as a `MarketDataFetch`, and enforces the 25 s budget
+  floor; nothing limits requests per day but the cache (the spend limit belongs on the API key). A suggestion is only a candidate that must
   pass the price check, and a failed one never rejects a usable link. `POST /api/listings/suggest`
   (`src/app/api/listings/suggest/route.ts`) drives it for one instrument, and
   `scripts/market-data.ts resolve --suggest` for a user's (refused with `--dry-run`). Off unless

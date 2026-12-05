@@ -153,10 +153,10 @@ candidate: it is fetched and checked against the user's trades like any other, a
 used that does not pass. The request carries one instrument's shared catalogue facts (its name,
 ticker, ISIN, currency, exchange code, asset type, and the catalogue brokers that name it),
 never a user's accounts, amounts, dates, or identity. Answers are cached for every user for 30
-days (a failure for one day), and `LISTING_SUGGESTIONS_DAILY_LIMIT` (default 500) caps model
-requests per UTC day across the deployment. Give the deployment a key of its own with a spend
-limit set in the Anthropic Console; it is sent as a request header only and never logged or
-stored. Leave the key unset to turn the feature off.
+days (a failure for one day), so an instrument is asked about once while its answer is fresh.
+The app itself sets no limit on requests per day: give the deployment a key of its own with a
+spend limit set in the Anthropic Console. The key is sent as a request header only and never
+logged or stored. Leave the key unset to turn the feature off.
 
 ## Checks
 
