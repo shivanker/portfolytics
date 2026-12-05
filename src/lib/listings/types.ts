@@ -89,7 +89,7 @@ export type LookupListingsResponse = { query: "TICKER" | "ISIN"; alternatives: L
 export type SuggestListingsRequest = { instrumentToken: string };
 export type SuggestListingsResponse = {
   answer: "SUGGESTED" | "NONE" | "UNAVAILABLE";
-  unavailableReason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" | null;
+  unavailableReason: "disabled" | "rate_limited" | "error" | "no_time" | null;
   /** A model candidate that passed the user's check was published to the shared link (WP29 rule). */
   published: boolean;
   /**

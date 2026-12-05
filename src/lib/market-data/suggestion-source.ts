@@ -12,7 +12,7 @@ export type SuggestedListing = { symbol: string; exchange: string | null; quoteC
 export type SuggestionAnswer =
   | { kind: "suggested"; listings: SuggestedListing[]; cached: boolean }
   | { kind: "none"; cached: boolean } // no answer, or refused
-  | { kind: "unavailable"; reason: "disabled" | "daily_limit" | "rate_limited" | "error" | "no_time" };
+  | { kind: "unavailable"; reason: "disabled" | "rate_limited" | "error" | "no_time" };
 export interface SuggestionSource {
   /** One instrument, from the shared catalogue only; at most one model request; never throws for a provider failure. */
   suggest(instrumentId: string, budget: TimeBudget | undefined): Promise<SuggestionAnswer>;

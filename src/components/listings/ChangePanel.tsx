@@ -24,7 +24,6 @@ export const MAX_LOOKUP_LENGTH = 40;
 
 const UNAVAILABLE_TEXT: Record<NonNullable<SuggestListingsResponse["unavailableReason"]>, string> = {
   disabled: "Suggestions are switched off for this installation.",
-  daily_limit: "Suggestions have reached today’s limit. Try again tomorrow.",
   rate_limited: "Too many requests just now. Try again in a minute.",
   error: "Suggestions could not be fetched. Try again later.",
   no_time: "There wasn’t time to check the suggestions. Try again."

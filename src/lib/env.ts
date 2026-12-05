@@ -67,8 +67,6 @@ const envSchema = z.object({
    * logged or stored.
    */
   ANTHROPIC_API_KEY: optionalString(z.string().min(1)),
-  /** Model requests per UTC day across the platform, counted from the fetch audit (0 asks none). */
-  LISTING_SUGGESTIONS_DAILY_LIMIT: withDefault(z.coerce.number().pipe(zInteger().min(0)), 500),
 
   /** Development and component tests only: "1" serves synthetic demo data. Refused in production. */
   ANALYTICS_DEMO_DATA: flag("1")
@@ -162,7 +160,6 @@ export const env = envSchema.parse({
   OPENFIGI_API_KEY: process.env.OPENFIGI_API_KEY,
   MARKET_DATA_MIN_INTERVAL_MS: process.env.MARKET_DATA_MIN_INTERVAL_MS,
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
-  LISTING_SUGGESTIONS_DAILY_LIMIT: process.env.LISTING_SUGGESTIONS_DAILY_LIMIT,
   ANALYTICS_DEMO_DATA: process.env.ANALYTICS_DEMO_DATA
 });
 
