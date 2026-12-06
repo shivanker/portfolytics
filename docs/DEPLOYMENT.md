@@ -315,6 +315,7 @@ and the FX store (100 s); "resolution's tail" is the check and the two publicati
 | `POST /api/analytics/recompute` | 120 | a forced rebuild | 5.4 s (18,000 trades over ten years, 20 instruments) |
 | `POST /api/transfers` | 120 | one transaction recording the decisions (5 s wait + 30 s) and the rebuild | not measured; at most 100 decisions of each kind |
 | `POST /api/market-data/prepare` | 245 | one 16 s step's last start at 12 s, resolution's tail (170 s), then the 60 s rebuild allowance: 242 s. A step normally ends within its 16 s | not measured separately |
+| `POST /api/market-data/refresh` | 160 | reading the user's instrument ids, listing choices, and the links they name (a 20 s allowance); the 20 s page-open budget's last start at 16 s; a fallback's per-listing fetch (the incremental request and a full refetch, 32.5 s each) and its transaction (5 s wait + 30 s); then the pending-instrument count, which may decrypt the ledger, and the valuation state (a second 20 s allowance): 156 s. It never rebuilds. A refresh normally ends in a second or two | not measured |
 | `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
 | `GET /api/listings/summary` | 30 | one read of the user's ledger and the listings it names (a 20 s allowance); no provider request | not measured |
 | `POST /api/listings/check` | 195 | the fetch starts within the 30 s listing budget less its 4 s reserve (26 s), then the check (100 s) and the choice transaction (5 s wait + 60 s): 191 s | not measured |
@@ -348,10 +349,26 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
 - **Why 05:00 UTC.** It falls after the previous day's closes on the London and US exchanges
   and the ECB's daily reference rates, and before European mornings.
 - **One run a day is enough.** The run prunes old fetch bodies, deletes expired session rows,
-  fills missing FX days, and fetches due listings, stalest first. Providers are paced at least
-  1.5 s apart (`MARKET_DATA_MIN_INTERVAL_MS`), so the run's budget was raised from 45 s to
-  210 s: about 135 listings per run, where 45 s covered about 20. A run that hits the budget
-  reports `budgetExhausted`, and what it did not reach stays due for the next run.
+  fills missing FX days, and fetches due listings, stalest first, one request per listing (the
+  full per-listing fetch: splits, revised history, currency). Requests to the price provider go
+  one at a time, at least `MARKET_DATA_MIN_INTERVAL_MS` apart: 250 ms by default since WP30
+  (1.5 s before). With about 1.25 s allowed for each request's own time and its transaction, the
+  210 s budget covers at least 135 listings a run; at the measured request times it covers
+  several hundred. A run that hits the budget reports `budgetExhausted`, and what it did not
+  reach stays due for the next run.
+- **The pacing can still be changed without a deploy of code:** set `MARKET_DATA_MIN_INTERVAL_MS`
+  (milliseconds, a whole number, 0 or more) in the project's environment variables and redeploy.
+  The value applies per function instance, so two instances at once can each send at that pace.
+  The 250 ms default rests on twelve unpaced chart requests in a row from the development host,
+  all answered in about 0.08 s each; the provider publishes no limit, and how it treats
+  Vercel's shared addresses is not verified. If the cron or a page reports `rateLimited`, set it
+  back to `1500`.
+- **Opening a page tops up prices too (WP30).** When a signed-in user opens an analytics page,
+  `POST /api/market-data/refresh` adds the newest finished sessions' closes for the listings that
+  user's valuation uses, twenty listings per request, and fills FX; a listing is asked for at
+  most once an hour by anyone (`TOP_UP_MIN_GAP_MS`). The cron still makes its full per-listing
+  fetch of every listing each day: the top-up only appends and never replaces it
+  (docs/ARCHITECTURE.md "Price Top-Up on Open").
   Instruments new to a user are not left to the cron: their listings and history are found in
   that user's request after an import (`POST /api/market-data/prepare`).
 - **What a missed run costs.** That day's closes and FX rates arrive with the next run, which
@@ -465,7 +482,7 @@ change, so redeploy after changing one [docs: https://vercel.com/docs/environmen
 | `MARKET_DATA_ENABLED` | Production, Preview | `true` | `false` values everything from ledger trade prices (labelled estimates) and sends nothing to providers. |
 | `OPENFIGI_API_KEY` | optional | your OpenFIGI key | Raises OpenFIGI's limits. Sent only as a header. |
 | `ANTHROPIC_API_KEY` | optional, Production only | a key of its own, with a spend limit set in the Anthropic Console | Turns on model-suggested listings. Sensitive. Unset means off: nothing is sent and `POST /api/listings/suggest` answers 503. Sent only as the request's authorisation header; never logged or stored. |
-| `YAHOO_CHART_BASE_URL`, `YAHOO_USER_AGENT`, `FRANKFURTER_BASE_URL`, `OPENFIGI_BASE_URL`, `MARKET_DATA_MIN_INTERVAL_MS` | leave unset | built-in defaults | Change only to work around a provider problem. |
+| `YAHOO_CHART_BASE_URL`, `YAHOO_USER_AGENT`, `FRANKFURTER_BASE_URL`, `OPENFIGI_BASE_URL`, `MARKET_DATA_MIN_INTERVAL_MS` | leave unset | built-in defaults | Change only to work around a provider problem. `MARKET_DATA_MIN_INTERVAL_MS` defaults to 250; `1500` restores the pace before WP30 ("The daily cron"). |
 
 Do not set `ANALYTICS_DEMO_DATA` (production refuses it) or `NODE_ENV` (Vercel sets it).
 
@@ -569,6 +586,11 @@ in as the canary user.
    - After the scheduled hour the next day, the Cron Jobs tab shows a successful run. Hobby
      keeps runtime logs for only 1 hour [docs: https://vercel.com/docs/logs/runtime], so read
      the run's log line (`market_data.cron_run`) within the hour, or rely on the status data.
+   - Open Overview signed in the next morning after the cron, then again after the London or
+     New York close: the evidence strip reads "Prices at <date> · updating" for a moment and then
+     shows the newer date. The log line `market_data.open_refresh` gives `requestCount`,
+     `appendedCount`, `fallbackCount`, `rateLimited`, and `durationMs`. A `rateLimited` true here
+     first means setting `MARKET_DATA_MIN_INTERVAL_MS=1500` ("The daily cron").
    - **If Yahoo refuses** (`failures` above 0 with `listingsFetched` 0, `rateLimited` true, or
      listings turning `FAILING` in `npx tsx scripts/market-data.ts status`): set
      `MARKET_DATA_ENABLED=false` and redeploy. Valuation then uses the ledger's trade prices,
@@ -659,7 +681,8 @@ Configure the one rule for the routes that cost a password derivation without a 
 - Key: IP. Window: 60 s. Limit: 10 requests. Then: deny with 429.
 
 The heavy signed-in routes (`GET /api/export`, `POST /api/analytics/recompute`,
-`POST /api/imports/preview`, `POST /api/market-data/prepare`) get no platform limit on Hobby:
+`POST /api/imports/preview`, `POST /api/market-data/prepare`, `POST /api/market-data/refresh`)
+get no platform limit on Hobby:
 the single rule is better spent on unauthenticated routes. They require a signed-in session,
 and with sign-up `closed` only users you created can call them. Before opening sign-up, or on
 Pro (more rules), add a second rule:
@@ -668,7 +691,9 @@ Pro (more rules), add a second rule:
 - Key: IP. Window: 60 s. Limit: 30 requests.
 
 The import form calls `prepare` at most about every 16 s while it works (sooner when a step
-finishes early), so 30 a minute leaves room.
+finishes early), so 30 a minute leaves room. An analytics page calls `refresh` at most once per
+tab every 10 minutes (and `prepare` up to four times after it while instruments have no
+listing); whatever the calls, a listing is asked of the provider at most once an hour.
 
 The listing routes (`/api/listings/`, WP28) let a signed-in user make price-provider requests on
 demand: a check, a choice, and a lookup each fetch up to a few listings within a 30 s budget.
@@ -910,3 +935,8 @@ limit. **[first deploy]**: watch for out-of-memory failures. If they appear, low
     `connect_timeout=15` (section 3).
 11. The cron runs once a day in its hour and its run completes within the budget (check 8,
     section 9).
+12. Yahoo's multi-listing request (`/v7/finance/spark`) answers from Vercel's addresses at the
+    250 ms pace without 429s, and the page-open refresh ends in a few seconds there (open an
+    analytics page and read the `market_data.open_refresh` line: `requestCount`, `durationMs`,
+    `rateLimited`). How the request answers while a session is open is also unverified
+    (docs/PLAN.md "WP30", "Known limits").

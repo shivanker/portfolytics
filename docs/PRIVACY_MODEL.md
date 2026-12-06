@@ -146,6 +146,13 @@ listing suggestions (`ListingSuggestion`), and the audit of market-data fetches.
   listing and 1 January of the year it is needed from, with no user id and no instrument), so the
   daily refresh keeps the listing fresh without reading a private row. Checking a listing stores
   its closes as shared reference data, as resolution does, and writes no choice.
+- The page-open price refresh (WP30) reads the user's instrument ids and listing choices through
+  the ledger loader in the user's request and passes only shared listing ids on; from there it
+  reads and writes shared reference data only (an integration test runs it through a recording
+  client and fails on any private table). Which listings were topped up, and when, is shared:
+  `MarketSymbol.lastTopUpAt` and the fetch audit name listings, never a user. A listing held by
+  one user only does show in that audit as asked for at a time that user opened a page, as a
+  listing a user alone resolved or chose already does through its chart fetches.
 - A model suggestion (WP29) is built from one instrument's shared catalogue facts only, and
   cached once per instrument for every user (`ListingSuggestion`); the answer is shape-checked
   and becomes at most a candidate that must pass a price check, never a link by itself.
@@ -349,7 +356,11 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
 4. Outbound requests carry tickers, FIGI or ISIN identifiers, currency codes, and date
    ranges only, and a ticker or identifier only of its shape (`src/lib/ledger/identifiers.ts`):
    a format holds out a row whose symbol, ISIN, or name is not, and resolution requests nothing
-   else. The requests are Yahoo's chart (a ticker and a date range), Yahoo's search (an ISIN
+   else. The requests are Yahoo's chart (a ticker and a date range), Yahoo's recent sessions
+   (WP30: `/v7/finance/spark` with up to twenty tickers, a fixed five-day range and daily
+   interval, the chart's fixed headers, following no redirect; made when a signed-in user opens
+   an analytics page, in their request, for the listings their valuation uses and the
+   benchmarks; the same class as the chart request, tickers only), Yahoo's search (an ISIN
    whose check digit agrees, fixed flags, and fixed headers, following no redirect; made only by
    resolution, in the resolving user's request), OpenFIGI's mapping (a FIGI or an ISIN), and
    Frankfurter's rates (currency codes and a date range). A signed-in user's listing check and
@@ -420,6 +431,11 @@ These are part of the design, not optional coverage:
   plaintext column on a real row and expects the repository read to fail. A listing choice's
   instrument index moved to another instrument, and its payload moved to another row, fail the
   read too.
+- **Recent-sessions requests.** The page-open refresh runs through a recording client after the
+  route's loader reads and touches shared tables only; its request carries exactly the tickers,
+  the range, and the interval, with fixed headers and no body; its audit row holds no user id,
+  email, account, instrument id, trade date, price, quantity, or amount
+  (`tests/integration/market-data-privacy.test.ts`). The log canary drives the route.
 - **Model requests.** The suggestion provider's request carries no canary of the user's (account
   names, amounts, dates, email) and no catalogue id, and the log canary drives the suggestion
   route with the key set and unset.

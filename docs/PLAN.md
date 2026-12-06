@@ -98,6 +98,7 @@ an unlocked script, never by an operator alone.
 | WP27 | The valuation updates by itself when an analytics page opens on an out-of-date build | done 2026-12-04 |
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
+| WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -2625,6 +2626,167 @@ DEPLOYMENT, and AGENTS text.
 **Integration order:** A, then B (rebased on A), then D (on B), then C (on D), then the handed
 text, then the whole verification (`typecheck`, `test`, `lint`, the integration suite, `build`)
 and this plan's status table. A review by a separate model reads the merged result before deploy.
+
+## WP30: opening a page brings prices up to date (built 2026-12-06, not deployed)
+
+The owner asked (2026-12-06) that opening the app show the newest finished-session closes
+without waiting for the next morning's cron. WP27 made a page rebuild a stale valuation from
+stored prices; nothing fetched prices on open, so a page opened after the London or New York
+close still showed the day before until 05:00 UTC.
+
+### Decisions (the owner's)
+
+1. **Refresh on open.** An analytics page fetches the newest finished-session closes for the
+   listings the user's valuation uses, fills FX, and rebuilds the valuation if that made it
+   stale. Stored figures show at once; the page refreshes in place when done.
+2. **Fast.** The provider's multi-symbol request, and a lower pace between requests.
+3. **No "last updated" label.** The evidence strip reads "Prices at <date> · updating" while the
+   refresh runs, then shows the new date.
+4. **The daily cron keeps its full per-listing fetch.**
+
+### Plan
+
+**The request.** Yahoo's `GET /v7/finance/spark?symbols=A,B,…&range=5d&interval=1d`
+(`fetchRecentSessions` in `providers/yahoo.ts`). Probed from the development host on 2026-12-06
+(a Sunday) with well-known public tickers: each symbol's entry is a chart result with the full
+chart metadata (currency, exchange time zone, the current regular trading period, the
+regular-market price and time, `priceHint`) and its last five daily closes; v8's spark has no
+metadata, so v7 it is. 20 symbols answered (24 KB); 30 and 60 answered 400 ("Number of symbols
+needs to be less than or equal to 20"); an unknown symbol is left out of the answer; all unknown
+answers 404 with `"code": "Not Found"`. So: chunks of at most 20 (`SPARK_MAX_SYMBOLS`, the
+adapter refuses to send more), a symbol missing from the answer is "no answer for this listing",
+and "Not Found" is every symbol missing. Each entry is read by the chart parser's own rules
+(`interpretChartResult`, shared with `parseYahooChart`, whose output is unchanged): dates in the
+exchange's zone, `cleanClose`, the settled-quote fill, and no bar for a session until
+`SESSION_SETTLE_MS` (20 minutes) after its end. A `User-Agent` other than the configured default
+was answered 429 in the probe; the default is used.
+
+**Append only, and how each case is decided.** `decideTopUp` accepts a listing's answer only to
+add closes for sessions after its newest stored close (`historyTo`). Anything it cannot
+establish falls back to the cron's per-listing fetch for that listing (`fetchListingsNow`: the
+incremental chart fetch, which refetches the whole history when the overlap moved, stores splits,
+and handles a currency change). The rules, in order:
+
+| Case | Decided by | Outcome |
+|---|---|---|
+| Listing absent from the answer, request failed (not a 429), or symbol not ticker-shaped | the answer itself | fallback (`not_in_answer`, `batch_failed`, `not_ticker_shaped`) |
+| No regular session end in the metadata | `meta.currentTradingPeriod.regular.end` missing | fallback (`session_unknown`): a finished, settled session cannot be told |
+| Currency changed | `meta.currency` (raw, shape-checked) differs from `providerCurrencyRaw`, including one appearing or disappearing | fallback (`currency_differs`) |
+| Exchange changed | `meta.exchangeTimezoneName` differs from the stored zone | fallback (`timezone_differs`) |
+| No overlap | no bar on `historyTo` | fallback (`no_overlap`) |
+| Overlap gap | a bar on or before `historyTo` whose day is not stored | fallback (`overlap_gap`) |
+| Split or revision | any overlapping close not exactly equal (as decimals) to the stored close. Yahoo adjusts earlier closes for a split, so a split after `historyTo` shows here; so does a revision or another precision | fallback (`overlap_mismatch`) |
+| Missing close | a session after `historyTo` with a null close that is not the open session | fallback (`missing_close`) |
+| Unfinished or unsettled session | the parser drops its bar (now before end + 20 min) and names it `openSession` | not stored; earlier settled sessions are still appended |
+| Odd date | a new bar after the session the metadata names, or on the open session | fallback (`unexpected_date`) |
+| Suspect move | a new close 1.2 times the one before it or more, or that much less (`SUSPECT_MOVE_RATIO`) | fallback (`suspect_move`): a split not yet adjusted, or a pence slip |
+| Nothing new | no bar after `historyTo` | current |
+| Otherwise | | append the new closes; with an exactly matching overlap no split falls after them, so they are as traded |
+
+The append runs in one transaction with the answer's audit row: it locks the listings it writes,
+leaves alone one whose `historyTo`, currency, or zone another writer changed since it was read
+("superseded"), inserts with `skipDuplicates`, and moves `historyTo` and `lastChangedAt` (so
+valuations go stale). `lastFetchedAt` stays the full fetch's, so the cron still refetches the
+listing in full the next morning and corrects anything the top-up could not see.
+
+**Scope.** The usable shared links of the instruments in the user's ledger, the stored listings
+of the user's listing choices, and every benchmark (`openRefreshScope`). The instrument ids are
+read from the transactions' blind index (`loadLedgerInstrumentIds`), so the route decrypts one
+row per instrument rather than the ledger. Only tickers and the fixed range leave the host.
+
+**The minimum gap.** One named constant, `TOP_UP_MIN_GAP_MS` (one hour), read in one place
+(`topUpListings`), kept on the shared listing row (`MarketSymbol.lastTopUpAt`, one additive
+nullable column). Each chunk's listings are claimed with one conditional `UPDATE … RETURNING`
+just before its request: claimed only if neither a top-up nor any fetch (`lastFetchedAt`: the
+cron, a prepare step) touched it within the gap. Two tabs or users at once claim disjoint sets.
+A separate column, not `lastFetchedAt`, because the cron skips listings fetched in the last six
+hours and must still make its full fetch. The cheap skip (`noSessionSince`): a listing already
+holding today's close in its exchange's zone, or the last weekday's at a weekend (except
+`CRYPTOCURRENCY`), is not claimed. Listings disabled, backing off, or without history (a
+backfill, prepare's job) are skipped too.
+
+**FX.** After the listings, `refreshFx` runs unless a successful FX request was checked within
+the gap (`fxDue`, from the latest Frankfurter audit row's `checkedAt`).
+
+**One flow on open.** `AutoValuationUpdates` (the analytics shell) owns the order: price refresh
+first (once per page load, at most once per tab every 10 minutes), then, if the answer counts
+pending instruments, up to four prepare steps within 90 s, then one unforced rebuild if stale. The
+rebuild stays with the existing consumer hooks (`UpdatingNotice`, the not-built state), which
+now wait until the price phase settles; so WP27's rules hold (none after FAILED, none for an
+empty ledger) and there is one build, not one per phase. A refresh answer of `valuationStale`
+starts that rebuild on a page that opened CURRENT. A prepare step that built refreshes the page
+and no rebuild follows. A failed refresh shows no banner; Update now stays the manual path.
+
+**Pacing.** `MARKET_DATA_MIN_INTERVAL_MS` from 1,500 to 250 ms: twelve unpaced chart requests in
+a row from the development host all answered, about 0.08 s each, and the top-up's requests carry
+twenty listings each. The cron's budget comment and `platform-config.test.ts` now count 250 ms
+plus a 1.25 s allowance for each request's own time and transaction (at least 135 listings a run;
+several hundred at measured speeds); prepare's identifier pass is about 10.5 s of its 12 s. The
+deployed environment can still override it (`MARKET_DATA_MIN_INTERVAL_MS`, read at start;
+`1500` restores the old pace).
+
+**Quotes for WP31.** Each entry's latest traded price is parsed separately (`parseProviderQuote`
+→ `ProviderQuote`: the literal `regularMarketPrice` text, `priceHint`, the shape-checked
+currency, `quotedAt`, the session end, the exchange zone) and returned in `TopUpReport.quotes`
+with its answer's fetch audit id and fetch time. Nothing stores it.
+
+**Route.** `POST /api/market-data/refresh`, `maxDuration` 160: the scope reads (20 s allowance),
+the 20 s budget's last start at 16 s, a fallback's two chart requests (32.5 s each) and its
+transaction (35 s), and the pending count and valuation state (20 s): 156 s. It never rebuilds.
+
+### Tests
+
+- Unit: the spark adapter (URL, headers, refusals, parsing, quotes, the open session before and
+  after settling, null closes, missing, unrequested, duplicate, and mismatched entries, "Not
+  Found", every error mapping), every `decideTopUp` rule, and `noSessionSince`.
+- Postgres (`tests/integration/market-data-top-up.test.ts`, the real adapter over a synthetic
+  exchange): one request appends and touches no stored close, with its audit row, `historyTo`,
+  `lastChangedAt`, the untouched `lastFetchedAt`, and the quotes; chunks of 20; an unfinished or
+  unsettled session not stored; the gap (no request within it, whoever fetched; two callers at
+  once claim once; the weekend skip); a revised close, a split, a currency change, and a missing
+  listing each fall back to the chart fetch, which stores the split and un-adjusted closes; a 429
+  stops the run with nothing written and keeps the claim; FX once per gap; and a user's scope
+  (links, choices, benchmarks) topped up, the valuation stale, and the rebuild pricing the new
+  session.
+- Privacy (`market-data-privacy.test.ts`): after the route's loader reads, the top-up touches
+  shared tables only; the request carries the tickers, range, and interval only; the audit row
+  holds nothing user-derived. The log canary drives the route signed in and under every forced
+  failure.
+- Components (`price-refresh.test.tsx`): the strip's "updating" text; one refresh and no build
+  when current; one unforced rebuild after a stale answer, with the page refreshed; a stale page
+  waiting for the refresh; failures quiet; the throttle; nothing on demo data; none after FAILED;
+  the prepare loop to a build, to its step bound, and stopping on a failed step.
+- `platform-config.test.ts`: the route's worst case, the pacing, and the open budget.
+
+### As built
+
+- A rate-limited multi-listing request stops the run: its listings keep their claims for the
+  hour (a back-off), every other claim whose request did not start is released, and nothing falls
+  back. The route then answers `PARTIAL`.
+- A rejected (fallback) listing whose per-listing fetch does not start in the budget is released
+  and stays due for the next open or the cron.
+- The route counts pending instruments only when a cheap look at the links says some may be due
+  (`mayHavePendingInstruments`); the full count decrypts the ledger's instrument facts.
+- The client throttle (10 minutes) and the shared gap (one hour) are separate: the throttle keeps
+  a tab from posting on every navigation; the gap decides what reaches the provider.
+- The log line is `market_data.open_refresh` (counts, `rateLimited`, `durationMs`), or
+  `market_data.open_refresh_failed` with `safeError`.
+
+### Known limits
+
+- **Unverified:** how the spark answer behaves while a session is open (the probe ran on a
+  Sunday); the parser's settle rule and `openSession` cover it the way they cover the chart, but
+  the live shape is not seen. Whether Yahoo answers it, and the 250 ms pace, from Vercel's shared
+  addresses without 429s. The route's duration on the platform. All three are first-deploy checks
+  (docs/DEPLOYMENT.md "Facts in this runbook that the first deployment must confirm", 12).
+- Holidays are not known: on an exchange holiday a listing is asked for and found current.
+- A listing in scope but not yet linked (prepare's job) or without history is not topped up.
+- A failed (non-429) request falls every listing in it back to per-listing fetches, bounded by
+  the budget; on a bad day most of a large portfolio waits for the cron.
+- The rebuild after the refresh is one more request from the page (WP27's), not part of the
+  refresh; a tab closed between the two leaves the valuation stale for the next open.
+- The suspect-move ratio (1.2) sends a genuine one-day move of 20% to the per-listing fetch,
+  which then stores it: slower, not wrong.
 
 ## Later: identity questions, saved account profiles, model extraction (sketch)
 

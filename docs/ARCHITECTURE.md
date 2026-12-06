@@ -849,8 +849,9 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   unverified link whose retry day has come, or a resolved one carrying a retry day), it resolves
   those links against the user's trades and backfills listings that still need their history; otherwise it makes no
   request. Both run under a time budget (`src/lib/market-data/budget.ts`, 210 s and 10 s, each
-  with a 4 s reserve; the cron's 210 s lets one daily run refresh about 135 listings at the
-  providers' 1.5 s pace, inside the route's 300 s platform limit) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
+  with a 4 s reserve; the cron's 210 s lets one daily run refresh at least 135 listings, one at a
+  time at least `MARKET_DATA_MIN_INTERVAL_MS` (250 ms by default) apart and allowing about 1.25 s
+  for each request and its transaction, inside the route's 300 s platform limit) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
   run checks before each instrument resolution, each of its candidate fetches, the FX pass, and
   each listing fetch, stops cleanly when the budget is spent, and reports `budgetExhausted` with
   the deferred counts; what did not start stays due. A unit already started is never interrupted,
@@ -887,6 +888,16 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   form calls it after a commit, showing progress, until it is done. A listing that keeps failing
   backs off and stops counting, so the loop ends; a rate limit, or an FX fill this call made that
   failed or came back incomplete, answers DONE for now.
+- **Page-open price refresh (WP30).** `POST /api/market-data/refresh` (signed in) reads the
+  session user's instrument ids and listing choices through the ledger loader, turns them into
+  shared listing ids (`openRefreshScope`), and runs `refreshOnOpen`: the price top-up of those
+  listings and the FX fill under a 20 s budget (`OPEN_REFRESH_BUDGET_MS`, 4 s reserve) and a
+  request's transaction limits; see "Price Top-Up on Open". It answers `{ status: "DISABLED" |
+  "COMPLETE" | "PARTIAL", listingsUpdated, instrumentsPending, valuationStale }` and never
+  rebuilds: `valuationStale` (the stored build no longer matches its inputs) tells the page to
+  ask for one unforced rebuild, and `instrumentsPending` (counted only when a cheap look at the
+  links says some may be due) tells it to drive `prepare`. A rate limit or a spent budget answers
+  `PARTIAL` with 200; an error answers 500 without details and the page shows nothing.
 - **Valuation** (`src/lib/valuation/jobs.ts`). `rebuildAfterLedgerChange` runs after an import
   commit (backfill first, with the user's facts, so the build can use new closes, then the
   rebuild) and after a rollback (rebuild only). It never throws: the ledger change already
@@ -908,7 +919,16 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   (the trust strip shows FAILED).
 
   The cron cannot rebuild anyone's valuation (it holds no user's key), so the browser starts
-  the rebuild: an analytics page that opens on a STALE valuation, or on NOT_BUILT while the
+  the rebuild. Since WP30 a page first refreshes prices: `AutoValuationUpdates` (in the
+  analytics shell) posts `POST /api/market-data/refresh` once per page load and at most once per
+  tab every 10 minutes (`PRICE_REFRESH_THROTTLE_MS`, `sessionStorage`), drives up to four
+  `prepare` steps within 90 s when instruments are pending (a step that builds refreshes the
+  page), and only then lets the rebuild start; while either runs, the evidence strip reads
+  "Prices at <date> · updating". The rebuild below waits for that, so a page makes one build,
+  with the new closes. An answer saying the valuation is now stale starts the unforced rebuild
+  on a page that opened CURRENT too (outside the two-minute throttle, since the refresh's own
+  throttle bounds it). A failed refresh shows nothing and the page goes on as if prices had not
+  changed. Then an analytics page that opens on a STALE valuation, or on NOT_BUILT while the
   ledger has transactions, renders the stored figures at once and sends the unforced request
   from the client (`useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`),
   says in its notice that newer prices and ledger activity are being included and which date
@@ -1311,6 +1331,56 @@ Daily closes, split events, and FX rates are shared reference data with no user 
 - `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run | --suggest]`
   (`--suggest` with `--dry-run` is refused: a model request writes its audit row and the shared
   cache), `refresh [--full]`, `link`, `no-market-data`, `prune`.
+
+### Price Top-Up on Open
+
+WP30 (`src/lib/market-data/top-up.ts`, `docs/PLAN.md` "WP30"). Opening an analytics page brings
+the closes of the listings the user's valuation uses up to the newest finished session without
+waiting for the next cron, cheaply enough to do on every open.
+
+- **Scope.** The usable shared links (`RESOLVED`, `RESOLVED_UNVERIFIED`, `MANUAL`) of the
+  instruments in the user's ledger, the stored listings of the user's own listing choices, and
+  every benchmark (`openRefreshScope`). The instrument ids come from the transactions' blind
+  index (`loadLedgerInstrumentIds`: one decrypt per instrument, each checked against its index).
+  From there on everything read or written is shared reference data.
+- **One request per twenty listings.** Yahoo's `/v7/finance/spark?symbols=A,B&range=5d&interval=1d`
+  (`fetchRecentSessions` in `providers/yahoo.ts`) answers each symbol's last five daily sessions
+  with the chart's metadata (currency, exchange time zone, the current regular session).
+  More than 20 symbols is refused by the provider (400), so the adapter refuses to send more
+  (`SPARK_MAX_SYMBOLS`); a symbol it does not know is left out of the answer, and "Not Found"
+  (none known) is read as every symbol missing. Each entry is read by the chart's own rules
+  (`interpretChartResult`): exchange-zone dates, cleaned closes, and no bar for a session until
+  `SESSION_SETTLE_MS` (20 minutes) after its end. Same headers, no redirect, a 1 MiB cap.
+- **Append only.** A listing's answer is accepted only to add closes after its newest stored one
+  (`historyTo`), checked by `decideTopUp`; a stored close is never rewritten. Every case it
+  cannot establish goes to the cron's full per-listing fetch for that listing
+  (`fetchListingsNow`, which handles splits, revised history, and currency), in this order: not
+  in the answer (or not ticker-shaped, or the whole request failed); no regular session end
+  named; a currency or exchange time zone other than the stored one; no bar on `historyTo`; an
+  overlapping day not stored; an overlapping close not exactly equal to the stored close (a split
+  after it, a revision, another precision); a session after `historyTo` with no close other than
+  the open one; a bar dated after the named session, or the open session's; a close 1.2 times
+  the one before it or more, or that much less (`SUSPECT_MOVE_RATIO`: an unadjusted split or a
+  pence slip). With no split possible after an exactly matching overlap, the new closes are as
+  traded. The appended rows name the request's fetch audit row (`MarketDataFetch`, request key
+  `spark A,B,…`, report `purpose: "recent-sessions"` with each symbol's outcome), and the listing's
+  `historyTo` and `lastChangedAt` move, so valuations that use it go stale. `lastFetchedAt` is
+  left to the full fetch, so the cron still refetches the listing next morning.
+- **The gap and the skip.** `MarketSymbol.lastTopUpAt` holds the shared minimum gap
+  (`TOP_UP_MIN_GAP_MS`, one hour, the one constant every caller reads). A listing is claimed by
+  one conditional update just before its request, and only when neither a top-up nor any fetch
+  (the cron's, a prepare step's) touched it within the gap, so two tabs or two users holding it
+  make one request. A listing that already holds today's close in its exchange's zone, or the
+  last weekday's at a weekend (except types that trade daily, `CRYPTOCURRENCY`), is not claimed
+  (`noSessionSince`); nor is one disabled, backing off, or without history (a backfill is
+  prepare's). Claims whose request did not start (a spent budget, a 429) are released; the
+  listings of a refused request keep theirs for the hour.
+- **FX.** After the listings, `refreshFx` runs when no successful FX request was checked within
+  the gap (`fxDue`).
+- **Quotes.** Each answer's latest traded price per listing comes back typed (`ProviderQuote`:
+  the literal `regularMarketPrice` text, `priceHint`, the shape-checked currency, the quote time,
+  the session end, the exchange zone), with the answer's fetch audit id and time
+  (`TopUpReport.quotes`). Nothing stores it; live prices (WP31) build on it.
 
 ### Listing Choices
 

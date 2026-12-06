@@ -63,7 +63,9 @@ deployment, backups, secret rotation, and rollback. In short:
   connection only to a database it can identify: production only when the database is
   `PRODUCTION_DATABASE_HOST`, and a preview never on the production database.
 - The application connects through Neon's pooled connection.
-- A cron calls `/api/cron/market-data` once a day.
+- A cron calls `/api/cron/market-data` once a day; opening an analytics page also tops up the
+  newest closes of that user's listings (at most once an hour per listing) and rebuilds the
+  valuation if they changed it.
 - A production server refuses to start while a secret is missing or still a placeholder.
 
 ## Importing statements
@@ -144,6 +146,13 @@ The market-data cron route can be exercised locally with
 refreshes shared market data only, and deletes expired session rows. Finding a new instrument's listing needs a user's trades, so
 it happens in that user's request after an import (the import form drives
 `POST /api/market-data/prepare`), or with `npx tsx scripts/market-data.ts resolve --user <email>`.
+Opening an analytics page signed in posts `POST /api/market-data/refresh`, which appends the
+closes of sessions finished since each listing's stored history (twenty listings per provider
+request, never rewriting a stored close), fills FX, and drives `prepare` when instruments still
+have no listing; the evidence strip reads "Prices at <date> · updating" meanwhile. A tab sends it
+at most every 10 minutes and a listing is asked for at most once an hour, so to see it again
+locally, use a new tab after an hour or clear `MarketSymbol.lastTopUpAt` in the development
+database.
 
 Model-suggested listings are optional and off by default. With `ANTHROPIC_API_KEY` set (and
 `MARKET_DATA_ENABLED=true`), an instrument whose providers give no listing that passes the

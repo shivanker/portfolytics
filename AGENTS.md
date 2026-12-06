@@ -258,7 +258,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   analytics, and market-data callers read a user's private rows (accounts, transactions,
   broker evidence, reconciliation, classification overrides, fingerprint aggregates). Every
   function takes the request's `VaultContext`; money and quantities come back as the project's
-  `Decimal`. See `docs/ARCHITECTURE.md` "Ledger Loader".
+  `Decimal`. `loadLedgerInstrumentIds` gives the instruments of the user's ledger from the
+  transactions' blind index (one decrypt per instrument, checked against its index), for the
+  page-open price refresh. See `docs/ARCHITECTURE.md` "Ledger Loader".
 - `src/lib/ledger/instrument-facts.ts`: one user's instrument facts for symbol resolution,
   through the loader.
 - `src/lib/ledger/ingestion.ts`: canonical transaction classification and import commit;
@@ -538,6 +540,18 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   (`platform-config.test.ts` adds them up); only the cron and the command line keep
   `TRANSACTION_OPTIONS`. A budgeted run's first instrument, cut short, is recorded as an
   incomplete comparison; a later one is left due.
+- The page-open price top-up (WP30, `docs/ARCHITECTURE.md` "Price Top-Up on Open"):
+  `src/lib/market-data/top-up.ts` has `openRefreshScope` (a user's listing ids from their
+  instrument ids and choices: usable links, chosen listings, benchmarks), `topUpListings` (claim
+  each listing against the shared gap `TOP_UP_MIN_GAP_MS` on `MarketSymbol.lastTopUpAt`, ask
+  twenty at a time, append, fall back to `fetchListingsNow` in `refresh.ts`, then FX when
+  `fxDue`), the pure rule `decideTopUp` (append only after `historyTo`, exact overlap, every
+  other case a `FallbackReason`), `noSessionSince` (the cheap skip), and the quotes it returns
+  unstored (`QuoteBatch`). The request is `fetchRecentSessions` in `providers/yahoo.ts`
+  (`/v7/finance/spark`, `parseYahooSpark`, `SPARK_MAX_SYMBOLS` 20; each entry read by the chart's
+  `interpretChartResult`; `parseProviderQuote` gives the `ProviderQuote` of `providers/types.ts`).
+  `refreshOnOpen` and `mayHavePendingInstruments` are in `jobs.ts` (`OPEN_REFRESH_BUDGET_MS`),
+  behind `POST /api/market-data/refresh` (`src/app/api/market-data/refresh/route.ts`).
 - Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
   instrument, which wins over the shared link for that user and never writes it.
   `src/lib/listings/types.ts` is the review's DTOs (exactly the plan's text); `review.ts` builds the
@@ -649,13 +663,17 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `request.ts` the per-request memoisation (no cross-request cache); `recompute.ts` is the
   inline rebuild behind Update now (forced) and the automatic update a page starts when it
   opens on a stale or unbuilt valuation (`{ "force": false }`; the client side is
-  `useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`).
+  `useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`, which waits for the
+  page-open price refresh `AutoValuationUpdates` runs first; `usePageUpdating` feeds the evidence
+  strip's "updating").
 - `src/lib/analytics/fixtures/demo.ts`: synthetic demo DTOs for development and component
   tests.
 - `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)
   and API routes. `api/cron/market-data` is the bearer-authorised market-data cron;
   `src/lib/api/cron-auth.ts` checks its secret. `api/market-data/prepare` is the signed-in,
-  budgeted resolution and backfill step the import form drives. `src/components/analytics/` holds the shell, shared primitives, and
+  budgeted resolution and backfill step the import form drives (and an analytics page, when the
+  page-open refresh counts pending instruments). `api/market-data/refresh` is the page-open
+  price refresh. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
 - `src/lib/security/`: sign-up, sign-in, and sessions. `ceremony.ts` is the key ceremony,
   `accounts.ts` the account operations (including the recovery-code reissue),

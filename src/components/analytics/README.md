@@ -328,6 +328,17 @@ and none while this tab started one in the last `AUTO_UPDATE_THROTTLE_MS` (two m
 runs there is no button, only a `role="status"` line; a failure shows the manual button with
 the usual failure text, and the retry is a forced rebuild.
 
+Before any of that, `AutoValuationUpdates` refreshes prices once per page load (WP30): it posts
+`POST /api/market-data/refresh` (at most once per tab every `PRICE_REFRESH_THROTTLE_MS`, ten
+minutes, `claimPriceRefresh`), drives up to `PREPARE_ON_OPEN_MAX_STEPS` prepare steps within
+`PREPARE_ON_OPEN_MAX_MS` when the answer counts pending instruments (and refreshes the page if a
+step built), and only then lets an automatic update start (`prices === "settled"`), so a page
+makes one build and it includes the new closes. An answer with `valuationStale` starts one
+unforced update on a page that opened CURRENT too. A failed refresh shows nothing.
+`usePageUpdating()` is true while the refresh or an automatic update runs; the evidence strip
+then reads "Prices at <date> · updating" (`aria-busy` on that item) and shows the new date after
+the refresh.
+
 **`InspectorButton`** (client, `shared/Inspector.tsx`) — the 18px ⓘ (44px hit area) or text
 button that opens a labelled dialog with `rows` (`{label, value, strong?}`) and explanatory
 `children`. Desktop: a popover that `clampShift` keeps 16px inside the viewport whichever
