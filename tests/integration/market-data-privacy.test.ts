@@ -6,14 +6,22 @@
  *
  * The price provider's ISIN search (WP12) goes through the real Yahoo adapter with a recording
  * `fetch`: the outbound request carries the ISIN and fixed flags only, its stored audit row holds
- * nothing user-derived, and the cron makes no search. All values are synthetic.
+ * nothing user-derived, and the cron makes no search.
+ *
+ * The page-open top-up (WP30) goes through the real adapter's recent-sessions request with a
+ * recording `fetch` and a recording client: after the route's own loader reads it touches shared
+ * reference data only, the request carries tickers and fixed flags only, and its audit row holds
+ * nothing user-derived. All values are synthetic.
  */
 import { PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eachDay } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
-import { backfillNewInstruments, runScheduledMarketData } from "@/lib/market-data/jobs";
+import { backfillNewInstruments, refreshOnOpen, runScheduledMarketData } from "@/lib/market-data/jobs";
+import { loadLedgerInstrumentIds, loadListingChoices } from "@/lib/ledger/loader";
+import { openRefreshScope } from "@/lib/market-data/top-up";
+import { sparkBody } from "@/lib/market-data/__tests__/fixture-helpers";
 import { gunzipSync } from "node:zlib";
 import { RateLimiter } from "@/lib/market-data/http";
 import { addNeeds, emptyNeeds, recordMarketDataNeeds } from "@/lib/market-data/needs";
@@ -239,5 +247,82 @@ describe("the price provider's ISIN search", () => {
     expect(cron.refresh.status).toBe("COMPLETE");
     expect(sent).toHaveLength(1);
     expect(await prisma.marketDataFetch.count({ where: { requestKey: { startsWith: "search " } } })).toBe(1);
+  });
+});
+
+describe("the page-open top-up", () => {
+  const BASE = "https://prices.example.invalid";
+  const TRADE_DAY = "2024-02-27";
+  const TRADE_PRICE = "38.77";
+  const QUANTITY = "11.3";
+  const AMOUNT = "-438.101";
+
+  it("touches shared data only after the route's loader reads, sends tickers only, and stores nothing user-derived", async () => {
+    const email = "top-up-privacy@example.test";
+    const { user, vault } = await createVaultUser(prisma, { email });
+    const institution = await prisma.institution.create({ data: { slug: "top-up-privacy", name: "Top-up Privacy Broker" } });
+    const account = await seedAccount(prisma, vault, { institutionSlug: institution.slug, name: "Synthetic top-up account", currency: "USD", durableKey: "top-up-privacy" });
+    const instrument = await prisma.instrument.create({ data: { name: "Synthetic P", symbol: "SYNP", currency: "USD" } });
+    await seedTransaction(prisma, vault, { accountId: account.id, instrumentId: instrument.id, source: TransactionSource.MANUAL, type: TransactionType.BUY, tradeDate: new Date(`${TRADE_DAY}T15:00:00Z`), currency: "USD", quantity: QUANTITY, price: TRADE_PRICE, amount: AMOUNT, dedupKey: "top-up-privacy-1" });
+    const listing = await prisma.marketSymbol.create({
+      data: { provider: "yahoo", symbol: "SYNP", quoteCurrency: "USD", providerCurrencyRaw: "USD", exchangeTimezone: "America/New_York", historyFrom: new Date("2024-02-26T00:00:00Z"), historyTo: new Date("2024-03-04T00:00:00Z"), lastFetchedAt: new Date("2024-03-05T05:00:00Z") }
+    });
+    await prisma.marketPrice.createMany({ data: weekdays("2024-02-26", "2024-03-04").map((day) => ({ marketSymbolId: listing.id, date: new Date(`${day}T00:00:00Z`), close: day === "2024-03-04" ? "40.5" : "40", fetchedAt: new Date("2024-03-05T05:00:00Z") })) });
+    await prisma.instrumentMarketLink.create({ data: { instrumentId: instrument.id, marketSymbolId: listing.id, status: "RESOLVED", method: "manual", candidates: [], checkedAt: new Date("2024-03-01T00:00:00Z") } });
+
+    const sent: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      sent.push({ url, init });
+      if (!url.startsWith(`${BASE}/v7/finance/spark?`)) throw new Error(`unexpected request ${url}`);
+      return new Response(
+        sparkBody([{ symbol: "SYNP", days: ["2024-03-01", "2024-03-04", "2024-03-05", "2024-03-06"], closes: [40, 40.5, 41, 41.25], session: { start: "2024-03-06T14:30:00Z", end: "2024-03-06T21:00:00Z" }, price: 41.25, priceTime: "2024-03-06T21:00:00Z" }]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+    const now = new Date("2024-03-07T12:00:00Z");
+    // The benchmarks (backfilled by the cron test above) were fetched by the cron this morning: inside the gap.
+    await prisma.marketSymbol.updateMany({ where: { id: { not: listing.id } }, data: { lastFetchedAt: new Date("2024-03-07T11:30:00Z") } });
+    const yahoo = createYahooProvider({ baseUrl: BASE, userAgent: "synthetic-agent/1.0", fetchImpl, limiter: new RateLimiter(0), policy: { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 }, now: () => now });
+    const providers: MarketDataProviders = { ...fakeProviders(), prices: yahoo };
+
+    // The route's own reads of the user's ledger go through the loader; everything after is recorded.
+    const instrumentIds = await loadLedgerInstrumentIds(prisma, vault);
+    const choices = await loadListingChoices(prisma, vault, instrumentIds);
+    const { client, models, statements } = recordingClient(prisma);
+    const scope = await openRefreshScope(client, instrumentIds, choices);
+    const run = await refreshOnOpen({ prisma: client, providers, now: () => now, clock: () => 0 }, scope);
+    expect(run.status).toBe("COMPLETE");
+    if (!("report" in run)) throw new Error("expected a report");
+    expect(run.report.appended).toBe(1);
+    expect([...models].filter((model) => !SHARED_MODELS.has(model))).toEqual([]);
+    expect(statements.length).toBeGreaterThan(0);
+    for (const statement of statements) {
+      for (const table of PRIVATE_TABLES) expect(statement.includes(`"${table}"`), `${table} in ${statement.slice(0, 80)}`).toBe(false);
+    }
+
+    // The outbound request: the listings' tickers and fixed flags, fixed headers, no body.
+    expect(sent).toHaveLength(1);
+    const url = new URL(sent[0].url);
+    expect(`${url.origin}${url.pathname}`).toBe(`${BASE}/v7/finance/spark`);
+    const benchmarks = SEEDED_BENCHMARKS.map((b) => b.symbol);
+    const symbols = url.searchParams.get("symbols")!.split(",");
+    expect(symbols).toEqual(["SYNP"]);
+    expect(run.report.skipped).toBe(benchmarks.length);
+    expect([...url.searchParams.keys()]).toEqual(["symbols", "range", "interval"]);
+    expect([url.searchParams.get("range"), url.searchParams.get("interval")]).toEqual(["5d", "1d"]);
+    expect(sent[0].init?.method).toBe("GET");
+    expect(sent[0].init?.body).toBeUndefined();
+    expect(sent[0].init?.headers).toEqual({ "User-Agent": "synthetic-agent/1.0", Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" });
+    expect(Object.keys(sent[0].init ?? {}).sort()).toEqual(["headers", "method", "redirect", "signal"]);
+
+    // The stored audit row: tickers and outcomes, nothing of the user's.
+    const rows = await prisma.marketDataFetch.findMany({ where: { requestKey: { startsWith: "spark " } } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ provider: "yahoo", url: sent[0].url, marketSymbolId: null, report: { purpose: "recent-sessions" } });
+    const { responseGzip, ...columns } = rows[0];
+    const stored = `${JSON.stringify(columns)} ${responseGzip ? gunzipSync(responseGzip).toString("utf8") : ""}`;
+    const userDerived = [user.id, email, account.id, "Synthetic top-up account", institution.slug, instrument.id, TRADE_DAY, TRADE_PRICE, QUANTITY, "438.101"];
+    for (const value of userDerived) expect(stored.includes(value), value).toBe(false);
   });
 });

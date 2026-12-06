@@ -10,7 +10,8 @@ import { describe, expect, it } from "vitest";
 import { LEDGER_TRANSACTION_LIMITS } from "@/lib/ledger/ingestion";
 import { TRANSFER_TRANSACTION_LIMITS } from "@/lib/ledger/transfer-links";
 import { LISTING_CHOICE_TRANSACTION_LIMITS } from "@/lib/listings/choose";
-import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS, OPEN_REFRESH_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { env } from "@/lib/env";
 import { REQUEST_TRANSACTION_OPTIONS, TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { SUGGESTION_TIMEOUT_MS } from "@/lib/market-data/providers/anthropic";
@@ -87,6 +88,24 @@ const SUGGEST_WORST_MS = Math.max(
 const PREPARE_LAST_START_MS = PREPARE_BUDGET_MS - BUDGET_RESERVE_MS;
 const BACKFILL_LAST_START_MS = POST_IMPORT_BUDGET_MS - BUDGET_RESERVE_MS;
 const LISTING_LAST_START_MS = LISTING_REQUEST_BUDGET_MS - BUDGET_RESERVE_MS;
+/**
+ * The page-open refresh (WP30). Before its budget starts the route reads the user's instrument ids
+ * and listing choices and the shared links they name (an allowance like the summary's); its last
+ * provider request starts by budget less reserve, and the longest thing that can start is a
+ * fallback's per-listing fetch: the incremental request, the full refetch a revised overlap
+ * starts with no budget check between, and its transaction (a recent-sessions request and the FX
+ * fill are one request and one transaction each). Then the pending-instrument count, which may
+ * decrypt the whole ledger, and the valuation state (a second allowance of the same size).
+ */
+const OPEN_REFRESH_READ_ALLOWANCE_MS = 20_000;
+const OPEN_REFRESH_LAST_START_MS = OPEN_REFRESH_BUDGET_MS - BUDGET_RESERVE_MS;
+const OPEN_REFRESH_WORST_MS = OPEN_REFRESH_READ_ALLOWANCE_MS + OPEN_REFRESH_LAST_START_MS + 2 * PROVIDER_UNIT_MS + MARKET_TX + OPEN_REFRESH_READ_ALLOWANCE_MS;
+/**
+ * What one price request costs a budgeted run besides the pacing: the provider's answer (about
+ * 0.1 to 0.5 s measured from the development host) and storing it. A deliberately loose 1.25 s.
+ */
+const PRICE_REQUEST_ALLOWANCE_MS = 1_250;
+const PRICE_REQUEST_MS = env.MARKET_DATA_MIN_INTERVAL_MS + PRICE_REQUEST_ALLOWANCE_MS;
 
 function maxDurationOf(route: string): number | null {
   const source = fs.readFileSync(path.join(APP, route), "utf8");
@@ -112,6 +131,8 @@ const EXPECTED: Record<string, number> = {
   // Resolution's tail is the longest thing a step's last request can start (a listing's backfill or
   // the FX fill is one request and one transaction).
   "api/market-data/prepare/route.ts": PREPARE_LAST_START_MS + RESOLUTION_TAIL_MS + REBUILD_ALLOWANCE_MS,
+  // See OPEN_REFRESH_WORST_MS: nothing here rebuilds; the page asks for that separately.
+  "api/market-data/refresh/route.ts": OPEN_REFRESH_WORST_MS,
   "api/listings/summary/route.ts": SUMMARY_READ_ALLOWANCE_MS,
   "api/listings/check/route.ts": LISTING_LAST_START_MS + CHECK_TAIL_MS + CHOICE_TX,
   // PUT and DELETE share the file's duration: the PUT's worst case covers the DELETE's (CHOICE_TX).
@@ -133,18 +154,20 @@ describe("function durations", () => {
   });
 
   it("one cron run a day can refresh a portfolio's listings at the providers' pace", () => {
-    // Listings are fetched one at a time at least MARKET_DATA_MIN_INTERVAL_MS (default 1.5 s) apart.
-    const listingsPerRun = Math.floor((CRON_BUDGET_MS - BUDGET_RESERVE_MS) / 1_500);
-    expect(listingsPerRun).toBeGreaterThanOrEqual(120);
+    // Listings are fetched one at a time, at least MARKET_DATA_MIN_INTERVAL_MS (default 250 ms)
+    // apart, each also costing its own request and transaction (PRICE_REQUEST_ALLOWANCE_MS).
+    expect(env.MARKET_DATA_MIN_INTERVAL_MS).toBe(250);
+    const listingsPerRun = Math.floor((CRON_BUDGET_MS - BUDGET_RESERVE_MS) / PRICE_REQUEST_MS);
+    expect(listingsPerRun).toBeGreaterThanOrEqual(135);
   });
 
   it("one prepare call has time for one instrument's whole identifier pass at the providers' pace", () => {
     // An instrument whose candidates were not all fetched is recorded as an incomplete comparison
     // and tried again the next day (a call's first) or left due (a later one), so a call should
-    // normally finish the one it starts. The search and every candidate are price requests at
-    // least MARKET_DATA_MIN_INTERVAL_MS (1.5 s) apart; allow 2 s for the OpenFIGI request before
-    // them and 1 s for the FX request a check may make.
-    const pass = MAX_CANDIDATES * 1_500 + 2_000 + 1_000;
+    // normally finish the one it starts. Every candidate is a price request (PRICE_REQUEST_MS: the
+    // pacing and its own time); allow 2 s for the OpenFIGI request before them and 1 s for the FX
+    // request a check may make.
+    const pass = MAX_CANDIDATES * PRICE_REQUEST_MS + 2_000 + 1_000;
     expect(pass).toBeLessThanOrEqual(PREPARE_BUDGET_MS - BUDGET_RESERVE_MS);
   });
 
@@ -153,6 +176,12 @@ describe("function durations", () => {
     // more than the reserve. A model answer within that gap leaves time to fetch a suggestion.
     expect(SUGGESTION_MIN_REMAINING_MS - LISTING_SUGGEST_RESERVE_MS).toBeGreaterThanOrEqual(5_000);
     expect(SUGGESTION_MIN_REMAINING_MS).toBeGreaterThan(SUGGESTION_TIMEOUT_MS);
+  });
+
+  it("the page-open refresh can ask for a portfolio's listings in its budget", () => {
+    // Twenty listings a request (`SPARK_MAX_SYMBOLS`): five requests cover a hundred listings with
+    // most of the budget left for fallbacks and the FX fill.
+    expect(5 * PRICE_REQUEST_MS).toBeLessThanOrEqual((OPEN_REFRESH_BUDGET_MS - BUDGET_RESERVE_MS) / 2);
   });
 
   it("a request's market-data transactions are bounded more tightly than the command line's", () => {

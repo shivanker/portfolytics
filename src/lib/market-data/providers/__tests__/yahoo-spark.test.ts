@@ -1,0 +1,139 @@
+/**
+ * The recent-sessions request (WP30): Yahoo's `/v7/finance/spark`, read entry by entry with the
+ * chart's rules. Every answer is synthetic, in the shape the provider answered on 2026-12-06.
+ */
+import { describe, expect, it } from "vitest";
+import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
+import { createYahooProvider, parseYahooSpark, SPARK_MAX_BODY_BYTES, SPARK_MAX_SYMBOLS, yahooSparkUrl } from "@/lib/market-data/providers/yahoo";
+import { fakeFetch, rawExchange, sparkBody, sparkEntry, virtualClock, type SparkListing } from "../../__tests__/fixture-helpers";
+
+const UA = "synthetic-agent/1.0";
+const NO_WAIT: HttpPolicy = { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 };
+/** Friday 2026-12-04's New York session ends at 21:00 UTC. */
+const SESSION = { start: "2026-12-04T14:30:00Z", end: "2026-12-04T21:00:00Z" };
+const WEEK = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"];
+const SYNA: SparkListing = { symbol: "SYNA", days: WEEK, closes: [10.5, 10.75, 10.25, 11.0000002, 11.25], session: SESSION, price: 11.25, priceTime: "2026-12-04T21:00:01Z", priceHint: 2 };
+
+function provider(responses: Parameters<typeof fakeFetch>[0], now = new Date("2026-12-05T12:00:00Z")) {
+  const fetch = fakeFetch(responses);
+  const clock = virtualClock();
+  const yahoo = createYahooProvider({ baseUrl: "https://prices.example.invalid/", userAgent: UA, fetchImpl: fetch.impl, limiter: new RateLimiter(0, clock), policy: NO_WAIT, clock, now: () => now });
+  return { yahoo, calls: fetch.calls };
+}
+
+describe("the recent-sessions request", () => {
+  it("asks for the symbols, five daily sessions, and nothing else, with the chart's headers and no redirect", async () => {
+    const { yahoo, calls } = provider([{ status: 200, body: sparkBody([SYNA]) }]);
+    await yahoo.fetchRecentSessions!(["SYNA", "SYNB.L"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://prices.example.invalid/v7/finance/spark?symbols=SYNA,SYNB.L&range=5d&interval=1d");
+    expect(calls[0].url).toBe(yahooSparkUrl("https://prices.example.invalid", ["SYNA", "SYNB.L"]));
+    expect(calls[0].init?.method).toBe("GET");
+    expect(calls[0].init?.redirect).toBe("manual");
+    expect(calls[0].init?.body).toBeUndefined();
+    expect(calls[0].init?.headers).toEqual({ "User-Agent": UA, Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" });
+    expect(yahoo.maxSymbolsPerRequest).toBe(SPARK_MAX_SYMBOLS);
+  });
+
+  it("sends nothing for no symbols, more than twenty, or one that is not ticker-shaped", async () => {
+    const { yahoo, calls } = provider([]);
+    const many = Array.from({ length: SPARK_MAX_SYMBOLS + 1 }, (_, i) => `SYN${i}`);
+    for (const symbols of [[], many, ["SYNA", "^SYNX"], ["SYNA,SYNB"]]) {
+      const result = await yahoo.fetchRecentSessions!(symbols);
+      expect(result).toMatchObject({ kind: "error", retryable: false, rateLimited: false, raw: null });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("reads each entry by the chart's rules: exchange-zone dates, cleaned closes, metadata, and the quote apart", async () => {
+    const { yahoo } = provider([{ status: 200, body: sparkBody([SYNA]) }]);
+    const result = await yahoo.fetchRecentSessions!(["SYNA"]);
+    if (result.kind !== "ok") throw new Error("expected an answer");
+    expect(result.missing).toEqual([]);
+    const entry = result.listings.get("SYNA")!;
+    expect(entry.bars).toEqual(WEEK.map((date, i) => ({ date, adjustedClose: ["10.5", "10.75", "10.25", "11", "11.25"][i] })));
+    expect(entry.meta).toMatchObject({ currencyRaw: "USD", exchangeTimezone: "America/New_York", instrumentType: "EQUITY", regularSessionEnd: new Date(SESSION.end) });
+    expect(entry.nullCloseDates).toEqual([]);
+    expect(entry.openSession).toBeNull();
+    // The quote is the provider's literal, typed for WP31, and not a bar.
+    expect(entry.quote).toEqual({
+      price: "11.25",
+      priceHint: 2,
+      currencyRaw: "USD",
+      quotedAt: new Date("2026-12-04T21:00:01Z"),
+      sessionEnd: new Date(SESSION.end),
+      exchangeTimezone: "America/New_York"
+    });
+  });
+
+  it("drops the open session's bar until twenty minutes after its end, and names that session", async () => {
+    const live: SparkListing = { ...SYNA, closes: [10.5, 10.75, 10.25, 11, 11.4], price: 11.4, priceTime: "2026-12-04T20:10:00Z" };
+    for (const [now, kept] of [
+      ["2026-12-04T20:15:00Z", false],
+      ["2026-12-04T21:19:59Z", false],
+      ["2026-12-04T21:20:00Z", true]
+    ] as const) {
+      const { yahoo } = provider([{ status: 200, body: sparkBody([live]) }], new Date(now));
+      const result = await yahoo.fetchRecentSessions!(["SYNA"]);
+      if (result.kind !== "ok") throw new Error("expected an answer");
+      const entry = result.listings.get("SYNA")!;
+      expect(entry.bars.some((bar) => bar.date === "2026-12-04")).toBe(kept);
+      expect(entry.openSession).toBe(kept ? null : "2026-12-04");
+      expect(entry.quote?.price).toBe("11.4");
+    }
+  });
+
+  it("names sessions with no close, except the settled latest one whose close the quote gives", () => {
+    const body = sparkBody([{ ...SYNA, closes: [10.5, null, 10.25, 11, null], price: 11.3, priceTime: "2026-12-04T21:00:00Z" }]);
+    const result = parseYahooSpark(body, ["SYNA"], { from: "2026-11-20", to: "2026-12-05" }, new Date("2026-12-05T12:00:00Z"), rawExchange(body));
+    if (result.kind !== "ok") throw new Error("expected an answer");
+    const entry = result.listings.get("SYNA")!;
+    expect(entry.nullCloseDates).toEqual(["2026-12-01"]);
+    expect(entry.bars.find((bar) => bar.date === "2026-12-04")?.adjustedClose).toBe("11.3");
+  });
+
+  it("reports symbols the answer leaves out, ignores unrequested ones, and trusts neither of two entries for one symbol", () => {
+    const body = JSON.stringify({
+      spark: {
+        result: [sparkEntry(SYNA), sparkEntry({ ...SYNA, symbol: "SYNZ" }), sparkEntry({ ...SYNA, symbol: "SYNC" }), sparkEntry({ ...SYNA, symbol: "SYNC", closes: [1, 1, 1, 1, 1] })],
+        error: null
+      }
+    });
+    const result = parseYahooSpark(body, ["SYNA", "SYNB", "SYNC"], { from: "2026-11-20", to: "2026-12-05" }, new Date("2026-12-05T12:00:00Z"), rawExchange(body));
+    if (result.kind !== "ok") throw new Error("expected an answer");
+    expect([...result.listings.keys()]).toEqual(["SYNA"]);
+    expect(result.missing).toEqual(["SYNB", "SYNC"]);
+  });
+
+  it("leaves out an entry whose own symbol differs or that has no metadata", () => {
+    const wrong = sparkEntry(SYNA);
+    ((wrong.response as Array<{ meta: Record<string, unknown> }>)[0].meta).symbol = "SYNQ";
+    const body = JSON.stringify({ spark: { result: [wrong, { symbol: "SYNB", response: [{ timestamp: [], indicators: {} }] }], error: null } });
+    const result = parseYahooSpark(body, ["SYNA", "SYNB"], { from: "2026-11-20", to: "2026-12-05" }, new Date(), rawExchange(body));
+    expect(result).toMatchObject({ kind: "ok", missing: ["SYNA", "SYNB"] });
+  });
+
+  it("reads 'Not Found' (no requested symbol known) as every symbol missing", async () => {
+    const { yahoo } = provider([{ status: 404, body: JSON.stringify({ spark: { result: null, error: { code: "Not Found", description: "No data found for spark symbols" } } }) }]);
+    const result = await yahoo.fetchRecentSessions!(["SYNA", "SYNB"]);
+    expect(result).toMatchObject({ kind: "ok", missing: ["SYNA", "SYNB"] });
+  });
+
+  it("maps 429, 5xx, a refused size, a redirect, other statuses, and malformed bodies to errors", async () => {
+    const cases: Array<[{ status: number; body: string }, { retryable: boolean; rateLimited: boolean }]> = [
+      [{ status: 429, body: "" }, { retryable: true, rateLimited: true }],
+      [{ status: 503, body: "" }, { retryable: true, rateLimited: false }],
+      [{ status: 400, body: JSON.stringify({ spark: { result: null, error: { code: "Bad Request", description: "Number of symbols needs to be less than or equal to 20" } } }) }, { retryable: false, rateLimited: false }],
+      [{ status: 302, body: "" }, { retryable: false, rateLimited: false }],
+      [{ status: 200, body: "{not json" }, { retryable: false, rateLimited: false }],
+      [{ status: 200, body: JSON.stringify({ chart: {} }) }, { retryable: false, rateLimited: false }],
+      [{ status: 200, body: "x".repeat(SPARK_MAX_BODY_BYTES + 1) }, { retryable: false, rateLimited: false }]
+    ];
+    for (const [response, expected] of cases) {
+      const { yahoo } = provider([response]);
+      expect(await yahoo.fetchRecentSessions!(["SYNA"])).toMatchObject({ kind: "error", ...expected });
+    }
+    const { yahoo } = provider([new Error("connection reset")]);
+    expect(await yahoo.fetchRecentSessions!(["SYNA"])).toMatchObject({ kind: "error", retryable: true, rateLimited: false });
+  });
+});

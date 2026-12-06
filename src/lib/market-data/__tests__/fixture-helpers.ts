@@ -44,3 +44,46 @@ export function virtualClock(start = 0) {
     }
   };
 }
+
+/** One synthetic listing in a spark answer (`/v7/finance/spark`): the shape the provider answered on 2026-12-06, synthetic values. */
+export type SparkListing = {
+  symbol: string;
+  currency?: string | null;
+  timeZone?: string;
+  /** Session dates, each stamped at the session's open (UTC `openUtc`). */
+  days: string[];
+  closes: Array<number | null>;
+  /** The current trading period's regular session (ISO instants); omitted, the answer names none. */
+  session?: { start: string; end: string } | null;
+  /** The regular-market quote. */
+  price?: number;
+  priceTime?: string;
+  priceHint?: number;
+  openUtc?: string;
+};
+
+export function sparkEntry(listing: SparkListing): Record<string, unknown> {
+  const openUtc = listing.openUtc ?? "14:30:00";
+  const seconds = (iso: string) => Math.floor(Date.parse(iso) / 1_000);
+  const meta: Record<string, unknown> = {
+    symbol: listing.symbol,
+    exchangeName: "NMS",
+    instrumentType: "EQUITY",
+    exchangeTimezoneName: listing.timeZone ?? "America/New_York",
+    priceHint: listing.priceHint ?? 2,
+    dataGranularity: "1d",
+    range: "5d"
+  };
+  if (listing.currency !== null) meta.currency = listing.currency ?? "USD";
+  if (listing.price !== undefined) meta.regularMarketPrice = listing.price;
+  if (listing.priceTime) meta.regularMarketTime = seconds(listing.priceTime);
+  if (listing.session) meta.currentTradingPeriod = { regular: { start: seconds(listing.session.start), end: seconds(listing.session.end), timezone: "EST", gmtoffset: -18000 } };
+  return {
+    symbol: listing.symbol,
+    response: [{ meta, timestamp: listing.days.map((day) => seconds(`${day}T${openUtc}Z`)), indicators: { quote: [{ close: listing.closes }] } }]
+  };
+}
+
+export function sparkBody(listings: SparkListing[]): string {
+  return JSON.stringify({ spark: { result: listings.map(sparkEntry), error: null } });
+}
