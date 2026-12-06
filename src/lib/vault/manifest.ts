@@ -341,7 +341,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
     // build's trade-inferred currency (`currencyInferred` true) is cleared (`clearTradeInferredCurrency`).
     id: "system", provider: "system", symbol: "provider", quoteCurrency: "provider", providerCurrencyRaw: "provider", currencyInferred: null,
     exchangeName: "provider", exchangeTimezone: "provider", instrumentType: "provider", status: null, historyFrom: null, historyTo: null,
-    lastFetchedAt: null, lastSuccessAt: null, lastFullFetchAt: null, consecutiveFailures: null, nextAttemptAt: null, lastError: "provider",
+    lastFetchedAt: null, lastSuccessAt: null, lastFullFetchAt: null, lastTopUpAt: null, consecutiveFailures: null, nextAttemptAt: null, lastError: "provider",
     lastChangedAt: null, createdAt: null, updatedAt: null
   }),
   MarketPrice: sharedModel("daily closes", { marketSymbolId: "system", date: null, close: null, fetchId: "system", fetchedAt: null }),

@@ -60,7 +60,12 @@ const envSchema = z.object({
   OPENFIGI_BASE_URL: withDefault(zUrlString(), "https://api.openfigi.com"),
   /** Optional; sent only as a request header, never logged or stored. */
   OPENFIGI_API_KEY: optionalString(z.string().min(1)),
-  MARKET_DATA_MIN_INTERVAL_MS: withDefault(z.coerce.number().pipe(zInteger().min(0)), 1500),
+  /**
+   * The least time between the starts of two requests to one price provider in one process (the
+   * requests also go one at a time). 250 ms by default (WP30): twelve unpaced chart requests in a
+   * row all answered from the development host, about 0.08 s each; the provider publishes no limit.
+   */
+  MARKET_DATA_MIN_INTERVAL_MS: withDefault(z.coerce.number().pipe(zInteger().min(0)), 250),
   /**
    * Model-suggested listings (WP29) are on only when this is set and MARKET_DATA_ENABLED is
    * "true". Sent only as the request's authorization header to Anthropic's Messages API; never

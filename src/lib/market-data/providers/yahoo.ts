@@ -9,6 +9,11 @@
  * search), reads at most `SEARCH_MAX_BODY_BYTES` of the answer, and considers only its first
  * `SEARCH_QUOTES_COUNT` entries.
  *
+ * `fetchRecentSessions` (WP30) asks the spark endpoint for the last five sessions of up to
+ * `SPARK_MAX_SYMBOLS` listings in one request. Each entry of its answer is a chart result without
+ * split events, read by exactly the chart's rules (`interpretChartResult`): the request carries
+ * the symbols, a fixed range, and the same headers; at most `SPARK_MAX_BODY_BYTES` are read.
+ *
  * Every string either answer gives that can be stored (shared tables are plaintext) is checked
  * for its shape first: a search symbol must be a ticker and its quote type one of a fixed set;
  * a chart's symbol, currency, exchange code, and instrument type are dropped when they are not
@@ -27,8 +32,11 @@ import type {
   DailyPriceProvider,
   IsinMatch,
   IsinSearchResult,
+  ProviderQuote,
   ProviderSplit,
-  RawExchange
+  RawExchange,
+  RecentSessions,
+  RecentSessionsResult
 } from "@/lib/market-data/providers/types";
 
 /** A bar for the exchange's current session is kept only this long after the session ends. */
@@ -139,7 +147,30 @@ export function parseYahooChart(
     const detail = error ? `${asString(error.code) ?? "error"}: ${asString(error.description) ?? ""}` : "no chart result";
     return { kind: "error", retryable: false, rateLimited: false, message: `Unexpected chart body (${detail})`, raw };
   }
+  return interpretChartResult(result, meta, requestedSymbol, range, now, raw).result;
+}
 
+type InterpretedChart = {
+  result: DailyBarsResult;
+  /** Dates in range whose close is null or not positive, and that were not filled from the quote. */
+  nullCloseDates: LocalDate[];
+  /** The current trading period's session while it has not ended and settled. */
+  openSession: LocalDate | null;
+  timeZone: string;
+};
+
+/**
+ * Reads one chart result (`chart.result[0]`, or one entry of a spark answer's `response`): its
+ * metadata, the bars of the requested range with the current-session rule, and its split events.
+ */
+function interpretChartResult(
+  result: Json,
+  meta: Json,
+  requestedSymbol: string,
+  range: { from: LocalDate; to: LocalDate },
+  now: Date,
+  raw: RawExchange
+): InterpretedChart {
   const reportedZone = asString(meta.exchangeTimezoneName);
   const timeZone = validTimeZone(reportedZone) ?? "UTC";
   const priceHint = Number(asNumberText(meta.priceHint) ?? "2");
@@ -163,9 +194,18 @@ export function parseYahooChart(
   const lows = Array.isArray(quote?.low) && (quote!.low as unknown[]).length === closes.length ? (quote!.low as unknown[]) : null;
   const highs = Array.isArray(quote?.high) && (quote!.high as unknown[]).length === closes.length ? (quote!.high as unknown[]) : null;
   if (timestamps.length > 0 && closes.length !== timestamps.length) {
-    return { kind: "error", retryable: false, rateLimited: false, message: "Chart close and timestamp arrays differ in length", raw };
+    return {
+      result: { kind: "error", retryable: false, rateLimited: false, message: "Chart close and timestamp arrays differ in length", raw },
+      nullCloseDates: [],
+      openSession: null,
+      timeZone
+    };
   }
 
+  const nullCloseDates = new Set<LocalDate>();
+  const noteNull = (date: LocalDate | null) => {
+    if (date && date >= range.from && date <= range.to) nullCloseDates.add(date);
+  };
   let nullCloses = 0;
   let outsideRange = 0;
   const byDate = new Map<LocalDate, DailyBar>();
@@ -175,6 +215,7 @@ export function parseYahooChart(
     const closeText = asNumberText(closes[index]);
     if (closeText === null) {
       nullCloses += 1;
+      noteNull(unixToLocalDate(asNumberText(stamp), timeZone));
       const nullDate = index === timestamps.length - 1 ? unixToLocalDate(asNumberText(stamp), timeZone) : null;
       if (nullDate) pendingClose = { date: nullDate, index };
       return;
@@ -188,6 +229,7 @@ export function parseYahooChart(
     const close = D(closeText);
     if (!close.isFinite() || close.lte(0)) {
       nullCloses += 1;
+      noteNull(date);
       return;
     }
     // A repeated date (the live bar after the session bar) keeps the last value.
@@ -203,8 +245,10 @@ export function parseYahooChart(
 
   let currentSession: LocalDate | null = null;
   let filledFromQuote: LocalDate | null = null;
+  let openSession: LocalDate | null = null;
   if (regularSessionEnd && now.getTime() < regularSessionEnd.getTime() + SESSION_SETTLE_MS) {
     const sessionDate = toLocalDate(regularSessionEnd, timeZone);
+    openSession = sessionDate;
     if (byDate.delete(sessionDate)) currentSession = sessionDate;
   } else if (regularSessionEnd && pendingClose) {
     // The latest regular session has ended and settled, but its daily close is still null.
@@ -234,6 +278,7 @@ export function parseYahooChart(
         }
         byDate.set(sessionDate, bar);
         filledFromQuote = sessionDate;
+        nullCloseDates.delete(sessionDate);
         nullCloses -= 1;
       }
     }
@@ -255,14 +300,109 @@ export function parseYahooChart(
   const bars = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
   const reportedSymbol = asString(meta.symbol)?.trim();
   return {
-    kind: "ok",
-    symbol: reportedSymbol && isTickerSymbol(reportedSymbol) ? reportedSymbol : requestedSymbol,
-    meta: parsedMeta,
-    bars,
-    splits,
-    raw,
-    skipped: { nullCloses, currentSession, outsideRange, filledFromQuote }
+    result: {
+      kind: "ok",
+      symbol: reportedSymbol && isTickerSymbol(reportedSymbol) ? reportedSymbol : requestedSymbol,
+      meta: parsedMeta,
+      bars,
+      splits,
+      raw,
+      skipped: { nullCloses, currentSession, outsideRange, filledFromQuote }
+    },
+    nullCloseDates: [...nullCloseDates].sort(),
+    openSession,
+    timeZone
   };
+}
+
+/**
+ * The latest regular-market quote a chart result's metadata reports (`ProviderQuote`), or null
+ * without a positive price and a time. Kept apart from the closes: nothing here is stored (WP31
+ * will store it).
+ */
+export function parseProviderQuote(meta: Json, parsed: Pick<DailyBarsMeta, "currencyRaw" | "exchangeTimezone" | "regularSessionEnd">): ProviderQuote | null {
+  const priceText = asNumberText(meta.regularMarketPrice);
+  const timeText = asNumberText(meta.regularMarketTime);
+  if (priceText === null || timeText === null) return null;
+  const price = D(priceText);
+  const seconds = Number(timeText);
+  if (!price.isFinite() || price.lte(0) || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const hint = Number(asNumberText(meta.priceHint) ?? Number.NaN);
+  return {
+    price: priceText,
+    priceHint: Number.isInteger(hint) && hint >= 0 && hint <= 12 ? hint : null,
+    currencyRaw: parsed.currencyRaw,
+    quotedAt: new Date(seconds * 1_000),
+    sessionEnd: parsed.regularSessionEnd,
+    exchangeTimezone: parsed.exchangeTimezone
+  };
+}
+
+/** Listings one spark request may name (the provider answers 400 above it; measured 2026-12-06). */
+export const SPARK_MAX_SYMBOLS = 20;
+/** Sessions a spark request asks for: enough to overlap the newest stored close of a listing fetched within the week. */
+export const SPARK_RANGE = "5d";
+/** Days before today (UTC) that a spark answer's bars are read from: wider than `SPARK_RANGE` over a long weekend. */
+export const SPARK_READ_DAYS = 14;
+/** The most of a spark answer read: twenty listings of five sessions are about 25 KB (measured). */
+export const SPARK_MAX_BODY_BYTES = 1024 * 1024;
+
+export function yahooSparkUrl(baseUrl: string, symbols: readonly string[]): string {
+  const list = symbols.map((symbol) => encodeURIComponent(symbol)).join(",");
+  return `${baseUrl.replace(/\/+$/, "")}/v7/finance/spark?symbols=${list}&range=${SPARK_RANGE}&interval=1d`;
+}
+
+/**
+ * Parses a 2xx (or 404) spark body: `{ spark: { result: [{ symbol, response: [chartResult] }], error } }`.
+ * Each requested symbol's entry is read with the chart's rules; an entry for a symbol that was not
+ * requested, a second entry for one, or one that cannot be read is left out, and the symbol is
+ * reported `missing`. "Not Found" (no requested symbol known) is an answer with every symbol missing.
+ */
+export function parseYahooSpark(body: string, requested: readonly string[], range: { from: LocalDate; to: LocalDate }, now: Date, raw: RawExchange): RecentSessionsResult {
+  let parsed: unknown;
+  try {
+    parsed = parseLossless(body, undefined, (value: string) => value);
+  } catch (error) {
+    return { kind: "error", retryable: false, rateLimited: false, message: `Malformed JSON: ${(error as Error).message}`, raw };
+  }
+  const spark = asObject(asObject(parsed)?.spark);
+  const error = asObject(spark?.error);
+  if (error && asString(error.code) === "Not Found") return { kind: "ok", listings: new Map(), missing: [...requested], raw };
+  if (!spark || !Array.isArray(spark.result)) {
+    const detail = error ? `${asString(error.code) ?? "error"}: ${asString(error.description) ?? ""}` : "no spark result";
+    return { kind: "error", retryable: false, rateLimited: false, message: `Unexpected spark body (${detail})`, raw };
+  }
+  const wanted = new Map(requested.map((symbol) => [symbol.toUpperCase(), symbol]));
+  const listings = new Map<string, RecentSessions>();
+  const repeated = new Set<string>();
+  for (const item of spark.result as unknown[]) {
+    const entry = asObject(item);
+    const symbol = wanted.get(asString(entry?.symbol)?.trim().toUpperCase() ?? "");
+    if (!symbol) continue;
+    if (listings.has(symbol) || repeated.has(symbol)) {
+      // Two entries for one symbol: neither is trusted.
+      listings.delete(symbol);
+      repeated.add(symbol);
+      continue;
+    }
+    const response = Array.isArray(entry?.response) ? asObject((entry!.response as unknown[])[0]) : null;
+    const meta = asObject(response?.meta);
+    if (!response || !meta) continue;
+    const reported = asString(meta.symbol)?.trim();
+    if (reported && reported.toUpperCase() !== symbol.toUpperCase()) continue;
+    const interpreted = interpretChartResult(response, meta, symbol, range, now, raw);
+    if (interpreted.result.kind !== "ok") continue;
+    const ok = interpreted.result;
+    listings.set(symbol, {
+      symbol,
+      meta: ok.meta,
+      bars: ok.bars,
+      nullCloseDates: interpreted.nullCloseDates,
+      openSession: interpreted.openSession,
+      quote: parseProviderQuote(meta, ok.meta)
+    });
+  }
+  return { kind: "ok", listings, missing: requested.filter((symbol) => !listings.has(symbol)), raw };
 }
 
 export function yahooChartUrl(baseUrl: string, symbol: string, range: { from: LocalDate; to: LocalDate }): string {
@@ -314,8 +454,34 @@ export function parseYahooSearch(body: string): IsinMatch[] | null {
 export function createYahooProvider(options: YahooProviderOptions): DailyPriceProvider {
   const policy = options.policy ?? DEFAULT_HTTP_POLICY;
   const now = options.now ?? (() => new Date(options.clock?.now() ?? Date.now()));
+  const headers = { "User-Agent": options.userAgent, Accept: "application/json", "Accept-Language": "en-GB,en;q=0.9" };
   return {
     id: "yahoo",
+    maxSymbolsPerRequest: SPARK_MAX_SYMBOLS,
+    async fetchRecentSessions(symbols): Promise<RecentSessionsResult> {
+      // Only ticker-shaped symbols are sent, at most the provider's limit; the caller chunks.
+      if (symbols.length === 0 || symbols.length > SPARK_MAX_SYMBOLS || !symbols.every((symbol) => isTickerSymbol(symbol))) {
+        return { kind: "error", retryable: false, rateLimited: false, message: "Symbols not sent: none, too many, or not ticker-shaped", raw: null };
+      }
+      const raw = await httpExchange(
+        { fetchImpl: options.fetchImpl, limiter: options.limiter, policy, clock: options.clock },
+        yahooSparkUrl(options.baseUrl, symbols),
+        { method: "GET", redirect: "manual", headers },
+        { maxBodyBytes: SPARK_MAX_BODY_BYTES }
+      );
+      if (raw.status === null) return { kind: "error", retryable: true, rateLimited: false, message: `Network error: ${raw.networkError ?? "unknown"}`, raw };
+      if (raw.status === 429) return { kind: "error", retryable: true, rateLimited: true, message: "HTTP 429 Too Many Requests", raw };
+      if (raw.status === 0 || (raw.status >= 300 && raw.status < 400)) {
+        return { kind: "error", retryable: false, rateLimited: false, message: `Redirect refused (HTTP ${raw.status})`, raw };
+      }
+      if (raw.bodyTooLarge) return { kind: "error", retryable: false, rateLimited: false, message: `Spark answer exceeds ${SPARK_MAX_BODY_BYTES} bytes`, raw };
+      if (raw.status >= 500) return { kind: "error", retryable: true, rateLimited: false, message: `HTTP ${raw.status}`, raw };
+      // 404 carries the "Not Found" body when no requested symbol is known.
+      if ((raw.status < 200 || raw.status >= 300) && raw.status !== 404) return { kind: "error", retryable: false, rateLimited: false, message: `HTTP ${raw.status}`, raw };
+      const instant = now();
+      const to = toLocalDate(instant, "UTC");
+      return parseYahooSpark(raw.body ?? "", symbols, { from: addDays(to, -SPARK_READ_DAYS), to }, instant, raw);
+    },
     async searchIsin(isin): Promise<IsinSearchResult> {
       const text = isin.trim().toUpperCase();
       // Only a well-formed ISIN is sent: the search box would take any text.

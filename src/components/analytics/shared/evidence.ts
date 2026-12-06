@@ -8,18 +8,30 @@ import { formatCount, formatInstant, formatLocalDate, formatWeight, plural, tran
 
 export type EvidenceItem = { key: string; icon: string; text: string; tone: Tone | "warn" };
 
-/** "Prices at 20 Nov 2026": the closing date the coverage describes (UX review item 3). */
-export function coverageDateText(trust: TrustSummary): string | null {
-  return trust.coverage.asOf ? `Prices at ${formatLocalDate(trust.coverage.asOf)}` : null;
+/** What the page is doing by itself as the strip renders (WP30). */
+export type EvidenceOptions = {
+  /** The page is refreshing its prices or rebuilding its valuation; it refreshes in place when done. */
+  updating?: boolean;
+};
+
+/**
+ * "Prices at 20 Nov 2026": the closing date the coverage describes (UX review item 3); while the
+ * page refreshes its prices, "Prices at 20 Nov 2026 · updating" (the new date replaces it after).
+ */
+export function coverageDateText(trust: TrustSummary, options: EvidenceOptions = {}): string | null {
+  const at = trust.coverage.asOf ? `Prices at ${formatLocalDate(trust.coverage.asOf)}` : null;
+  if (!options.updating) return at;
+  return at ? `${at} · updating` : "Prices updating";
 }
 
 /**
  * Price coverage for this scope on the date being analysed, labelled with that date:
- * "Prices at 31 Dec 2023 · 99.5% market-priced".
+ * "Prices at 31 Dec 2023 · 99.5% market-priced" ("Prices at 31 Dec 2023 · updating · 99.5%
+ * market-priced" while the page refreshes its prices).
  */
-export function coverageItem(trust: TrustSummary): EvidenceItem {
+export function coverageItem(trust: TrustSummary, options: EvidenceOptions = {}): EvidenceItem {
   const c = trust.coverage;
-  const at = coverageDateText(trust);
+  const at = coverageDateText(trust, options);
   const label = (text: string) => (at ? `${at} · ${text}` : text);
   if (c.unpricedCount > 0) return { key: "coverage", icon: "◌", text: label(`${plural(c.unpricedCount, "holding")} without a usable price`), tone: "loss" };
   if (c.missingFxCurrencies.length > 0) return { key: "coverage", icon: "◌", text: label(`Missing ${c.missingFxCurrencies.join(", ")} exchange rate`), tone: "loss" };
@@ -71,11 +83,11 @@ export function transfersItem(trust: TrustSummary): EvidenceItem | null {
 }
 
 /** The collapsed strip's items, in order: coverage at the analysed date, then operational state. */
-export function evidenceSummary(trust: TrustSummary): EvidenceItem[] {
+export function evidenceSummary(trust: TrustSummary, options: EvidenceOptions = {}): EvidenceItem[] {
   const valuation = valuationText(trust);
   const transfers = transfersItem(trust);
   return [
-    coverageItem(trust),
+    coverageItem(trust, options),
     ...(valuation ? [{ key: "valuation", icon: "", text: valuation, tone: (trust.valuation.state === "FAILED" ? "loss" : trust.valuation.state === "STALE" ? "warn" : "neutral") as EvidenceItem["tone"] }] : []),
     reconciliationItem(trust),
     ...(transfers ? [transfers] : [])

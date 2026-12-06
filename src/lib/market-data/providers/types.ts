@@ -58,6 +58,55 @@ export type DailyBarsResult =
   | { kind: "not_found"; raw: RawExchange }
   | { kind: "error"; retryable: boolean; rateLimited: boolean; message: string; raw: RawExchange | null };
 
+/**
+ * The latest regular-market quote a provider reports for a listing, parsed from a recent-sessions
+ * answer (WP30). It is returned only and never stored here; live prices (WP31) build on it. Not
+ * adjusted for anything, in the listing's quote units (pence for "GBp").
+ */
+export type ProviderQuote = {
+  /** The literal text of the provider's regular-market price. */
+  price: string;
+  /** The provider's price hint (decimal places it quotes in), when it gives one. */
+  priceHint: number | null;
+  /** The provider's currency text, shape-checked ("GBp", "USD"), or null. */
+  currencyRaw: string | null;
+  /** When the price traded (the provider's regular-market time). */
+  quotedAt: Date;
+  /** The end of the regular session the provider's current trading period names, or null. */
+  sessionEnd: Date | null;
+  /** The exchange's IANA time zone, when valid. */
+  exchangeTimezone: string | null;
+};
+
+/**
+ * One listing's recent sessions from a multi-listing request (WP30), read by the same rules as a
+ * chart: a session that has not ended and settled (`SESSION_SETTLE_MS`) has no bar. The answer
+ * carries no splits, so `bars` are the provider's split-adjusted closes as they stand.
+ */
+export type RecentSessions = {
+  /** The symbol as it was requested. */
+  symbol: string;
+  meta: DailyBarsMeta;
+  bars: DailyBar[];
+  /** Sessions in the answer whose close is null (or not positive) and was not taken from the quote. */
+  nullCloseDates: LocalDate[];
+  /** The session the current trading period names while it has not ended and settled; null once it has. */
+  openSession: LocalDate | null;
+  /** The latest quote (`ProviderQuote`), never stored. */
+  quote: ProviderQuote | null;
+};
+
+export type RecentSessionsResult =
+  | {
+      kind: "ok";
+      /** By requested symbol. */
+      listings: Map<string, RecentSessions>;
+      /** Requested symbols the answer did not carry, or carried in a shape that could not be read. */
+      missing: string[];
+      raw: RawExchange;
+    }
+  | { kind: "error"; retryable: boolean; rateLimited: boolean; message: string; raw: RawExchange | null };
+
 /** A listing the provider files under an ISIN. `fund` is true for an unlisted (mutual) fund. */
 export type IsinMatch = { symbol: string; fund: boolean };
 
@@ -77,6 +126,13 @@ export interface DailyPriceProvider {
    * resolves by identifier listings and tickers alone.
    */
   searchIsin?(isin: string): Promise<IsinSearchResult>;
+  /**
+   * The last few sessions of several listings in one request (WP30's page-open top-up), at most
+   * `maxSymbolsPerRequest` ticker-shaped symbols. The request carries the symbols and fixed flags
+   * only. Optional: without it every listing is fetched by `fetchDaily`.
+   */
+  fetchRecentSessions?(symbols: string[]): Promise<RecentSessionsResult>;
+  readonly maxSymbolsPerRequest?: number;
 }
 
 export type FxResult =

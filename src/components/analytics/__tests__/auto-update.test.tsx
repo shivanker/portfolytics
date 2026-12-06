@@ -8,6 +8,7 @@ import {
   AUTO_UPDATE_THROTTLE_MS,
   AutoValuationUpdates,
   claimAutoUpdate,
+  PRICE_REFRESH_STORAGE_KEY,
   shouldAutoUpdate,
   UPDATE_POLL_MS
 } from "@/components/analytics/shared/UpdateNow";
@@ -40,6 +41,9 @@ beforeEach(() => {
   vi.useFakeTimers();
   nav.refresh.mockReset();
   window.sessionStorage.clear();
+  // These cases are about the rebuild: the tab refreshed its prices just now, so the page-open
+  // price refresh (WP30, `price-refresh.test.tsx`) is throttled and settles at once.
+  window.sessionStorage.setItem(PRICE_REFRESH_STORAGE_KEY, String(Date.now()));
 });
 afterEach(() => {
   cleanup();
@@ -188,7 +192,11 @@ describe("the stale notice updates by itself", () => {
         <UpdatingNotice valuation={stale} />
       </Shell>
     );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Without storage the page load's one price refresh goes ahead too, before the rebuild.
+    const refreshCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/market-data/refresh");
+    expect(refreshCalls()).toHaveLength(1);
+    expect(recomputeCalls(fetchMock)).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     await act(async () =>
       view.rerender(
         <Shell>
@@ -196,7 +204,7 @@ describe("the stale notice updates by itself", () => {
         </Shell>
       )
     );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("follows a build that was already running (BUSY) until its run is active", async () => {

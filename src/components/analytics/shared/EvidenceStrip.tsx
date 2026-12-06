@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { CoveragePosition, PriceSource, TrustSummary, ValuationIssueKind } from "@/lib/analytics/types";
-import { UpdateNowButton } from "@/components/analytics/shared/UpdateNow";
+import { UpdateNowButton, usePageUpdating } from "@/components/analytics/shared/UpdateNow";
 import { accountEvidenceText, evidenceSummary, issueExamples, type EvidenceItem } from "@/components/analytics/shared/evidence";
 import { formatGbp, formatInstant, formatLocalDate, plural, transfersToReviewText } from "@/lib/ui/format";
 
@@ -64,11 +64,13 @@ function PositionList({ positions, label }: { positions: readonly CoveragePositi
  * market-priced"), the valuation state when it matters, and reconciliation; the latest build
  * and broker-evidence dates are labelled separately (UX review item 3). Expands to coverage
  * values, estimated and unpriced positions, broker evidence per account, and links to
- * Reconciliation and Settings.
+ * Reconciliation and Settings. While the page refreshes its prices or rebuilds by itself (WP30),
+ * the price date reads "Prices at <date> · updating"; the refreshed page brings the new date.
  */
 export function EvidenceStrip({ trust, className = "" }: { trust: TrustSummary; className?: string }) {
   const [open, setOpen] = useState(false);
-  const items = evidenceSummary(trust);
+  const updating = usePageUpdating();
+  const items = evidenceSummary(trust, { updating });
   const c = trust.coverage;
   const v = trust.valuation;
 
@@ -85,7 +87,7 @@ export function EvidenceStrip({ trust, className = "" }: { trust: TrustSummary; 
           <span>Valuation evidence</span>
         </span>
         {items.map((item) => (
-          <span key={item.key} className={TONE_CLASS[item.tone]}>
+          <span key={item.key} className={TONE_CLASS[item.tone]} aria-busy={item.key === "coverage" && updating ? true : undefined}>
             {item.icon ? <span aria-hidden="true">{item.icon} </span> : null}
             {item.text}
           </span>

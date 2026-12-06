@@ -21,7 +21,7 @@ import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broke
 import { listClassifications } from "@/lib/vault/repos/classifications";
 import { listingChoiceAggregates, listListingChoices, type VaultListingChoice } from "@/lib/vault/repos/listing-choices";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
-import { firstTradeDates, hasInstrumentTransaction, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
+import { firstTradeDates, hasInstrumentTransaction, ledgerInstrumentIds, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
 import { listTransferDecisions, transferDecisionAggregates, type VaultTransferDecision } from "@/lib/vault/repos/transfer-decisions";
 
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -251,6 +251,15 @@ export async function loadLedgerAggregates(db: Db, owner: { userId: string }): P
 /** Each account's first trade date (metadata: trade dates stay plaintext). */
 export async function loadFirstTradeDates(db: Db, vault: VaultContext): Promise<Map<string, Date | null>> {
   return firstTradeDates(db, vault);
+}
+
+/**
+ * The instruments the user's ledger has rows in (decrypting one row per instrument, not the whole
+ * ledger): the scope of the page-open price top-up (WP30), which only ever sends shared listings'
+ * tickers out.
+ */
+export async function loadLedgerInstrumentIds(db: Db, vault: VaultContext): Promise<string[]> {
+  return ledgerInstrumentIds(db, vault);
 }
 
 /** Whether the user's ledger has a transaction in the instrument. */

@@ -469,6 +469,8 @@ model MarketSymbol {
   lastFetchedAt       DateTime?
   lastSuccessAt       DateTime?
   lastFullFetchAt     DateTime?
+  /// When a page-open top-up (WP30) last claimed this listing: the shared minimum gap between top-ups.
+  lastTopUpAt         DateTime?
   consecutiveFailures Int                    @default(0)
   nextAttemptAt       DateTime? // backoff for NOT_FOUND/FAILING
   lastError           String?

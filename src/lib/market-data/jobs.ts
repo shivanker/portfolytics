@@ -3,13 +3,16 @@
  * worker: the cron route (`GET /api/cron/market-data`) runs `runScheduledMarketData`, which
  * refreshes shared data only and resolves nothing; an import commit and the prepare route run
  * `backfillNewInstruments` in the signed-in user's request with that user's instrument facts;
- * and `scripts/market-data.ts` calls the refresh directly. Nothing here reads a user's rows.
+ * the page-open refresh route runs `refreshOnOpen` with the listings the user's valuation prices
+ * from (WP30); and `scripts/market-data.ts` calls the refresh directly. Nothing here reads a
+ * user's rows.
  *
  * Request-scoped callers always run under a time budget and with the interactive HTTP policy
  * (no minute-long 429 back-off), so a slow provider cannot hold a request open: whatever does
  * not start in time stays due for the next call. Nothing here touches a user's valuation; a
  * refresh that changes closes or FX makes affected valuations stale, and the user's next
- * rebuild (Update now, an import, or `scripts/valuation.ts`) picks the change up.
+ * rebuild (the page's automatic update after its price refresh, Update now, an import, or
+ * `scripts/valuation.ts`) picks the change up.
  */
 import type { PrismaClient } from "@prisma/client";
 import { env } from "@/lib/env";
@@ -18,18 +21,20 @@ import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
+import { topUpListings, type TopUpReport } from "@/lib/market-data/top-up";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
 import { fxFillPending } from "@/lib/market-data/fx";
-import { dueForResolution } from "@/lib/market-data/resolution";
+import { dueForResolution, linkIsDue } from "@/lib/market-data/resolution";
 import { REQUEST_TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 
 /**
  * The cron route's budget. The platform runs the cron once a day (Vercel Hobby) and lets it run
- * 300 s, so one run must refresh every listing: providers are paced at least
- * `MARKET_DATA_MIN_INTERVAL_MS` (1.5 s) apart, which makes this about 135 listings a run. It
- * stays far enough inside the route's `maxDuration` for the one provider request that may still
- * be running when it ends (docs/DEPLOYMENT.md "The daily cron").
+ * 300 s, so one run must refresh every listing: requests to a provider go one at a time, at least
+ * `MARKET_DATA_MIN_INTERVAL_MS` (250 ms by default) apart, and a listing also costs its request's
+ * own time and its transaction, so a run reaches several hundred listings. It stays far enough
+ * inside the route's `maxDuration` for the one provider request that may still be running when it
+ * ends (docs/DEPLOYMENT.md "The daily cron").
  */
 export const CRON_BUDGET_MS = 210_000;
 /** The post-import backfill's budget: the import response should not wait long. */
@@ -40,8 +45,8 @@ export const POST_IMPORT_BUDGET_MS = 10_000;
  * fetched is not compared in full: a call's first is recorded with what was tried and tried again
  * the next day, and a later one is left due for the next call. So one call should have time for
  * one instrument's whole identifier pass at the providers' pace (the search and `MAX_CANDIDATES`
- * fetches 1.5 s apart, with the OpenFIGI request and the FX request): about 10 s of the 12 s left
- * before the reserve (`platform-config.test.ts`).
+ * fetches, each allowed 1.5 s for the 250 ms pacing and its own time, with the OpenFIGI request
+ * and the FX request): about 10.5 s of the 12 s left before the reserve (`platform-config.test.ts`).
  */
 export const PREPARE_BUDGET_MS = 16_000;
 /** No new unit of provider work starts with less than this left (see `budget.ts`). */
@@ -62,6 +67,13 @@ export const LISTING_SUGGEST_BUDGET_MS = 45_000;
  * suggestions.
  */
 export const LISTING_SUGGEST_RESERVE_MS = 20_000;
+/**
+ * The page-open refresh's budget (WP30): the multi-listing requests, the per-listing fetches its
+ * fallbacks need, and the FX request start only while more than `BUDGET_RESERVE_MS` is left. Twenty
+ * listings make one request, so a portfolio's top-up normally takes a second or two; the budget
+ * bounds a day when many listings fall back to the per-listing fetch (the rest stay due).
+ */
+export const OPEN_REFRESH_BUDGET_MS = 20_000;
 /**
  * A scheduled run does not refetch a listing fetched this recently, so calling the cron
  * route again after a budget ran out continues with the listings still due.
@@ -198,6 +210,39 @@ export async function backfillNewInstruments(
   if ((await pendingInstruments(deps.prisma, facts, now)) === 0) return { status: "NOTHING_TO_DO" };
   const report = await refreshMarketData({ prisma: deps.prisma, providers, now, budget, newOnly: true, resolveFor: facts, ...IN_REQUEST });
   return outcome(report);
+}
+
+export type OpenRefreshResult =
+  | { status: "DISABLED" }
+  /** COMPLETE: every listing in scope was looked at. PARTIAL: a budget or a rate limit stopped it. */
+  | { status: "COMPLETE" | "PARTIAL"; report: TopUpReport };
+
+/**
+ * The page-open price refresh for one signed-in user (WP30): tops up the shared listings the user's
+ * valuation prices from (`marketSymbolIds`, from `openRefreshScope` in the user's request) and fills
+ * FX, within `budgetMs` and a request's transaction limits (`top-up.ts`). Only tickers, a fixed
+ * range, and FX date ranges leave the host. Rebuilding the valuation is the caller's next step.
+ */
+export async function refreshOnOpen(deps: MarketDataJobDeps, marketSymbolIds: readonly string[], options: { budgetMs?: number } = {}): Promise<OpenRefreshResult> {
+  const now = deps.now?.() ?? new Date();
+  const providers = interactiveProviders(deps);
+  if (!providers) return { status: "DISABLED" };
+  const budget = timeBudget(options.budgetMs ?? OPEN_REFRESH_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS, now: deps.clock });
+  const report = await topUpListings({ prisma: deps.prisma, providers, now, marketSymbolIds, budget, ...IN_REQUEST });
+  return { status: report.rateLimited || report.budgetExhausted ? "PARTIAL" : "COMPLETE", report };
+}
+
+/**
+ * Whether some of these instruments have no link or a link that is due (`linkIsDue`), from the
+ * instrument ids alone: a cheap first look before `pendingInstruments`, which needs the user's
+ * instrument facts (the whole ledger decrypted). It leaves out only the one alias re-check
+ * `dueForResolution` adds, which the next import or prepare step makes.
+ */
+export async function mayHavePendingInstruments(prisma: PrismaClient, instrumentIds: readonly string[], now: Date): Promise<boolean> {
+  if (instrumentIds.length === 0) return false;
+  const links = await prisma.instrumentMarketLink.findMany({ where: { instrumentId: { in: [...instrumentIds] } }, select: { instrumentId: true, status: true, nextAttemptAt: true } });
+  if (links.length < new Set(instrumentIds).size) return true;
+  return links.some((link) => linkIsDue(link, now));
 }
 
 /** How many of the user's instruments have no link, or a link that is due (`dueForResolution`, the resolver's own rule). */

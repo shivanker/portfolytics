@@ -19,6 +19,41 @@ export const AUTO_UPDATE_THROTTLE_MS = 2 * 60_000;
 /** The tab's `sessionStorage` key holding when its last automatic update started (epoch ms). */
 export const AUTO_UPDATE_STORAGE_KEY = "portfolytics.valuationAutoUpdateAt";
 
+/**
+ * How long a price refresh in this tab holds off the next one (WP30): moving between pages within
+ * it sends no second refresh. The listings' own minimum gap is kept on the server (`top-up.ts`).
+ */
+export const PRICE_REFRESH_THROTTLE_MS = 10 * 60_000;
+/** The tab's `sessionStorage` key holding when its last price refresh started (epoch ms). */
+export const PRICE_REFRESH_STORAGE_KEY = "portfolytics.priceRefreshAt";
+/** At most this many prepare steps run after a page opens with instruments still without a listing. */
+export const PREPARE_ON_OPEN_MAX_STEPS = 4;
+/** And no step starts after this long. */
+export const PREPARE_ON_OPEN_MAX_MS = 90_000;
+
+/** Claims a once-per-window slot in the tab's `sessionStorage` (see `claimAutoUpdate`). */
+function claimSlot(key: string, windowMs: number, now: number): boolean {
+  let storage: Storage;
+  try {
+    storage = window.sessionStorage;
+  } catch {
+    return true;
+  }
+  try {
+    const last = Number(storage.getItem(key));
+    if (Number.isFinite(last) && last > 0 && now >= last && now - last < windowMs) return false;
+    storage.setItem(key, String(now));
+  } catch {
+    /* Blocked or full: this page load's one attempt goes ahead unthrottled. */
+  }
+  return true;
+}
+
+/** Claims this tab's price refresh: false when one started less than `PRICE_REFRESH_THROTTLE_MS` ago. */
+export function claimPriceRefresh(now: number = Date.now()): boolean {
+  return claimSlot(PRICE_REFRESH_STORAGE_KEY, PRICE_REFRESH_THROTTLE_MS, now);
+}
+
 /** Whether the "Update now" action belongs on the page: never while current or already updating. */
 export function canUpdateNow(valuation: Pick<Valuation, "state"> | null): boolean {
   return valuation === null || valuation.state === "NOT_BUILT" || valuation.state === "STALE" || valuation.state === "FAILED";
@@ -39,20 +74,7 @@ export function shouldAutoUpdate(valuation: Pick<Valuation, "state"> | null): bo
  * `sessionStorage` is not throttled across pages (each page load still tries at most once).
  */
 export function claimAutoUpdate(now: number = Date.now()): boolean {
-  let storage: Storage;
-  try {
-    storage = window.sessionStorage;
-  } catch {
-    return true;
-  }
-  try {
-    const last = Number(storage.getItem(AUTO_UPDATE_STORAGE_KEY));
-    if (Number.isFinite(last) && last > 0 && now >= last && now - last < AUTO_UPDATE_THROTTLE_MS) return false;
-    storage.setItem(AUTO_UPDATE_STORAGE_KEY, String(now));
-  } catch {
-    /* Blocked or full: this page load's one attempt goes ahead unthrottled. */
-  }
-  return true;
+  return claimSlot(AUTO_UPDATE_STORAGE_KEY, AUTO_UPDATE_THROTTLE_MS, now);
 }
 
 /**
@@ -77,6 +99,11 @@ export function requestFailureText(status: number): string {
   return "The update could not be started. Try again.";
 }
 
+/** The page-open price refresh's answer (`POST /api/market-data/refresh`, `OpenRefreshAnswer`). */
+type PriceRefreshAnswer = { status?: string; listingsUpdated?: number; instrumentsPending?: number; valuationStale?: boolean };
+/** One prepare step's answer (`POST /api/market-data/prepare`). */
+type PrepareAnswer = { status?: "WORKING" | "DONE" | "DISABLED"; valuation?: { status?: string } | null };
+
 /** The recompute route's answer (`POST /api/analytics/recompute`). */
 type RecomputeAnswer = { result?: { status?: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY"; runId?: string } };
 
@@ -87,7 +114,8 @@ type Phase =
   | { kind: "idle" }
   | { kind: "requesting" }
   | { kind: "waiting"; building: boolean }
-  | { kind: "done"; from: string }
+  /** `built`: the answer promised a newer valuation, which the page's refresh brings. */
+  | { kind: "done"; from: string; built?: boolean }
   | { kind: "failed"; message: string };
 
 export type ValuationUpdate = {
@@ -102,13 +130,132 @@ export type ValuationUpdate = {
 };
 
 /**
- * Whether automatic updates may run under this part of the tree. Off unless a provider turns it
- * on: `AnalyticsShell` does, except while it serves the synthetic demo data.
+ * What a page does by itself when it opens (WP27, WP30), shared by everything under
+ * `AutoValuationUpdates`: first the price refresh, then at most one automatic rebuild.
  */
-const AutoUpdateContext = createContext(false);
+type PageOpenFlow = {
+  /** Automatic updates may run here (off for demo data, and outside the analytics shell). */
+  enabled: boolean;
+  /**
+   * The price refresh: `pending` before it is looked at, `running` while it (and any prepare steps)
+   * run, `settled` once it finished, failed, was throttled, or is off. Automatic rebuilds wait for it.
+   */
+  prices: "pending" | "running" | "settled";
+  /** The refresh says the valuation no longer matches its inputs: a page that opened current rebuilds once. */
+  staleAfterPrices: boolean;
+  /** An automatic rebuild started under this flow is running (or its refreshed page is on its way). */
+  rebuilding: boolean;
+  report: (who: symbol, running: boolean) => void;
+};
 
+const OFF: PageOpenFlow = { enabled: false, prices: "settled", staleAfterPrices: false, rebuilding: false, report: () => undefined };
+
+/**
+ * Whether automatic updates may run under this part of the tree, and the page-open flow's state.
+ * Off unless a provider turns it on: `AnalyticsShell` does, except while it serves the synthetic
+ * demo data.
+ */
+const AutoUpdateContext = createContext<PageOpenFlow>(OFF);
+
+/** Posts the page-open price refresh; null when it fails in any way (the stored figures stay). */
+async function requestPriceRefresh(): Promise<PriceRefreshAnswer | null> {
+  try {
+    const response = await fetch("/api/market-data/refresh", { method: "POST", cache: "no-store" });
+    if (!response.ok) return null;
+    return ((await response.json().catch(() => null)) ?? null) as PriceRefreshAnswer | null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Drives the prepare steps for instruments still without a listing, bounded by
+ * `PREPARE_ON_OPEN_MAX_STEPS` and `PREPARE_ON_OPEN_MAX_MS`. Answers whether a step ran and whether
+ * the last one built the valuation (prepare rebuilds once nothing is left).
+ */
+async function preparePending(alive: () => boolean): Promise<{ stepped: boolean; built: boolean }> {
+  const startedAt = Date.now();
+  let stepped = false;
+  for (let step = 0; step < PREPARE_ON_OPEN_MAX_STEPS && Date.now() - startedAt < PREPARE_ON_OPEN_MAX_MS && alive(); step += 1) {
+    let answer: PrepareAnswer | null;
+    try {
+      const response = await fetch("/api/market-data/prepare", { method: "POST", cache: "no-store" });
+      if (!response.ok) return { stepped, built: false };
+      answer = ((await response.json().catch(() => null)) ?? null) as PrepareAnswer | null;
+    } catch {
+      return { stepped, built: false };
+    }
+    stepped = true;
+    if (answer?.status !== "WORKING") return { stepped, built: answer?.valuation?.status === "BUILT" };
+  }
+  return { stepped, built: false };
+}
+
+/**
+ * The provider every analytics page renders inside. With `enabled`, opening the page first refreshes
+ * the prices of the listings the user's valuation prices from (`POST /api/market-data/refresh`, at
+ * most once per `PRICE_REFRESH_THROTTLE_MS` per tab) and, when instruments still have no listing,
+ * drives a few prepare steps; only then may an automatic rebuild start (`useValuationUpdate`), so
+ * the refresh and the rebuild never race and the rebuild sees the new closes. A failed refresh
+ * changes nothing on the page.
+ */
 export function AutoValuationUpdates({ enabled, children }: { enabled: boolean; children: ReactNode }) {
-  return <AutoUpdateContext.Provider value={enabled}>{children}</AutoUpdateContext.Provider>;
+  const router = useRouter();
+  const [prices, setPrices] = useState<PageOpenFlow["prices"]>(enabled ? "pending" : "settled");
+  const [staleAfterPrices, setStaleAfterPrices] = useState(false);
+  const [rebuilders, setRebuilders] = useState<ReadonlySet<symbol>>(() => new Set());
+  const alive = useRef(true);
+  const started = useRef(false);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  // Runs once per mount: the throttle decides whether this page load refreshes prices at all.
+  const start = useCallback(() => {
+    if (!claimPriceRefresh()) {
+      setPrices("settled");
+      return;
+    }
+    setPrices("running");
+    void (async () => {
+      const answer = await requestPriceRefresh();
+      let prepared = { stepped: false, built: false };
+      if (alive.current && (answer?.instrumentsPending ?? 0) > 0) prepared = await preparePending(() => alive.current);
+      if (!alive.current) return;
+      if (prepared.built) router.refresh();
+      setStaleAfterPrices(!prepared.built && (answer?.valuationStale === true || prepared.stepped));
+      setPrices("settled");
+    })();
+  }, [router]);
+
+  useEffect(() => {
+    if (!enabled || started.current) return;
+    started.current = true;
+    start();
+  }, [enabled, start]);
+
+  const report = useCallback((who: symbol, running: boolean) => {
+    setRebuilders((current) => {
+      if (current.has(who) === running) return current;
+      const next = new Set(current);
+      if (running) next.add(who);
+      else next.delete(who);
+      return next;
+    });
+  }, []);
+
+  const value = enabled ? { enabled, prices, staleAfterPrices, rebuilding: rebuilders.size > 0, report } : OFF;
+  return <AutoUpdateContext.Provider value={value}>{children}</AutoUpdateContext.Provider>;
+}
+
+/** Whether the page is refreshing its prices or rebuilding its valuation by itself (the evidence strip's "updating"). */
+export function usePageUpdating(): boolean {
+  const flow = useContext(AutoUpdateContext);
+  return flow.enabled && (flow.prices === "running" || flow.rebuilding);
 }
 
 /**
@@ -128,7 +275,9 @@ export function AutoValuationUpdates({ enabled, children }: { enabled: boolean; 
  */
 export function useValuationUpdate(valuation: Valuation | null, { auto = false }: { auto?: boolean } = {}): ValuationUpdate {
   const router = useRouter();
-  const autoEnabled = useContext(AutoUpdateContext);
+  const flow = useContext(AutoUpdateContext);
+  const autoEnabled = flow.enabled;
+  const self = useRef(Symbol("valuation-update"));
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [automatic, setAutomatic] = useState(false);
   const startRef = useRef<Valuation | null>(valuation);
@@ -165,7 +314,7 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
           next = sawUpdating || observed.state === "UPDATING";
           const step = updateStep(startRef.current, observed, next);
           if (step === "done") {
-            setPhase({ kind: "done", from: fromSignature });
+            setPhase({ kind: "done", from: fromSignature, built: true });
             router.refresh();
             return;
           }
@@ -205,7 +354,7 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
         }
         if (!alive.current) return;
         if (answer.result?.status !== "BUSY") {
-          setPhase({ kind: "done", from: fromSignature });
+          setPhase({ kind: "done", from: fromSignature, built: answer.result?.status === "BUILT" });
           router.refresh();
           return;
         }
@@ -220,18 +369,33 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
     [router]
   );
 
-  const eligible = auto && autoEnabled && shouldAutoUpdate(valuation);
+  // Nothing starts while the page's price refresh runs (WP30). A page that opened current starts
+  // one update when the refresh says its valuation no longer matches the new prices.
+  const afterPrices = flow.staleAfterPrices && valuation?.state === "CURRENT";
+  const eligible = auto && autoEnabled && flow.prices === "settled" && (shouldAutoUpdate(valuation) || afterPrices);
   useEffect(() => {
     // The first eligible state this mount sees starts one update or is throttled; never again,
-    // so a build that leaves the valuation out of date cannot start a loop.
+    // so a build that leaves the valuation out of date cannot start a loop. The update that
+    // follows a price refresh is bounded by the refresh's own throttle, so the tab's update
+    // throttle does not hold it off (it is still recorded).
     if (!eligible || autoSeen.current) return;
     autoSeen.current = true;
-    if (claimAutoUpdate()) run(valuation, true);
-  }, [eligible, run, valuation]);
+    if (claimAutoUpdate() || afterPrices) run(valuation, true);
+  }, [eligible, afterPrices, run, valuation]);
 
   // A finished update is over once the page shows another valuation (the refresh arrived): the
   // page is then current, or the manual button is offered again.
   const shown: Phase = phase.kind === "done" && phase.from !== signatureOf(valuation) ? { kind: "idle" } : phase;
+
+  // The page-open flow shows "updating" while this hook's automatic update runs, and until the
+  // newer valuation it built reaches the page.
+  const reportRebuild = flow.report;
+  const autoBusy = automatic && (shown.kind === "requesting" || shown.kind === "waiting" || (shown.kind === "done" && shown.built === true));
+  useEffect(() => {
+    const who = self.current;
+    reportRebuild(who, autoBusy);
+    return () => reportRebuild(who, false);
+  }, [autoBusy, reportRebuild]);
   return {
     valuation,
     phase: shown,

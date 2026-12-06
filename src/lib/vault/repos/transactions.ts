@@ -466,6 +466,26 @@ export async function instrumentsWithTransactions(db: Db, vault: VaultContext, i
   return new Set(rows.map((row) => byIndex.get(row.instrumentIndex as string) as string));
 }
 
+/**
+ * The instruments of the user's ledger: one transaction per distinct instrument blind index is
+ * decrypted (its index is checked against its instrument, as every read does), so a ledger of many
+ * rows and few instruments costs one decryption per instrument, not per row.
+ */
+export async function ledgerInstrumentIds(db: Db, vault: VaultContext): Promise<string[]> {
+  const rows = await db.$queryRaw<StoredTransaction[]>(Prisma.sql`
+    SELECT DISTINCT ON ("instrumentIndex") id, "userId", "accountId", "importBatchId", "rawPayloadId", source::text AS source, type::text AS type,
+      "tradeDate", "importIdentity", "instrumentIndex", payload, "createdAt", "updatedAt"
+    FROM "Transaction"
+    WHERE "userId" = ${vault.userId} AND "instrumentIndex" IS NOT NULL
+    ORDER BY "instrumentIndex", id`);
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const decoded = decode(vault, row);
+    if (decoded.instrumentId !== null) ids.add(decoded.instrumentId);
+  }
+  return [...ids].sort();
+}
+
 /** Each account's first trade date (metadata). */
 export async function firstTradeDates(db: Db, vault: VaultContext): Promise<Map<string, Date | null>> {
   const rows = await db.transaction.groupBy({ by: ["accountId"], where: { userId: vault.userId }, _min: { tradeDate: true } });

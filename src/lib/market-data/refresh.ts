@@ -76,10 +76,10 @@ type ListingPlan = {
 async function planListings(
   prisma: PrismaClient,
   now: Date,
-  options: { full: boolean; symbols: string[] | null; newOnly: boolean; skipFetchedWithinMs: number | null }
+  options: { full: boolean; symbols: string[] | null; newOnly: boolean; skipFetchedWithinMs: number | null; ids?: string[] | null }
 ): Promise<{ plans: ListingPlan[]; skipped: number }> {
   const listings = await prisma.marketSymbol.findMany({
-    where: { provider: YAHOO },
+    where: { provider: YAHOO, ...(options.ids ? { id: { in: options.ids } } : {}) },
     include: {
       links: {
         where: { status: { in: USABLE_LINKS } },
@@ -114,7 +114,7 @@ async function planListings(
     }
     const earliest = new Date(Math.min(...starts.map((value) => value.getTime())));
     const desiredFrom = addDays(todayIn("UTC", earliest), -BACKFILL_LEAD_DAYS);
-    const explicit = options.full || wanted !== null;
+    const explicit = options.full || wanted !== null || !!options.ids;
     const backingOff =
       (listing.status === MarketSymbolStatus.NOT_FOUND || listing.status === MarketSymbolStatus.FAILING) &&
       listing.nextAttemptAt !== null &&
@@ -260,6 +260,80 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
       }
     });
   }, state.transactions);
+}
+
+/** What `fetchListingsNow` did: the per-listing fetches a page-open top-up fell back to (WP30). */
+export type ListingFetchRun = {
+  listingsFetched: number;
+  rowsWritten: number;
+  fullRefetches: string[];
+  failures: MarketDataRefreshReport["failures"];
+  changedMarketSymbolIds: string[];
+  rateLimited: boolean;
+  budgetExhausted: boolean;
+  /** Listings planned but not fetched (the budget ran out or a rate limit stopped the run). */
+  deferredIds: string[];
+};
+
+/**
+ * Fetches the named listings one by one exactly as a refresh does (`fetchListing`: an incremental
+ * fetch with its overlap and split checks, a full refetch when history was revised, the full
+ * history when a listing is not backfilled yet), within `budget`. A listing that no usable link,
+ * benchmark, or listing need names, or that is disabled, is not fetched. Nothing else runs: no
+ * resolution, no FX, and no currency clearing.
+ */
+export async function fetchListingsNow(p: {
+  prisma: PrismaClient;
+  providers: MarketDataProviders;
+  now: Date;
+  ids: string[];
+  budget?: TimeBudget;
+  transactions?: TransactionLimits;
+}): Promise<ListingFetchRun> {
+  const report: MarketDataRefreshReport = {
+    linksResolved: 0,
+    linksUnresolved: 0,
+    listingsFetched: 0,
+    rowsWritten: 0,
+    fullRefetches: [],
+    rateLimited: false,
+    changedMarketSymbolIds: [],
+    resolution: null,
+    fx: null,
+    failures: [],
+    listingsSkipped: 0,
+    budgetExhausted: false,
+    listingsDeferred: 0
+  };
+  const run: ListingFetchRun = { listingsFetched: 0, rowsWritten: 0, fullRefetches: [], failures: [], changedMarketSymbolIds: [], rateLimited: false, budgetExhausted: false, deferredIds: [] };
+  if (p.ids.length === 0) return run;
+  const state: RunState = { prisma: p.prisma, providers: p.providers, now: p.now, report, changed: new Set(), transactions: p.transactions ?? TRANSACTION_OPTIONS };
+  const { plans } = await planListings(p.prisma, p.now, { full: false, symbols: null, newOnly: false, skipFetchedWithinMs: null, ids: p.ids });
+  for (const [index, plan] of plans.entries()) {
+    if (!hasTimeFor(p.budget)) {
+      run.budgetExhausted = true;
+      run.deferredIds = plans.slice(index).map((entry) => entry.listing.id);
+      break;
+    }
+    try {
+      await fetchListing(state, plan);
+    } catch (error) {
+      if (error instanceof RateLimitedAbort) {
+        run.rateLimited = true;
+        run.deferredIds = plans.slice(index + 1).map((entry) => entry.listing.id);
+        break;
+      }
+      throw error;
+    }
+  }
+  return {
+    ...run,
+    listingsFetched: report.listingsFetched,
+    rowsWritten: report.rowsWritten,
+    fullRefetches: report.fullRefetches,
+    failures: report.failures,
+    changedMarketSymbolIds: [...state.changed].sort()
+  };
 }
 
 export async function refreshMarketData(p: {
