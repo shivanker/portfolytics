@@ -109,8 +109,23 @@ export function requestFailureText(status: number): string {
   return "The update could not be started. Try again.";
 }
 
-/** The page-open price refresh's answer (`POST /api/market-data/refresh`, `OpenRefreshAnswer`). */
-type PriceRefreshAnswer = { status?: string; listingsUpdated?: number; instrumentsPending?: number; valuationStale?: boolean };
+/** What starts a price refresh (WP31): a page opening, or a press of the evidence strip's Refresh. */
+export type PriceRefreshTrigger = "open" | "manual";
+/**
+ * The price refresh's answer (`POST /api/market-data/refresh`): WP30's counts and WP31's
+ * (`MarketRefreshAnswer`), every field optional so the page reads either.
+ */
+type PriceRefreshAnswer = {
+  status?: string;
+  listingsUpdated?: number;
+  instrumentsPending?: number;
+  closesStored?: number;
+  quotesChanged?: number;
+  ratesChanged?: number;
+  valuationStale?: boolean;
+};
+/** How the refresh request ended: an answer, an HTTP refusal, or no answer at all (network, deadline). */
+type PriceRefreshResponse = { kind: "answer"; answer: PriceRefreshAnswer } | { kind: "refused"; status: number } | { kind: "failed" };
 /** One prepare step's answer (`POST /api/market-data/prepare`). */
 type PrepareAnswer = { status?: "WORKING" | "DONE" | "DISABLED"; valuation?: { status?: string } | null };
 
@@ -179,15 +194,30 @@ const OFF: PageOpenFlow = { enabled: false, prices: "settled", afterPrices: "non
  */
 const AutoUpdateContext = createContext<PageOpenFlow>(OFF);
 
-/** Posts the page-open price refresh; null when it fails in any way (the stored figures stay). */
-async function requestPriceRefresh(): Promise<PriceRefreshAnswer | null> {
+/**
+ * Posts the price refresh with its trigger (`{ "trigger": "open" | "manual" }`). The request is
+ * never abandoned: it answers when the server has finished (WP30's second review).
+ */
+async function postPriceRefresh(trigger: PriceRefreshTrigger): Promise<PriceRefreshResponse> {
   try {
-    const response = await fetch("/api/market-data/refresh", { method: "POST", cache: "no-store" });
-    if (!response.ok) return null;
-    return ((await response.json().catch(() => null)) ?? null) as PriceRefreshAnswer | null;
+    const response = await fetch("/api/market-data/refresh", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trigger })
+    });
+    if (!response.ok) return { kind: "refused", status: response.status };
+    const answer = ((await response.json().catch(() => null)) ?? null) as PriceRefreshAnswer | null;
+    return answer ? { kind: "answer", answer } : { kind: "failed" };
   } catch {
-    return null;
+    return { kind: "failed" };
   }
+}
+
+/** The page-open price refresh; null when it fails in any way (the stored figures stay). */
+async function requestPriceRefresh(trigger: PriceRefreshTrigger = "open"): Promise<PriceRefreshAnswer | null> {
+  const response = await postPriceRefresh(trigger);
+  return response.kind === "answer" ? response.answer : null;
 }
 
 /**
@@ -390,6 +420,11 @@ export function AutoValuationUpdates({ enabled, children }: { enabled: boolean; 
 export function usePageOpenPrices(): Pick<PageOpenFlow, "prices" | "afterPrices"> {
   const flow = useContext(AutoUpdateContext);
   return { prices: flow.prices, afterPrices: flow.afterPrices };
+}
+
+/** Whether automatic updates (and so price refreshes) run on this page: on inside the analytics shell, off on demo data. */
+export function useAutomaticUpdatesEnabled(): boolean {
+  return useContext(AutoUpdateContext).enabled;
 }
 
 /** Whether the page is refreshing its prices or rebuilding its valuation by itself (the evidence strip's "updating"). */
@@ -635,4 +670,115 @@ export function UpdateNowButton({
 }) {
   const update = useValuationUpdate(valuation, { auto });
   return <UpdateNowControl update={update} className={className} label={label} autoText={autoText} />;
+}
+
+/** What a press of the evidence strip's Refresh came to (WP31, `refreshPricesNow`). */
+export type ManualRefreshOutcome =
+  /** New prices or a rebuilt valuation: the page was refreshed. */
+  | "UPDATED"
+  /** Nothing changed and the valuation already matched its inputs (or every listing was inside its minimum gap). */
+  | "NOTHING_NEW"
+  /** The price provider refused for now (its 429). */
+  | "RATE_LIMITED"
+  /** The refresh did not answer, failed, or market data is off. */
+  | "FAILED"
+  /** The refresh answered, but the rebuild it led to failed; the page was refreshed so the strip shows the failure. */
+  | "BUILD_FAILED"
+  /** The page went away before the refresh finished. */
+  | "GONE";
+
+/**
+ * Follows a build another request is running (the recompute answered BUSY) through
+ * `GET /api/analytics/status`, at the cadence `useValuationUpdate` uses, until a newer build is
+ * stored (`built`), the build fails (`failed`), or the page goes away (`gone`).
+ */
+async function followRunningBuild(start: Valuation | null, alive: () => boolean): Promise<"built" | "failed" | "gone"> {
+  const startedAt = Date.now();
+  let sawUpdating = true;
+  for (;;) {
+    const delay = Date.now() - startedAt > UPDATE_SLOW_AFTER_MS ? UPDATE_SLOW_POLL_MS : UPDATE_POLL_MS;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!alive()) return "gone";
+    try {
+      const response = await fetch("/api/analytics/status", { cache: "no-store" });
+      if (!alive()) return "gone";
+      if (!response.ok) return "failed";
+      const observed = (await response.json()) as Valuation;
+      sawUpdating = sawUpdating || observed.state === "UPDATING";
+      const step = updateStep(start, observed, sawUpdating);
+      if (step !== "waiting") return step === "done" ? "built" : "failed";
+    } catch {
+      /* A transient network error: keep following. */
+    }
+  }
+}
+
+/** The unforced rebuild a refresh leads to (`{ "force": false }`), following a running build when BUSY. */
+async function rebuildIfStale(start: Valuation | null, alive: () => boolean): Promise<"built" | "failed" | "gone"> {
+  let answer: RecomputeAnswer;
+  try {
+    const response = await fetch("/api/analytics/recompute", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: false })
+    });
+    if (!alive()) return "gone";
+    if (!response.ok) return "failed";
+    answer = ((await response.json().catch(() => ({}))) ?? {}) as RecomputeAnswer;
+  } catch {
+    return alive() ? "failed" : "gone";
+  }
+  if (answer.result?.status === "BUSY") return followRunningBuild(start, alive);
+  // BUILT, or SKIPPED_UNCHANGED when another request already made it current: either way the
+  // stored valuation is now the current one.
+  return "built";
+}
+
+/** Whether a refresh answer says any close, quote, or rate was stored or changed. */
+function refreshChangedPrices(answer: PriceRefreshAnswer): boolean {
+  const counts = [answer.closesStored, answer.quotesChanged, answer.ratesChanged, answer.listingsUpdated];
+  return answer.status === "UPDATED" || counts.some((n) => typeof n === "number" && n > 0);
+}
+
+/**
+ * A press of Refresh (WP31): the page-open flow's price refresh with `trigger: "manual"` (the
+ * server asks the provider only for listings and pairs last asked a minute or more ago), then,
+ * when the answer says the valuation no longer matches its inputs (for whatever reason), one
+ * unforced rebuild, following a build already running; then a page refresh when anything new was
+ * stored. `onStep` says which phase is running ("prices", then "figures" during the rebuild).
+ * Nothing here polls on a timer except while following a build another request runs.
+ */
+export async function refreshPricesNow({
+  valuation,
+  alive,
+  refreshPage,
+  onStep
+}: {
+  valuation: Valuation | null;
+  /** False once the control is gone: nothing more is requested and the page is not refreshed. */
+  alive: () => boolean;
+  refreshPage: () => void;
+  onStep?: (step: "prices" | "figures") => void;
+}): Promise<ManualRefreshOutcome> {
+  onStep?.("prices");
+  const response = await postPriceRefresh("manual");
+  if (!alive()) return "GONE";
+  if (response.kind === "failed") return "FAILED";
+  if (response.kind === "refused") return response.status === 429 ? "RATE_LIMITED" : "FAILED";
+  const answer = response.answer;
+  if (answer.status === "RATE_LIMITED") return "RATE_LIMITED";
+  if (answer.status === "FAILED" || answer.status === "DISABLED") return "FAILED";
+  if (answer.valuationStale === true) {
+    onStep?.("figures");
+    const rebuilt = await rebuildIfStale(valuation, alive);
+    if (rebuilt === "gone" || !alive()) return "GONE";
+    refreshPage();
+    return rebuilt === "built" ? "UPDATED" : "BUILD_FAILED";
+  }
+  if (refreshChangedPrices(answer)) {
+    refreshPage();
+    return "UPDATED";
+  }
+  return "NOTHING_NEW";
 }

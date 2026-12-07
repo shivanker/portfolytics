@@ -3,9 +3,9 @@
 import { useMemo } from "react";
 import type { HoldingDetail } from "@/lib/analytics/types";
 import { ChartLegend, TimeSeriesChart, type ChartDatum, type ReadoutRow, type SeriesSpec } from "@/components/analytics/shared/TimeSeriesChart";
-import { PRICE_SOURCE_LABELS } from "@/components/analytics/holdings/labels";
 import {
   TRADE_LABELS,
+  pricePointSourceText,
   costValueChartData,
   positionChartData,
   priceChartData,
@@ -30,7 +30,9 @@ export function PriceTradesChart({
   currency,
   seriesLabel,
   accountNames,
-  label
+  label,
+  lastPrice = null,
+  provisional
 }: {
   priceSeries: HoldingDetail["priceSeries"];
   trades: HoldingDetail["trades"];
@@ -38,6 +40,10 @@ export function PriceTradesChart({
   seriesLabel: string;
   accountNames: Record<string, string>;
   label: string;
+  /** The holding's last price, whose live quote and rate name the live point's source (WP31). */
+  lastPrice?: HoldingDetail["summary"]["lastPrice"];
+  /** Today's live point, drawn as a provisional end (WP31). */
+  provisional?: { date: string; label: string };
 }) {
   const data = useMemo(() => priceChartData(priceSeries), [priceSeries]);
   const markers = useMemo(() => tradeMarkers(trades, priceSeries), [trades, priceSeries]);
@@ -52,7 +58,7 @@ export function PriceTradesChart({
   function readoutRows(datum: ChartDatum): ReadoutRow[] {
     const d = datum as PriceDatum;
     const rows: ReadoutRow[] = [];
-    if (d.source) rows.push({ key: "source", label: "Source", value: PRICE_SOURCE_LABELS[d.source] });
+    if (d.source) rows.push({ key: "source", label: "Source", value: pricePointSourceText(d.source, d.date, lastPrice) });
     if (d.raw !== null && d.splitFactor !== 1) rows.push({ key: "raw", label: `Quoted then (÷${d.splitFactor})`, value: formatPrice(String(d.raw), currency) });
     for (const t of tradesByDate.get(d.date) ?? []) {
       rows.push({
@@ -83,6 +89,7 @@ export function PriceTradesChart({
         compactHeight={190}
         dashEstimates
         readoutRows={readoutRows}
+        provisional={provisional}
       />
       <ChartLegend
         surface="pine"
@@ -145,7 +152,16 @@ export function PositionSizeChart({
 }
 
 /** Cost and value (DESIGN_SPEC "Cost and value"): solid market value against dashed, stepped remaining book cost on one GBP axis. */
-export function CostValueChart({ positionSeries, label }: { positionSeries: HoldingDetail["positionSeries"]; label: string }) {
+export function CostValueChart({
+  positionSeries,
+  label,
+  provisional
+}: {
+  positionSeries: HoldingDetail["positionSeries"];
+  label: string;
+  /** Today's point when the holding's quote or rate is live (WP31). */
+  provisional?: { date: string; label: string };
+}) {
   const data = useMemo(() => costValueChartData(positionSeries), [positionSeries]);
   const series: SeriesSpec[] = [
     { key: "value", label: "Market value", color: "actual" },
@@ -165,7 +181,18 @@ export function CostValueChart({ positionSeries, label }: { positionSeries: Hold
 
   return (
     <>
-      <TimeSeriesChart label={label} data={data} series={series} yFormat="money" zeroBased height={180} compactHeight={170} dashEstimates readoutRows={readoutRows} />
+      <TimeSeriesChart
+        label={label}
+        data={data}
+        series={series}
+        yFormat="money"
+        zeroBased
+        height={180}
+        compactHeight={170}
+        dashEstimates
+        readoutRows={readoutRows}
+        provisional={provisional}
+      />
       <ChartLegend series={series} />
     </>
   );

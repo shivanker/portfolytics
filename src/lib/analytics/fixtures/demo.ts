@@ -36,6 +36,9 @@ import type {
   HoldingRow,
   HoldingsData,
   InstrumentTypeBucket,
+  LiveMark,
+  LiveQuoteMark,
+  LiveRateMark,
   LocalDate,
   MoverRow,
   OverviewData,
@@ -2184,3 +2187,134 @@ export const demoOverviewEmptyScope: OverviewData = emptyOverview(
     accounts: []
   }
 );
+
+// ---------------------------------------------------------------------------
+// Live prices (WP31)
+// ---------------------------------------------------------------------------
+
+/**
+ * The live fixtures' states, as the evidence strip names them: `live` (a session open, quotes
+ * current), `delayed` (a session open, the London quotes 15 minutes late), `afterClose` (the
+ * London session over, its closes not stored yet), and `ratesOnly` (closes, with today's USD rate
+ * live). The figures are the closing fixtures' own: these fixtures mark which inputs are live and
+ * when they traded, they do not reprice anything.
+ */
+export type DemoLiveState = "live" | "delayed" | "afterClose" | "ratesOnly";
+/** The zone every live time below is written in (the user's valuation time zone). */
+export const DEMO_LIVE_TIME_ZONE = "Europe/London";
+
+const LIVE_QUOTED: Record<DemoLiveState, readonly string[]> = {
+  live: ["demo-ins-nvda", "demo-ins-vuag", "demo-ins-iitu"],
+  delayed: ["demo-ins-nvda", "demo-ins-vuag", "demo-ins-iitu"],
+  afterClose: ["demo-ins-vuag", "demo-ins-iitu"],
+  ratesOnly: []
+};
+/** London listings, whose quotes the `delayed` state marks 15 minutes late. */
+const LONDON_LISTINGS = new Set(["demo-ins-vuag", "demo-ins-iitu"]);
+
+function liveQuoteFor(state: DemoLiveState, instrumentId: string): LiveQuoteMark | null {
+  if (!LIVE_QUOTED[state].includes(instrumentId)) return null;
+  if (state === "afterClose") return { quotedAt: `${END}T16:35:00.000Z`, localDate: END, localTime: "16:35", sessionOpen: false, delayed: false };
+  const delayed = state === "delayed" && LONDON_LISTINGS.has(instrumentId);
+  return delayed
+    ? { quotedAt: `${END}T15:27:00.000Z`, localDate: END, localTime: "15:27", sessionOpen: true, delayed: true }
+    : { quotedAt: `${END}T15:42:00.000Z`, localDate: END, localTime: "15:42", sessionOpen: true, delayed: false };
+}
+
+/** Today's live USD rate: pounds per dollar, as `LiveRateMark` states it. */
+function liveUsdRate(state: DemoLiveState): LiveRateMark {
+  return state === "afterClose"
+    ? { currency: "USD", rate: "0.7893", quotedAt: `${END}T16:35:20.000Z`, localTime: "16:35" }
+    : { currency: "USD", rate: "0.7893", quotedAt: `${END}T15:41:30.000Z`, localTime: "15:41" };
+}
+
+/** The newest of several quotes, open and delayed when any is (the scope mark's rule). */
+function scopeQuote(quotes: readonly LiveQuoteMark[]): LiveQuoteMark | null {
+  if (!quotes.length) return null;
+  const newest = [...quotes].sort((a, b) => (a.quotedAt < b.quotedAt ? 1 : a.quotedAt > b.quotedAt ? -1 : 0))[0];
+  return { ...newest, sessionOpen: quotes.some((q) => q.sessionOpen), delayed: quotes.some((q) => q.delayed && q.sessionOpen) };
+}
+
+type LiveResult = { result: PositionResult; liveQuote: LiveQuoteMark | null; liveRate: LiveRateMark | null };
+
+function liveResults(state: DemoLiveState): LiveResult[] {
+  return POSITION_RESULTS.filter((r) => r.isOpen && isMarketPriced(r.source)).map((result) => ({
+    result,
+    liveQuote: liveQuoteFor(state, result.instrument.id),
+    liveRate: result.instrument.currency === "USD" ? liveUsdRate(state) : null
+  }));
+}
+
+/** The scope's live mark in a state: the newest quote and the live rates applied. */
+export function demoLiveMark(state: DemoLiveState): LiveMark {
+  const results = liveResults(state);
+  const quote = scopeQuote(results.flatMap((r) => (r.liveQuote ? [r.liveQuote] : [])));
+  const usd = results.some((r) => r.liveRate !== null);
+  return { quote, rates: usd ? [liveUsdRate(state)] : [] };
+}
+
+export function demoLiveQuery(state: DemoLiveState): ResolvedQuery {
+  return { ...demoQuery, live: demoLiveMark(state) };
+}
+
+/** The trust summary with live coverage: quoted positions move from MARKET to MARKET_LIVE (the market-priced value is unchanged). */
+export function demoLiveTrust(state: DemoLiveState): TrustSummary {
+  const results = liveResults(state).filter((r) => r.liveQuote || r.liveRate);
+  const liveValue = results.filter((r) => r.liveQuote).reduce((sum, r) => sum.plus(r.result.value), new Decimal(0));
+  const bySource = { ...demoTrust.coverage.bySource, MARKET: money(BY_SOURCE.MARKET.minus(liveValue)), MARKET_LIVE: money(liveValue) };
+  const positions = results.map(({ result: r, liveQuote, liveRate }) => ({
+    instrumentId: r.instrument.id,
+    accountId: r.account.id,
+    name: r.instrument.name,
+    symbol: r.instrument.symbol,
+    priceSource: liveQuote ? ("MARKET_LIVE" as const) : r.source,
+    priceDate: liveQuote ? END : r.priceDate,
+    value: money(r.value),
+    ...(liveQuote ? { liveQuote } : {}),
+    ...(liveRate ? { liveRate } : {})
+  }));
+  return { ...demoTrust, coverage: { ...demoTrust.coverage, bySource, live: { ...demoLiveMark(state), positions } } };
+}
+
+/** The register with live rows: price source, quote, and rate on the quoted and dollar positions. */
+export function demoLiveHoldingsFor(state: DemoLiveState, status: "OPEN" | "CLOSED" | "ALL" = "OPEN"): HoldingsData {
+  const base = demoHoldingsFor(status);
+  return {
+    ...base,
+    query: demoLiveQuery(state),
+    rows: base.rows.map((row) => {
+      if (!row.isOpen || !isMarketPriced(row.priceSource)) return row;
+      const liveQuote = liveQuoteFor(state, row.instrumentId);
+      const liveRate = row.priceCurrency === "USD" ? liveUsdRate(state) : null;
+      return liveQuote ? { ...row, priceSource: "MARKET_LIVE" as const, priceDate: END, liveQuote, liveRate } : { ...row, liveRate };
+    })
+  };
+}
+
+export function demoLiveOverview(state: DemoLiveState): OverviewData {
+  return { ...demoOverview, query: demoLiveQuery(state), trust: demoLiveTrust(state) };
+}
+
+export function demoLivePerformance(state: DemoLiveState): PerformanceData {
+  return { ...demoPerformance, query: demoLiveQuery(state) };
+}
+
+/** NVIDIA's detail with its live quote (in the states that quote it) and the live USD rate; the price series ends with the live point. */
+export function demoLiveHoldingDetail(state: DemoLiveState): HoldingDetail {
+  const base = demoHoldingDetail;
+  const liveQuote = liveQuoteFor(state, base.instrument.id);
+  const liveRate = liveUsdRate(state);
+  const last = base.summary.lastPrice!;
+  const priceSeries = liveQuote
+    ? base.priceSeries.map((p, i) => (i === base.priceSeries.length - 1 && p.date === END ? { ...p, source: "MARKET_LIVE" as const } : p))
+    : base.priceSeries;
+  return {
+    ...base,
+    query: demoLiveQuery(state),
+    priceSeries,
+    summary: {
+      ...base.summary,
+      lastPrice: liveQuote ? { ...last, date: END, source: "MARKET_LIVE", liveQuote, liveRate } : { ...last, liveRate }
+    }
+  };
+}

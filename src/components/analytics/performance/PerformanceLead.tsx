@@ -5,6 +5,7 @@ import { comparisonFrom } from "@/components/analytics/overview/ShadowCard";
 import { InspectorButton } from "@/components/analytics/shared/Inspector";
 import { SectionErrorState } from "@/components/analytics/shared/states";
 import { ShadowChart } from "@/components/analytics/performance/ShadowChart";
+import { liveOfView, provisionalPoint } from "@/components/analytics/shared/live";
 import { benchmarkShortName, displaySign, formatDateRange, formatGbp, formatLocalDate, formatPp, formatReturn, returnBasis, returnReason } from "@/lib/ui/format";
 
 /** The portfolio IRR the page leads with: the timing section's, else the duel's. */
@@ -66,6 +67,9 @@ export function PerformanceLead({
   const leadError = irr === null ? sectionError(data.errors, "timing") : null;
   const comparison = leadComparison(data);
   const from = duel && duel.coverage.status !== "UNAVAILABLE" ? comparisonFrom(duel.coverage) : null;
+  // The shadow chart's last point is provisional while the view ends today with live prices (WP31).
+  const lastPoint = duel?.points.at(-1);
+  const provisional = provisionalPoint(liveOfView(data.query), lastPoint?.date === data.query.period.end ? lastPoint.date : null);
   return (
     <PineLead
       label="Return against the shadow portfolio"
@@ -131,6 +135,7 @@ export function PerformanceLead({
         selectedBenchmark={data.query.benchmark?.code ?? null}
         accountNames={accountNames}
         error={sectionError(data.errors, "benchmarkDuel")}
+        provisional={provisional}
       />
     </PineLead>
   );

@@ -2,7 +2,6 @@ import type { HoldingDetail, TrustSummary, ValuationIssueKind } from "@/lib/anal
 import { ESTIMATED_PRICE_SOURCES } from "@/lib/analytics/types";
 import { FigureFrame, sectionError } from "@/components/analytics/shared/FigureFrame";
 import { EvidenceStrip } from "@/components/analytics/shared/EvidenceStrip";
-import { PRICE_SOURCE_LABELS } from "@/components/analytics/holdings/labels";
 import { InspectorButton } from "@/components/analytics/shared/Inspector";
 import { IrrLead, PineLead, type LeadRow } from "@/components/analytics/shared/IrrLead";
 import { MetricStrip, type Metric } from "@/components/analytics/shared/MetricStrip";
@@ -17,14 +16,19 @@ import {
   IRR_FLOW_LABELS,
   TRADE_LABELS,
   accountsText,
+  detailLive,
   filterAccount,
+  lastPriceLiveText,
   lastQuoteGap,
+  pricePointSourceText,
   priceChartData,
   priceUnitText,
   splitBasisText,
   splitText,
   tradeMarkers
 } from "@/components/analytics/holdings/detail";
+import { PRICE_SOURCE_LABELS } from "@/components/analytics/holdings/labels";
+import { provisionalPoint, rateText } from "@/components/analytics/shared/live";
 import {
   formatDateRange,
   formatGbp,
@@ -122,6 +126,10 @@ function DetailLead({ detail, accountNames }: { detail: HoldingDetail; accountNa
   const splitBasis = splitBasisText(detail);
   const lastQuote = lastQuoteGap(detail.priceSeries, detail.query.period.end);
   const estimated = detail.priceSeries.some((p) => ESTIMATED.has(p.source));
+  const live = detailLive(detail);
+  const lastPoint = detail.priceSeries.at(-1);
+  // The price chart's live point is its provisional end: only a quote prices it, not a rate.
+  const provisional = live?.quote && lastPoint?.source === "MARKET_LIVE" ? provisionalPoint({ quote: live.quote, rates: [] }, lastPoint.date, "holding") : undefined;
   const rows: LeadRow[] = [{ key: "status", label: "Position", value: s.status === "OPEN" ? "Open" : "Closed" }];
   if (s.status === "CLOSED") {
     rows.push({ key: "exit", label: "Exited", value: formatLocalDate(s.lastDate) });
@@ -167,7 +175,7 @@ function DetailLead({ detail, accountNames }: { detail: HoldingDetail; accountNa
         header: formatLocalDate(p.date),
         cells: [
           p.source === "UNPRICED" || adjusted === null || adjusted === undefined ? "—" : formatPrice(String(adjusted), currency),
-          PRICE_SOURCE_LABELS[p.source],
+          pricePointSourceText(p.source, p.date, s.lastPrice),
           trades.length
             ? trades
                 .map((t) => `${TRADE_LABELS[t.type].one} ${formatQuantity(t.quantity, { signed: true })}${t.price ? ` at ${formatPrice(t.price, t.currency)}` : ""}`)
@@ -217,6 +225,8 @@ function DetailLead({ detail, accountNames }: { detail: HoldingDetail; accountNa
           seriesLabel={seriesLabel}
           accountNames={accountNames}
           label="Where did I buy and sell? Quoted price with buys and sells"
+          lastPrice={s.lastPrice}
+          provisional={provisional}
         />
       </FigureFrame>
     </PineLead>
@@ -228,6 +238,7 @@ function Snapshot({ detail }: { detail: HoldingDetail }) {
   const s = detail.summary;
   const last = s.lastPrice;
   const lastEstimated = last ? ESTIMATED.has(last.source) : false;
+  const lastLive = lastPriceLiveText(last);
   const unpriced = last === null || last.source === "UNPRICED";
   const valueUnknown = s.status === "OPEN" && unpriced;
   const metrics: Metric[] = [
@@ -261,8 +272,8 @@ function Snapshot({ detail }: { detail: HoldingDetail }) {
         unpriced || !last
           ? "No usable price"
           : lastEstimated
-            ? `${PRICE_SOURCE_LABELS[last.source]} · ${formatLocalDate(last.date)}`
-            : `As at ${formatLocalDate(last.date)}`
+            ? `${PRICE_SOURCE_LABELS[last.source]} · ${formatLocalDate(last.date)}${last.liveRate ? ` · ${rateText(last.liveRate, { withValue: false })}` : ""}`
+            : lastLive ?? `As at ${formatLocalDate(last.date)}`
     }
   ];
   return <MetricStrip label="Position snapshot" metrics={metrics} />;
@@ -340,6 +351,7 @@ export function HoldingDetailView({
   const lastPosition = detail.positionSeries.at(-1);
   const closedNote = detail.summary.status === "CLOSED" ? ` Ends at zero after the exit on ${formatLocalDate(detail.summary.lastDate)}.` : "";
   const quality = detail.positionSeries.some((p) => p.quality === "INCOMPLETE") ? "INCOMPLETE" : detail.positionSeries.some((p) => p.quality === "ESTIMATED") ? "ESTIMATED" : null;
+  const valueProvisional = provisionalPoint(detailLive(detail), lastPosition?.date === detail.query.period.end ? lastPosition.date : null, "holding");
 
   return (
     <>
@@ -393,7 +405,11 @@ export function HoldingDetailView({
           quality={quality}
           figures={costFigures}
         >
-          <CostValueChart positionSeries={detail.positionSeries} label="How much of the position's value is above book cost? Market value and book cost by date" />
+          <CostValueChart
+            positionSeries={detail.positionSeries}
+            label="How much of the position's value is above book cost? Market value and book cost by date"
+            provisional={valueProvisional}
+          />
         </FigureFrame>
       </div>
       <section className="panel-flush my-4 max-sm:my-3" aria-labelledby="holding-transactions">

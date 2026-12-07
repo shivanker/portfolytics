@@ -7,6 +7,8 @@ import { AccountScopeControl } from "@/components/analytics/shell/AccountScopeCo
 import { PeriodControl } from "@/components/analytics/shell/PeriodControl";
 import { PageHeader } from "@/components/analytics/shell/PageHeader";
 import { AutoValuationUpdates } from "@/components/analytics/shared/UpdateNow";
+import { PageFactsProvider } from "@/components/analytics/shared/PageFacts";
+import { env } from "@/lib/env";
 import { scopeButtonLabel } from "@/components/analytics/shell/scope";
 import { formatDateRange } from "@/lib/ui/format";
 
@@ -83,9 +85,12 @@ export function AnalyticsShell({
               {toolbarExtra}
             </AnalyticsControls>
           ) : null}
-          {/* Out-of-date valuations update by themselves when a page opens, except on demo data. */}
+          {/* Out-of-date valuations update by themselves when a page opens, except on demo data.
+              With market data on, the evidence strip offers "Refresh" (WP31). */}
           <AutoValuationUpdates enabled={!demo}>
-            <PendingRegion>{children}</PendingRegion>
+            <PageFactsProvider marketData={!demo && env.MARKET_DATA_ENABLED} timeZone={filters.settings.timeZone || null}>
+              <PendingRegion>{children}</PendingRegion>
+            </PageFactsProvider>
           </AutoValuationUpdates>
           <footer className="mb-8 mt-[25px] flex justify-between gap-2.5 border-t border-line py-[13px] text-legend text-muted max-sm:mt-[18px] max-sm:text-[10px]">
             <span>Portfolytics · {demo ? "Demo data, synthetic portfolio" : "Ledger-derived valuations"}</span>

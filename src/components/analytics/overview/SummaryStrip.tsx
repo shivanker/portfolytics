@@ -1,6 +1,8 @@
 import type { OverviewData } from "@/lib/analytics/types";
 import { MetricStrip, type Metric } from "@/components/analytics/shared/MetricStrip";
 import { InspectorButton } from "@/components/analytics/shared/Inspector";
+import { LiveTag } from "@/components/analytics/shared/LiveTag";
+import { liveOfView } from "@/components/analytics/shared/live";
 import { benchmarkShortName, formatGbp, formatLocalDate, formatRate, moneyTone, ownTransfersNote } from "@/lib/ui/format";
 
 /**
@@ -15,12 +17,16 @@ export function SummaryStrip({ data, performanceHref }: { data: OverviewData; pe
   const benchName = bench ? benchmarkShortName(bench.name) : null;
   const benchUsable = bench !== null && bench.coverage.status !== "UNAVAILABLE" && bench.aheadBy !== null;
   const endsAtValuation = data.query.run?.valuationDate === period.end;
+  // Value and gain move with live quotes and rates while the view ends today (WP31).
+  const live = liveOfView(data.query);
+  const liveTag = live ? <LiveTag live={live} /> : undefined;
 
   const metrics: Metric[] = [
     {
       key: "value",
       label: "Portfolio value",
       value: formatGbp(h.value),
+      tag: liveTag,
       sub: "Holdings and cash",
       inspector: (
         <InspectorButton
@@ -41,6 +47,7 @@ export function SummaryStrip({ data, performanceHref }: { data: OverviewData; pe
       label: "Investment gain",
       value: formatGbp(h.periodGain, { signed: true }),
       tone: moneyTone(h.periodGain),
+      tag: liveTag,
       sub: h.gainOnCapital === null ? "— on capital provided" : `${formatRate(h.gainOnCapital, { decimals: 1 })} on capital provided`,
       inspector: (
         <InspectorButton

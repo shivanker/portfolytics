@@ -38,6 +38,7 @@ export function IrrLead({
   rows = [],
   rowsTitle,
   inspector,
+  tag,
   className = ""
 }: {
   eyebrow?: ReactNode;
@@ -52,6 +53,8 @@ export function IrrLead({
   rowsTitle?: ReactNode;
   /** An <InspectorButton surface="pine"> with dates, values and flows behind the rate. */
   inspector?: ReactNode;
+  /** A small tag after the basis line, e.g. `<LiveTag>` when the rate includes live prices (WP31). */
+  tag?: ReactNode;
   className?: string;
 }) {
   const usable = figure !== null && figure.value !== null;
@@ -75,6 +78,7 @@ export function IrrLead({
       <p className="text-body text-pine-muted">
         {subject} · {basisSuffix ?? returnBasis(figure)}
         {usable && figure?.estimated ? " · includes estimated prices" : ""}
+        {tag ? <> · {tag}</> : null}
       </p>
       {reason ? <p className="mt-1 text-legend text-pine-muted">{reason}</p> : null}
       {rows.length ? (

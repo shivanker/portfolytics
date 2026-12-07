@@ -25,7 +25,8 @@ export function ShadowChart({
   filters,
   selectedBenchmark,
   accountNames,
-  error
+  error,
+  provisional
 }: {
   duel: PerformanceData["benchmarkDuel"];
   flows: PerformanceData["flows"];
@@ -33,6 +34,8 @@ export function ShadowChart({
   selectedBenchmark: string | null;
   accountNames: Record<string, string>;
   error: SectionError | null;
+  /** Today's point when it includes live quotes or rates (WP31); the shadow uses its benchmark's own quote. */
+  provisional?: { date: string; label: string };
 }) {
   const titleId = useId();
   const picker = (
@@ -114,6 +117,7 @@ export function ShadowChart({
             height={200}
             compactHeight={170}
             zeroBased
+            provisional={provisional}
             readoutRows={(d, index) => {
               const dayFlows = flowIndex.get(index) ?? [];
               return [

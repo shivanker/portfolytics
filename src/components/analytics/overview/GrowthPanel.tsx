@@ -71,7 +71,8 @@ export function GrowthPanel({
   midHistory,
   benchmark,
   accountNames,
-  error
+  error,
+  provisional
 }: {
   growth: Growth;
   /** The window starts after inception: the reference is opening value + net flows. */
@@ -79,6 +80,8 @@ export function GrowthPanel({
   benchmark: { name: string; symbol: string } | null;
   accountNames: Record<string, string>;
   error: SectionError | null;
+  /** Today's point when it includes live quotes or rates (WP31): drawn hollow, with its readout line. */
+  provisional?: { date: string; label: string };
 }) {
   const [mode, setMode] = useLocalParam<GrowthMode>("growth", "value", GROWTH_MODES);
   const titleId = useId();
@@ -181,6 +184,7 @@ export function GrowthPanel({
                 ? (d) => [{ key: "gap", label: "Gap", value: formatGbp(d.periodGain as number | null, { decimals: 2, signed: true }) }]
                 : undefined
             }
+            provisional={provisional}
           />
           <ChartLegend series={series} markers={mode === "return" ? undefined : "Deposits / withdrawals (rail below the chart)"} surface="pine" />
           {mode === "return" && !hasBenchmarkPath && benchmark ? (

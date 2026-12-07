@@ -3,6 +3,8 @@ import { IrrLead, PineLead } from "@/components/analytics/shared/IrrLead";
 import { InspectorButton } from "@/components/analytics/shared/Inspector";
 import { GrowthPanel } from "@/components/analytics/overview/GrowthPanel";
 import { timingSentence } from "@/components/analytics/shared/TimingCallout";
+import { LiveTag } from "@/components/analytics/shared/LiveTag";
+import { liveOfView, provisionalPoint } from "@/components/analytics/shared/live";
 import { displaySign, formatDateRange, formatGbp, formatLocalDate, formatPp, formatPpWords, formatReturn, returnBasis, returnReason } from "@/lib/ui/format";
 
 type Headline = OverviewData["headline"];
@@ -69,12 +71,16 @@ export function OverviewLead({
   const timing = h.irr.value === null ? null : h.timing.effect;
   const basis = h.timing.comparable === "ANNUALISED" ? "annualised" : "period";
   const benchmark = data.query.benchmark ? { name: data.query.benchmark.name, symbol: data.query.benchmark.symbol } : null;
+  // While the view ends today, the return and the growth chart's last point include live prices (WP31).
+  const live = liveOfView(data.query);
+  const lastPoint = data.growth.points.at(-1);
   return (
     <PineLead
       label="Return and growth"
       lead={
         <IrrLead
           figure={h.irr}
+          tag={live ? <LiveTag live={live} /> : undefined}
           rows={[
             { key: "twr", label: "Time-weighted return", value: formatReturn(h.twr) },
             {
@@ -99,6 +105,7 @@ export function OverviewLead({
         benchmark={benchmark}
         accountNames={accountNames}
         error={growthError}
+        provisional={provisionalPoint(live, lastPoint?.date === data.query.period.end ? lastPoint.date : null)}
       />
     </PineLead>
   );

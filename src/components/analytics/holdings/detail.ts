@@ -6,13 +6,15 @@
  * a decimal string; it becomes a number only here, at the renderer boundary, to place its
  * marker on the split-consistent quote scale. Labels keep the original strings.
  */
-import type { HoldingDetail, HoldingTradeType, LocalDate, PointQuality, PriceSource } from "@/lib/analytics/types";
+import type { HoldingDetail, HoldingTradeType, LiveMark, LocalDate, PointQuality, PriceSource } from "@/lib/analytics/types";
 
 type TransactionType = HoldingDetail["transactions"][number]["type"];
 import { ESTIMATED_PRICE_SOURCES } from "@/lib/analytics/types";
 import type { ChartDatum, ChartMarker } from "@/components/analytics/shared/TimeSeriesChart";
 import { addDays, daysBetween } from "@/lib/analytics/dates";
 import { formatLocalDate, formatPrice, formatQuantity, toChartNumber } from "@/lib/ui/format";
+import { PRICE_SOURCE_LABELS, liveLastPriceText } from "@/components/analytics/holdings/labels";
+import { holdingLive } from "@/components/analytics/shared/live";
 
 type Trade = HoldingDetail["trades"][number];
 type PricePoint = HoldingDetail["priceSeries"][number];
@@ -273,3 +275,34 @@ export const IRR_FLOW_LABELS: Record<HoldingDetail["irrFlows"][number]["kind"], 
   IN_KIND_OUT: "Transfer out",
   TERMINAL: "Closing value"
 };
+
+// ---------------------------------------------------------------------------
+// Live prices (WP31)
+// ---------------------------------------------------------------------------
+
+/**
+ * The holding's own live inputs on the valuation date (its quote and its currency's live rate),
+ * only when the view ends on the valuation date and the position is open; else null.
+ */
+export function detailLive(detail: Pick<HoldingDetail, "query" | "summary">): LiveMark | null {
+  const q = detail.query;
+  if (!q.run || q.run.valuationDate !== q.period.end || detail.summary.status !== "OPEN") return null;
+  return holdingLive(detail.summary.lastPrice);
+}
+
+/**
+ * The source of one price point in words: "Live quote · 15:42 · USD at live rate 08:10" for the
+ * live point that is the last price, else the source's label ("Market close").
+ */
+export function pricePointSourceText(source: PriceSource, date: LocalDate, lastPrice: HoldingDetail["summary"]["lastPrice"]): string {
+  if (source === "MARKET_LIVE" && lastPrice && lastPrice.date === date) {
+    const live = liveLastPriceText(lastPrice, (d) => `As at ${formatLocalDate(d)}`);
+    if (live) return live;
+  }
+  return PRICE_SOURCE_LABELS[source];
+}
+
+/** The last price's source line in the snapshot when anything behind it is live, else null. */
+export function lastPriceLiveText(lastPrice: HoldingDetail["summary"]["lastPrice"]): string | null {
+  return lastPrice ? liveLastPriceText(lastPrice, (d) => `As at ${formatLocalDate(d)}`) : null;
+}

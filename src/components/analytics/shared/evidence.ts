@@ -3,8 +3,9 @@
  * Keeps three things separate: computed price coverage for this scope and date, the state of
  * the latest valuation build, and broker reconciliation evidence.
  */
-import type { TrustAccountRow, TrustSummary } from "@/lib/analytics/types";
+import type { CoveragePosition, TrustAccountRow, TrustSummary } from "@/lib/analytics/types";
 import { formatCount, formatInstant, formatLocalDate, formatWeight, plural, transfersToReviewText, type Tone } from "@/lib/ui/format";
+import { liveState, liveWord, quoteDateTime } from "@/components/analytics/shared/live";
 
 export type EvidenceItem = { key: string; icon: string; text: string; tone: Tone | "warn" };
 
@@ -17,17 +18,55 @@ export type EvidenceOptions = {
 /**
  * "Prices at 20 Nov 2026": the closing date the coverage describes (UX review item 3); while the
  * page refreshes its prices, "Prices at 20 Nov 2026 · updating" (the new date replaces it after).
+ *
+ * With live quotes on the valuation date (WP31) the date and time are the newest quote's, then
+ * whether a session is open: "Prices at 5 Dec 2026, 15:42 · live", "· live, some delayed", or no
+ * word once the sessions are over ("Prices at 5 Dec 2026, 16:35"). Live exchange rates alone keep
+ * the date and add "· live exchange rates" (rates move every few seconds, so they never set the
+ * time); beside live quotes they add nothing.
  */
 export function coverageDateText(trust: TrustSummary, options: EvidenceOptions = {}): string | null {
-  const at = trust.coverage.asOf ? `Prices at ${formatLocalDate(trust.coverage.asOf)}` : null;
+  const live = trust.coverage.live;
+  const quote = live?.quote ?? null;
+  const date = quote ? `Prices at ${quoteDateTime(quote)}` : trust.coverage.asOf ? `Prices at ${formatLocalDate(trust.coverage.asOf)}` : null;
+  const word = liveWord(liveState(live));
+  const at = date && word ? `${date} · ${word}` : date;
   if (!options.updating) return at;
   return at ? `${at} · updating` : "Prices updating";
+}
+
+/** The positions priced from a live quote in this coverage, in the services' order. */
+export function liveQuotePositions(trust: TrustSummary): CoveragePosition[] {
+  return (trust.coverage.live?.positions ?? []).filter((p) => p.liveQuote !== undefined);
+}
+
+/**
+ * The expanded strip's price heading: "Prices at 5 Dec 2026, 15:42: live quotes for 3 holdings,
+ * closing prices for the rest (times in Europe/London)" ("latest quotes" once the sessions are
+ * over; no zone when it is not known), else "Prices at 4 Dec 2026, the closing date of this view".
+ */
+export function priceHeading(trust: TrustSummary, timeZone: string | null = null): string {
+  const quote = trust.coverage.live?.quote ?? null;
+  if (quote) {
+    const count = liveQuotePositions(trust).length;
+    const quotes = `${quote.sessionOpen ? "live" : "latest"} quotes${count > 0 ? ` for ${plural(count, "holding")}` : ""}`;
+    return `Prices at ${quoteDateTime(quote)}: ${quotes}, closing prices for the rest${timeZone ? ` (times in ${timeZone})` : ""}`;
+  }
+  return trust.coverage.asOf ? `Prices at ${formatLocalDate(trust.coverage.asOf)}, the closing date of this view` : "Prices";
+}
+
+/** The expanded strip's sentence on what the market-priced share covers. */
+export function marketPricedSentence(trust: TrustSummary): string {
+  const c = trust.coverage;
+  const prices = c.live?.quote ? "market prices (closing prices and live quotes)" : "market prices";
+  return `The market-priced share covers invested holdings in this scope on ${c.asOf ? formatLocalDate(c.asOf) : "this date"}, valued from ${prices} and available exchange rates. The rest uses estimates. Cash is shown separately.`;
 }
 
 /**
  * Price coverage for this scope on the date being analysed, labelled with that date:
  * "Prices at 31 Dec 2023 · 99.5% market-priced" ("Prices at 31 Dec 2023 · updating · 99.5%
- * market-priced" while the page refreshes its prices).
+ * market-priced" while the page refreshes its prices; "Prices at 5 Dec 2026, 15:42 · live · 99.5%
+ * market-priced" with live quotes, see `coverageDateText`).
  */
 export function coverageItem(trust: TrustSummary, options: EvidenceOptions = {}): EvidenceItem {
   const c = trust.coverage;

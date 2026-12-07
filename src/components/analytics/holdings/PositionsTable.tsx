@@ -8,7 +8,8 @@ import { SegmentedControl } from "@/components/analytics/shared/SegmentedControl
 import { Sparkline } from "@/components/analytics/shared/Sparkline";
 import { SortHeader, TableScroller } from "@/components/analytics/shared/table";
 import { EmptyState, SectionErrorState } from "@/components/analytics/shared/states";
-import { PRICE_SOURCE_LABELS } from "@/components/analytics/holdings/labels";
+import { PRICE_SOURCE_LABELS, livePriceTitle } from "@/components/analytics/holdings/labels";
+import { quoteShortText } from "@/components/analytics/shared/live";
 import {
   cleanSearch,
   columnsFor,
@@ -117,13 +118,23 @@ function PriceCell({ row }: { row: HoldingRow }) {
     );
   }
   const estimated = isEstimatedPrice(row);
+  // A live quote (WP31): "Live · 15:42", or "Latest · 16:35" once its session is over; the title
+  // names the quote and any live exchange rate its value was converted at.
+  const live = row.isOpen ? row.liveQuote : null;
+  const title = row.isOpen ? livePriceTitle(row) : null;
   return (
     <>
-      <span>
+      <span title={title ?? undefined}>
         {estimated ? "≈" : ""}
         {formatPrice(row.price, row.priceCurrency)}
       </span>
-      {!row.isOpen ? <small>Last trade</small> : estimated ? <small className="!text-estimated">{PRICE_SOURCE_LABELS[row.priceSource]}</small> : null}
+      {!row.isOpen ? (
+        <small>Last trade</small>
+      ) : estimated ? (
+        <small className="!text-estimated">{PRICE_SOURCE_LABELS[row.priceSource]}</small>
+      ) : live ? (
+        <small title={title ?? undefined}>{quoteShortText(live)}</small>
+      ) : null}
     </>
   );
 }

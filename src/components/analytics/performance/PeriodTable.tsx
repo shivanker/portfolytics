@@ -1,7 +1,8 @@
 "use client";
 
 import { Fragment, useEffect, useId, type ReactNode } from "react";
-import type { PeriodRow, ReturnFigure, SectionError } from "@/lib/analytics/types";
+import type { LiveMark, LocalDate, PeriodRow, ReturnFigure, SectionError } from "@/lib/analytics/types";
+import { LiveTag } from "@/components/analytics/shared/LiveTag";
 import { Panel, PanelHeader } from "@/components/analytics/shared/Panel";
 import { EmptyState, SectionErrorState } from "@/components/analytics/shared/states";
 import { ExpandButton, TableScroller } from "@/components/analytics/shared/table";
@@ -70,6 +71,15 @@ function PeriodLabel({ row }: { row: PeriodRow }) {
   );
 }
 
+/** Live prices behind the period table's rows that end today (WP31): `date` is the valuation date. */
+export type PeriodLive = { live: LiveMark; date: LocalDate };
+
+/** "Live" after the label of a row that ends on the valuation date and includes live prices. */
+function RowLiveTag({ row, live }: { row: PeriodRow; live: PeriodLive | null }) {
+  if (!live || row.end !== live.date) return null;
+  return <LiveTag live={live.live} className="ml-1.5" />;
+}
+
 function Cells({ row }: { row: PeriodRow }) {
   return (
     <>
@@ -95,7 +105,7 @@ const HEADERS = ["IRR", "TWR", "Opening", "Deposits", "Withdrawals", "Gain", "In
  * focuses the matching row. The table scrolls inside its own region with the period column
  * pinned on phones.
  */
-export function PeriodTable({ rows, error, id }: { rows: readonly PeriodRow[]; error: SectionError | null; id?: string }) {
+export function PeriodTable({ rows, error, id, live = null }: { rows: readonly PeriodRow[]; error: SectionError | null; id?: string; live?: PeriodLive | null }) {
   const { expanded, toggle, pending, clearPending, selected } = usePerformanceSelection();
   const details = useOpenRows();
   const prefix = useId().replace(/:/g, "");
@@ -171,6 +181,7 @@ export function PeriodTable({ rows, error, id }: { rows: readonly PeriodRow[]; e
                           <PeriodLabel row={row} />
                         </span>
                       )}
+                      <RowLiveTag row={row} live={live} />
                     </th>
                     {/* Exact figures get a 44px cell of their own, apart from the year expander. */}
                     <td className="!px-0 !py-0 text-center">
@@ -195,6 +206,7 @@ export function PeriodTable({ rows, error, id }: { rows: readonly PeriodRow[]; e
                                 <span className="inline-flex items-center gap-1.5">
                                   {m.label}
                                   {m.partial ? <span className="text-[11px] font-[500] text-muted">partial</span> : null}
+                                  <RowLiveTag row={m} live={live} />
                                 </span>
                               </th>
                               <td className="!px-0 !py-0 text-center">

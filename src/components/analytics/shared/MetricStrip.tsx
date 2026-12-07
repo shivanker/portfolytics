@@ -18,6 +18,8 @@ export type Metric = {
   href?: string;
   /** Accessible text for the link. */
   hrefLabel?: string;
+  /** A small tag after the figure, e.g. `<LiveTag>` when it includes live prices (WP31). */
+  tag?: ReactNode;
 };
 
 /**
@@ -47,6 +49,7 @@ export function MetricStrip({ metrics, label, className = "" }: { metrics: reado
             ) : (
               metric.value
             )}
+            {metric.tag ? <span className="ml-1.5 align-middle text-[12px] tracking-normal">{metric.tag}</span> : null}
           </p>
           {metric.sub ? <p className="mt-px text-legend text-muted max-sm:text-[11px]">{metric.sub}</p> : null}
         </div>

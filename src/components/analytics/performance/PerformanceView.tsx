@@ -19,6 +19,7 @@ import { Drawdown } from "@/components/analytics/performance/Drawdown";
 import { ReturnSources } from "@/components/analytics/performance/ReturnSources";
 import { DecisionMap } from "@/components/analytics/performance/DecisionMap";
 import { ByAccount } from "@/components/analytics/performance/ByAccount";
+import { liveOfView } from "@/components/analytics/shared/live";
 import { benchmarkShortName, formatDateRange, formatReturn } from "@/lib/ui/format";
 
 /** Anchors for the in-page links (DESIGN_SPEC "Performance"). */
@@ -94,6 +95,7 @@ export function PerformanceView({
   const historyError = sectionError(errors, "rollingIrr");
   const showShadowShapes = data.calendarYears.some((y) => y.benchmarkShadowIrr?.value != null);
   const irr = portfolioIrr(data);
+  const live = liveOfView(data.query);
 
   return (
     <PerformanceSelectionProvider rows={data.periodTable}>
@@ -159,7 +161,11 @@ export function PerformanceView({
       </div>
 
       <div className={`${FULL} scroll-mt-4`} id="periods">
-        <PeriodTable rows={data.periodTable} error={sectionError(errors, "periodTable")} />
+        <PeriodTable
+          rows={data.periodTable}
+          error={sectionError(errors, "periodTable")}
+          live={live && data.query.run ? { live, date: data.query.run.valuationDate } : null}
+        />
       </div>
 
       <div className={ROW_5050}>

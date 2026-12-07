@@ -106,6 +106,12 @@ export type TimeSeriesChartProps = {
   readoutRows?: (datum: ChartDatum, index: number) => ReadoutRow[];
   /** Dated vertical rules with a label (optional; e.g. the IRR history's basis transition). */
   annotations?: readonly ChartAnnotation[];
+  /**
+   * A provisional point (WP31): today's point valued from live quotes or live exchange rates. Its
+   * end dot is drawn as a hollow ring (shape, not colour alone) and its readout adds `label`
+   * ("Live quotes at 15:42; this point moves until the close."). Ignored when no point has `date`.
+   */
+  provisional?: { date: LocalDate; label: string };
 };
 
 function seriesGlyph(spec: SeriesSpec): ReactNode {
@@ -164,7 +170,8 @@ export function TimeSeriesChart({
   maxPoints = 700,
   dashEstimates = false,
   readoutRows,
-  annotations = []
+  annotations = [],
+  provisional
 }: TimeSeriesChartProps) {
   const { ref, width } = useElementWidth<HTMLDivElement>();
   const [active, setActive] = useState<number | null>(null);
@@ -365,11 +372,13 @@ export function TimeSeriesChart({
       ]
     : [];
   const quality = activeDatum?.quality;
+  const provisionalNote = activeDatum && provisional && activeDatum.date === provisional.date ? provisional.label : null;
   const readoutText = activeDatum
     ? `${formatLocalDate(activeDatum.date)}. ${rows.map((r) => `${typeof r.label === "string" ? r.label : ""} ${typeof r.value === "string" ? r.value : ""}`).join(". ")}${
         quality === "ESTIMATED" ? ". Includes estimated prices." : quality === "INCOMPLETE" ? ". Some holdings unpriced." : ""
-      }`
+      }${provisionalNote ? `. ${provisionalNote}` : ""}`
     : "";
+  const surfaceFill = surface === "pine" ? "var(--pine)" : "var(--panel)";
   const activeX = activeDatum ? xScale(localDateToTime(activeDatum.date)) : 0;
   const readoutOnLeft = activeX > (plot.x0 + plot.x1) / 2;
   const cluster = activeCluster ? railClusterText(activeCluster, railMarkers) : null;
@@ -436,7 +445,13 @@ export function TimeSeriesChart({
                 strokeWidth={s.width ?? (s.style === "dashed" ? 1.8 : 2.3)}
                 strokeDasharray={s.style === "dashed" ? "6 4" : undefined}
                 strokeLinejoin="round"
-                dot={single ? { r: 4, fill: cssVar(s.color), stroke: "none" } : false}
+                dot={
+                  single
+                    ? provisional && data[0]?.date === provisional.date
+                      ? { r: 4, fill: surfaceFill, stroke: cssVar(s.color), strokeWidth: 1.8 }
+                      : { r: 4, fill: cssVar(s.color), stroke: "none" }
+                    : false
+                }
                 activeDot={false}
                 isAnimationActive={false}
                 connectNulls={false}
@@ -481,7 +496,22 @@ export function TimeSeriesChart({
                   .filter((s) => s.endDot !== false)
                   .map((s) => {
                     const last = [...chartData].reverse().find((d) => typeof d[s.key] === "number");
-                    return last ? <circle key={s.key} cx={xScale(last.t)} cy={yScale(last[s.key] as number)} r={3} fill={cssVar(s.color)} /> : null;
+                    if (!last) return null;
+                    // Today's provisional point: a hollow ring, so its state never rests on colour.
+                    return provisional && last.date === provisional.date ? (
+                      <circle
+                        key={s.key}
+                        cx={xScale(last.t)}
+                        cy={yScale(last[s.key] as number)}
+                        r={3.6}
+                        fill={surfaceFill}
+                        stroke={cssVar(s.color)}
+                        strokeWidth={1.8}
+                        data-provisional=""
+                      />
+                    ) : (
+                      <circle key={s.key} cx={xScale(last.t)} cy={yScale(last[s.key] as number)} r={3} fill={cssVar(s.color)} />
+                    );
                   })
               : null}
             {markers.map((m, i) => {
@@ -628,6 +658,12 @@ export function TimeSeriesChart({
               ))}
               {quality === "ESTIMATED" ? <p className="text-pine-benchmark">≈ Includes estimated prices</p> : null}
               {quality === "INCOMPLETE" ? <p className="text-heat-neg-2">Some holdings unpriced on this date</p> : null}
+              {provisionalNote ? (
+                <p className="flex items-baseline gap-1.5 text-[#D1E3D8]">
+                  <span aria-hidden="true">○</span>
+                  {provisionalNote}
+                </p>
+              ) : null}
             </div>
           ) : null}
           <p className="sr-only" aria-live="polite">

@@ -1,6 +1,8 @@
 import type { HoldingsData, ResolvedQuery } from "@/lib/analytics/types";
 import { MetricStrip, type Metric } from "@/components/analytics/shared/MetricStrip";
 import { InspectorButton, type InspectorRow } from "@/components/analytics/shared/Inspector";
+import { LiveTag } from "@/components/analytics/shared/LiveTag";
+import { liveOfView } from "@/components/analytics/shared/live";
 import { formatAmount, formatDateRange, formatGbp, formatLocalDate, formatReturn, formatWeight, plural, rateTone, returnBasis, returnReason } from "@/lib/ui/format";
 
 type Summary = HoldingsData["summary"];
@@ -58,6 +60,7 @@ export function RegisterSummary({ summary, query }: { summary: Summary; query: R
       key: "value",
       label: "Portfolio value",
       value: formatGbp(summary.totalValue),
+      tag: liveOfView(query) ? <LiveTag live={liveOfView(query)} /> : undefined,
       sub: "Including cash",
       inspector: (
         <InspectorButton
