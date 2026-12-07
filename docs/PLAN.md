@@ -2909,6 +2909,26 @@ each with a test that fails without its fix.
   load's one automatic rebuild is now handed out only by `takeRebuild`, in page memory; the
   throttle stays a separate record.
 
+**Third reading (2026-12-07).** The same model read the second round's fixes with WP32 phase 1.
+It found the parser, the coverage record, the locks, the FX budget, and the rebuild ticket
+closed (the locks by reading the source, not by a database run), and two gaps left in the page's
+flow, both fixed with tests:
+
+- Leaving a page before its refresh answered lost the answer: the page navigated to neither
+  followed that refresh nor started its own (the tab's throttle was taken), so it could keep old
+  figures with no rebuild. The refresh and its prepare steps now live in page memory
+  (`PriceOperation` in `UpdateNow.tsx`), not in the page that started them: a page that opens
+  while they run follows them and applies their answer exactly once, and an answer that came
+  while no page ran the flow is kept for the next one for ten minutes. It holds no figures, is
+  written only in the browser, and ends with the tab.
+- A prepare step that stored listings or closes and then answered an error left the page with no
+  rebuild. A step counts once it is sent, so an error or a lost request owes one unforced rebuild
+  (a no-op when nothing changed) and the Instrument prices page reloads its rows.
+
+Left as it is: a request that never answers leaves the page with no automatic rebuild (Update
+now is the way out), and with a trading period that names only its end a previous close stamped
+exactly at that end is held back until the period settles.
+
 ## WP31: live prices (planned 2026-12-06, revised 2026-12-07)
 
 The owner asked (2026-12-06): "Can we also do live prices instead of last close?" Today's value
