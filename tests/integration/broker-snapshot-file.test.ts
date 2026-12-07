@@ -189,6 +189,40 @@ describe.sequential("a broker snapshot file against Postgres", () => {
     ]);
   });
 
+  it("compares a file stamped just past midnight with the present ledger, as the stored reconciliation does", async () => {
+    const { vault, account, share } = await seed("snapshot-midnight@example.com");
+    // The whole share holding is sold two days later: a row after the end of the file's date.
+    await seedTransaction(prisma, vault, {
+      accountId: account.id,
+      instrumentId: share.id,
+      source: TransactionSource.CSV,
+      type: TransactionType.SELL,
+      tradeDate: new Date("2025-12-04T12:00:00Z"),
+      currency: "GBP",
+      quantity: "5",
+      price: "52",
+      amount: "260.00",
+      dedupKey: "later-sell"
+    });
+    // Two minutes before midnight, a file stamped one minute after it: within the five minutes'
+    // allowance, but its date is tomorrow, which the broker cannot have seen yet.
+    const now = new Date("2025-12-02T23:58:00Z");
+    const content = `${JSON.stringify({ asOf: "2025-12-03T00:01:00Z", positions: [{ isin: "GB00AAAAAAA6", quantity: "10" }, { figi: "BBG000000AB1", quantity: "5" }], cashBalances: [{ currency: "GBP", balance: "250.00" }] }, null, 2)}\n`;
+    const comparison = await compareBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content, now });
+    expect(comparison.problems).toEqual([]);
+    expect(comparison.rows.map((row) => [row.label, row.ledger.toFixed(), row.broker.toFixed(), row.differs])).toEqual([
+      ["Alpha Index Fund", "10", "10", false],
+      ["Example Corp", "0", "5", true],
+      ["Cash GBP", "510", "250", true]
+    ]);
+
+    await recordBrokerSnapshotFile(prisma, vault, { accountKey: ACCOUNT_KEY, content });
+    const run = await runReconciliation(prisma, vault, { now });
+    const shareItem = run.items.find((entry) => entry.instrumentId === share.id);
+    const cashItem = run.items.find((entry) => entry.kind === "CASH");
+    expect([shareItem?.ledgerQuantity?.toFixed(), cashItem?.ledgerAmount?.toFixed()]).toEqual(["0", "510"]);
+  });
+
   it("finds an ISIN or FIGI the catalogue holds only as an alias, still only among the user's instruments", async () => {
     const { vault, account } = await seed("snapshot-alias@example.com");
     // The catalogue learned these identifiers as aliases; the instruments' own fields are empty.
