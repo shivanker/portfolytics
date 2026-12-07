@@ -365,8 +365,15 @@ refresh prices. Try again." (loss ink, enabled), "The price provider is busy. Tr
 few minutes." (disabled for two minutes, `REFRESH_RATE_LIMITED_MS`, on the route's
 `RATE_LIMITED` or an HTTP 429); a refresh that brought something new announces "Prices
 refreshed". A failed rebuild refreshes the page, so the strip shows "last build failed", and
-the control returns to idle. Disabled while the page's own refresh or automatic rebuild runs.
-Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
+the control returns to idle. Disabled until the page's own refresh has answered (also after its
+45 s display deadline, when the strip no longer says "updating": that answer still decides whether
+a rebuild is owed) and while its automatic rebuild runs (`useRefreshGate`). A press is the user's
+own request: the tab's throttles and the page load's rebuild ticket do not hold it back, and it
+reads no browser storage. A press that rebuilds takes the ticket (`takeRebuild`) when it is still
+there, so no automatic rebuild starts beside or after it, and rebuilds without it otherwise; a
+build already running answers BUSY and is followed. The press's request has no deadline: it is
+followed to its answer (the route's `maxDuration` bounds it) and the control says "Refreshing
+prices…" until then. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
 strip shows it only when `useAutomaticUpdatesEnabled()` and `usePageFacts().marketData` are
 both true, and then leaves out its expanded "Update now"; the Update now in `UpdatingNotice`
 and on the Instrument prices page stays.
