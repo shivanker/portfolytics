@@ -355,7 +355,22 @@ refused part-way, `RATE_LIMITED`, may have stored prices first; or a step stored
 update, through `takeRebuild`, on a CURRENT or STALE page alike and past the two-minute throttle;
 never on FAILED or UPDATING), or `"none"` (the usual rules). Either way a page load starts at
 most one automatic update: `takeRebuild` hands it out from page memory, so it holds with browser
-storage blocked or full. A failed refresh shows nothing.
+storage blocked or full. A failed refresh shows nothing, but a request that was sent and ended
+without a usable answer (a 5xx, an answer that cannot be read, or a failure in transit) may have
+committed some quotes, rates, or closes before a later step threw, so it owes the same unforced
+update as `valuationStale` (`refreshOutcomeUncertain`); a status below 500 is the route refusing
+the request before any work, and owes nothing. That update is cheap when nothing changed (the
+server compares the fingerprint), and when it answers `SKIPPED_UNCHANGED` naming the current run
+the page already shows, the page is not refreshed (`changedNothing`).
+
+The update a refresh owes stays in page memory until it has finished, follow and retry included:
+the hook holds it as an operation pages do not show as running (`holdOwedRebuild`), and when its
+component unmounts before the update or the build it follows has finished (the user moved on
+after a `BUSY`), it hands it back (`handBackOwedRebuild`). The page navigated to, or the next page
+that runs the flow within the ten-minute refresh throttle, applies it as `"rebuild"` with its own
+ticket and runs the same bounded rule (one unforced request, one follow of `BUSY`, one retry when
+the followed build ended stale), past the two-minute throttle like any owed update. The page that
+went has stopped by then, so the update still runs once, on one page.
 `usePageUpdating()` is true while the refresh or an automatic update runs; the evidence strip
 then reads "Prices at <date> · updating" (`aria-busy` on that item) and shows the new date after
 the refresh. The refresh posts `{ "trigger": "open" }`; `useAutomaticUpdatesEnabled()` says
@@ -394,7 +409,13 @@ build already running answers BUSY and is followed. The press's request has no d
 followed to its answer (the route's `maxDuration` bounds it) and the control says "Refreshing
 prices…" until then. If the user moves to another page before it answers, that page follows the
 press's refresh (as it follows a page-open refresh still running) and applies its answer: one
-rebuild when it says `valuationStale`, whatever its status. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
+rebuild when it says `valuationStale`, whatever its status, or when the request ended without a
+usable answer. A press whose request ends that way (`refreshOutcomeUncertain`, above) runs the
+same unforced rebuild before it says "Couldn't refresh prices. Try again.", and refreshes the
+page only when that rebuild changed what the page shows. The press stays the page's operation
+until its rebuild (and any follow of a build already running) has finished: when the control goes
+during it, the follow ends and the page navigated to, which follows the operation meanwhile (its
+own Refresh and automatic update wait), runs the owed rebuild itself with its own ticket. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
 strip shows it only when `useAutomaticUpdatesEnabled()` and `usePageFacts().marketData` are
 both true, and then leaves out its expanded "Update now"; the Update now in `UpdatingNotice`
 and on the Instrument prices page stays.
