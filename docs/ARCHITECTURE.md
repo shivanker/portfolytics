@@ -861,10 +861,30 @@ then on this application must not change that user's records, or the copy would 
   the lock first; handed a transaction it takes the lock there unless that transaction already
   holds it. So does the analytics settings upsert and the debug window. The valuation build's
   lease, stored build, and release each take it, so a build that was running when the user moved
-  stores nothing. A static test (`src/lib/security/__tests__/write-sites.test.ts`) lists every
-  Prisma write call and raw query under `src/` and `scripts/` by class (guarded, read-only,
-  shared, session, throttle), checks that every guarded one sits in a function that takes the
-  lock, and that every write of a private model is guarded.
+  stores nothing. A static test (`src/lib/security/__tests__/write-sites.test.ts`, scanner
+  `write-scan.ts`) lists every Prisma write call and raw query under `src/` and `scripts/`
+  (TypeScript and JavaScript) by class (guarded, read-only, shared, session, throttle). A guarded
+  one must follow an awaited `lockUserForWrite` in its function's text or run inside the callback
+  given to `withUserWriteLock`; every write of a private model must be guarded; raw SQL that
+  writes is never read-only. The scanner is lexical and fails on any shape it cannot follow: a
+  delegate or write method reached by computed access, assigned, destructured, or typed as a
+  delegate, `$transaction` given anything but an inline callback or array, and a raw query whose
+  argument is not written at the call. The legitimate instances are listed by file and line.
+- **What the mover must do** (the move's own code, N2b). The freeze holds only if the mover runs
+  in one READ COMMITTED transaction that:
+  1. takes the user-row lock (`SELECT ... FROM "User" WHERE id = $1 FOR UPDATE`) before any other
+     lock and before reading anything it copies;
+  2. reads and copies everything;
+  3. sets `docMigratedAt`;
+  4. commits.
+
+  It must not be REPEATABLE READ or SERIALIZABLE. There the transaction's snapshot is taken by
+  its first statement, which is the locking read. That read can start while a writer holds the
+  user-row lock, and the writer only locks that row and never updates it, so the read waits for
+  the writer and then succeeds without a serialization error. The mover would then copy from a
+  snapshot taken before the writer committed, and miss the writer's rows. Under READ COMMITTED
+  each later statement takes a fresh snapshot after the lock is held, so the copy includes every
+  writer that finished before it.
 - **What a moved user can do.** Sign in, sign out, sign out everywhere, change their password,
   recover the account, and reissue the recovery code (these re-wrap keys in the user row, in the
   columns and formats the new version reads), and download their data: `GET /api/export` adds

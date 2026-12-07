@@ -220,12 +220,16 @@ depend on them alone.
   transaction: account, type, trade date, source). The vault compares the copies on every
   read and fails loudly on a mismatch. The plaintext column is an index of the record; the
   payload is the record.
-- The ledger is read in order of trade date, then row id. Row ids are made in creation order and
-  bound to each row's ciphertext, so the order of rows that share a trade instant cannot be
-  changed through the plaintext `createdAt`.
+- The ledger replays in order of each row's trade instant, its type's rank within a day, then its
+  import identity (`compareLedgerOrder`), all read from the sealed payload, so the order of rows
+  that share an instant cannot be changed through a plaintext column.
 - The valuation snapshot carries an authenticated copy of its keyed inputs fingerprint, so an
   older build restored under the current fingerprint fails to read instead of showing old
   figures as current.
+- A manual evidence set's `statedOffset` (the UTC offset its time was typed in) is sealed, so
+  its value cannot be changed, but its presence is not authenticated. Someone with write access
+  to the database can null it, and that set's comparison then falls back to the legacy rule:
+  the rows through the end of its UTC day.
 - Not detected: someone with write access to the database deleting rows or restoring an
   older version of a row. Uploaded files are kept, so a ledger can be rebuilt and compared,
   but nothing alerts on such a change today.
