@@ -18,8 +18,15 @@ export type FxRateResult = {
   source?: "ECB" | "LEDGER" | "LIVE";
 };
 
-/** Live euro rates (WP31) and the one date and time zone they may apply on. */
-export type LiveFxOptions = { rates: ReadonlyMap<string, ValuationLiveRate>; valuationDate: LocalDate; timeZone: string };
+/**
+ * Live euro rates (WP31) and the one date and time zone they may apply on. Without `sealed` each
+ * rate is decided against the newest daily rate (`decideLiveRate`, the engine's build). With
+ * `sealed` the rates are ones a stored build already decided and converted at (its summary's
+ * `liveFx`): they are applied on the valuation date as they are, never decided again against daily
+ * rates stored since, so a request-time conversion keeps converting at the build's rates (as
+ * `SimpleFx` with its overlay does).
+ */
+export type LiveFxOptions = { rates: ReadonlyMap<string, ValuationLiveRate>; valuationDate: LocalDate; timeZone: string; sealed?: boolean };
 
 /** A conversion rate the ledger itself records: units of `to` per 1 major unit of `from`. */
 export type ImpliedFxObservation = { date: LocalDate; from: string; to: string; rate: Decimal };
@@ -89,7 +96,7 @@ function lastIndexOnOrBefore(dates: LocalDate[], date: LocalDate): number {
  * - With `live` (WP31), on its valuation date a cross uses live euro rates when every leg that is
  *   not EUR passes `decideLiveRate` against its own newest daily rate (`source: "LIVE"`, dated that
  *   day, never stale); otherwise both legs are daily, as on every other day. A live leg is never
- *   mixed with a daily one.
+ *   mixed with a daily one. With `live.sealed` a leg passes when it has a sealed rate, undecided.
  */
 export function createFxResolver(
   rows: Array<{ date: LocalDate; quote: string; rate: Decimal }>,
@@ -172,6 +179,12 @@ export function createFxResolver(
     if (!live || currency === base) return null;
     if (date !== live.valuationDate) return { use: false, reason: "NOT_VALUATION_DATE" };
     let decision = liveLegs.get(currency);
+    if (!decision && live.sealed) {
+      const sealed = live.rates.get(currency);
+      decision = sealed && sealed.rate.gt(0) ? { use: true, rate: sealed.rate } : { use: false, reason: "NO_LIVE_RATE" };
+      liveLegs.set(currency, decision);
+      if (!decision.use) setAside.set(currency, decision.reason);
+    }
     if (!decision) {
       const entry = series.get(currency);
       const index = entry ? lastIndexOnOrBefore(entry.dates, date) : -1;

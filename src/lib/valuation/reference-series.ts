@@ -25,7 +25,7 @@ export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolea
  * - With `live` (WP31), on its valuation date the listing's live quote replaces the carried close
  *   under the holdings' rule (`decideQuote`, with the listing's stored splits), so a benchmark is
  *   compared at the same time as the portfolio; `fx` then carries the build's live rates
- *   (`createFxResolver` with live options), converting by the holdings' rule too.
+ *   (`createFxResolver` with sealed live options), applied as the build applied them.
  */
 export function buildBaseCurrencySeries(params: {
   closes: Array<{ date: LocalDate; close: Decimal }>;
@@ -74,9 +74,12 @@ export function buildBaseCurrencySeries(params: {
  * What a benchmark's valuation-date point may use (WP31): the stored build's valuation date and
  * zone, the live euro rates the build converted at (its summary's `liveFx`), and when the build was
  * stored. The point converts at those rates only, never at a newer `LiveFxRate` row, so it and the
- * portfolio's figures convert at the same rates; and it takes the listing's stored quote only when
- * that quote traded no later than `builtAt`, so it is never a later price than the build could
- * have seen. Otherwise the point is the last close, as on any other day.
+ * portfolio's figures convert at the same rates. The build already decided them, so they are not
+ * decided again against a daily rate stored after the build (`createFxResolver` with `sealed`): a
+ * cross is live when every leg that is not EUR is among them, as `SimpleFx`'s overlay decides for
+ * the services' cash. It takes the listing's stored quote only when that quote traded no later than
+ * `builtAt`, so it is never a later price than the build could have seen. Otherwise the point is
+ * the last close, as on any other day.
  */
 export type BaseCurrencySeriesLive = { valuationDate: LocalDate; timeZone: string; rates: readonly LiveFxUse[]; builtAt: Date };
 
@@ -147,7 +150,7 @@ export async function loadBaseCurrencySeries(
       .map((s) => ({ exDate: fromDbDate(s.exDate), ratio: D(s.numerator).div(D(s.denominator)) })),
     quoteCurrency: listing.quoteCurrency,
     base,
-    fx: createFxResolver(fxRowList, "EUR", [], live ? { rates: liveRates, valuationDate: live.valuationDate, timeZone: live.timeZone } : undefined),
+    fx: createFxResolver(fxRowList, "EUR", [], live ? { rates: liveRates, valuationDate: live.valuationDate, timeZone: live.timeZone, sealed: true } : undefined),
     from,
     to,
     ...(live ? { live: { valuationDate: live.valuationDate, quote, providerCurrency: listingCurrencyOrigin(listing) === "provider" } } : {})
