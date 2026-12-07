@@ -2788,6 +2788,821 @@ transaction (35 s), and the pending count and valuation state (20 s): 156 s. It 
 - The suspect-move ratio (1.2) sends a genuine one-day move of 20% to the per-listing fetch,
   which then stores it: slower, not wrong.
 
+## WP31: live prices (planned 2026-12-06, revised 2026-12-07)
+
+The owner asked (2026-12-06): "Can we also do live prices instead of last close?" Today's value
+should come from the latest quotes while markets are open. The owner likes the evidence strip's
+"Prices at <date>" wording and does not want a separate "last updated" time.
+
+This package builds on WP30 (being built beside it): when an analytics page opens, a signed-in
+route asks the price provider for the user's listings in one multi-symbol request, stores newly
+finished closes, fills FX, and rebuilds the valuation when it is stale. WP31 keeps the latest
+traded prices from that same answer, for listings (**quotes**) and for currency pairs (**live
+rates**), apart from closes and daily rates, and lets the valuation use them for today only. Its
+first step (the reader) ships with WP30's deploy; the rest starts after WP30 is merged. The names
+of WP30's route, provider method, and client function below are placeholders for whatever WP30
+builds.
+
+### The owner's decisions (2026-12-07)
+
+1. No automatic polling: a refresh control instead. Quotes are fetched when a page opens and when
+   the user presses refresh, never on a timer.
+2. Today's exchange rates come from live currency pairs, not the daily reference rate.
+3. The benchmark's shadow uses the benchmark's own live quote, by the same rule as holdings.
+4. The strip says "live, some delayed" when a quote looks delayed. Regular sessions only: no
+   pre-market or after-hours prices.
+5. (The lead.) The reader of everything a stored snapshot can newly contain ships one deploy
+   before any writer, with WP30's deploy, so a rollback past WP31 needs no rebuild.
+
+### Design decisions
+
+1. **A quote is never a close, and a live rate is never a daily rate.** Quotes live in a new shared
+   table, `MarketQuote` (one row per listing), and live rates in another, `LiveFxRate` (one row
+   per currency against the euro), each overwritten by a newer answer. Neither is written to
+   `MarketPrice` or `FxRate`, which stay the closes and the European Central Bank's daily
+   reference series. Neither is read by the cross-check, resolution, the listing review (WP28), or
+   anything that judges a listing; the invariant "stored market closes are un-adjusted (the price
+   that traded)" is untouched. A quote stops being used once its session's close is stored; a live
+   rate gives way to the daily rate as described in "The rule for using a live rate".
+   *Rejected:* provisional `MarketPrice` or `FxRate` rows marked "live" (every reader of the
+   history would have to skip them, and a missed skip puts an intraday value into history); a
+   history of quotes (nothing reads it; the fetch audit keeps each answer for 90 days).
+2. **Quotes and live rates come from WP30's request; there is no second kind of request.** The
+   multi-symbol answer carries each symbol's latest regular-session price and time. WP31 adds the
+   currency pairs to WP30's symbol list (20 to a request) and stores both kinds in the same pass as
+   WP30's closes. The cron writes neither: nobody is looking at 05:00 UTC, and every write can make
+   every valuation stale (decision 6).
+3. **Two per-listing gaps** (and the same two per currency pair), measured from the time the
+   listing or pair was last asked for:
+   - **On page open: 5 minutes** (`LIVE_OPEN_GAP_MS`). Nothing polls now, so every fetch follows a
+     user's action, and one who opens a page expects prices of the last few minutes. It is not
+     shorter because live rates move with almost every answer on weekdays (the currency market
+     trades around the clock), so each fetch moves the fingerprint and costs a rebuild: five
+     minutes bounds rebuilds from moving between pages to one per user per five minutes, beside
+     WP27's two-minute tab throttle. It replaces WP30's one-hour default and the earlier draft's
+     14 minutes, which existed only to pace polling.
+   - **On a press of refresh: 1 minute** (`LIVE_MANUAL_GAP_MS`): the user asked for it, and the
+     floor still stops repeated presses from reaching the provider more than once a minute per
+     listing.
+   *Rejected:* one gap for both (either the button does nothing for minutes or page moves rebuild
+   constantly); a gap that depends on whether a session is open (needs a market calendar the
+   project does not have).
+4. **One refresh control in the evidence strip** ("What the user sees"). It fetches quotes, live
+   rates, and closes for the user's listings through WP30's route, then rebuilds when the valuation
+   is stale for any reason, then refreshes the page. It takes over the strip's own "Update now":
+   when market data is on, refreshing already rebuilds what is stale. *Rejected:* polling (the
+   owner's decision); a second button beside "Update now" (two actions that both end in a rebuild,
+   differing only in whether prices are asked for first).
+5. **The valuation uses a quote or a live rate only on the valuation date** (the engine's last
+   day), under the rules below. Every earlier day is priced and converted exactly as today. A day
+   that was the valuation date yesterday is valued from closes and daily rates once the date moves
+   on.
+6. **Quotes and live rates are in the fingerprint, as global digests.** `marketDataVersion` gains
+   two parts, over every quote row and every live-rate row (prices, rates, trade times, sessions,
+   currency, delayed flag; never the fetch time). So a stored build always names the inputs it was
+   computed from, and a build stays a pure function of the ledger, shared data, the valuation date,
+   and the user's time zone (no wall clock inside the engine). Cost: a refresh by any user that
+   moves a quote or a rate makes every user's valuation stale, and each rebuilds at their next page
+   open or refresh (WP27's one automatic attempt per page load and two-minute tab throttle still
+   hold), so rebuilds are bounded by page activity, never by other users' fetches alone.
+   *Rejected:* overlaying quotes at read time on a build made from closes (every reader of the
+   valuation date would repeat the engine's day step: value, flows, FX effect, the daily identity,
+   time-weighted chains; two steppers is what the "one stepper" rule forbids); digests over only
+   the user's own listings and currencies (the fingerprint is made from plaintext aggregates
+   without the user's key; possible later from the stored build's sealed metadata, see Known
+   limits); leaving them out of the fingerprint and forcing a rebuild (a build would report itself
+   current while its figures came from a quote that has since changed).
+7. **A live-priced position is market-priced, with its own price source `MARKET_LIVE`.** It counts
+   towards the market-priced share and is not an estimate; its label says it is a live quote and
+   when it traded. *Rejected:* source `MARKET` with a side flag (every page that shows a source
+   would have to look up the flag to be truthful).
+8. **Live rates are euro pairs, `EUR<CCY>=X`, for the currencies of the shared needs**
+   (`neededFxCurrencies`: every listing's quote currency, every `FxCurrencyNeed`, and GBP; never
+   EUR). They are stored as units of the currency per euro, exactly as `FxRate` stores the daily
+   rates, so the resolver makes crosses from them by the rule it already uses
+   (rate(A→B) = EURB / EURA). Every request asks for every needed pair, not the user's own
+   currencies, so the request says nothing about the user. *Rejected:* direct pairs against each
+   user's base currency (the base currency would decide the symbols, and crosses would follow two
+   rules); mixing a live leg with a daily leg in one cross (a rate that is neither).
+9. **The benchmark's shadow uses its listing's quote on the valuation date by the holdings' rule**
+   (owner's decision 3), so "ahead" or "behind" compares the portfolio and the benchmark at
+   comparable times. WP30's request includes the benchmark listings the page compares with (shared
+   tickers only).
+10. **Reader first** (owner's decision 5): step 0 of the work split ships the reader of
+    `MARKET_LIVE`, of the new issue kind, and of the snapshot summary's new lists with WP30's
+    deploy; the writer comes in a later deploy. After a rollback past WP31, the code still running
+    reads every build WP31 stored, so nothing needs a rebuild to work; the older engine version and
+    fingerprint make the build stale, and the next page open rebuilds it as usual.
+
+### What WP31 needs from WP30's provider method and route
+
+**Use the `v7` multi-symbol answer, not `v8`.** Probed from this host (2026-12-06, a Sunday, and
+2026-12-07 from 08:10 UTC, about a dozen requests in all, public tickers and currency pairs only):
+`/v8/finance/spark?symbols=…` answers a flat map per symbol with timestamps, closes, and
+`fulldayPrice`, but **no currency, no `regularMarketTime`, no trading period, and no time zone**.
+`/v7/finance/spark?symbols=…&range=1d&interval=1d` answers
+`{ spark: { result: [{ symbol, response: [{ meta, timestamp, indicators }] }] } }`, where `meta`
+has the per-listing chart's fields (`currency`, `exchangeName`, `instrumentType`,
+`exchangeTimezoneName`, `regularMarketPrice`, `regularMarketTime`,
+`currentTradingPeriod.regular.start` and `.end`, `priceHint`). WP30's own close rule needs the
+currency and the session end too. Both versions refuse more than 20 symbols with HTTP 400 ("Number
+of symbols needs to be less than or equal to 20") and leave an unknown symbol out without an
+error entry.
+
+**The provider method:**
+
+- Accepts currency-pair symbols built by WP31 (`fxPairSymbol(currency)`, `EUR<CCY>=X` for a code
+  matching `^[A-Z]{3}$`, shape `^EUR[A-Z]{3}=X$`) beside listing symbols. `isTickerSymbol` refuses
+  `=`, so the method checks a pair against its own shape, not the ticker shape.
+- Keys each result by the result-level `symbol` (the one asked for), never `meta.symbol`: asked
+  `USDGBP=X`, the answer's `meta.symbol` is `GBP=X`.
+- Returns, per symbol and beside its bars (not stored by WP30), `quote: ProviderQuote | null`
+  (null when the price or the time is missing or malformed), and each answer's `fetchId` and fetch
+  time:
+
+```ts
+/** A symbol's latest regular-session trade as the multi-symbol answer states it. */
+export type ProviderQuote = {
+  /** `meta.regularMarketPrice` as its literal text (the lossless parse), when it is a positive number. */
+  price: string;
+  /** `meta.priceHint` when an integer, for `cleanClose`'s decimal places. */
+  priceHint: number | null;
+  /** `meta.currency` when it has the currency shape ("GBp", "USD"), else null. */
+  currencyRaw: string | null;
+  /** `meta.regularMarketTime`. */
+  quotedAt: Date;
+  /** `meta.currentTradingPeriod.regular.end`: the end of the session the answer describes. */
+  sessionEnd: Date | null;
+  /** `meta.exchangeTimezoneName` when a valid zone, else null. */
+  exchangeTimezone: string | null;
+};
+```
+
+**The route:**
+
+- Takes `{ trigger: "open" | "manual" }` (a missing body is `open`; anything else is 400), and
+  chooses the listings and pairs to ask for with `liveDue(lastAskedAt, now, trigger)`
+  (decision 3) instead of its one-hour gap. Listings are the user's (WP30's set) plus the benchmark
+  listings the page compares with; pairs are every needed currency's.
+- Stores quotes and live rates in the transaction in which it stores the answer's closes.
+- Answers, in counts only:
+
+```ts
+export type MarketRefreshAnswer = {
+  status: "UPDATED" | "NOTHING_NEW" | "RATE_LIMITED" | "FAILED" | "DISABLED";
+  closesStored: number;
+  quotesChanged: number;
+  ratesChanged: number;
+  /** The user's stored valuation is not the current fingerprint after this refresh. */
+  valuationStale: boolean;
+};
+```
+
+  `NOTHING_NEW` covers both an answer that changed nothing and a call that asked for nothing
+  because every listing and pair was inside its gap. A provider 429 is `RATE_LIMITED`.
+- WP30's client function (the on-open sequence) takes the trigger and returns the answer and what
+  the rebuild did, so the refresh control can show its states.
+
+Seen in the probes, and handled by the rules below:
+
+- **A share in session** (Hong Kong, 08:10 UTC on a Monday): today's period, a time 15 minutes
+  before the fetch (a delayed feed), and today's bar equal to `regularMarketPrice`.
+- **Before the open and early in the session** (a US share before 14:30 UTC; London shares at
+  08:10 and 08:12 UTC, after their 08:00 open): the period is today's session while
+  `regularMarketTime` is Friday's, so an answer can describe a session it has no trade for yet.
+- **Delayed feeds:** at 08:17:10 UTC, London, Frankfurt, and Amsterdam shares showed trades from
+  08:02, and a Hong Kong share's trade was 15 minutes before its fetch: these exchanges' quotes
+  come 15 minutes late, so a portfolio of London shares will usually read "live, some delayed".
+- **Late reports:** a London share's time can be after the session's end (18:15 for a session
+  ending 16:30); a US mutual fund's is 01:05 UTC the next day (its price published after the
+  close).
+- **Weekend:** the period is Friday's; one currency pair carried a stray Sunday 02:48 tick with
+  Friday's period.
+- **Currency pairs on a weekday:** every `EUR<CCY>=X` asked (USD, GBP, JPY, CHF, HKD, SEK, INR)
+  answered with `currency` equal to that code, `exchangeTimezoneName` "Europe/London", a period of
+  the London day (00:00 to 23:59), a time seconds old, and `priceHint` 4 (prices to 4 decimals,
+  JPY to 3). `EURGBX=X` answered with no currency and a three-day-old rate: pence are never asked
+  as a pair.
+
+### Schema (one migration, `20261209010000_live_market_data`, dated after WP30's last)
+
+```prisma
+/// The newest regular-session trade the price provider reported for a listing
+/// (src/lib/market-data/quotes.ts). Shared reference data, never a close: the valuation uses it
+/// only on its valuation date and only while the listing has no stored close of its session.
+model MarketQuote {
+  marketSymbolId String           @id
+  /// The traded price in the listing's quote units (pence for a pence listing), cleaned as closes are.
+  price          Decimal          @db.Decimal(24, 10)
+  /// The answer's currency as reported ("GBp", "USD"); null when it stated none.
+  currencyRaw    String?
+  /// When the price traded (`regularMarketTime`).
+  quotedAt       DateTime
+  /// Exchange-local date of the session the quote belongs to.
+  sessionDate    DateTime         @db.Date
+  /// When that session's regular trading ends; null when the answer did not say.
+  sessionEnd     DateTime?
+  /// Fetched while the session was open and 10 minutes or more after the trade.
+  delayed        Boolean
+  fetchedAt      DateTime
+  fetchId        String?
+  marketSymbol   MarketSymbol     @relation(fields: [marketSymbolId], references: [id], onDelete: Cascade)
+  fetch          MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
+}
+
+/// The newest rate the price provider reported for one currency against the euro, from its pair
+/// `EUR<quote>=X` (src/lib/market-data/live-fx.ts). Units of `quote` per 1 EUR, as `FxRate`.
+/// Shared reference data, never a daily rate: the valuation uses it only on its valuation date.
+model LiveFxRate {
+  quote      String           @id // major ISO code, never EUR
+  rate       Decimal          @db.Decimal(24, 10)
+  quotedAt   DateTime
+  /// The end of the pair's trading day the answer describes (the London day).
+  sessionEnd DateTime
+  fetchedAt  DateTime
+  fetchId    String?
+  fetch      MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
+}
+```
+
+Back-relations: `MarketSymbol.quote MarketQuote?`, `MarketDataFetch.quotes MarketQuote[]`,
+`MarketDataFetch.liveFxRates LiveFxRate[]`. The per-pair "last asked" time for the gap is
+`LiveFxRate.fetchedAt` (a pair with no row is due); a pair whose answer was dropped keeps its old
+row, so the writer also updates `fetchedAt` alone on a dropped answer. The migration only creates
+the two tables and their foreign keys; no running code reads them, so it is safe before the new
+code goes live, and after a rollback of the code the rows are ignored.
+
+Vault manifest:
+
+- `MarketQuote: sharedModel("the newest intraday quote per listing", { marketSymbolId: "system",
+  price: null, currencyRaw: "provider", quotedAt: null, sessionDate: null, sessionEnd: null,
+  delayed: null, fetchedAt: null, fetchId: "system" })`
+- `LiveFxRate: sharedModel("the newest intraday rate per currency against the euro", { quote:
+  "system", rate: null, quotedAt: null, sessionEnd: null, fetchedAt: null, fetchId: "system" })`
+
+### Writing quotes and live rates
+
+```ts
+// src/lib/market-data/live-gaps.ts
+export const LIVE_OPEN_GAP_MS = 5 * 60_000;
+export const LIVE_MANUAL_GAP_MS = 60_000;
+export type RefreshTrigger = "open" | "manual";
+/** Whether a listing or pair is asked for: never asked (null), or asked at least the trigger's gap ago. */
+export function liveDue(lastAskedAt: Date | null, now: Date, trigger: RefreshTrigger): boolean;
+
+// src/lib/market-data/quotes.ts
+import type { Prisma, PrismaClient } from "@prisma/client";
+import type { LocalDate } from "@/lib/analytics/types";
+import type { Decimal } from "@/lib/decimal";
+import type { ProviderQuote } from "@/lib/market-data/providers/types";
+
+/** A quote fetched while its session is open and at least this long after its trade is "delayed". */
+export const QUOTE_DELAYED_AFTER_MS = 10 * 60_000;
+/** A trade time more than this after its fetch is refused (clock error). */
+export const QUOTE_CLOCK_SKEW_MS = 5 * 60_000;
+
+export type QuoteWrite = { marketSymbolId: string; quote: ProviderQuote; fetchedAt: Date; fetchId: string | null };
+export type MarketQuoteRow = {
+  marketSymbolId: string; price: Decimal; currencyRaw: string | null; quotedAt: Date;
+  sessionDate: LocalDate; sessionEnd: Date | null; delayed: boolean; fetchedAt: Date; fetchId: string | null;
+};
+export type QuoteDrop = "BAD_PRICE" | "NO_TIME_ZONE" | "NO_SESSION" | "OTHER_SESSION" | "FUTURE_TIME";
+
+/** Pure: the row a provider quote becomes, or why it is dropped. `storedTimeZone` is the listing's `exchangeTimezone`. */
+export function quoteRow(write: QuoteWrite, storedTimeZone: string | null): { row: MarketQuoteRow } | { dropped: QuoteDrop };
+/**
+ * Upserts each kept row in one statement; a row never replaces a newer trade
+ * (`ON CONFLICT … DO UPDATE … WHERE excluded."quotedAt" >= "MarketQuote"."quotedAt"`).
+ * `changed` counts rows whose fingerprinted fields differ from what was stored.
+ */
+export function storeQuotes(db: Prisma.TransactionClient | PrismaClient, writes: readonly QuoteWrite[]): Promise<{ stored: number; changed: number; dropped: Record<QuoteDrop, number> }>;
+
+// src/lib/market-data/live-fx.ts
+export function fxPairSymbol(currency: string): string; // "EURUSD=X"; throws for a code not matching ^[A-Z]{3}$ or EUR
+export type LiveFxWrite = { quote: string; answer: ProviderQuote; fetchedAt: Date; fetchId: string | null };
+export type LiveFxRow = { quote: string; rate: Decimal; quotedAt: Date; sessionEnd: Date; fetchedAt: Date; fetchId: string | null };
+export type LiveFxDrop = "BAD_PRICE" | "WRONG_CURRENCY" | "NO_SESSION" | "OTHER_SESSION" | "FUTURE_TIME";
+export function liveFxRow(write: LiveFxWrite): { row: LiveFxRow } | { dropped: LiveFxDrop };
+/** As `storeQuotes`; a dropped answer updates only `fetchedAt` of an existing row. */
+export function storeLiveFx(db: Prisma.TransactionClient | PrismaClient, writes: readonly LiveFxWrite[]): Promise<{ stored: number; changed: number; dropped: Record<LiveFxDrop, number> }>;
+```
+
+`quoteRow`'s rules, in order:
+
+- **Price:** positive and finite, then `cleanClose(D(price), max(priceHint + 4, 6))` as closes
+  are cleaned; else `BAD_PRICE`.
+- **Time zone:** the answer's zone, else the listing's stored zone; with neither, `NO_TIME_ZONE`.
+- **Session:** `sessionEnd` must be present (`NO_SESSION`). `sessionDate` is the exchange-local
+  date of `sessionEnd`, and the exchange-local date of `quotedAt` must equal it (`OTHER_SESSION`):
+  this keeps the late London trade and the fund's evening price on their session, and drops an
+  answer whose period is today's session while its price is the previous one (seen before the open
+  and in the first minutes of a delayed feed; that close is already stored).
+- **Time:** `quotedAt` no more than `QUOTE_CLOCK_SKEW_MS` after `fetchedAt` (`FUTURE_TIME`).
+- **Delayed:** `fetchedAt < sessionEnd` and `fetchedAt - quotedAt >= QUOTE_DELAYED_AFTER_MS`
+  (10 minutes, so a feed delayed by 15 minutes is always marked, which the Hong Kong probe showed).
+
+`liveFxRow`'s rules: the answer's currency must equal the pair's code (`WRONG_CURRENCY`); price as
+above (with `priceHint`); `sessionEnd` present and the London date of `quotedAt` equal to the
+London date of `sessionEnd` (`OTHER_SESSION`: drops the stray weekend tick); `FUTURE_TIME` as
+above. No delayed flag: the pairs' times were seconds old in every probe.
+
+The route's log line gains the changed and dropped counts, never a symbol, price, or rate.
+
+### The rule for using a quote (`src/lib/valuation/live-quote.ts`, pure)
+
+```ts
+import type { LocalDate } from "@/lib/analytics/types";
+import type { Decimal } from "@/lib/decimal";
+
+export type ValuationQuote = {
+  marketSymbolId: string; price: Decimal; currencyRaw: string | null; quotedAt: Date;
+  sessionDate: LocalDate; sessionEnd: Date | null; delayed: boolean;
+};
+/** A quote off by more than this ratio either way from the last close, carried across known splits, is set aside. */
+export const LIVE_QUOTE_BAND = 0.7; // kept when 0.7 < quote / close < 1 / 0.7
+export type QuoteSetAside =
+  | "NOT_VALUATION_DATE" | "NO_QUOTE" | "NO_CLOSE" | "NOT_NEWER" | "AFTER_DATE" | "TOO_OLD" | "CURRENCY" | "OUT_OF_BAND";
+export type QuoteDecision = { use: true; price: Decimal; sessionDate: LocalDate } | { use: false; reason: QuoteSetAside };
+
+export function decideQuote(input: {
+  date: LocalDate;
+  valuationDate: LocalDate;
+  quote: ValuationQuote | null;
+  /** The newest stored close on or before `date`, raw (its own session's units). */
+  lastClose: { date: LocalDate; close: Decimal } | null;
+  /** The listing's stored quote currency, normalised ("GBX" for pence). */
+  listingCurrency: string;
+  /** Whether the listing's currency was stated by the provider (`listingCurrencyOrigin` "provider"). */
+  providerCurrency: boolean;
+  /** The resolver's `splitFactorBetween` for this instrument and listing. */
+  splitFactor: (from: LocalDate, to: LocalDate) => Decimal;
+}): QuoteDecision;
+```
+
+A quote prices instrument i on day D when, in this order (the first that fails is the reason):
+
+1. D is the valuation date (`NOT_VALUATION_DATE`), and the listing has a quote (`NO_QUOTE`) and a
+   stored close on or before D (`NO_CLOSE`: a listing whose history is not fetched yet stays on the
+   fallback chain).
+2. The quote's session is after the last close's date (`NOT_NEWER`: once the close is stored, the
+   close wins) and on or before D (`AFTER_DATE`: a Tokyo Monday session while the user's date is
+   still Sunday).
+3. D minus the quote's session date is at most `MARKET_FRESH_DAYS` (5) (`TOO_OLD`): a quote never
+   makes a price fresher than a close of the same age would be.
+4. The quote's currency, normalised with `normalizeQuoteUnit`, equals the listing's stored quote
+   currency; a quote with no currency is accepted only when the listing's currency was stated by
+   the provider, never for an admin-stated one (`CURRENCY`).
+5. **Splits.** The quote is in the units of its own session. Divided by
+   `splitFactor(sessionDate, D)` (normally 1), it is in D's units, as a carried close is. It must
+   lie strictly within `LIVE_QUOTE_BAND` of the last close divided by
+   `splitFactor(lastClose.date, sessionDate)` (`OUT_OF_BAND`). A split effective today that the
+   stored data does not show yet (the multi-symbol answer carries no split events) would put a
+   post-split quote against a pre-split quantity; the band catches splits of 10:7 and larger.
+
+The price source is `MARKET_LIVE` and the price date the quote's session date. The benchmark's
+shadow price on the valuation date goes through `decideQuote` too (`benchmark.ts`, with the
+benchmark listing's stored splits).
+
+### The rule for using a live rate (`src/lib/valuation/live-fx.ts`, pure)
+
+```ts
+import type { LocalDate } from "@/lib/analytics/types";
+import type { Decimal } from "@/lib/decimal";
+
+export type ValuationLiveRate = { quote: string; rate: Decimal; quotedAt: Date; sessionEnd: Date };
+/** A live rate off by more than this ratio either way from the last daily rate is set aside. */
+export const LIVE_FX_BAND = 0.9; // kept when 0.9 < live / daily < 1 / 0.9
+/** The European Central Bank fixes its reference rates at 14:15 Frankfurt time on their date. */
+export const ECB_FIXING = { timeZone: "Europe/Berlin", hour: 14, minute: 15 } as const;
+export type LiveRateSetAside = "NOT_VALUATION_DATE" | "NO_LIVE_RATE" | "NOT_TODAY" | "NO_DAILY_RATE" | "OLDER_THAN_DAILY" | "OUT_OF_BAND";
+
+/** One euro leg on the valuation date: the live rate (units of `quote` per euro) or why the daily rate stays. */
+export function decideLiveRate(input: {
+  date: LocalDate;
+  valuationDate: LocalDate;
+  /** The user's valuation time zone. */
+  timeZone: string;
+  live: ValuationLiveRate | null;
+  /** The newest daily rate of the same currency on or before `date`. */
+  daily: { date: LocalDate; rate: Decimal } | null;
+}): { use: true; rate: Decimal } | { use: false; reason: LiveRateSetAside };
+```
+
+For a currency C (not EUR) on day D, the live rate is used when, in this order:
+
+1. D is the valuation date (`NOT_VALUATION_DATE`) and C has a live rate (`NO_LIVE_RATE`).
+2. Its trade time falls on D in the user's valuation time zone (`NOT_TODAY`): Friday evening's
+   rate is not Saturday's, so a weekend uses Friday's daily rate carried, as now.
+3. C has a daily rate on or before D (`NO_DAILY_RATE`: a currency the reference series lacks keeps
+   the ledger-implied fallback; with nothing to compare, no live rate).
+4. Its trade time is after that daily rate's fixing instant, 14:15 Frankfurt time on the daily
+   rate's date (`OLDER_THAN_DAILY`). In the morning yesterday's fix is the newest daily rate and
+   the live rate wins; once today's fix is stored, a live rate fetched before 14:15 gives way to
+   it, and one fetched after wins again. Of the two, the newer is used.
+5. It lies strictly within `LIVE_FX_BAND` of that daily rate (`OUT_OF_BAND`).
+
+**Crosses.** `createFxResolver` takes `live: Map<string, ValuationLiveRate>`, `valuationDate`, and
+`timeZone`. On the valuation date, rate(A→B) uses live rates only when every leg that is not EUR
+passes `decideLiveRate`; otherwise both legs are daily, as now. Minor units are divided first, as
+now. `FxRateResult.source` gains `"LIVE"`, and its `rateDate` is D.
+
+**What it converts.** Every conversion the engine makes on the valuation date: positions, foreign
+cash balances (valued at the live rate, so cash in dollars moves with the rate today), flows in a
+foreign currency on that day, and the FX effect (the existing attribution: the change from the
+previous day's rate to today's). On every earlier day nothing changes.
+
+**From live to daily.** When the date moves on, the previous day is converted at its daily rate
+(published about 16:00 Frankfurt time and fetched by the next open, refresh, or cron), and the
+quotes by their closes. The daily rate is a 14:15 fix and the last live rate shown is usually
+later, so the two differ; across a normal day by a few tenths of a percent. That day's point can
+then move slightly the next day. The strip's expanded text says so (below); no issue is raised.
+
+### Inputs, resolver, engine, snapshot
+
+- **Inputs** (`inputs.ts`): `ValuationInputs.quotes: Map<string, ValuationQuote>` (by listing,
+  for the same listings as the closes) and `ValuationInputs.liveRates: Map<string,
+  ValuationLiveRate>` (by currency, for the currencies whose daily rates it loads), both read
+  inside the build's `readLedgerSnapshot`.
+- **Resolver** (`price-resolver.ts`): `createPriceResolver` takes `quotes` and `valuationDate`.
+  `marketStep` finds the last close as now and, on the valuation date, asks `decideQuote`.
+  `ResolvedPrice` gains `live?: { quotedAt: Date; sessionEnd: Date | null; delayed: boolean }`.
+  `PriceExplanation.market` gains `quote: { decision: "USED" | QuoteSetAside; price: Decimal |
+  null; quotedAt: Date | null; sessionDate: LocalDate | null }`, so `scripts/valuation.ts explain`
+  shows it, with the FX decision of the instrument's currency. The fallback chain never reads a
+  quote.
+- **Engine** (`engine.ts`):
+  - A position priced `MARKET_LIVE` adds to the account-day's market-priced value as `MARKET`
+    does, and its price date counts towards `latestPriceDate`.
+  - `ValuationResult.liveQuotes: LiveQuoteUse[]`, one per instrument held on the valuation date
+    and priced from a quote, and `ValuationResult.liveFx: LiveFxUse[]`, one per currency whose
+    live rate was used on that date (for a position, cash, or a flow).
+  - A new issue kind, `LIVE_DATA_SET_ASIDE`, severity info, for a held instrument's quote set aside
+    as `OUT_OF_BAND` ("X's live quote was set aside because it is more than 30% below or 43%
+    above its last close, which can mean a split the stored prices do not show yet. X is valued at
+    its last close until today's close arrives.") and for a needed currency's live rate set aside
+    as `OUT_OF_BAND` ("The live USD rate was set aside because it is more than 10% from the latest
+    daily rate; today's figures use the daily rate."). Other reasons raise nothing.
+  - `VALUATION_ENGINE_VERSION` 12.
+- **Snapshot** (`snapshot.ts`): the writer stores the summary in format 4 with `liveQuotes` and
+  `liveFx` (each left out when empty) and `stats.positionDaysBySource.MARKET_LIVE`. The account and
+  position series formats do not change; a position series can hold the token `MARKET_LIVE`.
+  Step 0 (the reader) makes all of this readable before anything writes it.
+
+```ts
+export type LiveQuoteUse = { instrumentId: string; quotedAt: string /* ISO instant */; sessionEnd: string | null; delayed: boolean };
+export type LiveFxUse = { currency: string; perEuro: string /* exact decimal text */; quotedAt: string; sessionEnd: string };
+```
+
+### Fingerprint and staleness (`fingerprint.ts`)
+
+`marketDataVersion` adds, in the same round trip:
+
+```sql
+(SELECT count(*)::text || ':' || md5(coalesce(string_agg(
+          "marketSymbolId" || ':' || "price"::text || ':' || "sessionDate"::text || ':' ||
+          extract(epoch FROM "quotedAt")::text || ':' || coalesce(extract(epoch FROM "sessionEnd")::text, '') || ':' ||
+          coalesce("currencyRaw", '') || ':' || "delayed"::text,
+          ',' ORDER BY "marketSymbolId"), ''))
+   FROM "MarketQuote") AS quotes,
+(SELECT count(*)::text || ':' || md5(coalesce(string_agg(
+          "quote" || ':' || "rate"::text || ':' || extract(epoch FROM "quotedAt")::text || ':' ||
+          extract(epoch FROM "sessionEnd")::text,
+          ',' ORDER BY "quote"), ''))
+   FROM "LiveFxRate") AS live_fx
+```
+
+The fetch time is left out, so an answer that repeats the stored values changes nothing (shares
+outside their sessions; currency pairs at the weekend). What a page open costs: one request per 20
+symbols (listings, benchmark, and pairs) at most every 5 minutes, and on weekdays usually a
+rebuild, since some rate will have moved (measured 5.4 s for 18,000 transactions over ten years,
+well under a second for a few thousand). No loop: WP27's one automatic attempt per page open and
+two-minute tab throttle, and the gaps (a second call inside a gap asks for nothing, so the
+fingerprint cannot move by itself). A build that finishes while values moved again leaves the
+valuation stale until the next open or refresh.
+
+### What the user sees
+
+Quote and rate times are shown in the user's valuation time zone, the zone the page's dates are
+in, without a zone suffix; the services format them, so components need no zone. **Contracts**
+(`src/lib/analytics/types.ts`, all in step 0):
+
+```ts
+export const PRICE_SOURCES = ["MARKET", "MARKET_LIVE", "MARKET_STALE", "BROKER_SNAPSHOT", "TRADE_INTERPOLATED", "TRADE_CARRIED", "UNPRICED"] as const;
+/** Sources that count as market-priced (the market-priced share, `PointQuality` "MARKET"). */
+export const MARKET_PRICE_SOURCES = ["MARKET", "MARKET_LIVE"] as const satisfies readonly PriceSource[];
+// VALUATION_ISSUE_KINDS gains "LIVE_DATA_SET_ASIDE".
+
+/** One live security quote as a page shows it. */
+export type LiveQuoteMark = {
+  quotedAt: Instant;
+  /** `quotedAt` in the valuation time zone: its date and "15:42". */
+  localDate: LocalDate;
+  localTime: string;
+  /** Its session is still open at the time of the request. */
+  sessionOpen: boolean;
+  /** Fetched 10 minutes or more after its trade while its session was open. */
+  delayed: boolean;
+};
+/** One live exchange rate applied on the valuation date: base currency per 1 unit of `currency`. */
+export type LiveRateMark = { currency: string; rate: DecimalString; quotedAt: Instant; localTime: string };
+/** Live inputs behind figures on the valuation date, for a scope. */
+export type LiveMark = {
+  /** The newest of the scope's live quotes (with `sessionOpen` and `delayed` true when any is); null when none. */
+  quote: LiveQuoteMark | null;
+  /** The live rates applied to the scope's holdings and cash; empty when none. */
+  rates: LiveRateMark[];
+};
+
+// ResolvedQuery gains (null when the scope has no live quote and no live rate on the valuation date):
+live: LiveMark | null;
+// CoveragePosition gains:
+liveQuote?: LiveQuoteMark;
+liveRate?: LiveRateMark;
+// TrustSummary["coverage"] gains (only when `asOf` is the valuation date); `bySource` gains MARKET_LIVE and `marketValue` is MARKET plus MARKET_LIVE:
+live: (LiveMark & { positions: CoveragePosition[] }) | null;
+// HoldingRow gains:
+liveQuote: LiveQuoteMark | null;
+liveRate: LiveRateMark | null;
+// HoldingDetail's lastPrice gains `liveQuote?: LiveQuoteMark; liveRate?: LiveRateMark`; its price series may end with a `MARKET_LIVE` point on the valuation date.
+```
+
+`isMarketPriced(source)` in `src/lib/analytics/math/estimates.ts` replaces every `=== "MARKET"`
+and `!== "MARKET"` test of a price source: `engine.ts` (market value, latest price date),
+`checks.ts`, `estimates.ts`, `services/allocation.ts`, `services/holdings.ts`,
+`services/positions.ts`, and `components/analytics/holdings/detail.ts`. `ESTIMATED_PRICE_SOURCES`
+is unchanged. The request clock (`deps.now` in `query.ts`) decides `sessionOpen`. Request-time
+conversions on the valuation date use the stored build's live rates: `SimpleFx` (`services/fx.ts`)
+takes the build's `liveFx` as an overlay for that date, so `loadCashRows` ties with the engine's
+cash, and the benchmark converts the same way.
+
+**The strip's coverage item** (`evidence.ts`), collapsed:
+
+| State | Text |
+|---|---|
+| Nothing live in this scope on this date | "Prices at 4 Dec 2026 · 99.5% market-priced" (unchanged) |
+| Live quotes, a session open | "Prices at 5 Dec 2026, 15:42 · live · 99.5% market-priced" |
+| Live quotes, a session open, one delayed | "Prices at 5 Dec 2026, 15:42 · live, some delayed · 99.5% market-priced" |
+| Sessions over, closes not yet stored | "Prices at 5 Dec 2026, 16:35 · 99.5% market-priced" |
+| Closes, live exchange rates only | "Prices at 5 Dec 2026 · live exchange rates · 99.5% market-priced" |
+
+With a live quote the date and time are `live.quote.localDate` and `.localTime` (rates do not set
+the time: they move every few seconds and would claim the shares are fresher than they are); live
+rates beside live quotes add nothing to the line, since "live" covers both. Without one, the date
+is `coverage.asOf` as now. The unpriced and missing-FX texts keep their wording after the same
+prefix. Tone stays as now.
+
+**Expanded:** the heading reads "Prices at 5 Dec 2026, 15:42: live quotes for 3 holdings, closing
+prices for the rest (times in Europe/London)". A list "Priced from live quotes" (the
+`PositionList` layout) gives each position's name, symbol, "Live quote · 15:42" (or "Latest quote
+· 16:35" once its session has ended, and " · delayed" when delayed), and value. A line "Exchange
+rates: live for USD (1.3007 at 08:10) and CHF (1.1081 at 08:10); the European Central Bank's daily
+rate for the rest." Under them: "Today's figures move with live quotes and exchange rates until you
+next refresh, and the next day each is replaced by its closing price and that day's daily rate, so
+a past day's value can differ slightly from what was shown live. Some exchanges delay quotes by 15
+to 20 minutes, and a quote is marked delayed when it was fetched 10 minutes or more after its last
+trade (a delayed feed, or no trade since). Funds price once a day and have no live quote." The
+market-priced sentence says "valued from market prices (closing prices and live quotes)".
+
+**The refresh control** (`src/components/analytics/shared/RefreshPricesButton.tsx`, new):
+
+- **Place.** In the evidence strip's bed, at the end of the collapsed line, after the coverage,
+  valuation, reconciliation, and transfer items; outside the `<summary>` (an interactive control
+  inside the disclosure's summary would toggle it and confuse its accessible name). The strip
+  becomes a flex row: the native `<details>` takes the remaining width and the control sits at its
+  right; on phones it wraps to its own line under the summary items, aligned left. It uses the
+  existing `link-action` text-button style, a refresh mark (`↻`, `aria-hidden`) and the text
+  "Refresh", with the accessible name "Refresh prices". It replaces the expanded strip's
+  `UpdateNowButton` when market data is on; with market data off the strip keeps
+  `UpdateNowButton` exactly as now (shown only when the valuation is missing, out of date, or
+  failed). Other "Update now" places (WP27's updating notice, the Instrument prices page's bar)
+  are about rebuilding after the user's own changes and stay as they are.
+- **Action.** WP30's client function with `trigger: "manual"`: `POST` the refresh route; when its
+  answer says the valuation is stale (whether from this refresh or from anything else), the
+  unforced rebuild (`{ "force": false }`); when a build was stored, `router.refresh()`. A running
+  build ("busy") is followed until it is stored, as WP27's automatic update follows it.
+- **States** (the text replaces "Refresh" in place, announced through a polite live region; colour
+  is never the only signal):
+
+| State | Shown | Control |
+|---|---|---|
+| Idle | "↻ Refresh" | enabled |
+| Working | "Refreshing prices…", then "Updating figures…" while the rebuild runs | disabled, `aria-busy` |
+| Updated | the page refreshes; the strip's time moves; "Prices refreshed" is announced | enabled |
+| Nothing new | "Prices are up to date" for 5 s, then idle | enabled |
+| Failed | "Couldn't refresh prices. Try again." (`text-loss-ink`) | enabled |
+| Rate limited | "The price provider is busy. Try again in a few minutes." | disabled for 2 minutes |
+
+  A failed rebuild after a good refresh shows the usual valuation failure in the strip
+  ("last build failed") and the control returns to idle. Not shown on demo data or where
+  valuations are unavailable.
+- **Floor.** The route asks the provider only for listings and pairs last asked a minute or more
+  ago (`LIVE_MANUAL_GAP_MS`); presses inside that minute answer `NOTHING_NEW` without a provider
+  request. The control is disabled while working, so one tab cannot overlap presses.
+
+**Per position.** `PRICE_SOURCE_LABELS` (both maps) gain `MARKET_LIVE: "Live quote"`. Holdings
+table: a live row's price cell carries `<small>Live · 15:42</small>` ("Latest · 16:35" after its
+session); its title adds "USD at live rate 1.3007 (08:10)" when its currency was converted live;
+its "Quote date" column shows the session date. Holding detail: "Live quote · 15:42 · USD at live
+rate 08:10" where it shows the last price's source and date; the chart tooltip's source row says
+the same.
+
+**Today's point and figures that end today.** When `meta.live` is set and a view ends on the
+valuation date:
+
+- `TimeSeriesChart` gets an additive prop `provisional?: { date: string; label: string }`: that
+  point is drawn as a hollow ring (shape, not colour alone), and its readout adds the label ("Live
+  quotes at 15:42; this point moves until the close." or "Live exchange rates; this point can move
+  until tomorrow."). Used by Overview's growth chart, Performance's growth and shadow charts, and
+  the holding's value chart.
+- A new shared component `LiveTag` (additive, `src/components/analytics/shared/LiveTag.tsx`): the
+  word "Live" in the meta text style with a title naming the time ("Includes live quotes at
+  15:42."). Shown beside Overview's value, gain, and return figures, Holdings' total value, and the
+  end date of a period-table row that ends today. "Live" never replaces "≈" or "Estimated"; a
+  figure that is both shows both.
+- Monthly returns: the current month is already "Partial month"; nothing is added.
+
+### What does not move with a quote or a live rate
+
+- Every day before the valuation date, so every period that ends in the past.
+- Closes, daily rates, listing choices, resolution, the cross-check, the review page's evidence,
+  and stored splits: none reads a quote or a live rate.
+- Reconciliation compares quantities and cash, not prices; transfers and their suggestions use
+  ledger cash.
+- The one-year sparkline reads stored closes only; the holding's price chart adds the live point
+  only as the provisional end.
+- The benchmark moves only by its own quote (decision 9) and the live rate, if its currency needs
+  one.
+
+### Privacy
+
+- **Outbound:** listing symbols (WP30's request, plus benchmark tickers) and currency pairs of the
+  shared needs, with fixed flags; no date range, no user, no amount. The pairs asked are every
+  needed currency's, the same set the daily-rate request already names, so they say nothing about
+  this user.
+- **Stored:** `MarketQuote` and `LiveFxRate` are shared reference data with no user id. The live
+  quotes and rates a build used (`liveQuotes`, `liveFx`) are inside the user's sealed snapshot
+  summary.
+- **Residual leak** (add to `docs/PRIVACY_MODEL.md` "Catalogue timing"): a quote's exact fetch
+  time, like WP30's per-listing refresh time and the fetch audit, says that some user whose request
+  named that listing opened an analytics page or pressed refresh then. With few users this can
+  point at a user's holdings and when they look. Live rates add nothing, since every request asks
+  for every needed pair.
+- **Logs:** counts only (changed, dropped by reason); never a symbol, price, or rate.
+
+### Route durations
+
+No new route. Refresh is WP30's route with `trigger: "manual"`, with the same worst case, and the
+rebuild is `POST /api/analytics/recompute` (`REBUILD_ALLOWANCE_MS`, unchanged). In
+`platform-config.test.ts`, WP30's route sum gains nothing when quotes and live rates are stored in
+WP30's own transaction, else `MARKET_TX` (`REQUEST_TRANSACTION_OPTIONS.maxWait + .timeout`, 35 s)
+for one transaction after the last request; the test names which. The pairs add symbols to the
+request, about one more request per 20 needed currencies, which WP30's budget has to count with
+the listings.
+
+### Tests
+
+- **Unit:** `liveDue` (both triggers, never asked); `quoteRow` (each drop, the late London trade
+  and the fund's evening price kept on their session, today's period with Friday's price dropped,
+  pence currency, `cleanClose`, the 10-minute delayed edge); `liveFxRow` (wrong currency, the
+  weekend tick, JPY's three decimals); `fxPairSymbol` (refuses EUR, GBX, and anything not three
+  letters); `decideQuote` (each reason in order, a known split between the last close and the
+  quote's session, a split in `(sessionDate, D]`, the band's edges, a currency-less quote with
+  provider and admin currencies); `decideLiveRate` (each reason in order, the fixing instant across
+  summer time, a time zone where the trade time falls on another date); the FX resolver (a cross
+  live only when both legs pass, EUR as one leg, minor units, `source: "LIVE"`); the price resolver
+  (the quote only on the valuation date, the close the day after, `explain`'s decisions); the
+  engine (`MARKET_LIVE` counted as market value, `latestPriceDate`, foreign cash at the live rate,
+  `liveQuotes` once per instrument across accounts, `liveFx` once per currency, the two
+  `LIVE_DATA_SET_ASIDE` issues only when held or needed); `isMarketPriced` everywhere (a test that
+  greps `src/` for `=== "MARKET"` on a price source, as `no-module-cache.test.ts` greps); the
+  strip's five texts and the expanded lists; `RefreshPricesButton` in every state (with a mocked
+  client function), its place outside the summary, the phone layout, and its absence on demo data;
+  `LiveTag` and the provisional point's readout.
+- **Postgres:** `storeQuotes` and `storeLiveFx` (insert, replace, never older, `changed` counts only
+  fingerprinted fields, a dropped pair answer moves only `fetchedAt`); the fingerprint changes when a
+  quote or rate moves and not on a refetch of the same values; a build uses a quote and a live rate
+  for today and reverts to the close and the daily rate when the date moves on; today's daily rate
+  stored after the live rate's time replaces it, and a later live rate wins again; WP30's route
+  with `open` and `manual` asks again only after 5 minutes and 1 minute, answers `NOTHING_NEW`
+  inside the gap with no provider request, answers `RATE_LIMITED` on a 429, and asks for every
+  needed pair; the cron writes neither table; the benchmark's shadow on the valuation date from its
+  quote; `loadCashRows` ties with the engine's cash on the valuation date.
+- **Step 0:** a format-4 summary with both lists and a position series holding `MARKET_LIVE`,
+  written by a test fixture, read by the step-0 code (trust strip, holdings, allocation) without
+  error; `SNAPSHOT_FORMAT` still 3 in what it writes.
+- **Guardrails:** the manifest test covers both models; the at-rest canary finds no user id or
+  sealed value in them; the log canary drives WP30's route with both triggers and an answer
+  carrying quotes and pairs (and malformed ones) and finds no symbol, price, or rate in the logs;
+  `platform-config.test.ts` as above.
+- **Component:** Overview, Holdings, and holding detail with a live fixture
+  (`src/lib/analytics/fixtures/demo.ts` gains one with live quotes and live rates), the strip in
+  each state, the phone layout of the strip and of a live holdings row.
+
+### Documentation
+
+`docs/ARCHITECTURE.md`: "Market Data" (quotes and live rates: source, tables, writers, gaps, no
+cron), "Price Resolution" (step 1 gains the quote on the valuation date; the FX paragraph gains
+the live rate's rule), "Valuation Snapshot" (the fingerprint's two new parts, summary format 4,
+engine version 12). `docs/PRIVACY_MODEL.md`: shared data list and the residual leak above.
+`docs/DEPLOYMENT.md`: "Function durations" if WP30's sum changes; section 10: the migration only
+creates tables, so older code runs against it, and because the reader shipped a deploy earlier,
+rolling back past WP31 leaves every stored build readable; the older engine version marks each
+build stale and the next page open rebuilds it, with nothing to do by hand. Rolling back past
+step 0 as well (past WP30's deploy) would break reading builds WP31 stored, recovered as for
+format 3; say so. `docs/analytics/design/DESIGN_SPEC.md` "Valuation evidence": a live quote is
+market-based with its trade time, today's FX can be live, today's point is provisional, and the
+refresh control. `src/components/analytics/README.md`: `RefreshPricesButton`, `LiveTag`, the
+`provisional` prop. `AGENTS.md` code map (`quotes.ts`, `live-fx.ts`, `live-gaps.ts`,
+`live-quote.ts`) and the invariant: "A quote is never a close and a live rate never a daily rate:
+the valuation reads them only on its valuation date, and nothing that judges a listing reads
+them."
+
+### Work split
+
+Step 0 first, then two builders in two worktrees after WP30 is merged.
+
+0. **Reader and contract** (one small commit, merged ahead of everything else and deployed with
+   WP30). It reads everything WP31 can store and writes nothing new:
+   - `src/lib/analytics/types.ts` exactly as in "What the user sees": `MARKET_LIVE`,
+     `MARKET_PRICE_SOURCES`, `LIVE_DATA_SET_ASIDE`, the mark types, and the DTO fields.
+   - `isMarketPriced` and the replacement of every `=== "MARKET"` price-source test listed above
+     (no behaviour changes while nothing writes `MARKET_LIVE`).
+   - `MARKET_LIVE: "Live quote"` in both `PRICE_SOURCE_LABELS`, `LIVE_DATA_SET_ASIDE: "Live price
+     or rate set aside"` in `ISSUE_LABELS`, and every other `Record<PriceSource, …>` or issue-kind
+     literal the compiler names (the engine's counters).
+   - `snapshot.ts`: `zFormat` accepts 4; the summary schema takes optional `liveQuotes` and
+     `liveFx` (the `LiveQuoteUse` and `LiveFxUse` shapes) and an optional `MARKET_LIVE` in
+     `stats.positionDaysBySource`; readers `liveQuotes()` and `liveFx()` return empty lists when
+     absent. `SNAPSHOT_FORMAT` stays 3, so the writer is unchanged.
+   - `services/fx.ts`: `SimpleFx` takes an optional live overlay for one date, and
+     `loadCashRows` passes the stored build's `liveFx` (empty today).
+   - The services return `live: null`, `liveQuote: null`, `liveRate: null` (package 1 fills them).
+   - The step-0 tests above. Green on `typecheck`, `test`, `lint`, the integration suite, and
+     `build`.
+1. **Data and valuation** (one builder; the writers, fingerprint, rules, resolvers, and engine are
+   tested together): `prisma/schema.prisma` and the migration, `src/lib/vault/manifest.ts`,
+   `src/lib/market-data/` (`quotes.ts`, `live-fx.ts`, `live-gaps.ts`, WP30's provider and route
+   files), `src/lib/valuation/` (`live-quote.ts`, `live-fx.ts`, `price-resolver.ts`,
+   `fx-resolver.ts`, `inputs.ts`, `engine.ts`, `checks.ts`, `snapshot.ts` writer,
+   `fingerprint.ts`, `version.ts`), `src/lib/analytics/services/` (query meta, trust, holdings,
+   positions, allocation, holding detail, benchmark), `scripts/valuation.ts`, their tests, the
+   integration and guardrail tests, and the documents except the two below.
+2. **Interface** (in parallel, against step 0's contract and fixtures): `src/components/analytics/`
+   (`shared/evidence.ts`, `EvidenceStrip.tsx`, `RefreshPricesButton.tsx`, `LiveTag.tsx`,
+   `TimeSeriesChart.tsx`'s prop, `holdings/labels.ts`, `holdings/detail.ts`,
+   `PositionsTable.tsx`, `HoldingDetailView.tsx`, the Overview and Performance figure wiring),
+   `src/lib/analytics/fixtures/demo.ts`, component tests, `src/components/analytics/README.md`,
+   and `DESIGN_SPEC.md`. The refresh control calls WP30's client function as merged.
+
+**Integration order:** 0 (with WP30's deploy), then 1, then 2 rebased on 1, then the whole
+verification and this plan's status table. Checked in a browser on a weekday during London and US
+hours (a separate model with the preview tools): the strip's live, delayed, after-close, and
+live-rates-only texts, a refresh that rebuilds, a refresh inside the minute ("Prices are up to
+date"), and the close and daily rate replacing the live values the next day. A separate model
+reviews the merged result before deploy.
+
+### Known limits
+
+- Quotes from London, Frankfurt, Amsterdam, and Hong Kong came 15 minutes late in the probes, and
+  other exchanges may delay by 15 to 20; the answer has no delay field, so "delayed" is inferred from
+  the gap between trade and fetch and also marks a security that has not traded for 10 minutes.
+- Funds price once a day and have no live quote; their latest price is the last published one, so
+  one view mixes funds at yesterday's price with shares at today's quotes. The per-position labels
+  and dates say which.
+- Live rates come to 4 decimals (JPY 3); a cross of two live legs is accurate to about 0.01%.
+- The currency market trades around the clock on weekdays, so today's value moves with live rates
+  even when every held share's market is closed, and on weekdays most refreshes and page opens
+  more than five minutes apart rebuild.
+- A past day's value is recomputed with its close and daily rate the next day and can differ
+  slightly from what was shown live.
+- Today's point and every figure that ends today are provisional; without a refresh or a page open
+  they do not move, and the strip's time says how old they are.
+- A quote or rate moving anywhere makes every user's valuation stale (decision 6). With many users
+  most page opens rebuild. Remedy if that costs too much: digests over the listings and currencies
+  the stored build used, kept in its sealed metadata.
+- A split effective today that the stored data does not show yet, smaller than 10:7, passes the
+  band and values the position wrongly until the close; a real fall of 30% or rise of 43% or more
+  today waits for the close. A currency move of 10% or more today waits for the daily rate.
+- Pre-market and after-hours prices are not used.
+
+### Unverified
+
+- Which exchanges besides the four probed are delayed, and by how much; whether US shares are
+  live (not probed in session).
+- Whether `regularMarketPrice` carries float noise as the chart's closes do (it did not in the
+  probes; `cleanClose` is applied either way).
+- Currency pairs other than the seven probed, and how a pair answers during a market holiday.
+- How the provider answers under load or from Vercel's addresses (the probes ran from this host).
+
+### Open questions for the owner
+
+None blocks the build. One the owner may want to change:
+
+1. Live exchange rates move today's value around the clock on weekdays, even after every held
+   share's market has closed (the strip then says "live exchange rates"). Keep that, or use live
+   rates only while a held share's session is open? **Recommended: keep it; it is the simpler rule
+   and the value is truthful at the rates of the moment.**
+
 ## Later: identity questions, saved account profiles, model extraction (sketch)
 
 **Identity questions in the preview.** Today an ambiguous identity (a ticker several instruments
