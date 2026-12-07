@@ -18,8 +18,8 @@ async function fetchSummary(batchId: string): Promise<ListingSummary | null> {
  * to the review page. With WP29 it first asks suggestions for the summary's `suggestible`
  * instruments, one request at a time, and reads the summary again when one was published. A
  * failed summary prints nothing: the import itself already stands. `leftPending`: the form's
- * prepare loop ended with instruments still pending, so the pending sentence says they are matched
- * the next time the user opens Portfolytics (WP32 phase 1).
+ * prepare loop ended with instruments still pending, so the pending sentence says where matching
+ * carries on (WP32 phase 1).
  */
 export function PostImportListings({ batchId, leftPending = false, className = "" }: { batchId: string; leftPending?: boolean; className?: string }) {
   const [summary, setSummary] = useState<ListingSummary | null>(null);

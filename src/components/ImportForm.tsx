@@ -18,7 +18,8 @@ type PrepareResponse = {
  * How long the form keeps preparing market data after a commit (WP32 phase 1): no prepare call
  * starts after it, and the form stops waiting for the call in flight at it (that call still
  * finishes on the server and its work stays stored). A call is normally a few seconds. Whatever is
- * left is prepared the next time the user opens a page (WP30's on-open preparation).
+ * left is prepared when the user opens a page that runs WP30's on-open preparation (an analytics
+ * page, or Instrument prices while instruments are pending), a few steps a visit.
  */
 export const PREPARE_MAX_MS = 5 * 60_000;
 const MB = 1024 * 1024;
@@ -86,7 +87,7 @@ function pendingAtCommit(json: unknown): number {
 
 /** The sentence under the commit message while instruments are pending (docs/PLAN.md WP32 phase 1 "Form"). */
 export function leaveSentence(instrumentsPending: number): string {
-  return `Your rows are saved. You can leave this page: market prices for ${plural(instrumentsPending, "new instrument")} are found the next time you open Portfolytics, or now if you stay.`;
+  return `Your rows are saved. You can leave this page: the search for market prices for ${plural(instrumentsPending, "new instrument")} carries on when you open Overview or Instrument prices, or now if you stay.`;
 }
 
 export function ImportForm({ accounts, institutions, baseCurrency }: { accounts: ImportAccountOption[]; institutions: ImportInstitutionOption[]; baseCurrency: string }) {
@@ -183,7 +184,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
    * Finds market listings and price history for the newly imported instruments in short calls,
    * then rebuilds the valuation, for at most `PREPARE_MAX_MS`. The import already stands;
    * valuation uses trade-price estimates for anything still without closes, so a failure here is
-   * not an error: the next page the user opens prepares what is left. Answers whether instruments
+   * not an error: a later analytics or Instrument prices visit prepares what is left. Answers whether instruments
    * were still pending when it ended, by the last answer it read (else the commit's count).
    */
   async function prepareMarketData(pendingBefore: number): Promise<boolean> {
@@ -202,7 +203,7 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
         setPreparing(`Preparing market data: ${body.instrumentsPending} instruments to look up, ${body.listingsPending} price histories to fetch...`);
       }
     } catch {
-      // A failed call, or the time bound reached during one: the next page the user opens goes on.
+      // A failed call, or the time bound reached during one: a later analytics or Instrument prices visit goes on.
     } finally {
       clearTimeout(timer);
       setPreparing(null);

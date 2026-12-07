@@ -141,7 +141,7 @@ describe("post-import summary sentence", () => {
 
   it("adds when they are matched once the import form's loop ended with instruments still pending (WP32)", () => {
     expect(summarySentence(summaryPending, { leftPending: true })?.text).toBe(
-      "8 of 12 instruments are priced from market listings; 1 wants a look. 3 are still being matched. They are matched the next time you open Portfolytics."
+      "8 of 12 instruments are priced from market listings; 1 wants a look. 3 are still being matched. Matching carries on when you open Overview or Instrument prices."
     );
     // Only beside the pending sentence: with none of the import's instruments pending it adds nothing.
     expect(summarySentence(summaryWithAttention, { leftPending: true })?.text).toBe("10 of 12 instruments are priced from market listings; 2 want a look.");

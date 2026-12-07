@@ -43,13 +43,13 @@ describe("PostImportListings", () => {
     serveSummary(summaryPending);
     render(<PostImportListings batchId="batch-1" />);
     expect(await screen.findByText(/1 wants a look\. 3 are still being matched\./)).toBeInTheDocument();
-    expect(screen.queryByText(/the next time you open Portfolytics/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Matching carries on/)).not.toBeInTheDocument();
   });
 
   it("adds when they are matched after a prepare loop that ended with instruments pending (WP32)", async () => {
     serveSummary(summaryPending);
     render(<PostImportListings batchId="batch-1" leftPending />);
-    expect(await screen.findByText(/3 are still being matched\. They are matched the next time you open Portfolytics\./)).toBeInTheDocument();
+    expect(await screen.findByText(/3 are still being matched\. Matching carries on when you open Overview or Instrument prices\./)).toBeInTheDocument();
   });
 
   it.each([
@@ -141,7 +141,7 @@ describe("ImportForm's post-import step", () => {
     fireEvent.change(screen.getByLabelText("File"), { target: { files: [file] } });
     fireEvent.submit(screen.getByRole("button", { name: "Preview import" }).closest("form")!);
     fireEvent.click(await screen.findByRole("button", { name: "Commit 1 new row" }));
-    expect(await screen.findByText(/3 are still being matched\. They are matched the next time you open Portfolytics\./)).toBeInTheDocument();
+    expect(await screen.findByText(/3 are still being matched\. Matching carries on when you open Overview or Instrument prices\./)).toBeInTheDocument();
     // The leave sentence belongs to the loop; the summary replaces it.
     expect(screen.queryByText(/You can leave this page/)).not.toBeInTheDocument();
   });
@@ -163,6 +163,6 @@ describe("ImportForm's post-import step", () => {
     fireEvent.submit(screen.getByRole("button", { name: "Preview import" }).closest("form")!);
     fireEvent.click(await screen.findByRole("button", { name: "Commit 1 new row" }));
     expect(await screen.findByText(/3 are still being matched\./)).toBeInTheDocument();
-    expect(screen.queryByText(/the next time you open Portfolytics/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Matching carries on/)).not.toBeInTheDocument();
   });
 });

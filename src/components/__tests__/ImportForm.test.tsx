@@ -123,7 +123,7 @@ describe("ImportForm", () => {
 });
 
 describe("ImportForm after a commit (WP32 phase 1)", () => {
-  const LEAVE = "Your rows are saved. You can leave this page: market prices for 12 new instruments are found the next time you open Portfolytics, or now if you stay.";
+  const LEAVE = "Your rows are saved. You can leave this page: the search for market prices for 12 new instruments carries on when you open Overview or Instrument prices, or now if you stay.";
 
   /** A commit answering `marketData`, with prepare calls held until the test answers them. */
   function serve(marketData: unknown) {
@@ -159,7 +159,7 @@ describe("ImportForm after a commit (WP32 phase 1)", () => {
   it("says one new instrument in the singular", async () => {
     serve({ status: "ON_NEXT_VISIT", instrumentsPending: 1 });
     await commitIt();
-    expect(screen.getByTestId("import-leave-note")).toHaveTextContent("market prices for 1 new instrument are found the next time you open Portfolytics");
+    expect(screen.getByTestId("import-leave-note")).toHaveTextContent("the search for market prices for 1 new instrument carries on when you open Overview or Instrument prices");
   });
 
   it.each([
