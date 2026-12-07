@@ -3554,6 +3554,37 @@ Step 0 first, then two builders in two worktrees after WP30 is merged.
    `src/lib/analytics/fixtures/demo.ts`, component tests, `src/components/analytics/README.md`,
    and `DESIGN_SPEC.md`. The refresh control calls WP30's client function as merged.
 
+**Step 0 as built (2026-12-07).** As specified, with these readings, which packages 1 and 2 keep:
+
+- `isMarketPriced(source: string)` is in `estimates.ts`; the tests it replaced were in
+  `engine.ts`, `checks.ts`, `estimates.ts`, `services/allocation.ts`, `services/holdings.ts` (the
+  sparkline's fallback path), and the demo fixture. `services/positions.ts` and
+  `holdings/detail.ts` had none (the first only starts from "MARKET"; `priceQuality` already
+  calls every source that is neither estimated nor unpriced "MARKET"). The trust service's
+  `marketValue` and market-priced share add `MARKET_PRICE_SOURCES`.
+  `is-market-priced.test.ts` refuses any other comparison with "MARKET" in `src/` except a
+  `PointQuality` (`q`, `quality`).
+- The engine's stats leave `MARKET_LIVE` out of `positionDaysBySource` and
+  `latestDay.valueBySource` while it is zero (`StoredBySource` in `engine.ts`), so a build without
+  live quotes stores the same bytes as before step 0; a reader takes a missing key as zero.
+- Only the summary accepts format 4 (`zSummaryFormat`); the account and position blobs still accept
+  1 to 3. `stats` stays unvalidated JSON, so the optional `MARKET_LIVE` count is a type, not a
+  schema change. `LiveQuoteUse` and `LiveFxUse` are exported from `snapshot.ts` (the engine imports
+  them in package 1). The reader refuses live lists in a summary of format 3 or earlier, a
+  `currency` that is not `^[A-Z]{3}$`, a `perEuro` that is not plain decimal text, and instants
+  that are not ISO text. `decodeSummary` returns `liveQuotes` and `liveFx` (empty when absent), and
+  `ValuationSnapshotView` has `liveQuotes()` and `liveFx()`.
+- `SimpleFx(rows, live?)` takes a `LiveFxOverlay` (`liveFxOverlay(date, uses)`, undefined when the
+  build used none). On that date a cross is live only when every leg that is not EUR is in the
+  overlay, so package 1's `liveFx` must list every currency whose live leg the engine used,
+  including the base currency; a cross with a leg missing falls back to daily rates on both legs.
+  `loadCashRows` opens the summary for the overlay only when it converts a currency.
+- `LIVE_DATA_SET_ASIDE` has severity info, the strip and holding labels from this plan, and a
+  fallback message in `trust.ts`. `issue-messages.test.ts` leaves it out of the kinds the engine
+  must raise; package 1 removes that exception with the scenario that raises it.
+- The Postgres fixture is `storeSummaryAsFormat4` in `tests/integration/helpers/analytics-seed.ts`
+  (`tests/integration/live-reader.test.ts`).
+
 **Integration order:** 0 (with WP30's deploy), then 1, then 2 rebased on 1, then the whole
 verification and this plan's status table. Checked in a browser on a weekday during London and US
 hours (a separate model with the preview tools): the strip's live, delayed, after-close, and
