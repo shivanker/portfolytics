@@ -153,8 +153,8 @@ describe("the page-open price refresh", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("leaves the figures and shows no error when the refresh fails; a stale page still rebuilds", async () => {
-    for (const failure of [() => Promise.resolve(json({ error: "busy" }, 500)), () => Promise.reject(new TypeError("offline")), () => Promise.resolve(json({ status: "PARTIAL", valuationStale: false }, 200))]) {
+  it("leaves the figures and shows no error when the refresh answers without a change or is refused; a stale page still rebuilds", async () => {
+    for (const failure of [() => Promise.resolve(json({ error: "Unauthorized" }, 401)), () => Promise.resolve(json({ status: "PARTIAL", valuationStale: false }, 200))]) {
       window.sessionStorage.clear();
       nav.refresh.mockReset();
       const fetchMock = vi.fn((url: string) => (url === "/api/market-data/refresh" ? failure() : Promise.resolve(json({ result: { status: "BUILT", runId: "run-2" }, valuation: rebuilt }))));
@@ -385,6 +385,8 @@ describe("what the review found (WP30)", () => {
       await answer("/api/market-data/refresh", refreshAnswer({ valuationStale }));
       expect([valuation.state, callsTo(fetchMock, "/api/analytics/recompute").length]).toEqual([valuation.state, 1]);
       view.unmount();
+      // Each iteration is a fresh page load: the first left its rebuild unanswered.
+      forgetPriceOperation();
     }
   });
 });
@@ -535,5 +537,125 @@ describe("a page-open refresh the provider refused part-way (review finding B)",
     expect(JSON.parse(String((recomputes[0][1] as RequestInit).body))).toEqual({ force: false });
     await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" }, valuation: rebuilt }));
     expect(nav.refresh).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a page-open refresh that ends without an answer (second review, finding B)", () => {
+  const failures = [
+    ["answers 500", () => json({ error: "Something went wrong" }, 500)],
+    ["answers 504", () => json({ error: "timeout" }, 504)],
+    ["answers 200 with an unreadable body", () => new Response("not json", { status: 200 })]
+  ] as const;
+
+  it.each(failures)("owes one unforced rebuild when it %s: an earlier batch may have stored prices", async (_name, failure) => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", failure());
+    const recomputes = callsTo(fetchMock, "/api/analytics/recompute");
+    expect(recomputes).toHaveLength(1);
+    expect(JSON.parse(String((recomputes[0][1] as RequestInit).body))).toEqual({ force: false });
+    expect(priceText()).toHaveTextContent("· updating ·");
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" }, valuation: rebuilt }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/The update (failed|could not)|could not be finished/)).not.toBeInTheDocument();
+  });
+
+  it("owes one unforced rebuild when the request rejects, and refreshes nothing when the rebuild built nothing", async () => {
+    const fetchMock = vi.fn((url: string) =>
+      url === "/api/market-data/refresh" ? Promise.reject(new TypeError("Failed to fetch")) : Promise.resolve(json({ result: { status: "SKIPPED_UNCHANGED", runId: "run-1" }, valuation: current }))
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<Page valuation={current} />);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+    // The stored valuation is the one the page shows, and it matches: nothing to show.
+    expect(nav.refresh).not.toHaveBeenCalled();
+    expect(priceText()).toHaveTextContent("Prices at 3 Dec 2026 · 100.0% market-priced");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("is applied by the page navigated to when the refresh fails after the user moved on", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await mount(<Page valuation={current} />);
+    first.unmount();
+    await mount(<Page valuation={current} />);
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+    await answer("/api/market-data/refresh", json({ error: "Something went wrong" }, 500));
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+    await answer("/api/analytics/recompute", json({ result: { status: "SKIPPED_UNCHANGED", runId: "run-1" }, valuation: current }));
+    expect(nav.refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe("leaving a page while the rebuild a refresh owes is followed (second review, finding A)", () => {
+  /** A build another tab started before this page's refresh stored its prices: it ends out of date. */
+  const olderBuild: V = { ...current, state: "STALE", runId: "run-2", builtAt: "2026-12-04T21:00:00.000Z" };
+  const updating: V = { ...current, state: "UPDATING" };
+
+  it("hands the rebuild to the page navigated to, which runs it in spite of the two-minute throttle, once", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 2, valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUSY" } }));
+    // The automatic update was recorded, so the tab's throttle now holds for two minutes.
+    expect(window.sessionStorage.getItem(AUTO_UPDATE_STORAGE_KEY)).not.toBeNull();
+    // The user moves on while the other tab's build runs; the page's follow ends with it.
+    first.unmount();
+    const second = await mount(<Page valuation={updating} />);
+    await advance(UPDATE_POLL_MS * 3);
+    // No second price refresh (its throttle holds), no follow from the page that went, and nothing
+    // starts while the other build still runs.
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+    expect(callsTo(fetchMock, "/api/analytics/status")).toHaveLength(0);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+    // That build ends without this refresh's prices; the poller shows it: the owed rebuild runs.
+    await act(async () => second.rerender(<Page valuation={olderBuild} />));
+    const recomputes = callsTo(fetchMock, "/api/analytics/recompute");
+    expect(recomputes).toHaveLength(2);
+    expect(JSON.parse(String((recomputes[1][1] as RequestInit).body))).toEqual({ force: false });
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-3" } }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    // Consumed once: neither this page nor the next starts another.
+    await act(async () => second.rerender(<Page valuation={{ ...olderBuild, runId: "run-4" }} />));
+    second.unmount();
+    await mount(<Page valuation={olderBuild} />);
+    await advance(UPDATE_POLL_MS * 3);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(2);
+  });
+
+  it("hands it back when the page goes while the rebuild's own request is in flight, with browser storage throwing", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 2, valuationStale: true }));
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+    first.unmount();
+    await mount(<Page valuation={olderBuild} />);
+    // The page navigated to takes the rebuild instead of refreshing prices again.
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(2);
+  });
+
+  it("owes nothing to the next page once the rebuild has finished", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 2, valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUSY" } }));
+    await advance(UPDATE_POLL_MS);
+    await answer("/api/analytics/status", json(rebuilt));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    first.unmount();
+    await mount(<Page valuation={stale} />);
+    await advance(UPDATE_POLL_MS);
+    // The throttles hold, and nothing was handed back.
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
   });
 });
