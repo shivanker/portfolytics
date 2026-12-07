@@ -184,7 +184,7 @@ export function GrowthPanel({
                 ? (d) => [{ key: "gap", label: "Gap", value: formatGbp(d.periodGain as number | null, { decimals: 2, signed: true }) }]
                 : undefined
             }
-            provisional={provisional}
+            provisional={provisional ? { ...provisional, keys: ["value", "periodGain", "twrReturn", "benchmarkReturn"] } : undefined}
           />
           <ChartLegend series={series} markers={mode === "return" ? undefined : "Deposits / withdrawals (rail below the chart)"} surface="pine" />
           {mode === "return" && !hasBenchmarkPath && benchmark ? (

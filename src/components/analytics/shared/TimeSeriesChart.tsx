@@ -109,9 +109,11 @@ export type TimeSeriesChartProps = {
   /**
    * A provisional point (WP31): today's point valued from live quotes or live exchange rates. Its
    * end dot is drawn as a hollow ring (shape, not colour alone) and its readout adds `label`
-   * ("Live quotes at 15:42; this point moves until the close."). Ignored when no point has `date`.
+   * ("Live quotes at 15:42; this point moves until the close."). `keys` limits the ring to the
+   * series that move with live prices (a stepped reference such as net invested or book cost does
+   * not); without it every series' end is a ring. Ignored when no point has `date`.
    */
-  provisional?: { date: LocalDate; label: string };
+  provisional?: { date: LocalDate; label: string; keys?: readonly string[] };
 };
 
 function seriesGlyph(spec: SeriesSpec): ReactNode {
@@ -447,7 +449,7 @@ export function TimeSeriesChart({
                 strokeLinejoin="round"
                 dot={
                   single
-                    ? provisional && data[0]?.date === provisional.date
+                    ? provisional && data[0]?.date === provisional.date && (!provisional.keys || provisional.keys.includes(s.key))
                       ? { r: 4, fill: surfaceFill, stroke: cssVar(s.color), strokeWidth: 1.8 }
                       : { r: 4, fill: cssVar(s.color), stroke: "none" }
                     : false
@@ -498,7 +500,7 @@ export function TimeSeriesChart({
                     const last = [...chartData].reverse().find((d) => typeof d[s.key] === "number");
                     if (!last) return null;
                     // Today's provisional point: a hollow ring, so its state never rests on colour.
-                    return provisional && last.date === provisional.date ? (
+                    return provisional && last.date === provisional.date && (!provisional.keys || provisional.keys.includes(s.key)) ? (
                       <circle
                         key={s.key}
                         cx={xScale(last.t)}

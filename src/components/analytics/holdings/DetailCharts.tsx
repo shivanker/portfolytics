@@ -191,7 +191,7 @@ export function CostValueChart({
         compactHeight={170}
         dashEstimates
         readoutRows={readoutRows}
-        provisional={provisional}
+        provisional={provisional ? { ...provisional, keys: ["value"] } : undefined}
       />
       <ChartLegend series={series} />
     </>
