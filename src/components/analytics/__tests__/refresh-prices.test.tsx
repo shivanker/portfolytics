@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EvidenceStrip } from "@/components/analytics/shared/EvidenceStrip";
 import { PageFactsProvider } from "@/components/analytics/shared/PageFacts";
 import { REFRESH_RATE_LIMITED_MS, REFRESH_UP_TO_DATE_MS } from "@/components/analytics/shared/RefreshPricesButton";
-import { AutoValuationUpdates, PRICE_REFRESH_STORAGE_KEY, UPDATE_POLL_MS } from "@/components/analytics/shared/UpdateNow";
+import { AutoValuationUpdates, PREPARE_ON_OPEN_MAX_MS, PRICE_REFRESH_STORAGE_KEY, PRICE_REFRESH_WAIT_MS, UPDATE_POLL_MS } from "@/components/analytics/shared/UpdateNow";
+import { UpdatingNotice } from "@/components/analytics/shared/UpdatingNotice";
 import { demoTrust } from "@/lib/analytics/fixtures/demo";
 import type { TrustSummary } from "@/lib/analytics/types";
 
@@ -32,6 +33,18 @@ function Page({ valuation = current, enabled = true, marketData = true }: { valu
   return (
     <AutoValuationUpdates enabled={enabled}>
       <PageFactsProvider marketData={marketData} timeZone="Europe/London">
+        <EvidenceStrip trust={trustOf(valuation)} />
+      </PageFactsProvider>
+    </AutoValuationUpdates>
+  );
+}
+
+/** The same page with its automatic-update consumer (`UpdatingNotice`), as the analytics pages render it. */
+function PageWithNotice({ valuation = current }: { valuation?: V }) {
+  return (
+    <AutoValuationUpdates enabled>
+      <PageFactsProvider marketData timeZone="Europe/London">
+        <UpdatingNotice valuation={valuation} />
         <EvidenceStrip trust={trustOf(valuation)} />
       </PageFactsProvider>
     </AutoValuationUpdates>
@@ -69,6 +82,7 @@ function deferredFetch() {
 const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 const refreshButton = () => screen.getByRole("button", { name: "Refresh prices" });
 const press = (button: HTMLElement) => act(async () => void fireEvent.click(button));
+const stripText = () => document.querySelector("[data-evidence-strip] summary")?.textContent ?? "";
 const announced = () => document.querySelector("[data-evidence-strip] [role='status']")?.textContent ?? "";
 
 beforeEach(() => {
@@ -291,5 +305,77 @@ describe("a press", () => {
     await mount(<Page />);
     await advance(60 * 60_000);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("a press beside the page-open flow", () => {
+  const rebuilt: V = { ...current, runId: "run-2", builtAt: "2026-12-04T15:43:00.000Z" };
+
+  it("waits for the page's own refresh past its display deadline, lets its owed rebuild run alone, then rebuilds on a press without the page's ticket", async () => {
+    window.sessionStorage.clear();
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await mount(<PageWithNotice />);
+    expect(refreshButton()).toBeDisabled();
+    expect(stripText()).toContain("updating");
+    // At the deadline the strip stops saying "updating", but the request is still followed and its
+    // answer still decides whether a rebuild is owed: a press would race it, so it stays disabled.
+    await advance(PRICE_REFRESH_WAIT_MS);
+    expect(stripText()).not.toContain("updating");
+    expect(refreshButton()).toBeDisabled();
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "COMPLETE", listingsUpdated: 2, instrumentsPending: 0, valuationStale: true }));
+    // The answer owed one rebuild; the page's consumer took the ticket and runs it, alone.
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+    expect(refreshButton()).toBeDisabled();
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" } }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    await act(async () => view.rerender(<PageWithNotice valuation={rebuilt} />));
+    expect(refreshButton()).toBeEnabled();
+    // The ticket is spent, yet a press is the user's request: its stale answer still rebuilds once.
+    await press(refreshButton());
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "UPDATED", quotesChanged: 2, valuationStale: true }));
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(2);
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-3" } }));
+    expect(nav.refresh).toHaveBeenCalledTimes(2);
+    expect(announced()).toBe("Prices refreshed");
+  });
+
+  it("takes the page's ticket when it rebuilds, so no automatic rebuild follows, with browser storage throwing", async () => {
+    vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await mount(<PageWithNotice />);
+    // With storage blocked the page-open refresh runs unthrottled; it owes nothing here.
+    expect(JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body))).toEqual({ trigger: "open" });
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "COMPLETE", listingsUpdated: 0, instrumentsPending: 0 }));
+    expect(refreshButton()).toBeEnabled();
+    await press(refreshButton());
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "UPDATED", closesStored: 1, valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" } }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(announced()).toBe("Prices refreshed");
+    // Even if the refreshed page shows an out-of-date valuation (storage cannot throttle here),
+    // the page load's one automatic rebuild was taken by the press: no second build starts.
+    await act(async () => view.rerender(<PageWithNotice valuation={{ ...stale, runId: "run-2" }} />));
+    await advance(UPDATE_POLL_MS);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+  });
+
+  it("follows its own request past every page deadline and says it is refreshing until the answer comes", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<PageWithNotice />);
+    await press(refreshButton());
+    await advance(PRICE_REFRESH_WAIT_MS + PREPARE_ON_OPEN_MAX_MS);
+    const working = screen.getByRole("button", { name: "Refreshing prices…" });
+    expect(working).toBeDisabled();
+    expect(working).toHaveAttribute("aria-busy", "true");
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "UPDATED", quotesChanged: 1 }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshButton()).toBeEnabled();
+    expect(announced()).toBe("Prices refreshed");
   });
 });
