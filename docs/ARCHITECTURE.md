@@ -1025,8 +1025,9 @@ shards, the Postgres suite as three shards, and the Postgres files that time dat
   (`scripts/ci/shard-evidence.ts record`), and `CI passed` compares all the records with the
   test files git tracks (`verify`): a file no shard ran, a file two shards ran, a shard that
   never reported, a file that did not pass, or a test that was skipped fails the run (a skipped
-  test is not coverage, so CI allows only those written in `tests/shards/allowed-skips.json`
-  with their reason: today one test that runs the host's `pdftotext`, which the runner lacks). The expected list comes from git, not from vitest's
+  test is not coverage, so CI allows only a skip of a test named in
+  `tests/shards/allowed-skips.json` with its reason: today the one test that runs the host's
+  `pdftotext`, which the runner lacks). The expected list comes from git, not from vitest's
   configuration or the splitting code.
 - **The Postgres suite.** Each run makes its own template database and migrates it from
   nothing, so every run also applies the migrations to an empty database. Each test file then
@@ -1046,12 +1047,13 @@ shards, the Postgres suite as three shards, and the Postgres files that time dat
   job on a Postgres with default settings on disk, as the whole suite used to run. The other
   Postgres jobs use a memory-backed server with crash safety off; no test in them observes
   durability, and locks, isolation, and serialization failures do not depend on it.
-- **What is kept between runs.** `node_modules`, under a key of the runner image and its
+- **What is kept between runs.** Only `node_modules`, under a key of the runner image and its
   version, the exact Node version, `package.json`, and the lockfile, so any change to what an
-  install depends on is a plain `npm ci`; the Prisma client is generated in every job and never
-  taken from it. And `tsc`'s own incremental state (`tsconfig.tsbuildinfo`), from which `tsc`
-  still reads and hashes every file and checks again whatever a change can reach. No test
-  result is kept: every push runs every test.
+  install depends on is a plain `npm ci`; a tree without Prisma's engines is not kept, and the
+  Prisma client is generated in every job and never taken from it. No test result is kept, and
+  neither is `tsc`'s incremental state: restored from an earlier commit it can miss an error a
+  cold check reports (when a file stops declaring a global, for one), so the type check is
+  always cold.
 - **The gate.** `CI passed` always runs and fails unless every job it needs succeeded and the
   shard records are complete. `deploy.yml` deploys a commit only when a run of `ci.yml` for a
   push to `main` succeeded on it and that run's `CI passed` job succeeded.
@@ -1066,7 +1068,7 @@ runs of the pull request that made the change took 70 s (nothing kept between ru
 (the run that first stored `node_modules`, in which two finished jobs were reported complete
 45 s late), and 61 s (everything restored; one job on a runner that took 21 s to install where
 the others took 5 to 10 s). In the last one, a job's steps were: install 5 to 10 s, typecheck
-4 s, lint 15 s, build 15 s, a unit shard 11 to 17 s, a Postgres shard 12 to 20 s, the files that
+4 s from kept incremental state (since removed; 20 s cold), lint 15 s, build 15 s, a unit shard 11 to 17 s, a Postgres shard 12 to 20 s, the files that
 run alone 20 s, and `CI passed` 6 s after the slowest job. A run is as slow as its slowest
 runner, so more shards would not make it much faster: the longest single test files
 (`market-data.test.ts` at about 15 s, `statement-upload.test.ts` at about 14 s) and the 15 s of
