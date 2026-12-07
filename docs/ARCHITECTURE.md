@@ -942,10 +942,10 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   tab every 10 minutes (`PRICE_REFRESH_THROTTLE_MS`, `sessionStorage`), drives up to four
   `prepare` steps when instruments are pending (a step that builds refreshes the page), and
   only then lets the rebuild start; while either runs, the evidence strip reads
-  "Prices at <date> · updating". The page's wait is bounded: it aborts the refresh request after
-  45 s (`PRICE_REFRESH_WAIT_MS`) and the prepare loop after 90 s in all
-  (`PREPARE_ON_OPEN_MAX_MS`), then goes on; a step already running still finishes on the server
-  and keeps what it stored. The rebuild below waits for that, so a page open makes one build,
+  "Prices at <date> · updating". It says so for at most 45 s for the refresh
+  (`PRICE_REFRESH_WAIT_MS`) and 90 s in all for the prepare loop (`PREPARE_ON_OPEN_MAX_MS`, after
+  which no step starts); the requests are not abandoned, and the automatic rebuild is decided
+  when they have answered. The rebuild below waits for that, so a page open makes one build,
   with the new closes. A prepare step that built is that build: no rebuild follows, whatever
   state the page opened in. An answer saying the valuation is now stale, or a prepare step that
   stored prices, starts exactly one unforced rebuild on a page that opened CURRENT or STALE alike
@@ -1341,16 +1341,25 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `openfigi mapping`, not a count of the identifiers asked about (its stored request body still
   lists them, which is what was sent).
 - **A session's bar is stored only once the session is established as finished**
-  (`interpretChartResult`, for every caller). With the session's end in the answer
-  (`currentTradingPeriod.regular.end`), not until `SESSION_SETTLE_MS` (20 minutes) after it.
-  Without it, only a bar whose date is before the exchange's local date 20 minutes ago
-  (`firstUnsettledDate`); with no usable exchange zone either, the bars are dated in UTC and the
-  date is taken in UTC−12 (`LATEST_ZONE`), where a day ends last.
+  (`interpretChartResult`, for every caller), decided by the bar's own instant, never by its date
+  alone (a session can start on one local date and end on the next). With a trading period in the
+  answer (`currentTradingPeriod.regular`), until `SESSION_SETTLE_MS` (20 minutes) after its end
+  only a bar whose instant is before the period's start is kept (a period without a start is
+  taken to begin a day before its end). Without one, only a bar whose date is before the
+  exchange's local date 20 minutes ago (`firstUnsettledDate`) and whose instant is at least a day
+  and 20 minutes old (`MAX_SESSION_MS`), so such an answer can hold a close back up to a day;
+  with no usable exchange zone either, the bars are dated in UTC and the date is taken in UTC−12
+  (`LATEST_ZONE`), where a day ends last.
 - **Publication over a version.** Every writer of a listing's closes reads the listing's version
   before its provider request (`readListingVersion`: `lastChangedAt`, or no row) and publishes
   only if it is unchanged under the listing's row lock (`lockForPublication`; the top-up's own
   lock compares it too); otherwise another writer published since the request started, the
-  answer is discarded (`superseded`) and the listing stays due. `markListingChanged` stamps each
+  answer is discarded (`superseded`) and the listing stays due. The lock is `FOR NO KEY UPDATE`,
+  taken before the transaction inserts anything that references the listing (its audit row's
+  foreign key holds `KEY SHARE`, and two writers upgrading from it would deadlock). A superseded
+  answer's audit row stays (`OK`) but is recorded as not full-history, with `superseded: true`
+  in its report, so `lastFullFetchFrom` never counts it as coverage and a backfill that lost
+  publication stays pending. `markListingChanged` stamps each
   change with the database's time of the write, at least a millisecond after the stored value, so
   `lastChangedAt` never goes back. The writers: `fetchListing` (full and incremental: the cron,
   prepare, the top-up's fallback), the top-up's append, and `storeAcceptedListing`

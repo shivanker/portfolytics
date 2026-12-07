@@ -333,13 +333,16 @@ Before any of that, `AutoValuationUpdates` refreshes prices once per page load (
 minutes, `claimPriceRefresh`), drives up to `PREPARE_ON_OPEN_MAX_STEPS` prepare steps when the
 answer counts pending instruments (and refreshes the page if a step built), and only then lets an
 automatic update start (`prices === "settled"`), so a page open makes one build and it includes
-the new closes. The page waits at most `PRICE_REFRESH_WAIT_MS` (45 s) for the refresh and
-`PREPARE_ON_OPEN_MAX_MS` (90 s) for the whole prepare loop: at each deadline the request is
-aborted and the phase settles (the server's step still finishes). The settled phase's
-`afterPrices` says what follows: `"built"` (a prepare step built; no automatic update follows),
+the new closes. The page shows the refresh as running for at most `PRICE_REFRESH_WAIT_MS` (45 s)
+and the whole prepare loop for at most `PREPARE_ON_OPEN_MAX_MS` (90 s, after which no step
+starts): at each deadline `prices` settles, but the requests are followed to their answers, and
+`afterPrices` stays `"pending"` (no automatic update) until they come. Then `afterPrices` says
+what follows: `"built"` (a prepare step built; no automatic update follows),
 `"rebuild"` (the answer said `valuationStale`, or a step stored prices: exactly one unforced
 update, through `takeRebuild`, on a CURRENT or STALE page alike and past the two-minute throttle;
-never on FAILED or UPDATING), or `"none"` (the usual rules). A failed refresh shows nothing.
+never on FAILED or UPDATING), or `"none"` (the usual rules). Either way a page load starts at
+most one automatic update: `takeRebuild` hands it out from page memory, so it holds with browser
+storage blocked or full. A failed refresh shows nothing.
 `usePageUpdating()` is true while the refresh or an automatic update runs; the evidence strip
 then reads "Prices at <date> · updating" (`aria-busy` on that item) and shows the new date after
 the refresh.

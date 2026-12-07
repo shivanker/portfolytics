@@ -2660,11 +2660,14 @@ adapter refuses to send more), a symbol missing from the answer is "no answer fo
 and "Not Found" is every symbol missing. Each entry is read by the chart parser's own rules
 (`interpretChartResult`, shared with `parseYahooChart`, whose output is unchanged): dates in the
 exchange's zone, `cleanClose`, the settled-quote fill, and no bar for a session until it is
-established as finished: with a known session end, not until `SESSION_SETTLE_MS` (20 minutes)
-after it; when the answer names no session end, only a bar whose date is before the exchange's
-local date 20 minutes ago (`firstUnsettledDate`); and with no usable exchange zone either (bars
-dated in UTC), only a bar whose date is before that date in UTC−12, the last zone in which a
-day ends. The rule is the chart parser's, so every caller (the top-up, its fallback, the cron,
+established as finished, decided by the bar's own instant, never by its date alone (a session
+can start on one local date and end on the next): with a trading period in the answer, until
+`SESSION_SETTLE_MS` (20 minutes) after the period's end only a bar whose instant is before the
+period's start (an earlier session) is kept; when the answer names no period, only a bar whose
+date is before the exchange's local date 20 minutes ago (`firstUnsettledDate`) and whose own
+instant is at least a day plus 20 minutes old (`MAX_SESSION_MS`: no session is longer than a
+day), so such an answer can hold a close back up to a day; with no usable exchange zone either
+(bars dated in UTC), the date is taken in UTC−12, the last zone in which a day ends. The rule is the chart parser's, so every caller (the top-up, its fallback, the cron,
 prepare, resolution, a listing check) keeps it. A `User-Agent` other than the configured default
 was answered 429 in the probe; the default is used.
 
@@ -2705,7 +2708,14 @@ every change with the database's time of the write and at least a millisecond af
 value, so `lastChangedAt` never goes backwards and every change is a new version. The writers:
 the full and incremental per-listing fetch (`fetchListing`, the cron's, prepare's, and the
 top-up's fallback), the top-up's append, and resolution's stored closes
-(`storeAcceptedListing`, which also serves a manual link and a listing check or choice). `lastFetchedAt` stays the full fetch's, so the cron still refetches the
+(`storeAcceptedListing`, which also serves a manual link and a listing check or choice). The
+lock is `FOR NO KEY UPDATE` and is taken before the transaction inserts anything that references
+the listing (its fetch audit row): two writers each holding the foreign key's `KEY SHARE` and then
+asking for `FOR UPDATE` would deadlock. A superseded answer keeps its audit row (`OK`, the request
+happened) but recorded as not full-history, with `superseded: true` in its report, so no coverage
+reader counts it: `lastFullFetchFrom` (the planner's backfill decision and the listing check's)
+reads only full-history rows, and the listing's `lastFetchedAt`, `lastSuccessAt`, and
+`lastFullFetchAt` are not set. `lastFetchedAt` stays the full fetch's, so the cron still refetches the
 listing in full the next morning and corrects anything the top-up could not see.
 
 **Scope.** The usable shared links of the instruments in the user's ledger, the stored listings
@@ -2733,19 +2743,20 @@ the gap (`fxDue`, from the latest Frankfurter audit row's `checkedAt`).
 
 **One flow on open.** `AutoValuationUpdates` (the analytics shell) owns the order: price refresh
 first (once per page load, at most once per tab every 10 minutes), then, if the answer counts
-pending instruments, up to four prepare steps, then one unforced rebuild if stale. The page's
-wait is bounded: the refresh request is aborted after 45 s (`PRICE_REFRESH_WAIT_MS`) and the
-prepare loop after 90 s in all (`PREPARE_ON_OPEN_MAX_MS`), each by aborting the request at its
-deadline, after which the price phase settles. What is bounded is the page's waiting, not the
-server: a step already running finishes on the server and its stored work stays. The rebuild
-stays with the existing consumer hooks (`UpdatingNotice`, the not-built state), which wait until
-the price phase settles; so WP27's rules hold (none after FAILED or while UPDATING, none for an
-empty ledger) and there is one build per page open, not one per phase. The settled phase says
-what follows (`afterPrices`): "built" when a prepare step built, and no rebuild follows whatever
+pending instruments, up to four prepare steps, then one unforced rebuild if stale. What is
+bounded is how long the page shows the refresh as running: 45 s for the refresh
+(`PRICE_REFRESH_WAIT_MS`), then 90 s in all for the prepare loop (`PREPARE_ON_OPEN_MAX_MS`, after
+which no further step starts). At a deadline the strip stops saying "updating"; no request is
+abandoned, and what follows is decided when the requests have answered (`afterPrices` is
+`pending` until then and no automatic rebuild starts). The rebuild stays with the existing
+consumer hooks (`UpdatingNotice`, the not-built state); so WP27's rules hold (none after FAILED
+or while UPDATING, none for an empty ledger) and there is one build per page open, not one per
+phase. The answers decide: "built" when a prepare step built, and no rebuild follows whatever
 state the page opened in; "rebuild" when the refresh answered `valuationStale` or a prepare step
-stored prices, and exactly one rebuild follows (one ticket across consumers, `takeRebuild`),
-on a page that opened CURRENT or stale alike, past the per-tab automatic-update throttle; "none"
-otherwise, when a stale page rebuilds under WP27's rules. A failed refresh shows no banner;
+stored prices, and exactly one rebuild follows, on a page that opened CURRENT or stale alike,
+past the per-tab automatic-update throttle; "none" otherwise, when a stale page rebuilds under
+WP27's rules. The page load's one automatic rebuild is handed out by `takeRebuild`, kept in the
+page's memory, so two consumers start one even with browser storage blocked or full. A failed refresh shows no banner;
 Update now stays the manual path.
 
 **Pacing.** `MARKET_DATA_MIN_INTERVAL_MS` from 1,500 to 250 ms: twelve unpaced chart requests in
@@ -2764,8 +2775,9 @@ with its answer's fetch audit id and fetch time. Nothing stores it.
 **Route.** `POST /api/market-data/refresh`, `maxDuration` 130: the scope reads (20 s allowance),
 the 20 s budget's last start at 16 s, one provider request (32.5 s) and one transaction (35 s)
 after it, and the pending count and valuation state (20 s): 123.5 s. No claim waits for a lock,
-and the budget is checked after each claim and immediately before each per-listing request (a
-revision's full refetch included), so nothing starts after 16 s. It never rebuilds.
+and the budget is checked after each claim, immediately before each per-listing request (a
+revision's full refetch included), and inside `refreshFx` after its planning reads, immediately
+before the FX request, so nothing starts after 16 s. It never rebuilds.
 
 ### Tests
 
@@ -2828,9 +2840,11 @@ revision's full refetch included), so nothing starts after 16 s. It never rebuil
   which then stores it: slower, not wrong.
 - The route's duration counts the connection pool's wait only for transactions (their
   `maxWait`), not for plain reads, as every other derivation here does.
-- A bar dated in UTC, in an answer with neither an exchange zone nor a trading period, is
-  stored only from 12:20 UTC the next day (its date's end in UTC−12), up to a day later than
-  needed; such answers have not been seen.
+- An answer with no trading period holds a close back until a day and 20 minutes after the
+  bar's own instant (a London bar stamped 08:00 is stored from 08:20 the next day); with no
+  exchange zone either, also until its date has ended in UTC−12. Such answers have not been seen.
+- A page whose refresh or prepare step never answers (a connection the browser keeps open) stops
+  showing "updating" at the deadline but starts no automatic rebuild; Update now is the path.
 
 **Review.** A separate model read the three WP30 commits and reported six defects, all fixed. It
 found sound the atomic disjoint claim, the ordinary fast path, ordinary appends changing the
@@ -2859,7 +2873,41 @@ default being wired through.
   built twice. A build in the price phase is now the page open's one build.
 - The prepare loop's 90 s only stopped new steps from starting, so a slow step held the page for
   its whole duration. The page now aborts its wait at 90 s, and the refresh request at 45 s,
-  then settles the price phase; the server's step finishes and its work stays stored.
+  then settles the price phase; the server's step finishes and its work stays stored. (The second
+  reading below replaced the abort.)
+
+**Second reading.** The same model read the three fix commits and found six issues, all fixed,
+each with a test that fails without its fix.
+
+- An overnight session (23:00 to 01:00 the next day) could be stored while open: the parser
+  dropped only the bar dated on the session end's date, and with no period it kept the bar after
+  local midnight. The parser now decides by the bar's own instant (the rule under "The
+  request"); a missing-period answer can hold a close back up to a day.
+- A full fetch discarded as superseded kept its audit row as a full-history fetch of its range,
+  so a historical backfill that lost publication counted as coverage and was never retried. A
+  superseded answer is now recorded as not full-history (`superseded: true` in its report, no
+  migration), in `fetchListing` and `storeAcceptedListing`. Readers checked: `lastFullFetchFrom`
+  (the planner and the listing check), pruning (keeps the newest full-history body, so a
+  superseded body ages out), the FX history and `fxDue` (Frankfurter rows only), and the
+  listing's `lastFetchedAt`, `lastSuccessAt`, and `lastFullFetchAt` (not set when superseded).
+- The publication lock (`FOR UPDATE`) came after the fetch's audit insert, which holds the
+  foreign key's `KEY SHARE`, so two fetches of one listing could deadlock. It is now taken first
+  and is `FOR NO KEY UPDATE`; the top-up's append lock is `FOR NO KEY UPDATE` too. Resolution, a
+  manual link, and a listing check or choice already lock the listing `FOR UPDATE` before any
+  insert, and keep it; `storeAcceptedListing` now also takes the publication lock before its
+  audit row.
+- The page's deadlines abandoned their requests: a refresh answering after 45 s with new closes
+  left a current page unrebuilt, and at 90 s the rebuild started before the prepare step in
+  flight finished, so prices it then stored got none. A deadline now only ends what the page
+  shows as running; the requests are followed and their answers decide, when they come, as
+  before (one rebuild, or none after a prepare build).
+- FX could start after the cutoff the 123.5 s derivation assumes: the budget was checked before
+  `refreshFx`'s planning reads, not after them. `refreshFx` takes the budget and checks it again
+  immediately before the request (the cron's call is unchanged).
+- With browser storage blocked, the throttle answered yes to every consumer, so after one took
+  the owed rebuild another could still start one (two recomputes under StrictMode). The page
+  load's one automatic rebuild is now handed out only by `takeRebuild`, in page memory; the
+  throttle stays a separate record.
 
 ## WP31: live prices (planned 2026-12-06, revised 2026-12-07)
 

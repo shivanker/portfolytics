@@ -555,8 +555,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   writer of a listing's closes publishes only over the version it read before its provider
   request (`readListingVersion`, `lockForPublication`, and `markListingChanged` in `store.ts`;
   the top-up's append compares the same `lastChangedAt`); a moved version discards the answer
-  (`superseded`). The chart parser stores no bar of a session it cannot establish as finished
-  (`firstUnsettledDate` in `providers/yahoo.ts` when the answer names no session end).
+  (`superseded`; its audit row is then not full-history, so it is no coverage). The publication
+  lock is `FOR NO KEY UPDATE`, taken before any insert that references the listing. The chart
+  parser stores no bar of a session it cannot establish as finished, by the bar's own instant
+  (`firstUnsettledDate` and `MAX_SESSION_MS` in `providers/yahoo.ts` when the answer names no
+  trading period).
 - Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
   instrument, which wins over the shared link for that user and never writes it.
   `src/lib/listings/types.ts` is the review's DTOs (exactly the plan's text); `review.ts` builds the
