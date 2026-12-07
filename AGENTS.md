@@ -134,8 +134,13 @@ Ledger:
   takes it as its first statement (`recordTransferDecisions`, READ COMMITTED, before its first
   lock and write), and `withSerializableRetry` takes it in every attempt. A new write call or raw
   query anywhere under `src/` or `scripts/` fails `src/lib/security/__tests__/write-sites.test.ts`
-  until it is classed there; a write of a private model must be guarded. A moved user may still
-  sign in and out, change keys (password, recovery, recovery code), and export.
+  until it is classed there; a write of a private model must be guarded (an awaited lock before
+  it in its function, or inside `withUserWriteLock`'s callback). Write calls the scanner can
+  follow: no delegate or write method taken by computed access, assigned, or destructured, and a
+  raw query's SQL written at the call; anything else fails the test until it is allowed there by
+  file and line. The move itself runs READ COMMITTED with the user-row lock first
+  (`docs/ARCHITECTURE.md` "The Move Marker And The Write Freeze"). A moved user may still sign in
+  and out, change keys (password, recovery, recovery code), and export.
 - A valuation build computes under the settings its fingerprint read
   (`readValuationFingerprint`) and stores those as its metadata. A build and a reconciliation
   run read everything they compare or fingerprint inside one `readLedgerSnapshot` call (a
