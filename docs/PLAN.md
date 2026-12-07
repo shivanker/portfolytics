@@ -99,7 +99,7 @@ an unlocked script, never by an operator alone.
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; deployed 2026-12-07 |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04; deployed 2026-12-07, off until the model key is set |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; deployed 2026-12-07 |
-| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built 2026-12-07, reviewed twice with the findings fixed, checked in a browser in London hours (not US hours); deployed 2026-12-07 |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built 2026-12-07, reviewed twice with the findings fixed, checked in a browser in London and US hours; deployed 2026-12-07 |
 | WP32 | An import that carries on without the page | phase 1 built and deployed 2026-12-07; phase 2 waits for a measurement on the deployment |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
@@ -3889,9 +3889,16 @@ listings, one in euros). London and Europe were open and the US was not.
   page at that event; Refresh on a holding's page updates its figures. One fault: a long source
   text ran over its "Source" label in the price chart's readout. The readout's values now wrap
   inside its width; that change was not looked at in a browser.
-- **Not seen:** US market hours; a quote giving way to its close the next day; the rate-limited and
-  failed states of Refresh; keyboard readouts on the holding page's charts; anything on the
-  deployment.
+- **In US market hours (about 14:45 UTC, both markets open):** after one Refresh more than six
+  minutes after the import, all six holdings were priced from live quotes: the two US listings at
+  prices and times that agreed with public pages and not marked delayed, the London and euro
+  listings 15 to 18 minutes old and marked delayed. The stored US quotes carry the day's session
+  (ending 21:00 UTC); the refresh made one request, stored ten quotes and three rates, and dropped
+  none. A US holding's price and value charts end in a hollow ring with the readout, and a long
+  source text now wraps inside the readout clear of its label (the euro holding's too).
+- **Not seen:** a quote giving way to its close the next day; the rate-limited and failed states of
+  Refresh; keyboard readouts on the holding page's charts; a phone-width holding page in US hours;
+  anything on the deployment.
 
 ### Known limits
 
