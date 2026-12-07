@@ -103,7 +103,8 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       signInFailures: metadata("sign-in throttling"),
       signInBlockedUntil: metadata("sign-in throttling"),
       knownDeviceSignInFailures: metadata("sign-in throttling"),
-      knownDeviceBlockedUntil: metadata("sign-in throttling")
+      knownDeviceBlockedUntil: metadata("sign-in throttling"),
+      docMigratedAt: metadata("the per-user marker of the move: writes are refused while it is set (src/lib/security/move-lock.ts)")
     }
   },
   Session: {
@@ -233,6 +234,7 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
       positionsComplete: metadata("status: the report covers every position (an empty complete report is evidence of none)"),
       cashComplete: metadata("status: the report covers every cash balance"),
       payload: sealedColumn("positions (instrumentId, quantity, marketValue, currency)", "cashBalances (currency, balance)", "accountId, source, asOf, positionsComplete, cashComplete (authenticated copies)"),
+      statedOffset: sealedColumn("offsetMinutes: the UTC offset the evidence stated its as-of time in (null before it was kept)"),
       createdAt: CREATED
     }
   },

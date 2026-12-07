@@ -131,6 +131,9 @@ model User {
   signInBlockedUntil        DateTime?
   knownDeviceSignInFailures Int                            @default(0)
   knownDeviceBlockedUntil   DateTime?
+  /// When the user's records moved to the new application (the move's marker). While it is set,
+  /// this release refuses every write of the user's private rows (src/lib/security/move-lock.ts).
+  docMigratedAt             DateTime?                      @db.Timestamptz(3)
   accounts                  Account[]
   rawPayloads               RawPayload[]
   importBatches             ImportBatch[]
@@ -363,6 +366,9 @@ model BrokerSnapshotSet {
   /// Sealed: positions (instrument id, quantity, market value, currency), cash balances
   /// (currency, balance), and copies of the account id, source, as-of time, and both flags.
   payload           Bytes
+  /// Sealed, separately from `payload`: the UTC offset the evidence stated its as-of time in
+  /// (`{ offsetMinutes }`). Null for sets stored before it was kept.
+  statedOffset      Bytes?
   createdAt         DateTime          @default(now())
   user              User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   account           Account           @relation(fields: [accountId, userId], references: [id, userId], onDelete: Cascade)
