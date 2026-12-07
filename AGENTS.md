@@ -96,6 +96,10 @@ Ledger:
   treat it as evidence.
 - Stored market closes are un-adjusted (the price that traded). Do not store or mix in
   split-adjusted prices.
+- A quote is never a close and a live rate never a daily rate: the valuation reads them only on
+  its valuation date, and nothing that judges a listing reads them. They live in their own shared
+  tables (`MarketQuote`, `LiveFxRate`), never in `MarketPrice` or `FxRate`; pages read which ones
+  a build used from its sealed summary, never from the tables.
 - A transfer link is the user's own record, not a cache. It names its two rows by account and
   `dedupKey`, never by row id, so it survives a rebuild, a rollback, and a re-import. It never
   changes a ledger row, and it is ignored, with a reason the user can read, while its rows are
@@ -560,6 +564,25 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   parser stores no bar of a session it cannot establish as finished, by the bar's own instant
   (`firstUnsettledDate` and `MAX_SESSION_MS` in `providers/yahoo.ts` when the answer names no
   trading period).
+- Live prices (WP31, `docs/ARCHITECTURE.md` "Live Quotes and Rates"): `src/lib/market-data/quotes.ts`
+  (`quoteRow`, `storeQuotes`: a listing's newest regular-session trade in `MarketQuote`, never
+  replaced by an older one; `changed` counts only fingerprinted fields), `live-fx.ts`
+  (`fxPairSymbol`, `liveFxRow`, `storeLiveFx`: each needed currency's euro pair in `LiveFxRate`; a
+  dropped answer moves only `fetchedAt`, the pair's claim), and `live-gaps.ts` (the triggers
+  `open` and `manual` and their gaps, `liveDue`). The top-up (`topUpListings({ trigger })`) asks
+  for the pairs of every needed currency beside the listings (pairs first; a pair with no row only
+  beside a request that goes out anyway), stores quotes and rates in the answer's transaction,
+  keeps WP30's hourly pace for per-listing fallbacks and FX, and `refreshStatus` gives the route's
+  `MarketRefreshAnswer` status. The valuation's rules are pure: `src/lib/valuation/live-quote.ts`
+  (`decideQuote`, `MARKET_LIVE` on the valuation date) and `src/lib/valuation/live-fx.ts`
+  (`decideLiveRate`, `ecbFixingInstant`); `createFxResolver`'s live options (a cross is live only
+  when every leg that is not EUR passes; `liveUsed`, `liveSetAside`, `liveDecision`) and
+  `createPriceResolver`'s `quotes` apply them; `market-fresh.ts` holds `MARKET_FRESH_DAYS`. The
+  engine records `liveQuotes` and `liveFx` in the summary (format 4) and raises
+  `LIVE_DATA_SET_ASIDE` for a held instrument's or a needed currency's value out of its band.
+  `src/lib/analytics/services/live.ts` turns the build's lists into the DTO marks (`query.live`,
+  `coverage.live`, holding rows, the holding page); `zonedInstant` and `toLocalTime` are in
+  `src/lib/analytics/dates.ts`.
 - Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
   instrument, which wins over the shared link for that user and never writes it.
   `src/lib/listings/types.ts` is the review's DTOs (exactly the plan's text); `review.ts` builds the

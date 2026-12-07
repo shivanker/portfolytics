@@ -375,6 +375,18 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   page, or to the Instrument prices page while it lists instruments still being matched, within
   the page-open throttle and a few steps a visit (WP32 phase 1). No other page continues it. The import commit itself makes no
   market-data request.
+- **Live prices (WP31).** The same requests also store each listing's latest trade
+  (`MarketQuote`) and each needed currency's live rate against the euro (`LiveFxRate`, from the
+  pairs `EUR<CCY>=X`), which today's figures use until the closes and the day's ECB rates arrive
+  (docs/ARCHITECTURE.md "Live Quotes and Rates"). With live prices a listing is asked for at most
+  every 5 minutes on page open and every minute on a press of Refresh (by anyone); per-listing
+  fallback fetches and FX keep the hour. A rebuild follows a refresh that moved a quote or a
+  rate the user's build used, so on a trading day a page open is usually followed by one
+  rebuild. Nothing new in Vercel: no new environment variable, route, cron, or duration; the
+  migration `20261209010000_live_market_data` only creates the two tables. The pair requests are
+  the part not checked from Vercel's addresses: watch `market_data.open_refresh` for
+  `rateLimited` after the first trading day, and its `rateDropWrongCurrencyCount` and
+  `quoteDrop…Count` fields.
 - **What a missed run costs.** That day's closes and FX rates arrive with the next run, which
   fetches from where each listing stopped, so nothing is lost permanently. Meanwhile valuation
   carries the last close forward; a close more than 5 days old is labelled `MARKET_STALE`.
@@ -696,8 +708,10 @@ Pro (more rules), add a second rule:
 
 The import form calls `prepare` at most about every 16 s while it works (sooner when a step
 finishes early), so 30 a minute leaves room. An analytics page calls `refresh` at most once per
-tab every 10 minutes (and `prepare` up to four times after it while instruments have no
-listing); whatever the calls, a listing is asked of the provider at most once an hour.
+tab every 10 minutes on its own (and `prepare` up to four times after it while instruments have
+no listing), plus once per press of Refresh; whatever the calls, a listing is asked of the
+provider at most every 5 minutes on page open and every minute on a press (WP31), and its
+per-listing fallback fetch at most once an hour.
 
 The listing routes (`/api/listings/`, WP28) let a signed-in user make price-provider requests on
 demand: a check, a choice, and a lookup each fetch up to a few listings within a 30 s budget.
@@ -834,6 +848,16 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   so the older code runs against it unchanged. After rolling the application back past WP28, the
   users' listing choices and the listings' `ListingNeed` rows are ignored (valuation falls back to
   the shared link) and apply again on the next deploy; nothing fails.
+- **Live prices (WP31).** The migration `20261209010000_live_market_data` only creates
+  `MarketQuote` and `LiveFxRate`, so older code runs against it unchanged and ignores their rows.
+  WP31 builds store the summary in format 4 (engine version 12). Step 0 (commit `61a7f77`) ships the
+  format-4 reader, so rolling back to a release that has step 0
+  but not package 1 reads every stored build (its engine version 11 makes them stale, and its
+  next rebuild stores format 3 again). Rolling back past step 0 is the case the snapshot entry
+  above describes: whatever reads the summary fails to read a build stored in format 4 until
+  the older code rebuilds it (any rebuild replaces it; `npx tsx scripts/valuation.ts rebuild
+  --user <email>` from the host). Deploy step 0 before package 1 so a single Instant Rollback
+  never goes past it.
 
 ## 11. When a migration fails
 

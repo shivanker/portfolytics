@@ -110,9 +110,10 @@ Sign-in verifies the password, unwraps the data key, and starts a session:
 ## Three classes of data
 
 **Shared reference data** has no user id and is plaintext: institutions, the instrument
-catalogue and its aliases, listings, daily closes, splits, FX rates, market links, the shared
-needs (`InstrumentMarketNeed`, `FxCurrencyNeed`, `ListingNeed`), benchmarks, the cache of model
-listing suggestions (`ListingSuggestion`), and the audit of market-data fetches.
+catalogue and its aliases, listings, daily closes, splits, FX rates, live quotes and live
+exchange rates (`MarketQuote`, `LiveFxRate`, WP31), market links, the shared needs
+(`InstrumentMarketNeed`, `FxCurrencyNeed`, `ListingNeed`), benchmarks, the cache of model listing
+suggestions (`ListingSuggestion`), and the audit of market-data fetches.
 
 - An instrument's symbol, ISIN, and name come from the first importer's file, and other users
   whose files resolve to that instrument see them. Every format checks them at its boundary and
@@ -153,6 +154,12 @@ listing suggestions (`ListingSuggestion`), and the audit of market-data fetches.
   `MarketSymbol.lastTopUpAt` and the fetch audit name listings, never a user. A listing held by
   one user only does show in that audit as asked for at a time that user opened a page, as a
   listing a user alone resolved or chose already does through its chart fetches.
+- Live prices (WP31) add a listing's latest trade (`MarketQuote`: listing id, price, the
+  provider's currency text, trade time, session, delayed flag, fetch time) and each currency's
+  live rate against the euro (`LiveFxRate`), with no user id. The same requests ask for the euro
+  pair of every currency any user or listing needs (`neededFxCurrencies`), never only the
+  requesting user's, so the pairs say nothing about that user. Which inputs a user's build used is
+  private: the build's live lists are inside its sealed summary, and pages read them from there.
 - A model suggestion (WP29) is built from one instrument's shared catalogue facts only, and
   cached once per instrument for every user (`ListingSuggestion`); the answer is shape-checked
   and becomes at most a candidate that must pass a price check, never a link by itself.
@@ -271,7 +278,11 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
   `InstrumentMarketLink.manualByUserId` names the admin who set it, and with a non-null
   `priceCheckPassed` it says that admin has priced trades in the instrument. The fetch audit (`MarketDataFetch.startedAt`) and the
   listing rows (`MarketSymbol` times) stay exact, so a listing's first fetch can still be matched
-  to the import that caused it.
+  to the import that caused it. Live prices (WP31) make this finer: a listing's quote
+  (`MarketQuote.fetchedAt`) and claim (`lastTopUpAt`) move at most every 5 minutes on a page open
+  and every minute on a press of Refresh, so with few users a listing that only one user holds
+  shows, to the minute, when that user opened a page or pressed Refresh. The live rates do not:
+  every needed currency is asked on every refresh.
 - **History depth.** Each market link records how far back prices are needed, rounded down
   to 1 January, which reveals the year someone first traded an instrument; so does
   `InstrumentMarketNeed`, the same need recorded by an import before any link exists. The shared
@@ -359,8 +370,9 @@ Accepted for now, recorded so nobody mistakes them for guarantees:
    else. The requests are Yahoo's chart (a ticker and a date range), Yahoo's recent sessions
    (WP30: `/v7/finance/spark` with up to twenty tickers, a fixed five-day range and daily
    interval, the chart's fixed headers, following no redirect; made when a signed-in user opens
-   an analytics page, in their request, for the listings their valuation uses and the
-   benchmarks; the same class as the chart request, tickers only), Yahoo's search (an ISIN
+   an analytics page or presses Refresh, in their request, for the listings their valuation uses
+   and the benchmarks, and since WP31 the euro pairs `EUR<CCY>=X` of every needed currency; the
+   same class as the chart request, tickers and currency codes only), Yahoo's search (an ISIN
    whose check digit agrees, fixed flags, and fixed headers, following no redirect; made only by
    resolution, in the resolving user's request), OpenFIGI's mapping (a FIGI or an ISIN), and
    Frankfurter's rates (currency codes and a date range). A signed-in user's listing check and

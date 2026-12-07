@@ -99,7 +99,7 @@ an unlocked script, never by an operator alone.
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
-| WP31 | Live prices and live exchange rates for today's value, with a refresh control | planned 2026-12-07; step 0 (the reader) built 2026-12-07, not deployed |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | planned 2026-12-07; step 0 (the reader) built 2026-12-07, not deployed; package 1 (data and valuation) built 2026-12-07 on its branch, not merged |
 | WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 built 2026-12-07, not deployed; phase 2 waits for a measurement |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
@@ -3496,7 +3496,7 @@ prefix. Tone stays as now.
 prices for the rest (times in Europe/London)". A list "Priced from live quotes" (the
 `PositionList` layout) gives each position's name, symbol, "Live quote · 15:42" (or "Latest quote
 · 16:35" once its session has ended, and " · delayed" when delayed), and value. A line "Exchange
-rates: live for USD (1.3007 at 08:10) and CHF (1.1081 at 08:10); the European Central Bank's daily
+rates: live for USD (0.7688 at 08:10) and CHF (0.9024 at 08:10); the European Central Bank's daily
 rate for the rest." Under them: "Today's figures move with live quotes and exchange rates until you
 next refresh, and the next day each is replaced by its closing price and that day's daily rate, so
 a past day's value can differ slightly from what was shown live. Some exchanges delay quotes by 15
@@ -3542,7 +3542,7 @@ market-priced sentence says "valued from market prices (closing prices and live 
 
 **Per position.** `PRICE_SOURCE_LABELS` (both maps) gain `MARKET_LIVE: "Live quote"`. Holdings
 table: a live row's price cell carries `<small>Live · 15:42</small>` ("Latest · 16:35" after its
-session); its title adds "USD at live rate 1.3007 (08:10)" when its currency was converted live;
+session); its title adds "USD at live rate 0.7688 (08:10)" when its currency was converted live;
 its "Quote date" column shows the session date. Holding detail: "Live quote · 15:42 · USD at live
 rate 08:10" where it shows the last price's source and date; the chart tooltip's source row says
 the same.
@@ -3725,6 +3725,60 @@ Step 0 first, then two builders in two worktrees after WP30 is merged.
   must raise; package 1 removes that exception with the scenario that raises it.
 - The Postgres fixture is `storeSummaryAsFormat4` in `tests/integration/helpers/analytics-seed.ts`
   (`tests/integration/live-reader.test.ts`).
+
+**Package 1 as built (2026-12-07).** As specified, with these adaptations (the plan assumed WP30's
+earlier shape in places); `src/lib/analytics/types.ts` is unchanged:
+
+- **The route's answer** is `MarketRefreshAnswer` with the plan's statuses and counts, and keeps
+  WP30's `listingsUpdated` and `instrumentsPending` (the page-open flow decides on the second
+  whether to call prepare); `OpenRefreshAnswer` is its alias. No body means `open`; a body that is
+  not JSON is 415, any other body than `{ "trigger": "open" | "manual" }` is 400. Rate examples in
+  this section are base currency per unit, the contract's direction (0.7688 for USD with a GBP
+  base, not 1.3007).
+- **Gaps.** The live gap applies only when a trigger is passed: `topUpListings` without one keeps
+  WP30's hour, and `refreshOnOpen` passes `open` by default. With a trigger, WP30's pace stays for
+  everything but the multi-listing request: a listing that cannot be appended falls back to its
+  per-listing fetch at most once an hour (`fallbacksDeferred` counts the rest), and FX keeps its
+  hour; without one, both follow the caller's `gapMs` as in WP30. The page-open privacy test now
+  expects the euro pairs in the request beside the ticker.
+- **Pairs.** Claimed through `LiveFxRate.fetchedAt` as listings are through `lastTopUpAt`
+  (`FOR UPDATE SKIP LOCKED`, released when no request starts). A currency with no row has nothing
+  to claim, so it is sent only beside a listing or a pair with a row (pairs come first in the
+  slots, so they share the first request): otherwise a pair the provider never answers would be
+  asked on every call. Quotes and rates are stamped with the run's clock (the one the claims
+  compare with), not the HTTP layer's start time. Quotes are stored from any top-up answer; pairs
+  are asked only with a trigger. The cron writes neither table.
+- **Stored prices** are cleaned as closes are (`cleanClose`: seven significant digits, at most
+  `max(priceHint + 4, 6)` places, at most 10), rates included.
+- **The benchmark's live point** reads its listing's `MarketQuote` and the `LiveFxRate` rows at
+  request time under the same two rules (`loadBaseCurrencySeries` with `live`), instead of the
+  build's `liveFx` overlay: the build stores no benchmark quote, and a benchmark's currency may be
+  one the build never converted. Between a refresh that moved a rate and the rebuild the page then
+  starts, the benchmark's last point can use a newer rate than the portfolio's.
+- **The fallback chain** builds its anchors with a daily-only FX resolver, so an estimate never
+  moves with a live rate.
+- **Issue texts** are shorter than the plan's, within the 200 characters the message test allows,
+  and name the date: "<label>: the live quote on <date> was more than 30% below or 43% above its
+  last close (perhaps a split not shown yet), so the last close is used." and "The live <CCY> rate
+  on <date> was set aside: it is more than 10% from the latest daily rate, so today's figures use
+  the daily rate." Only out-of-band values raise them (a rate older than the daily one does not).
+- **`explain`** shows the quote's decision inside the market step (`market.quote`) and, on the
+  valuation date, each live FX leg's decision; `status` prints how many instruments were priced
+  from a quote and which currencies were live.
+- **The marks** (`services/live.ts`) come from the stored build's lists. `LiveMark.quote` is the
+  newest of the scope's quotes with `sessionOpen` and `delayed` true when any is. A rate mark's
+  `rate` is `perEuro(base) / perEuro(currency)` to 10 places, its time the older leg's, its
+  currency the major one (pence count as pounds). `query.live` is filled in
+  `resolveAnalyticsContext` from the summary (and, when the build used a live rate, the scope's
+  cash currencies through the ledger, memoised per request); the holding page's `query.live` is
+  narrowed to that instrument, without cash. `coverage.live.positions` are the open positions with
+  a quote or a live rate, by value. The holding page's price series, built from the listing's
+  closes, ends with the `MARKET_LIVE` point (stored closes never hold one).
+- **Snapshot.** The writer always stores format 4; the live lists only when non-empty.
+- `zonedInstant` (step 0's helper) returned the later instant in an hour a change of clocks
+  repeats; fixed to the earlier one, as documented, with a test.
+- The integration helpers' `clearMarketData` clears `LiveFxRate` too (quotes go with their
+  listings).
 
 **Integration order:** 0 (with WP30's deploy), then 1, then 2 rebased on 1, then the whole
 verification and this plan's status table. Checked in a browser on a weekday during London and US

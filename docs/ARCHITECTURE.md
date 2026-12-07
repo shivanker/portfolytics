@@ -1434,7 +1434,81 @@ waiting for the next cron, cheaply enough to do on every open.
 - **Quotes.** Each answer's latest traded price per listing comes back typed (`ProviderQuote`:
   the literal `regularMarketPrice` text, `priceHint`, the shape-checked currency, the quote time,
   the session end, the exchange zone), with the answer's fetch audit id and time
-  (`TopUpReport.quotes`). Nothing stores it; live prices (WP31) build on it.
+  (`TopUpReport.quotes`), and is stored as the listing's quote (WP31, below).
+- **Triggers (WP31).** `POST /api/market-data/refresh` takes `{ "trigger": "open" | "manual" }`
+  (no body is `open`; any other body is 400, a body that is not JSON 415). With a trigger the
+  listings' gap is the trigger's (`live-gaps.ts`: `LIVE_OPEN_GAP_MS` 5 minutes on page open,
+  `LIVE_MANUAL_GAP_MS` 1 minute on a press of Refresh) instead of the hour; a call inside it
+  makes no provider request and answers `NOTHING_NEW`. The same requests ask for the euro pair
+  of every needed currency (below). The per-listing fallback keeps WP30's pace (a listing fetched
+  in full within the hour waits, `fallbacksDeferred`), and FX keeps its hour. The answer
+  (`MarketRefreshAnswer`) is `{ status, closesStored, quotesChanged, ratesChanged,
+  listingsUpdated, instrumentsPending, valuationStale }` with `status` one of `UPDATED`,
+  `NOTHING_NEW`, `RATE_LIMITED`, `FAILED`, `DISABLED` (`refreshStatus`); the route logs counts
+  only, each drop reason as its own count.
+
+### Live Quotes and Rates
+
+WP31 (`docs/PLAN.md` "WP31"). Today's figures move with the market between closes: a listing's
+latest regular-session trade and each needed currency's live rate against the euro are stored as
+shared reference data in their own tables, and the valuation uses them on its valuation date
+only. **A quote is never a close and a live rate never a daily rate**: neither is written to
+`MarketPrice` or `FxRate`, nothing that judges a listing (the cross-check, resolution, the
+listing review) reads them, and every earlier day is valued exactly as without them.
+
+- **Quotes** (`MarketQuote`, `src/lib/market-data/quotes.ts`): one row per listing, the newest
+  trade (`storeQuotes` locks the stored rows, upserts, and never replaces a newer trade; it
+  counts as changed only a row whose price, currency text, trade time, session date or end, or
+  delayed flag moved, never a refetch). A provider quote becomes a row by `quoteRow`, in order:
+  a positive, finite price cleaned as closes are (`BAD_PRICE`); a time zone, the answer's or the
+  listing's (`NO_TIME_ZONE`); a named session end (`NO_SESSION`) whose exchange-local date the
+  trade falls on (`OTHER_SESSION`: before today's open the period is today's while the price is
+  the previous session's); a trade no more than 5 minutes after the fetch (`FUTURE_TIME`). It is
+  `delayed` when fetched before its session's end and 10 minutes or more after its trade.
+- **Live rates** (`LiveFxRate`, `src/lib/market-data/live-fx.ts`): one row per currency, units
+  of it per euro, from the pair `EUR<CCY>=X` (`fxPairSymbol`; never EUR or pence), asked beside
+  the listings in the same multi-listing requests (`fetchRecentSessions` accepts pair symbols;
+  each answer is keyed by the result's own symbol, never `meta.symbol`). Every refresh asks for
+  every needed currency (`neededFxCurrencies`), never only the user's. `liveFxRow` drops an
+  answer in another currency than the pair's (`WRONG_CURRENCY`; the pence pair states none), a
+  bad price, no day's end, a trade off that London day, or a future trade; a dropped answer
+  still moves the row's `fetchedAt`, which is the pair's claim (as `lastTopUpAt` is a
+  listing's). A pair with no row yet is sent only beside a request that goes out anyway, so a
+  pair the provider never answers is not asked on every call.
+- Both are stored in the transaction that records the answer, stamped with the run's clock. The
+  cron writes neither.
+- **The quote rule** (`decideQuote`, `src/lib/valuation/live-quote.ts`): a listing's quote
+  prices an instrument on day D only when D is the valuation date, the listing has a stored close
+  on or before D, the quote's session is after that close and on or before D, D minus the
+  session is at most 5 days, its currency is the listing's (a quote without one only for a
+  currency the provider stated), and, divided by any split after its session, it lies strictly
+  within 0.7 to 1/0.7 of the last close carried to its session. Otherwise the close is used; a
+  quote set aside as out of the band raises `LIVE_DATA_SET_ASIDE` (info) for a held instrument.
+- **The rate rule** (`decideLiveRate`, `src/lib/valuation/live-fx.ts`): a currency's live rate
+  replaces its daily rate on day D only when D is the valuation date, it traded on D in the
+  user's valuation time zone, a daily rate exists, it traded after that daily rate was fixed
+  (14:15 Frankfurt time on its date, `ecbFixingInstant`), and it lies strictly within 0.9 to
+  1/0.9 of the daily rate. A cross is live only when every leg that is not EUR passes; otherwise
+  both legs are daily (`createFxResolver` with live options). A rate set aside as out of the
+  band raises `LIVE_DATA_SET_ASIDE` for a currency a conversion needed. The fallback chain's
+  anchors always use daily rates.
+- **What the build records.** A position-day priced from a quote is `MARKET_LIVE`
+  (market-priced, `isMarketPriced`), dated the quote's session. The summary (format 4) lists
+  each instrument priced from a quote on the valuation date once (`liveQuotes`) and each currency
+  whose live leg a conversion used, the base included (`liveFx`), each only when non-empty. The
+  fingerprint's market-data version includes both tables (below), so a moved quote or rate makes
+  the build stale; a refetch of the same values does not.
+- **What pages read** (`src/lib/analytics/services/live.ts`): the stored build's lists, never the
+  tables, so a page names exactly the inputs its figures used. `ResolvedQuery.live` (the scope's
+  newest quote, with `sessionOpen` decided by the request clock and `delayed` when any is, and
+  the live rates its open positions and cash were converted at), the trust strip's
+  `coverage.live` on the valuation date, `HoldingRow.liveQuote`/`liveRate`, and the holding
+  page's `lastPrice` marks and its own `live`; times are in the valuation time zone. A rate mark
+  is base currency per unit of the currency. Request-time conversions on the valuation date use
+  the build's live rates (`SimpleFx` with the `liveFx` overlay), so `loadCashRows` ties with the
+  engine's cash. The holding page's price series ends with the `MARKET_LIVE` point. A
+  benchmark's series reads its own quote and the live rates at request time under the same two
+  rules (`loadBaseCurrencySeries` with `live`), since the build stores no benchmark quote.
 
 ### Listing Choices
 
@@ -1547,6 +1621,10 @@ For an instrument and a calendar day the valuation engine uses, in order:
    converted to split-adjusted units first, so interpolation across a ledger split is sound.
 3. With no anchor at all the position is `UNPRICED` and valued at zero with an error issue.
 
+On the valuation date only, a listing's live quote takes the place of step 1's close while no
+close of its session is stored (`MARKET_LIVE`, "Live Quotes and Rates" above); every earlier day
+is priced exactly as without it.
+
 Every position-day stores its price source, so pages can state what share of value came from
 market data. Broker evidence is used here for price only, never for quantity.
 
@@ -1557,7 +1635,8 @@ provider lacks is informational, because stored closes are already the raw tape.
 
 FX uses ECB rates with EUR crosses, carried forward over non-publication days. When ECB has
 no rate at all for a currency, the rate a broker recorded on its own converted trades is
-used and flagged.
+used and flagged. On the valuation date a cross may use live rates instead, by the rule above.
+
 
 ### Valuation Snapshot
 
@@ -1592,7 +1671,7 @@ vault codec's `definePayloadCodec` (`valuation.summary`, `valuation.accountDays`
 
 | Blob | Content | Decoded |
 |---|---|---|
-| `summary` | format, date range, stats (counts, coverage by source, split check, issue counts, latest day, recorded and applied transfer links), the issues in the engine's order, the applied transfers between the user's accounts, and the transfer summary (links not applied and why, the suggested pairs, at most 500, and the count to review) | whole, when a page shows issues or transfers |
+| `summary` | format (4), date range, stats (counts, coverage by source, split check, issue counts, latest day, recorded and applied transfer links), the issues in the engine's order, the applied transfers between the user's accounts, the transfer summary (links not applied and why, the suggested pairs, at most 500, and the count to review), and the live quotes and rates the build used on its valuation date (`liveQuotes`, `liveFx`, each only when non-empty) | whole, when a page shows issues, transfers, or live marks |
 | `accountDays` | one series per account, ascending dates | whole (small: about 0.3 MB compressed for 19,500 account-days) |
 | `positionDays` | a 4-byte length, a compressed index (account, instrument, first and last date, row count, offset, length per position), then one separately compressed series per position | the index at once; each series on first use |
 
@@ -1635,13 +1714,15 @@ count and newest `createdAt` of the user's broker snapshot sets (from the ledger
 global market-data version (count and a digest of every market link's instrument, status, and
 listing; for every listing its
 quote currency, `lastChangedAt`, newest close date, and split count; newest `fetchedAt` and
-count of FX rows). The stored build keeps it only as a keyed hash (above), so comparing needs
+count of FX rows; and, since WP31, a count and digest of every quote's listing, price, currency
+text, trade time, session, and delayed flag and of every live rate's currency, rate, trade time,
+and day's end, never their fetch times). The stored build keeps it only as a keyed hash (above), so comparing needs
 the user's index key. It changes wherever the previous per-row fingerprint did, and also when
 market data the user does not hold changes, so a valuation can be reported stale without a
 figure moving.
 It also reads the user's listing choices (their count and a digest of each row's id and revision,
 `listingChoiceAggregates`), so saving, changing, or clearing a choice makes the stored build
-stale. Engine version 11.
+stale. Engine version 12 (WP31: live quotes and rates on the valuation date).
 
 - A rebuild of a few thousand transactions takes well under a second. It is whole-user;
   incremental rebuild is deferred.

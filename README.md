@@ -32,7 +32,8 @@ What works today:
 
 [`docs/PLAN.md`](docs/PLAN.md) lists the work packages, their state, and the known limits;
 [`docs/reviews/`](docs/reviews) has the security reviews. Fund and ETF look-through is not
-built. There is no live broker connection: every figure comes from a file you upload.
+built. There is no live broker connection: every holding comes from a file you upload (today's
+prices may be live quotes from the market-data provider).
 
 ## Supported sources
 
@@ -149,10 +150,14 @@ it happens in that user's request after an import (the import form drives
 Opening an analytics page signed in posts `POST /api/market-data/refresh`, which appends the
 closes of sessions finished since each listing's stored history (twenty listings per provider
 request, never rewriting a stored close), fills FX, and drives `prepare` when instruments still
-have no listing; the evidence strip reads "Prices at <date> · updating" meanwhile. A tab sends it
-at most every 10 minutes and a listing is asked for at most once an hour, so to see it again
-locally, use a new tab after an hour or clear `MarketSymbol.lastTopUpAt` in the development
-database.
+have no listing; the evidence strip reads "Prices at <date> · updating" meanwhile. The same
+requests store each listing's latest trade and each needed currency's live rate against the euro
+(WP31), which today's figures use until the day's closes and ECB rates arrive; earlier days never
+use them. A tab sends it on its own at most every 10 minutes (`{"trigger":"open"}`), and the
+evidence strip's Refresh sends `{"trigger":"manual"}`. A listing is asked for at most every
+5 minutes on page open and every minute on Refresh (per-listing fallback fetches and FX at most
+once an hour), so to see it again locally, wait out the gap or clear `MarketSymbol.lastTopUpAt`
+and `LiveFxRate.fetchedAt` in the development database.
 
 Model-suggested listings are optional and off by default. With `ANTHROPIC_API_KEY` set (and
 `MARKET_DATA_ENABLED=true`), an instrument whose providers give no listing that passes the
