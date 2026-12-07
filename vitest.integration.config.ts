@@ -14,7 +14,7 @@ export default defineConfig({
   test: {
     environment: "node",
     globals: true,
-    include: phase === "alone" ? ALONE : ["tests/integration/**/*.test.ts"],
+    include: phase === "alone" ? [...ALONE] : ["tests/integration/**/*.test.ts"],
     exclude: phase === "parallel" ? [...configDefaults.exclude, ...ALONE] : configDefaults.exclude,
     globalSetup: ["tests/integration/setup/global.ts"],
     setupFiles: ["tests/integration/setup/file.ts"],

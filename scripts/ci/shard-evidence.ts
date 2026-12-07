@@ -18,7 +18,7 @@ import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export type Suite = "unit" | "integration";
-export type FileEvidence = { file: string; status: string; tests: number };
+export type FileEvidence = { file: string; status: string; passed: number; notRun: number };
 export type ShardEvidence = { suite: Suite; phase: string; index: number; total: number; files: FileEvidence[] };
 
 /**
@@ -31,6 +31,11 @@ export const PHASES: Record<Suite, readonly string[]> = { unit: ["all"], integra
 /** What vitest runs by default: `**\/*.{test,spec}.?(c|m)[jt]s?(x)`. */
 const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 const INTEGRATION_DIR = "tests/integration/";
+const ALONE_FILE = "tests/integration/setup/alone.json";
+const ALLOWED_SKIPS_FILE = "tests/shards/allowed-skips.json";
+
+/** How many of a file's tests may be skipped in CI, and why; every other skip fails the run. */
+export type AllowedSkips = Readonly<Record<string, { tests: number; reason: string }>>;
 
 export function suiteOf(file: string): Suite | null {
   if (!TEST_FILE.test(file)) return null;
@@ -46,24 +51,54 @@ export function expectedFiles(tracked: readonly string[]): Record<Suite, string[
   return expected;
 }
 
-type VitestReport = { testResults: Array<{ name: string; status: string; assertionResults: unknown[] }> };
+type VitestReport = { testResults: Array<{ name: string; status: string; assertionResults: Array<{ status: string }> }> };
 
 export function evidenceOf(suite: Suite, phase: string, index: number, total: number, report: VitestReport, root: string): ShardEvidence {
   if (!PHASES[suite].includes(phase)) throw new Error(`The ${suite} suite has no phase '${phase}'`);
   if (!Number.isInteger(index) || !Number.isInteger(total) || index < 1 || index > total) {
     throw new Error(`There is no shard ${index} of ${total}`);
   }
-  const files = report.testResults.map((result) => ({
-    file: relative(root, result.name).split(sep).join("/"),
-    status: result.status,
-    tests: result.assertionResults.length
-  }));
+  // Vitest lists a skipped or todo test beside the ones that ran, and calls its file passed.
+  const files = report.testResults.map((result) => {
+    const passed = result.assertionResults.filter((test) => test.status === "passed").length;
+    return {
+      file: relative(root, result.name).split(sep).join("/"),
+      status: result.status,
+      passed,
+      notRun: result.assertionResults.length - passed
+    };
+  });
   return { suite, phase, index, total, files };
 }
 
-/** Every problem found, in words; an empty list means every tracked test file ran once and passed. */
-export function problemsIn(expected: Record<Suite, readonly string[]>, evidence: readonly ShardEvidence[]): string[] {
+/**
+ * Every problem found, in words; an empty list means every tracked test file ran once, in the
+ * phase it belongs to, and every one of its tests ran and passed. `alone` is the Postgres
+ * files that run by themselves (`tests/integration/setup/alone.json`); `allowedSkips` is the
+ * few tests CI cannot run (`tests/shards/allowed-skips.json`).
+ */
+export function problemsIn(
+  expected: Record<Suite, readonly string[]>,
+  evidence: readonly ShardEvidence[],
+  alone: readonly string[],
+  allowedSkips: AllowedSkips = {}
+): string[] {
   const problems: string[] = [];
+  const tracked = new Set([...expected.unit, ...expected.integration]);
+  for (const file of Object.keys(allowedSkips)) {
+    if (!tracked.has(file)) problems.push(`${file} may skip tests but is not a tracked test file`);
+  }
+  for (const file of alone) {
+    if (!expected.integration.includes(file)) problems.push(`integration (alone): ${file} is not a tracked test file`);
+  }
+  for (const shard of evidence) {
+    if (shard.suite !== "integration") continue;
+    for (const entry of shard.files) {
+      const runsAlone = alone.includes(entry.file);
+      if (shard.phase === "alone" && !runsAlone) problems.push(`integration (alone): ${entry.file} ran alone but is not in the list of files that do`);
+      if (shard.phase === "parallel" && runsAlone) problems.push(`integration (parallel): ${entry.file} must run alone`);
+    }
+  }
   for (const suite of ["unit", "integration"] as const) {
     const shards = evidence.filter((shard) => shard.suite === suite);
     for (const shard of shards) {
@@ -91,7 +126,11 @@ export function problemsIn(expected: Record<Suite, readonly string[]>, evidence:
         runs.set(entry.file, (runs.get(entry.file) ?? 0) + 1);
         if (suiteOf(entry.file) !== suite) problems.push(`${suite}: ${entry.file} is not one of this suite's test files`);
         if (entry.status !== "passed") problems.push(`${suite}: ${entry.file} ${entry.status}`);
-        if (entry.tests < 1) problems.push(`${suite}: ${entry.file} ran no tests`);
+        if (entry.passed < 1) problems.push(`${suite}: ${entry.file} ran no tests`);
+        const allowed = Object.hasOwn(allowedSkips, entry.file) ? allowedSkips[entry.file].tests : 0;
+        if (entry.notRun > allowed) {
+          problems.push(`${suite}: ${entry.file} has ${entry.notRun} tests that did not run and pass (skipped, todo, or failed)${allowed > 0 ? `; ${allowed} may be skipped` : ""}`);
+        }
       }
     }
     const wantedFiles = new Set(expected[suite]);
@@ -127,15 +166,19 @@ function main(argv: readonly string[]): number {
       .map((name) => JSON.parse(readFileSync(join(directory, name), "utf8")) as ShardEvidence);
     const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0").filter(Boolean);
     const expected = expectedFiles(tracked);
-    const problems = problemsIn(expected, evidence);
+    const alone = JSON.parse(readFileSync(ALONE_FILE, "utf8")) as string[];
+    const allowedSkips = JSON.parse(readFileSync(ALLOWED_SKIPS_FILE, "utf8")) as AllowedSkips;
+    const problems = problemsIn(expected, evidence, alone, allowedSkips);
     for (const suite of ["unit", "integration"] as const) {
       const shards = evidence.filter((shard) => shard.suite === suite);
       const ran = shards.reduce((sum, shard) => sum + shard.files.length, 0);
-      const tests = shards.reduce((sum, shard) => sum + shard.files.reduce((n, entry) => n + entry.tests, 0), 0);
-      process.stdout.write(`${suite}: ${expected[suite].length} test files tracked, ${ran} ran in ${shards.length} shards, ${tests} tests\n`);
+      const tests = shards.reduce((sum, shard) => sum + shard.files.reduce((n, entry) => n + entry.passed, 0), 0);
+      process.stdout.write(`${suite}: ${expected[suite].length} test files tracked, ${ran} ran in ${shards.length} shards, ${tests} tests passed\n`);
     }
     if (problems.length === 0) {
-      process.stdout.write("Every tracked test file ran exactly once and passed.\n");
+      const skipped = evidence.flatMap((shard) => shard.files).filter((entry) => entry.notRun > 0);
+      for (const entry of skipped) process.stdout.write(`::notice::${entry.file}: ${entry.notRun} skipped, as allowed (${allowedSkips[entry.file].reason})\n`);
+      process.stdout.write("Every tracked test file ran exactly once, and every test in it ran and passed or is an allowed skip.\n");
       return 0;
     }
     for (const problem of problems) process.stderr.write(`::error::${problem}\n`);

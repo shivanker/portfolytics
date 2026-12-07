@@ -8,12 +8,14 @@
  * `alone` is those, one at a time. Unset, the run takes whatever files it is given.
  */
 import { availableParallelism } from "node:os";
+import alone from "./alone.json";
 
 /**
  * Files that measure wall-clock time against a target and so run with nothing beside them:
  * under parallel load `analytics-latency.test.ts` would fall back to its busy-host bound.
+ * The list is `alone.json`, which CI's last job also reads to check where each file ran.
  */
-export const ALONE = ["tests/integration/analytics-latency.test.ts"];
+export const ALONE: readonly string[] = alone;
 
 const MAX_WORKERS = 8;
 

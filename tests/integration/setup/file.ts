@@ -10,7 +10,7 @@
 import { randomBytes } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, inject } from "vitest";
-import { ASSIGNED_DATABASE_ENV, TEST_DATABASE, fileDatabase, runOf, templateDatabase } from "../helpers/test-database";
+import { ASSIGNED_DATABASE_ENV, TEST_DATABASE, fileDatabase, isFileDatabase, runOf, templateDatabase } from "../helpers/test-database";
 
 const base = process.env.TEST_DATABASE_URL;
 if (!base) throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
@@ -20,7 +20,7 @@ if (new URL(base).pathname.replace(/^\//, "") !== TEST_DATABASE) {
 
 const run = inject("integrationRun");
 const database = fileDatabase(run, randomBytes(4).toString("hex"));
-if (runOf(database) !== run) throw new Error("The file's database name is not one a run may make");
+if (runOf(database) !== run || !isFileDatabase(database)) throw new Error("The file's database name is not one a run may make");
 
 const urlOf = (name: string): string => {
   const url = new URL(base);

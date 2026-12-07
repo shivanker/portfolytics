@@ -78,7 +78,8 @@ jobs:
           name: evidence-unit-${{ matrix.shard }}
           path: evidence/unit-${{ matrix.shard }}.json
           if-no-files-found: error
-          retention-days: 1
+          # As long as a failed job of this run can still be run again.
+          retention-days: 30
 
   integration:
     name: Postgres integration tests (${{ matrix.shard }})
@@ -113,7 +114,8 @@ jobs:
           name: evidence-integration-${{ matrix.shard }}
           path: evidence/integration-${{ matrix.shard }}.json
           if-no-files-found: error
-          retention-days: 1
+          # As long as a failed job of this run can still be run again.
+          retention-days: 30
 
   latency:
     name: Postgres latency test
@@ -141,7 +143,8 @@ jobs:
           name: evidence-integration-alone
           path: evidence/integration-alone.json
           if-no-files-found: error
-          retention-days: 1
+          # As long as a failed job of this run can still be run again.
+          retention-days: 30
 
   passed:
     name: CI passed

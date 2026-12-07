@@ -20,8 +20,13 @@ export function runOf(name: string): string | null {
   return RUN_DATABASE.exec(name)?.[1] ?? null;
 }
 
+/** One test file's own database, never a run's template. */
+export function isFileDatabase(name: string): boolean {
+  return RUN_DATABASE.exec(name)?.[2].startsWith("f") === true;
+}
+
 export function isTestDatabase(name: string | null | undefined): boolean {
   const assigned = process.env[ASSIGNED_DATABASE_ENV];
   if (assigned === undefined || assigned === "") return name === TEST_DATABASE;
-  return runOf(assigned) !== null && name === assigned;
+  return isFileDatabase(assigned) && name === assigned;
 }

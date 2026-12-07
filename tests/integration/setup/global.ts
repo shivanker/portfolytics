@@ -8,8 +8,9 @@
  * touch each other. `TEST_DATABASE_URL` still names `portfolytics_test`; the run reads only
  * its address and credentials and never opens that database.
  *
- * A run that is killed leaves its databases behind. The next run drops those of runs that
- * began more than a day ago and that nothing is connected to.
+ * A run that is killed outright leaves its databases behind. No run ever drops another run's
+ * databases, since it cannot tell a dead run from a slow one; recreate the throwaway Postgres
+ * to clear them (`docker compose -p portfolytics up -d --force-recreate postgres-test`).
  */
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -18,7 +19,6 @@ import { PrismaClient } from "@prisma/client";
 import type { TestProject } from "vitest/node";
 import { TEST_DATABASE, runOf, templateDatabase } from "../helpers/test-database";
 
-const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 
 function baseUrl(): URL {
@@ -46,21 +46,15 @@ async function withMaintenance<T>(run: (admin: PrismaClient) => Promise<T>): Pro
   }
 }
 
-/** A run id begins with the time it started, in base 36, so a later run can tell its age. */
+/** A run id: the time it started, in base 36 (so a listing sorts by age), and four random hex digits. */
 function newRun(): string {
   return `${Date.now().toString(36).padStart(9, "0")}${randomBytes(2).toString("hex")}`;
 }
 
-const startedAt = (run: string): number => parseInt(run.slice(0, 9), 36);
-
-async function databasesOfRuns(admin: PrismaClient): Promise<Array<{ name: string; run: string; connections: number }>> {
-  const rows = await admin.$queryRaw<Array<{ datname: string; connections: number }>>`
-    SELECT d.datname, (SELECT count(*)::int FROM pg_stat_activity a WHERE a.datname = d.datname) AS connections
-    FROM pg_database d WHERE d.datname LIKE 'portfolytics\_test\_r%'`;
-  return rows.flatMap((row) => {
-    const run = runOf(row.datname);
-    return run === null ? [] : [{ name: row.datname, run, connections: row.connections }];
-  });
+/** The databases that carry this run's id, and no others. */
+async function databasesOf(admin: PrismaClient, run: string): Promise<string[]> {
+  const rows = await admin.$queryRaw<Array<{ datname: string }>>`SELECT datname FROM pg_database WHERE datname LIKE 'portfolytics\_test\_r%'`;
+  return rows.map((row) => row.datname).filter((name) => runOf(name) === run);
 }
 
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
@@ -69,10 +63,6 @@ export default async function setup(project: TestProject): Promise<() => Promise
   if (runOf(template) !== run) throw new Error("The run's template name is not one a run may make");
 
   await withMaintenance(async (admin) => {
-    for (const database of await databasesOfRuns(admin)) {
-      const abandoned = database.run !== run && Date.now() - startedAt(database.run) > STALE_AFTER_MS && database.connections === 0;
-      if (abandoned) await admin.$executeRawUnsafe(`DROP DATABASE IF EXISTS "${database.name}"`);
-    }
     await admin.$executeRawUnsafe(`CREATE DATABASE "${template}"`);
   });
 
@@ -90,8 +80,8 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
   return async () => {
     await withMaintenance(async (admin) => {
-      for (const database of await databasesOfRuns(admin)) {
-        if (database.run === run) await admin.$executeRawUnsafe(`DROP DATABASE IF EXISTS "${database.name}" WITH (FORCE)`);
+      for (const database of await databasesOf(admin, run)) {
+        await admin.$executeRawUnsafe(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`);
       }
     });
   };

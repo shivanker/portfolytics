@@ -5,7 +5,7 @@
 # Each run makes its own template database, applies the migrations to it from nothing, and
 # gives every test file its own copy (tests/integration/setup/). Files run several at a time
 # (INTEGRATION_WORKERS, default 4 or the CPU count if lower); the files that measure wall-clock
-# time (ALONE in tests/integration/setup/workers.ts) then run by themselves.
+# time (tests/integration/setup/alone.json) then run by themselves.
 #
 # Arguments go to vitest, e.g. a test file path; with arguments there is one run of exactly
 # what they name. INTEGRATION_ONLY=parallel or =alone runs one of the two phases (CI does).
