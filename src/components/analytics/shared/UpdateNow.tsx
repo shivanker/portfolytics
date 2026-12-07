@@ -137,6 +137,14 @@ type PrepareAnswer = { status?: "WORKING" | "DONE" | "DISABLED"; valuation?: { s
 /** The recompute route's answer (`POST /api/analytics/recompute`). */
 type RecomputeAnswer = { result?: { status?: "BUILT" | "SKIPPED_UNCHANGED" | "BUSY"; runId?: string } };
 
+/**
+ * Whether an unforced recompute built nothing the page does not already show: it skipped, and the
+ * run it names is the current one the page shows. A page refresh would bring the same figures.
+ */
+function changedNothing(answer: RecomputeAnswer, shown: Valuation | null): boolean {
+  return answer.result?.status === "SKIPPED_UNCHANGED" && shown?.state === "CURRENT" && shown.runId !== null && answer.result.runId === shown.runId;
+}
+
 /** Which valuation a phase belongs to: a finished update is over once the page shows another. */
 const signatureOf = (v: Valuation | null) => (v ? `${v.state}|${v.runId ?? ""}|${v.builtAt ?? ""}` : "");
 
@@ -219,10 +227,17 @@ async function postPriceRefresh(trigger: PriceRefreshTrigger): Promise<PriceRefr
   }
 }
 
-/** The page-open price refresh; null when it fails in any way (the stored figures stay). */
-async function requestPriceRefresh(trigger: PriceRefreshTrigger = "open"): Promise<PriceRefreshAnswer | null> {
-  const response = await postPriceRefresh(trigger);
-  return response.kind === "answer" ? response.answer : null;
+/**
+ * Whether a refresh request ended without an answer after it may have reached the server's work: a
+ * 5xx (the route, or the platform's timeout), an answer that could not be read, or a failure in
+ * transit (which cannot tell a request never sent from one whose answer was lost). One batch may
+ * have committed quotes, rates, or closes before a later step threw, so what it stored is unknown
+ * and the unforced rebuild is owed (the server skips it when the fingerprint is unchanged). A
+ * status below 500 is the route refusing the request itself before any work (no session, a bad
+ * body, the sign-in gate's 429: the route's own `isRequestRefusal`), so nothing is owed.
+ */
+function refreshOutcomeUncertain(response: PriceRefreshResponse): boolean {
+  return response.kind === "failed" || (response.kind === "refused" && response.status >= 500);
 }
 
 /**
@@ -311,6 +326,32 @@ export function forgetPriceOperation(): void {
 }
 
 /**
+ * Keeps a rebuild a price refresh owes in page memory while it runs (the recompute, a follow of
+ * `BUSY`, the one retry): an operation that pages do not show as running and that owes nothing yet.
+ * `releaseOwedRebuild` ends it when the rebuild has finished (built, skipped, or failed);
+ * `handBackOwedRebuild` when the component running it goes first, so the page navigated to (or the
+ * next that runs the flow, within the refresh throttle) applies it as `"rebuild"` with its own
+ * ticket. Null while another operation is the page's: that one decides what is owed.
+ */
+function holdOwedRebuild(): PriceOperation | null {
+  if (operation !== null) return null;
+  const op = beginOperation();
+  op.showing = false;
+  return op;
+}
+
+function releaseOwedRebuild(op: PriceOperation): void {
+  if (op.outcome === null) finishOperation(op, "none");
+}
+
+function handBackOwedRebuild(op: PriceOperation): void {
+  if (op.outcome !== null) return;
+  // A fresh start: the page navigated to may still be inside the tab's refresh throttle.
+  op.startedAt = Date.now();
+  finishOperation(op, "rebuild");
+}
+
+/**
  * Starts the page-open refresh as the page's operation. The page shows it as running for at most
  * `PRICE_REFRESH_WAIT_MS`, then the prepare steps for at most `PREPARE_ON_OPEN_MAX_MS`; a deadline
  * only ends that. The requests are followed to their answers, which decide what follows when they
@@ -320,8 +361,9 @@ function startPageOpenOperation(): PriceOperation {
   const op = beginOperation();
   const refreshShown = setTimeout(() => stopShowing(op), PRICE_REFRESH_WAIT_MS);
   void (async () => {
-    const answer = await requestPriceRefresh();
+    const response = await postPriceRefresh("open");
     clearTimeout(refreshShown);
+    const answer = response.kind === "answer" ? response.answer : null;
     let prepared = { stepped: false, built: false };
     if ((answer?.instrumentsPending ?? 0) > 0) {
       let over = false;
@@ -333,8 +375,10 @@ function startPageOpenOperation(): PriceOperation {
       clearTimeout(prepareShown);
     }
     // Whatever the answer's status: a refresh the provider refused part-way (`RATE_LIMITED`) may
-    // have stored prices before the refusal, and says so with `valuationStale`.
-    finishOperation(op, prepared.built ? "built" : answer?.valuationStale === true || prepared.stepped ? "rebuild" : "none");
+    // have stored prices before the refusal, and says so with `valuationStale`. A refresh that
+    // ended with no answer may have stored some too (`refreshOutcomeUncertain`).
+    const owed = answer?.valuationStale === true || prepared.stepped || refreshOutcomeUncertain(response);
+    finishOperation(op, prepared.built ? "built" : owed ? "rebuild" : "none");
   })();
   return op;
 }
@@ -483,20 +527,34 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = useRef(true);
   const autoSeen = useRef(false);
+  /** The rebuild a price refresh owes, held in page memory while this hook runs it (`holdOwedRebuild`). */
+  const held = useRef<PriceOperation | null>(null);
 
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
       if (timer.current) clearTimeout(timer.current);
+      // Gone before the owed rebuild (or the build it follows) finished: hand it back, so the page
+      // navigated to runs it rather than lose it to the tab's update throttle.
+      if (held.current) handBackOwedRebuild(held.current);
+      held.current = null;
     };
   }, []);
 
   const run = useCallback(
-    (from: Valuation | null, isAutomatic: boolean) => {
+    (from: Valuation | null, isAutomatic: boolean, owedByRefresh = false) => {
       const fromSignature = signatureOf(from);
       // Whether the one unforced retry after a followed build ended stale has been sent.
       let retried = false;
+      const hold = owedByRefresh ? holdOwedRebuild() : null;
+      if (hold) held.current = hold;
+      /** The update has finished (done or failed): what the refresh owed is no longer owed. */
+      const settle = () => {
+        if (!hold) return;
+        releaseOwedRebuild(hold);
+        if (held.current === hold) held.current = null;
+      };
 
       async function poll(startedAt: number, sawUpdating: boolean) {
         if (!alive.current) return;
@@ -505,6 +563,7 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
           const response = await fetch("/api/analytics/status", { cache: "no-store" });
           if (!alive.current) return;
           if (!response.ok) {
+            settle();
             setPhase({
               kind: "failed",
               message: response.status === 401 || response.status === 403 ? requestFailureText(response.status) : "The update was requested, but its progress could not be checked. Refresh the page later."
@@ -517,6 +576,7 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
           // After the retry, a build that ends stale still includes what this update was asked
           // for: its lease was taken after the first followed build had ended.
           if (step === "done" || (step === "stale" && retried)) {
+            settle();
             setPhase({ kind: "done", from: fromSignature, built: true });
             router.refresh();
             return;
@@ -531,6 +591,7 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
             return;
           }
           if (step === "failed") {
+            settle();
             setPhase({ kind: "failed", message: "The update failed. The figures shown are from the previous build." });
             return;
           }
@@ -558,15 +619,25 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
           const response = await fetch("/api/analytics/recompute", init);
           if (!alive.current) return;
           if (!response.ok) {
+            settle();
             setPhase({ kind: "failed", message: requestFailureText(response.status) });
             return;
           }
           answer = ((await response.json().catch(() => ({}))) ?? {}) as RecomputeAnswer;
         } catch {
-          if (alive.current) setPhase({ kind: "failed", message: "The update could not be finished. Check your connection and try again." });
+          if (!alive.current) return;
+          settle();
+          setPhase({ kind: "failed", message: "The update could not be finished. Check your connection and try again." });
           return;
         }
         if (!alive.current) return;
+        if (answer.result?.status !== "BUSY") settle();
+        if (!retried && changedNothing(answer, from)) {
+          // The stored valuation is the one the page shows and it matches its inputs (a rebuild owed
+          // only because a refresh's outcome was unknown): nothing to show, so no page refresh.
+          setPhase({ kind: "idle" });
+          return;
+        }
         if (answer.result?.status !== "BUSY") {
           // After a retry the stored build is newer than the page's even when this answer skipped
           // (another request built it): the page's refresh brings it.
@@ -605,14 +676,16 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
     // so a build that leaves the valuation out of date cannot start a loop. The page load's one
     // automatic update is handed out by `takeRebuild` (page memory, so two consumers start one
     // even with storage blocked). The update a price refresh owes is bounded by the refresh's own
-    // throttle, so the tab's update throttle does not hold it off; it is still recorded.
+    // throttle, so the tab's update throttle does not hold it off; it is still recorded. It stays in
+    // page memory until it has finished (`holdOwedRebuild`), and is handed back when this page goes
+    // first, so the page navigated to runs it under the same bounded rule.
     if (!eligible || autoSeen.current) return;
     autoSeen.current = true;
     if (owed) {
       if (!takeRebuild()) return;
       claimAutoUpdate();
     } else if (!claimAutoUpdate() || !takeRebuild()) return;
-    run(valuation, true);
+    run(valuation, true, owed);
   }, [eligible, owed, takeRebuild, run, valuation]);
 
   // A finished update is over once the page shows another valuation (the refresh arrived): the
@@ -730,7 +803,10 @@ export type ManualRefreshOutcome =
    * was rebuilt when the valuation no longer matched, and the page was refreshed.
    */
   | "RATE_LIMITED"
-  /** The refresh did not answer, failed, or market data is off (a stale valuation was still rebuilt). */
+  /**
+   * The refresh did not answer, failed, or market data is off. A stale valuation was still rebuilt,
+   * and so was one the refresh may have changed before it ended without an answer.
+   */
   | "FAILED"
   /** The refresh answered, but the rebuild it led to failed; the page was refreshed so the strip shows the failure. */
   | "BUILD_FAILED"
@@ -773,9 +849,11 @@ async function followRunningBuild(start: Valuation | null, alive: () => boolean,
  * prices, so the rebuild is still owed: one more unforced request goes once that build's lease
  * has ended. A second BUSY is followed once more and its build is final whatever its state: its
  * lease was taken after the first build had ended, so it read the refresh's prices. `built` only
- * when a build that includes the refresh is stored (or the stored one already matched).
+ * when a build that includes the refresh is stored (or the stored one already matched);
+ * `unchanged` when the first request skipped and named the current run the page shows
+ * (`changedNothing`), so the page has nothing new to show.
  */
-async function rebuildIfStale(start: Valuation | null, alive: () => boolean): Promise<"built" | "failed" | "gone"> {
+async function rebuildIfStale(start: Valuation | null, alive: () => boolean): Promise<"built" | "unchanged" | "failed" | "gone"> {
   let from = start;
   let followingSince: number | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -795,7 +873,7 @@ async function rebuildIfStale(start: Valuation | null, alive: () => boolean): Pr
     }
     // BUILT, or SKIPPED_UNCHANGED when another request already made it current: either way the
     // stored valuation is now the current one.
-    if (answer.result?.status !== "BUSY") return "built";
+    if (answer.result?.status !== "BUSY") return attempt === 0 && changedNothing(answer, start) ? "unchanged" : "built";
     followingSince ??= Date.now();
     const followed = await followRunningBuild(from, alive, followingSince);
     if (followed.end === "failed" || followed.end === "gone") return followed.end;
@@ -818,7 +896,10 @@ function refreshChangedPrices(answer: PriceRefreshAnswer): boolean {
  * whatever the answer's status: a refresh the provider refused part-way may have stored prices
  * first), one unforced rebuild, following a build already running (and retrying once when that
  * build ended without the refresh's prices, `rebuildIfStale`); then a page refresh when anything
- * new was stored. The status then decides only what the control says. `onStep` says which phase is running ("prices", then "figures" during the rebuild).
+ * new was stored. A request that ended with no answer after it may have stored prices
+ * (`refreshOutcomeUncertain`) owes the same unforced rebuild before the control says it couldn't
+ * refresh; the page is refreshed only when that rebuild changed what it shows. The status then
+ * decides only what the control says. `onStep` says which phase is running ("prices", then "figures" during the rebuild).
  * Nothing here polls on a timer except while following a build another request runs.
  *
  * The press is the user's own request, so neither the tab's throttles nor the page load's rebuild
@@ -828,7 +909,9 @@ function refreshChangedPrices(answer: PriceRefreshAnswer): boolean {
  * deadline: like the page-open refresh it is followed to its answer (the route's `maxDuration`
  * bounds it), and the control says what is running until then. It is the page's operation while it
  * runs: if the control goes (the user moved to another page), the page now open follows it and
- * applies its answer (one rebuild when the valuation is stale), instead of starting another.
+ * applies its answer (one rebuild when the valuation is stale), instead of starting another. It
+ * stays the page's operation through its rebuild, so a control that goes during the recompute or
+ * the follow of a build already running hands the rebuild to that page (`handBackOwedRebuild`).
  */
 export async function refreshPricesNow({
   valuation,
@@ -850,32 +933,55 @@ export async function refreshPricesNow({
   const shown = setTimeout(() => stopShowing(op), PRICE_REFRESH_WAIT_MS);
   const response = await postPriceRefresh("manual");
   clearTimeout(shown);
+  const answer = response.kind === "answer" ? response.answer : null;
+  // A rebuild is owed when the answer says the valuation no longer matches its inputs, whatever its
+  // status (a refresh the provider refused part-way may have stored prices first), and when the
+  // request ended with no answer after it may have stored some (`refreshOutcomeUncertain`).
+  const uncertain = refreshOutcomeUncertain(response);
+  const owed = answer?.valuationStale === true || uncertain;
   if (!alive()) {
-    // The control has gone: the page open now (or the next to open) applies the answer. Its
-    // status does not matter: a refresh the provider refused part-way may have stored prices first.
-    const stale = response.kind === "answer" && response.answer.valuationStale === true;
-    finishOperation(op, stale ? "rebuild" : "none");
+    // The control has gone: the page open now (or the next to open) applies the answer.
+    finishOperation(op, owed ? "rebuild" : "none");
     return "GONE";
   }
-  // The control answers for its own refresh; no page is left to follow it.
-  finishOperation(op, "none");
-  if (response.kind === "failed") return "FAILED";
-  if (response.kind === "refused") return response.status === 429 ? "RATE_LIMITED" : "FAILED";
-  const answer = response.answer;
+  if (!owed) {
+    // The control answers for its own refresh; no page is left to follow it.
+    finishOperation(op, "none");
+    // Refused before any work (`refreshOutcomeUncertain`): nothing was stored.
+    if (response.kind === "refused") return response.status === 429 ? "RATE_LIMITED" : "FAILED";
+  }
   // The status decides only what the control says. What the refresh stored is rebuilt and shown
   // whatever it is: a refresh whose later request the provider refused (`RATE_LIMITED`) may have
   // stored quotes, rates, or closes from its earlier ones, and answers `valuationStale` for them.
   const refused: ManualRefreshOutcome | null =
-    answer.status === "RATE_LIMITED" ? "RATE_LIMITED" : answer.status === "FAILED" || answer.status === "DISABLED" ? "FAILED" : null;
-  if (answer.valuationStale === true) {
+    answer === null
+      ? "FAILED"
+      : answer.status === "RATE_LIMITED"
+        ? "RATE_LIMITED"
+        : answer.status === "FAILED" || answer.status === "DISABLED"
+          ? "FAILED"
+          : null;
+  if (owed) {
+    // The rebuild stays the page's operation until it has finished: if the control goes during the
+    // recompute or the follow of a build already running, the page navigated to (which follows this
+    // operation) runs the owed rebuild itself, with its own ticket. Pages do not show it as running.
+    stopShowing(op);
     onStep?.("figures");
     takeRebuild?.();
     const rebuilt = await rebuildIfStale(valuation, alive);
-    if (rebuilt === "gone" || !alive()) return "GONE";
+    if (rebuilt === "gone") {
+      handBackOwedRebuild(op);
+      return "GONE";
+    }
+    releaseOwedRebuild(op);
+    if (!alive()) return "GONE";
+    // A rebuild owed only because the refresh's outcome was unknown, which built nothing the page
+    // does not show, leaves the page as it is.
+    if (answer === null && rebuilt === "unchanged") return "FAILED";
     refreshPage();
-    return refused ?? (rebuilt === "built" ? "UPDATED" : "BUILD_FAILED");
+    return refused ?? (rebuilt === "failed" ? "BUILD_FAILED" : "UPDATED");
   }
-  if (refreshChangedPrices(answer)) {
+  if (answer && refreshChangedPrices(answer)) {
     refreshPage();
     return refused ?? "UPDATED";
   }
