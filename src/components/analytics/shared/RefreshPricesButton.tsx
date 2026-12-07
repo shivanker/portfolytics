@@ -34,7 +34,9 @@ export const REFRESHED_ANNOUNCEMENT = "Prices refreshed";
  * The text replaces "Refresh" in place and is announced through a polite live region: "Refreshing
  * prices…" then "Updating figures…" (disabled, `aria-busy`), "Prices are up to date" for
  * `REFRESH_UP_TO_DATE_MS`, "Couldn't refresh prices. Try again." in loss ink, or the provider's
- * busy text (disabled for `REFRESH_RATE_LIMITED_MS`). A refresh that brought new prices announces
+ * busy text (disabled for `REFRESH_RATE_LIMITED_MS`; whatever the refresh stored before the
+ * provider refused is still rebuilt and the page refreshed, so the figures that did change show).
+ * A refresh that brought new prices announces
  * "Prices refreshed" and the strip's time moves with the refreshed page. Disabled until the page's
  * own refresh has answered (also after the strip stops saying "updating" at its display deadline)
  * and while its automatic rebuild runs (`useRefreshGate`). A press's request is followed to its

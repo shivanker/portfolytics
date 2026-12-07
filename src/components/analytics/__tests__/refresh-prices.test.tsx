@@ -276,10 +276,12 @@ describe("a press", () => {
     vi.stubGlobal("fetch", fetchMock);
     await mount(<Page />);
     await press(refreshButton());
-    await answer("/api/market-data/refresh", refreshAnswer({ status: "RATE_LIMITED", valuationStale: true }));
+    // Refused before anything was stored: nothing to rebuild or show.
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "RATE_LIMITED" }));
     const busy = screen.getByRole("button", { name: "The price provider is busy. Try again in a few minutes." });
     expect(busy).toBeDisabled();
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
+    expect(nav.refresh).not.toHaveBeenCalled();
     await advance(REFRESH_RATE_LIMITED_MS - 1);
     expect(busy).toBeDisabled();
     await advance(1);

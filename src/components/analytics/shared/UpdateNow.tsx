@@ -88,15 +88,20 @@ export function claimAutoUpdate(now: number = Date.now()): boolean {
 }
 
 /**
- * One status observation while following a build that was already running when Update now
- * was pressed (the recompute answered BUSY): `done` once a different run (or the same run
- * rebuilt) is active, `failed` when a build failed after the request, else `waiting`. A FAILED
- * state that was already showing before the request only counts once a build has been seen
- * running.
+ * One status observation while following a build that was already running when an update was
+ * asked for (the recompute answered BUSY). `done` once a different run (or the same run rebuilt)
+ * is active and matches its inputs. `stale` once a different run is active but the valuation
+ * still does not match its inputs: the build that was followed ended, but it read its inputs
+ * before what the update was asked for (a refresh's new prices, say), so the rebuild is still
+ * owed. `failed` when a build failed after the request, else `waiting`. A FAILED state that was
+ * already showing before the request only counts once a build has been seen running. The status
+ * route reports UPDATING while any build holds the user's lease, so `done` and `stale` both mean
+ * that no build held it when the status was read.
  */
-export function updateStep(start: Valuation | null, observed: Valuation, sawUpdating: boolean): "done" | "failed" | "waiting" {
+export function updateStep(start: Valuation | null, observed: Valuation, sawUpdating: boolean): "done" | "stale" | "failed" | "waiting" {
   const changed = observed.runId !== (start?.runId ?? null) || observed.builtAt !== (start?.builtAt ?? null);
-  if ((observed.state === "CURRENT" || observed.state === "STALE") && changed && observed.runId !== null) return "done";
+  if (observed.state === "CURRENT" && changed && observed.runId !== null) return "done";
+  if (observed.state === "STALE" && changed && observed.runId !== null) return "stale";
   if (observed.state === "FAILED" && (sawUpdating || start?.state !== "FAILED")) return "failed";
   return "waiting";
 }
@@ -327,6 +332,8 @@ function startPageOpenOperation(): PriceOperation {
       prepared = await preparePending(() => over);
       clearTimeout(prepareShown);
     }
+    // Whatever the answer's status: a refresh the provider refused part-way (`RATE_LIMITED`) may
+    // have stored prices before the refusal, and says so with `valuationStale`.
     finishOperation(op, prepared.built ? "built" : answer?.valuationStale === true || prepared.stepped ? "rebuild" : "none");
   })();
   return op;
@@ -450,7 +457,11 @@ export function usePageUpdating(): boolean {
  * The update request behind "Update now" and the automatic update. `start()` posts
  * `POST /api/analytics/recompute`, which rebuilds the valuation inside the request, and
  * refreshes the page when it answers. When another build was already running (BUSY) it follows
- * `GET /api/analytics/status` until that build's run is active instead. Failures of the
+ * `GET /api/analytics/status` until that build's run is active instead. When that build ends
+ * but the valuation still does not match its inputs (it read them before this update's reason,
+ * such as a refresh's new prices), the update is not done: one unforced request follows once the
+ * build's lease has ended, a second BUSY is followed once more, and the build then stored is
+ * final (`updateStep`'s `stale`). Failures of the
  * request, of checking progress, or of the build itself become a failed phase with words to
  * show.
  *
@@ -484,6 +495,8 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
   const run = useCallback(
     (from: Valuation | null, isAutomatic: boolean) => {
       const fromSignature = signatureOf(from);
+      // Whether the one unforced retry after a followed build ended stale has been sent.
+      let retried = false;
 
       async function poll(startedAt: number, sawUpdating: boolean) {
         if (!alive.current) return;
@@ -501,9 +514,20 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
           const observed = (await response.json()) as Valuation;
           next = sawUpdating || observed.state === "UPDATING";
           const step = updateStep(startRef.current, observed, next);
-          if (step === "done") {
+          // After the retry, a build that ends stale still includes what this update was asked
+          // for: its lease was taken after the first followed build had ended.
+          if (step === "done" || (step === "stale" && retried)) {
             setPhase({ kind: "done", from: fromSignature, built: true });
             router.refresh();
+            return;
+          }
+          if (step === "stale") {
+            // The build followed has ended without matching the inputs: it began before this
+            // update's reason (a refresh's prices). One unforced rebuild is still owed, now that
+            // its lease has ended; a second BUSY is followed once more, and that build is final.
+            retried = true;
+            startRef.current = observed;
+            void request(false, startedAt);
             return;
           }
           if (step === "failed") {
@@ -518,17 +542,19 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
         timer.current = setTimeout(() => void poll(startedAt, next), delay);
       }
 
-      async function go() {
-        startRef.current = from;
-        setAutomatic(isAutomatic);
+      /**
+       * Posts the recompute (`forced`: no body), and follows a build already running when it
+       * answers BUSY. `followingSince` keeps the polling cadence of a follow already under way.
+       */
+      async function request(forced: boolean, followingSince: number | null) {
         setPhase({ kind: "requesting" });
         let answer: RecomputeAnswer;
         try {
-          // The manual request sends no body (a forced rebuild); the automatic one asks for a
-          // rebuild only when the inputs changed.
-          const init: RequestInit = isAutomatic
-            ? { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ force: false }) }
-            : { method: "POST", cache: "no-store" };
+          // The manual request sends no body (a forced rebuild); the automatic one, and the retry
+          // after a followed build ended stale, ask for a rebuild only when the inputs changed.
+          const init: RequestInit = forced
+            ? { method: "POST", cache: "no-store" }
+            : { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ force: false }) };
           const response = await fetch("/api/analytics/recompute", init);
           if (!alive.current) return;
           if (!response.ok) {
@@ -542,14 +568,22 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
         }
         if (!alive.current) return;
         if (answer.result?.status !== "BUSY") {
-          setPhase({ kind: "done", from: fromSignature, built: answer.result?.status === "BUILT" });
+          // After a retry the stored build is newer than the page's even when this answer skipped
+          // (another request built it): the page's refresh brings it.
+          setPhase({ kind: "done", from: fromSignature, built: answer.result?.status === "BUILT" || retried });
           router.refresh();
           return;
         }
         // Another build is already running: follow it rather than start a second one.
         setPhase({ kind: "waiting", building: true });
-        const startedAt = Date.now();
+        const startedAt = followingSince ?? Date.now();
         timer.current = setTimeout(() => void poll(startedAt, true), UPDATE_POLL_MS);
+      }
+
+      async function go() {
+        startRef.current = from;
+        setAutomatic(isAutomatic);
+        await request(!isAutomatic, null);
       }
 
       void go();
@@ -691,60 +725,83 @@ export type ManualRefreshOutcome =
   | "UPDATED"
   /** Nothing changed and the valuation already matched its inputs (or every listing was inside its minimum gap). */
   | "NOTHING_NEW"
-  /** The price provider refused for now (its 429). */
+  /**
+   * The price provider refused for now (its 429). Anything the refresh stored before the refusal
+   * was rebuilt when the valuation no longer matched, and the page was refreshed.
+   */
   | "RATE_LIMITED"
-  /** The refresh did not answer, failed, or market data is off. */
+  /** The refresh did not answer, failed, or market data is off (a stale valuation was still rebuilt). */
   | "FAILED"
   /** The refresh answered, but the rebuild it led to failed; the page was refreshed so the strip shows the failure. */
   | "BUILD_FAILED"
   /** The page went away before the refresh finished. */
   | "GONE";
 
+/** How following a running build ended (`followRunningBuild`); `observed` is the run then active. */
+type FollowEnd = { end: "done"; observed: Valuation } | { end: "stale"; observed: Valuation } | { end: "failed" } | { end: "gone" };
+
 /**
  * Follows a build another request is running (the recompute answered BUSY) through
- * `GET /api/analytics/status`, at the cadence `useValuationUpdate` uses, until a newer build is
- * stored (`built`), the build fails (`failed`), or the page goes away (`gone`).
+ * `GET /api/analytics/status`, at the cadence `useValuationUpdate` uses (counted from
+ * `startedAt`), until a newer build is stored that matches its inputs (`done`) or does not
+ * (`stale`, `updateStep`), the build fails (`failed`), or the page goes away (`gone`).
  */
-async function followRunningBuild(start: Valuation | null, alive: () => boolean): Promise<"built" | "failed" | "gone"> {
-  const startedAt = Date.now();
+async function followRunningBuild(start: Valuation | null, alive: () => boolean, startedAt: number): Promise<FollowEnd> {
   let sawUpdating = true;
   for (;;) {
     const delay = Date.now() - startedAt > UPDATE_SLOW_AFTER_MS ? UPDATE_SLOW_POLL_MS : UPDATE_POLL_MS;
     await new Promise((resolve) => setTimeout(resolve, delay));
-    if (!alive()) return "gone";
+    if (!alive()) return { end: "gone" };
     try {
       const response = await fetch("/api/analytics/status", { cache: "no-store" });
-      if (!alive()) return "gone";
-      if (!response.ok) return "failed";
+      if (!alive()) return { end: "gone" };
+      if (!response.ok) return { end: "failed" };
       const observed = (await response.json()) as Valuation;
       sawUpdating = sawUpdating || observed.state === "UPDATING";
       const step = updateStep(start, observed, sawUpdating);
-      if (step !== "waiting") return step === "done" ? "built" : "failed";
+      if (step === "done" || step === "stale") return step === "done" ? { end: "done", observed } : { end: "stale", observed };
+      if (step === "failed") return { end: "failed" };
     } catch {
       /* A transient network error: keep following. */
     }
   }
 }
 
-/** The unforced rebuild a refresh leads to (`{ "force": false }`), following a running build when BUSY. */
+/**
+ * The unforced rebuild a refresh leads to (`{ "force": false }`), following a running build when
+ * BUSY. A build that was followed and ended stale read its inputs before the refresh stored its
+ * prices, so the rebuild is still owed: one more unforced request goes once that build's lease
+ * has ended. A second BUSY is followed once more and its build is final whatever its state: its
+ * lease was taken after the first build had ended, so it read the refresh's prices. `built` only
+ * when a build that includes the refresh is stored (or the stored one already matched).
+ */
 async function rebuildIfStale(start: Valuation | null, alive: () => boolean): Promise<"built" | "failed" | "gone"> {
-  let answer: RecomputeAnswer;
-  try {
-    const response = await fetch("/api/analytics/recompute", {
-      method: "POST",
-      cache: "no-store",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force: false })
-    });
-    if (!alive()) return "gone";
-    if (!response.ok) return "failed";
-    answer = ((await response.json().catch(() => ({}))) ?? {}) as RecomputeAnswer;
-  } catch {
-    return alive() ? "failed" : "gone";
+  let from = start;
+  let followingSince: number | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let answer: RecomputeAnswer;
+    try {
+      const response = await fetch("/api/analytics/recompute", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false })
+      });
+      if (!alive()) return "gone";
+      if (!response.ok) return "failed";
+      answer = ((await response.json().catch(() => ({}))) ?? {}) as RecomputeAnswer;
+    } catch {
+      return alive() ? "failed" : "gone";
+    }
+    // BUILT, or SKIPPED_UNCHANGED when another request already made it current: either way the
+    // stored valuation is now the current one.
+    if (answer.result?.status !== "BUSY") return "built";
+    followingSince ??= Date.now();
+    const followed = await followRunningBuild(from, alive, followingSince);
+    if (followed.end === "failed" || followed.end === "gone") return followed.end;
+    if (followed.end === "done" || attempt > 0) return "built";
+    from = followed.observed;
   }
-  if (answer.result?.status === "BUSY") return followRunningBuild(start, alive);
-  // BUILT, or SKIPPED_UNCHANGED when another request already made it current: either way the
-  // stored valuation is now the current one.
   return "built";
 }
 
@@ -757,9 +814,11 @@ function refreshChangedPrices(answer: PriceRefreshAnswer): boolean {
 /**
  * A press of Refresh (WP31): the page-open flow's price refresh with `trigger: "manual"` (the
  * server asks the provider only for listings and pairs last asked a minute or more ago), then,
- * when the answer says the valuation no longer matches its inputs (for whatever reason), one
- * unforced rebuild, following a build already running; then a page refresh when anything new was
- * stored. `onStep` says which phase is running ("prices", then "figures" during the rebuild).
+ * when the answer says the valuation no longer matches its inputs (for whatever reason, and
+ * whatever the answer's status: a refresh the provider refused part-way may have stored prices
+ * first), one unforced rebuild, following a build already running (and retrying once when that
+ * build ended without the refresh's prices, `rebuildIfStale`); then a page refresh when anything
+ * new was stored. The status then decides only what the control says. `onStep` says which phase is running ("prices", then "figures" during the rebuild).
  * Nothing here polls on a timer except while following a build another request runs.
  *
  * The press is the user's own request, so neither the tab's throttles nor the page load's rebuild
@@ -792,8 +851,9 @@ export async function refreshPricesNow({
   const response = await postPriceRefresh("manual");
   clearTimeout(shown);
   if (!alive()) {
-    // The control has gone: the page open now (or the next to open) applies the answer.
-    const stale = response.kind === "answer" && response.answer.valuationStale === true && response.answer.status !== "RATE_LIMITED" && response.answer.status !== "FAILED";
+    // The control has gone: the page open now (or the next to open) applies the answer. Its
+    // status does not matter: a refresh the provider refused part-way may have stored prices first.
+    const stale = response.kind === "answer" && response.answer.valuationStale === true;
     finishOperation(op, stale ? "rebuild" : "none");
     return "GONE";
   }
@@ -802,19 +862,22 @@ export async function refreshPricesNow({
   if (response.kind === "failed") return "FAILED";
   if (response.kind === "refused") return response.status === 429 ? "RATE_LIMITED" : "FAILED";
   const answer = response.answer;
-  if (answer.status === "RATE_LIMITED") return "RATE_LIMITED";
-  if (answer.status === "FAILED" || answer.status === "DISABLED") return "FAILED";
+  // The status decides only what the control says. What the refresh stored is rebuilt and shown
+  // whatever it is: a refresh whose later request the provider refused (`RATE_LIMITED`) may have
+  // stored quotes, rates, or closes from its earlier ones, and answers `valuationStale` for them.
+  const refused: ManualRefreshOutcome | null =
+    answer.status === "RATE_LIMITED" ? "RATE_LIMITED" : answer.status === "FAILED" || answer.status === "DISABLED" ? "FAILED" : null;
   if (answer.valuationStale === true) {
     onStep?.("figures");
     takeRebuild?.();
     const rebuilt = await rebuildIfStale(valuation, alive);
     if (rebuilt === "gone" || !alive()) return "GONE";
     refreshPage();
-    return rebuilt === "built" ? "UPDATED" : "BUILD_FAILED";
+    return refused ?? (rebuilt === "built" ? "UPDATED" : "BUILD_FAILED");
   }
   if (refreshChangedPrices(answer)) {
     refreshPage();
-    return "UPDATED";
+    return refused ?? "UPDATED";
   }
-  return "NOTHING_NEW";
+  return refused ?? "NOTHING_NEW";
 }
