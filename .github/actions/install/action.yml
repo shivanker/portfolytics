@@ -43,7 +43,10 @@ runs:
     - if: steps.modules.outputs.cache-hit != 'true'
       id: engines
       run: |
-        if ls node_modules/@prisma/engines/libquery_engine-*.so.node node_modules/@prisma/engines/schema-engine-* > /dev/null 2>&1; then
+        # The finished files only: a download in progress has a name ending in `.tmp<pid>`.
+        query=$(ls node_modules/@prisma/engines/libquery_engine-*.so.node 2> /dev/null | grep -v '\.tmp' | head -n 1)
+        schema=$(ls node_modules/@prisma/engines/schema-engine-* 2> /dev/null | grep -v '\.tmp' | head -n 1)
+        if [ -n "$query" ] && [ -s "$query" ] && [ -n "$schema" ] && [ -x "$schema" ]; then
           echo "present=true" >> "$GITHUB_OUTPUT"
         else
           echo "::warning::Prisma's engines were not installed; node_modules is not kept for later runs."

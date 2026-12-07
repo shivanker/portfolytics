@@ -125,10 +125,13 @@ export function problemsIn(
         if (suiteOf(entry.file) !== suite) problems.push(`${suite}: ${entry.file} is not one of this suite's test files`);
         if (entry.status !== "passed") problems.push(`${suite}: ${entry.file} ${entry.status}`);
         if (entry.passed < 1) problems.push(`${suite}: ${entry.file} ran no tests`);
-        const allowed = Object.hasOwn(allowedSkips, entry.file) ? allowedSkips[entry.file].tests : [];
+        // Only a skip is ever allowed, only of a test named in the list, and each name once:
+        // two tests can share a full name, and one allowance does not cover both.
+        const unused = Object.hasOwn(allowedSkips, entry.file) ? [...allowedSkips[entry.file].tests] : [];
         for (const test of entry.notRun) {
-          // Only a skip is ever allowed, and only of a test named in the list.
-          if (test.status !== "skipped" || !allowed.includes(test.name)) problems.push(`${suite}: ${entry.file}: "${test.name}" did not run and pass (${test.status})`);
+          const allowance = test.status === "skipped" ? unused.indexOf(test.name) : -1;
+          if (allowance === -1) problems.push(`${suite}: ${entry.file}: "${test.name}" did not run and pass (${test.status})`);
+          else unused.splice(allowance, 1);
         }
       }
     }

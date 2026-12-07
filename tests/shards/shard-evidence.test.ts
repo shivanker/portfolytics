@@ -120,6 +120,9 @@ describe("the evidence that CI's shards ran every test file once", () => {
     const both = complete();
     both[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool"), skip("a needs a pipe")])];
     expect(problemsIn(expected, both, alone, allowed)).toEqual(['unit: src/a.test.ts: "a needs a pipe" did not run and pass (skipped)']);
+    const twice = complete();
+    twice[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool"), skip("a needs a tool")])];
+    expect(problemsIn(expected, twice, alone, allowed)).toEqual(['unit: src/a.test.ts: "a needs a tool" did not run and pass (skipped)']);
     const todo = complete();
     todo[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool", "todo")])];
     expect(problemsIn(expected, todo, alone, allowed)).toEqual(['unit: src/a.test.ts: "a needs a tool" did not run and pass (todo)']);
