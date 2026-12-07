@@ -249,7 +249,7 @@ migrates from nothing (`tests/integration/setup/`), and runs several files at on
 runs can share the test Postgres. A test file refuses any database but its own with
 `isTestDatabase` (`tests/integration/helpers/test-database.ts`), starts from the migrated rows
 whatever ran before it, and must not depend on what another file leaves behind. A file that
-holds wall-clock time to a target goes in `tests/integration/setup/alone.json`. CI fails on a
+holds database work to a wall-clock bound goes in `tests/integration/setup/alone.json`. CI fails on a
 skipped or `todo` test in either suite unless `tests/shards/allowed-skips.json` allows it.
 Market-data commands that need a user's ledger (`resolve`, `refresh --user`, `status --user`)
 name the user with `--user <email>`. Every script that reads or writes a user's ledger unlocks

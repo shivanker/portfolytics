@@ -1007,8 +1007,8 @@ documentation, which locally, and which only the first deployment can confirm.
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request. Each check is a
 job of its own and all start at once: `typecheck`, `lint`, `build`, the unit suite as four
-shards, the Postgres suite as three shards, and the Postgres files that measure time
-(`latency`). The last job, `CI passed`, needs all of them.
+shards, the Postgres suite as three shards, and the Postgres files that time database work
+(`alone`). The last job, `CI passed`, needs all of them.
 
 - **One type check.** `next build` runs the project's `tsc` over the whole tsconfig project,
   which is the check `npm run typecheck` makes. CI makes it once, in `typecheck`, after
@@ -1039,12 +1039,19 @@ shards, the Postgres suite as three shards, and the Postgres files that measure 
   Every file still refuses any database but its own (`isTestDatabase`,
   `tests/integration/helpers/test-database.ts`). `TEST_DATABASE_URL` names `portfolytics_test`
   as before; the run uses its address and credentials and never opens that database.
-- **Files that measure time run alone.** `analytics-latency.test.ts` holds each page to its
-  target and falls back to a looser bound on a busy host, so it runs by itself (the list in
-  `tests/integration/setup/alone.json`): the script's second phase, and CI's `latency` job on a
-  Postgres with default settings on disk. The other Postgres jobs use a memory-backed server
-  with crash safety off; no test observes durability, and locks, isolation, and serialization
-  failures do not depend on it.
+- **Files that time database work run alone.** `analytics-latency.test.ts` holds each page to
+  its target and falls back to a looser bound on a busy host, and `market-data-top-up.test.ts`
+  holds a claim and its writes to a bound. They run one at a time with nothing beside them (the
+  list in `tests/integration/setup/alone.json`): the script's second phase, and CI's `alone`
+  job on a Postgres with default settings on disk, as the whole suite used to run. The other
+  Postgres jobs use a memory-backed server with crash safety off; no test in them observes
+  durability, and locks, isolation, and serialization failures do not depend on it.
+- **What is kept between runs.** `node_modules`, under a key of the runner image and its
+  version, the exact Node version, `package.json`, and the lockfile, so any change to what an
+  install depends on is a plain `npm ci`; the Prisma client is generated in every job and never
+  taken from it. And `tsc`'s own incremental state (`tsconfig.tsbuildinfo`), from which `tsc`
+  still reads and hashes every file and checks again whatever a change can reach. No test
+  result is kept: every push runs every test.
 - **The gate.** `CI passed` always runs and fails unless every job it needs succeeded and the
   shard records are complete. `deploy.yml` deploys a commit only when a run of `ci.yml` for a
   push to `main` succeeded on it and that run's `CI passed` job succeeded.
