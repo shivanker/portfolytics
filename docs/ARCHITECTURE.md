@@ -1296,7 +1296,8 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   and the run's clock (`checkedAt`). A complete full answer that had rates for a currency covers
   it from that start: the provider began publishing it later, and re-asking on every run would
   refetch the whole history each time. An answer with malformed entries (the Frankfurter parser
-  counts each entry that is not a positive rate of a requested currency on a date) is incomplete:
+  counts each entry that is not a positive rate of a requested currency on a date, or is a rate
+  its `numeric(24,10)` column cannot hold exactly: `fitsMarketNumeric` in `numeric.ts`) is incomplete:
   it covers nothing, and fail-closed, each currency a malformed entry may belong to
   (`malformedQuotes`: its own currency, or every requested one for an entry that names none of
   them) stores none of that answer's rates (`wellFormedFxRates`), so its range stays unfilled and
@@ -1409,7 +1410,8 @@ waiting for the next cron, cheaply enough to do on every open.
   named; a currency or exchange time zone other than the stored one; no bar on `historyTo`; an
   overlapping day not stored; an overlapping close not exactly equal to the stored close (a split
   after it, a revision, another precision); a session after `historyTo` with no close other than
-  the open one; a bar dated after the named session, or the open session's; a close 1.2 times
+  the open one (a close too large for its column counts as none, "Provider numbers" below); a bar
+  dated after the named session, or the open session's; a close 1.2 times
   the one before it or more, or that much less (`SUSPECT_MOVE_RATIO`: an unadjusted split or a
   pence slip). With no split possible after an exactly matching overlap, the new closes are as
   traded. The appended rows name the request's fetch audit row (`MarketDataFetch`, request key
@@ -1445,7 +1447,11 @@ waiting for the next cron, cheaply enough to do on every open.
   can be while every later request keeps one (WP30's chunks of twenty when nothing else rides),
   and its spare places take the pairs with no row yet, adding requests up to one per claimable
   slot; a request of row-less pairs alone is never formed, and what still does not fit waits for a
-  later refresh. The per-listing fallback keeps WP30's pace (a listing fetched
+  later refresh. Which of them wait turns from one refresh to the next: the layout takes the
+  refresh's start in units of the gap as an offset and starts the row-less pairs it places from that
+  offset times the spare places (wrapping round), so successive refreshes ask successive runs of
+  them and none waits for ever behind the first ones in sorted order; with no row-less pairs, or
+  room for all of them, the offset changes nothing. The per-listing fallback keeps WP30's pace (a listing fetched
   in full within the hour waits, `fallbacksDeferred`), and FX keeps its hour. The answer
   (`MarketRefreshAnswer`) is `{ status, closesStored, quotesChanged, ratesChanged,
   listingsUpdated, instrumentsPending, valuationStale }` with `status` one of `UPDATED`,
@@ -1485,6 +1491,17 @@ listing review) reads them, and every earlier day is valued exactly as without t
   not usable counts as none), and `quoteRow` and `liveFxRow` check again (`BAD_TIME`,
   `NO_SESSION`), so one malformed entry is dropped by itself and the answer's other quotes,
   rates, and closes are stored.
+- **Provider numbers.** Every number the market-data tables store (closes, split parts, daily
+  rates, quotes, live rates) is `numeric(24,10)`: at most ten places and fourteen integer digits
+  (`src/lib/market-data/numeric.ts`). One that does not fit is that entry's own malformed value,
+  decided where the answer is parsed or its rows are built, before any transaction opens, so it
+  never aborts the valid writes stored beside it: the chart parser reads a close (or a close
+  filled from the quote) that is too large, once cleaned, as a missing one, and drops a split event
+  whose part the column cannot hold exactly; `processDailyBars` leaves out a close that
+  un-adjustment takes out of range (named as `unstorableCloses` in the fetch report); a quote or
+  live rate out of range is `BAD_PRICE`; and a Frankfurter rate the column cannot hold exactly is a
+  malformed entry, so its currency stores none of that answer's rates. In the top-up, a listing
+  whose new close is too large falls back (`missing_close`) and its full fetch stores what fits.
 - **Live rates** (`LiveFxRate`, `src/lib/market-data/live-fx.ts`): one row per currency, units
   of it per euro, from the pair `EUR<CCY>=X` (`fxPairSymbol`; never EUR or pence), asked beside
   the listings in the same multi-listing requests (`fetchRecentSessions` accepts pair symbols;
@@ -1497,7 +1514,8 @@ listing review) reads them, and every earlier day is valued exactly as without t
   listing's). A pair with no row yet is sent only beside a request that goes out anyway, so a
   pair the provider never answers is not asked on every call; the requests are formed around what
   can be claimed and such pairs fill their spare places (`layoutRequests`, "Price Top-Up on
-  Open"), so with twenty or more needed currencies and no rows every pair still goes out.
+  Open"), so with twenty or more needed currencies and no rows every pair still goes out, and
+  when they do not all fit beside the requests, the ones left out turn from refresh to refresh.
 - Both are stored in the transaction that records the answer, after its lock on the appended
   listings (`FOR NO KEY UPDATE`; a quote's row references its listing, and no insert that
   references a row is followed by a stronger lock on it), stamped with the run's clock. Unused
@@ -1546,8 +1564,9 @@ listing review) reads them, and every earlier day is valued exactly as without t
   `sealed`; a cross is live when every leg that is not EUR is among them, as `SimpleFx` decides),
   never decided again against a daily rate stored after the build, which would set a morning
   build's rates aside for the benchmark alone. The point reports what it used
-  (`BaseCurrencyPoint.live`: its quote and each live leg), and the benchmark service turns that
-  into the benchmark's own mark by the same builders (`benchmarkLiveMark`, valuation time zone,
+  (`BaseCurrencyPoint.live`: its quote, each live leg, and the listing currency it was converted
+  from), and the benchmark service turns that alone, with no second read of the listing (a full
+  fetch may restate its shared currency in between), into the benchmark's own mark by the same builders (`benchmarkLiveMark`, valuation time zone,
   `sessionOpen` by the request clock): `BenchmarkCoverage.live`, null when the point used nothing
   live, when the window does not end on the valuation date, or when the comparison is
   unavailable. A benchmark point can be live while the portfolio's figures are not (closes and
