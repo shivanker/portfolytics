@@ -99,7 +99,9 @@ const LISTING_LAST_START_MS = LISTING_REQUEST_BUDGET_MS - BUDGET_RESERVE_MS;
  * and listing choices and the shared links they name (an allowance like the summary's). Its last
  * provider request starts by budget less reserve: the budget is checked after each chunk's claim,
  * which never waits for a row lock (`SKIP LOCKED`), and immediately before each per-listing
- * request, a revised overlap's full refetch included, and before the FX request. What can follow
+ * request, a revised overlap's full refetch included, and before the FX request (in `refreshFx`,
+after its planning reads and immediately before the request, so planning cannot carry it past the
+last start). What can follow
  * that start is one provider request and one transaction under a request's limits: a
  * recent-sessions answer's store, a per-listing fetch's write (or its audit row, written in a
  * transaction under the same limits), or the FX fill's. Claims are released without waiting for a

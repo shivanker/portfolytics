@@ -15,6 +15,7 @@ import { timeBudget } from "@/lib/market-data/budget";
 import { RateLimiter } from "@/lib/market-data/http";
 import { mayHavePendingInstruments, refreshOnOpen } from "@/lib/market-data/jobs";
 import { fetchListingsNow } from "@/lib/market-data/refresh";
+import { lastFullFetchFrom } from "@/lib/market-data/store";
 import type { FxProvider, MarketDataProviders } from "@/lib/market-data/providers/types";
 import { createYahooProvider } from "@/lib/market-data/providers/yahoo";
 import { openRefreshScope, topUpListings, TOP_UP_MIN_GAP_MS } from "@/lib/market-data/top-up";
@@ -438,11 +439,15 @@ describe.sequential("what the review found (WP30)", () => {
     expect((await closesOf(a.id)).has(THURSDAY)).toBe(false);
     expect(fromDbDate((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } })).historyTo!)).toBe(STORED_TO);
 
-    // Twenty minutes after Thursday has ended in London, it is finished whatever the session's hours.
-    exchange.clock = at("2026-12-04T00:19:59Z");
+    // Thursday has ended in London, but nothing says how long its session was: the bar (stamped
+    // 08:00) is finished only a day and the settle time after its own instant.
+    exchange.clock = at("2026-12-04T00:20:00Z");
     await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
     expect((await closesOf(a.id)).has(THURSDAY)).toBe(false);
-    exchange.clock = at("2026-12-04T00:20:00Z");
+    exchange.clock = at("2026-12-04T08:19:59Z");
+    await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    expect((await closesOf(a.id)).has(THURSDAY)).toBe(false);
+    exchange.clock = at("2026-12-04T08:20:00Z");
     await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
     expect((await closesOf(a.id)).get(THURSDAY)?.close).toBe(D(history()[THURSDAY]).toString());
   });
@@ -472,6 +477,9 @@ describe.sequential("what the review found (WP30)", () => {
     expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } })).lastFetchedAt).toEqual(at("2026-12-03T05:00:00Z"));
   });
 
+  // The full fetch here also moves `historyTo`, which the top-up compared before WP30's review, so
+  // this test does not reach the version comparison; the next test does (a revision that leaves
+  // `historyTo` where it was).
   it("a top-up whose request started before a full fetch published is discarded, and the newer close stays", async () => {
     const a = await storedListing("SYNA.L");
     exchange.set("SYNA.L", history());
@@ -586,6 +594,124 @@ describe.sequential("what the review found (WP30)", () => {
     expect(exchange.calls).toEqual([]);
     expect(fxCalls).toBe(0);
     for (const id of [a.id, b.id]) expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id } })).lastTopUpAt).toBeNull();
+  });
+});
+
+describe.sequential("what the second reading found (WP30)", () => {
+  /** The test client, with every interactive transaction's audit inserts held at a barrier until `parties` have arrived or `waitMs` passed. */
+  function auditInsertsMeet(parties: number, waitMs: number): PrismaClient {
+    let arrived = 0;
+    let all!: () => void;
+    const met = new Promise<void>((resolve) => (all = resolve));
+    const arrive = async () => {
+      arrived += 1;
+      if (arrived >= parties) all();
+      await Promise.race([met, new Promise((resolve) => setTimeout(resolve, waitMs))]);
+    };
+    const bind = (target: object, value: unknown) => (typeof value === "function" ? (value as (...rest: unknown[]) => unknown).bind(target) : value);
+    const wrapTx = (tx: object) =>
+      new Proxy(tx, {
+        get(target, key) {
+          const value = Reflect.get(target, key) as unknown;
+          if (key !== "marketDataFetch") return bind(target, value);
+          return new Proxy(value as object, {
+            get(model, method) {
+              const fn = Reflect.get(model, method) as unknown;
+              if (method !== "create") return bind(model, fn);
+              return async (...args: unknown[]) => {
+                const row = await (fn as (...rest: unknown[]) => Promise<unknown>).apply(model, args);
+                await arrive();
+                return row;
+              };
+            }
+          });
+        }
+      });
+    return new Proxy(prisma, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (key !== "$transaction") return bind(target, value);
+        return (arg: unknown, options?: unknown) =>
+          typeof arg === "function"
+            ? (target.$transaction as (...rest: unknown[]) => unknown)((tx: object) => (arg as (tx: object) => unknown)(wrapTx(tx)), options)
+            : (target.$transaction as (...rest: unknown[]) => unknown)(arg, options);
+      }
+    });
+  }
+
+  it("a historical backfill that loses publication to a top-up gets no coverage, and stays pending", async () => {
+    const a = await storedListing("SYNA.L");
+    // The listing's history starts in October; a holder now needs it from June.
+    const early = Object.fromEntries(weekdays("2026-05-01", "2026-09-30").map((day) => [day, "9.5"]));
+    exchange.set("SYNA.L", { ...early, ...history() });
+    await prisma.instrumentMarketLink.update({ where: { instrumentId: a.instrument.id }, data: { neededFrom: toDbDate("2026-06-01") } });
+    const periodStart = (call: string) => new Date(Number(new URL(call).searchParams.get("period1")) * 1_000).toISOString().slice(0, 10);
+
+    const hold = exchange.hold("chart");
+    const backfill = fetchListingsNow({ prisma, providers: providers(), now: exchange.clock, ids: [a.id], transactions: { timeout: 30_000, maxWait: 5_000 } });
+    await hold.arrived;
+    expect(periodStart(exchange.chartCalls("SYNA.L")[0]) < "2026-06-01").toBe(true);
+    // While the backfill's answer is on the way, a top-up publishes Thursday.
+    expect(await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false })).toMatchObject({ appended: 1 });
+    hold.release();
+    expect(await backfill).toMatchObject({ superseded: ["SYNA.L"], rowsWritten: 0 });
+
+    // Its audit row is kept, and claims no history: the latest full fetch is still October's.
+    const audits = await prisma.marketDataFetch.findMany({ where: { marketSymbolId: a.id, startedAt: { gte: at("2026-12-02T00:00:00Z") } } });
+    expect(audits.map((row) => [row.outcome, row.isFullHistory, (row.report as { superseded?: boolean }).superseded])).toEqual([[MarketDataFetchOutcome.OK, false, true]]);
+    expect(await lastFullFetchFrom(prisma, a.id)).toBe("2026-10-01");
+    expect([...(await closesOf(a.id)).keys()][0]).toBe("2026-10-01");
+
+    // The next fetch still backfills from before June.
+    const next = await fetchListingsNow({ prisma, providers: providers(), now: exchange.clock, ids: [a.id] });
+    expect(next).toMatchObject({ superseded: [] });
+    expect(periodStart(exchange.chartCalls("SYNA.L")[1]) < "2026-06-01").toBe(true);
+    expect([...(await closesOf(a.id)).keys()][0] < "2026-06-01").toBe(true);
+    expect((await lastFullFetchFrom(prisma, a.id))! < "2026-06-01").toBe(true);
+  });
+
+  it("two fetches of one listing publishing at once do not deadlock: one publishes, the other is superseded", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    // Each fetch's transaction waits after inserting its audit row until the other's has too (or
+    // 1.5 s): with the publication lock taken after that insert, both would hold the foreign
+    // key's KEY SHARE lock and then each wait for the other's.
+    const client = auditInsertsMeet(2, 1_500);
+    const runs = await Promise.all([1, 2].map(() => fetchListingsNow({ prisma: client, providers: providers(), now: exchange.clock, ids: [a.id] })));
+    expect(runs.flatMap((run) => run.failures)).toEqual([]);
+    expect(runs.flatMap((run) => run.superseded)).toEqual(["SYNA.L"]);
+    expect(runs.reduce((sum, run) => sum + run.rowsWritten, 0)).toBe(1);
+    expect((await closesOf(a.id)).get(THURSDAY)?.close).toBe(D(history()[THURSDAY]).toString());
+  });
+
+  it("sends no FX request when FX planning used up the budget", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    let clockMs = 0;
+    const budget = timeBudget(20_000, { reserveMs: 4_000, now: () => clockMs });
+    // FX planning's reads take two minutes; the budget had time when FX started.
+    const slowPlanning = new Proxy(prisma, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        const bound = typeof value === "function" ? (value as (...rest: unknown[]) => unknown).bind(target) : value;
+        if (key !== "fxRate") return bound;
+        return new Proxy(value as object, {
+          get(model, method) {
+            const fn = Reflect.get(model, method) as unknown;
+            if (method !== "groupBy" || typeof fn !== "function") return typeof fn === "function" ? (fn as (...rest: unknown[]) => unknown).bind(model) : fn;
+            return async (...args: unknown[]) => {
+              const rows = await (fn as (...rest: unknown[]) => Promise<unknown>).apply(model, args);
+              clockMs += 120_000;
+              return rows;
+            };
+          }
+        });
+      }
+    });
+    const report = await topUpListings({ prisma: slowPlanning, providers: providers(), now: exchange.clock, marketSymbolIds: [], budget });
+    expect(fxCalls).toBe(0);
+    expect(report).toMatchObject({ budgetExhausted: true, fx: { budgetExhausted: true, rowsWritten: 0 } });
+    expect(a.id).toBeTruthy();
   });
 });
 

@@ -5,7 +5,7 @@
  */
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EvidenceStrip } from "@/components/analytics/shared/EvidenceStrip";
 import { evidenceSummary } from "@/components/analytics/shared/evidence";
@@ -66,13 +66,6 @@ function deferredFetch() {
     await act(async () => entry.resolve(response));
   };
   return { fetchMock, answer, pending };
-}
-
-/** A request that never answers: it rejects only when the page stops waiting (its signal aborts). */
-function hanging(init?: RequestInit): Promise<Response> {
-  return new Promise<Response>((_resolve, reject) => {
-    init?.signal?.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
-  });
 }
 
 /** Advances the fake clock inside `act`, letting the page's promises settle. */
@@ -305,44 +298,83 @@ describe("what the review found (WP30)", () => {
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
   });
 
-  it("waits for prepare steps no longer than the deadline, however long the step in flight runs", async () => {
-    let prepareCalls = 0;
-    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
-      if (url === "/api/market-data/refresh") return Promise.resolve(refreshAnswer({ instrumentsPending: 3 }));
-      if (url === "/api/market-data/prepare") {
-        prepareCalls += 1;
-        // The first step answers after 80 s; the second never does (a step at the route's limit).
-        if (prepareCalls === 1) return new Promise<Response>((resolve) => setTimeout(() => resolve(json({ status: "WORKING", valuation: null })), 80_000));
-        return hanging(init);
-      }
-      return Promise.resolve(json({ result: { status: "BUILT", runId: "run-2" }, valuation: rebuilt }));
-    });
+  it("stops showing a slow refresh at its deadline, and applies its answer when it comes (second reading)", async () => {
+    const { fetchMock, answer } = deferredFetch();
     vi.stubGlobal("fetch", fetchMock);
-    await mount(<Page valuation={stale} />);
-    await advance(80_000);
-    expect(prepareCalls).toBe(2);
-    await advance(PREPARE_ON_OPEN_MAX_MS - 80_000 - 1);
-    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
+    await mount(<Page valuation={current} />);
+    await advance(PRICE_REFRESH_WAIT_MS - 1);
     expect(priceText()).toHaveTextContent("· updating ·");
     await advance(1);
-    // At the deadline the page stops waiting, says the prices are settled, and rebuilds once.
-    const prepareInit = callsTo(fetchMock, "/api/market-data/prepare")[1][1] as RequestInit;
-    expect(prepareInit.signal?.aborted).toBe(true);
+    // The page no longer shows it as running, and the request is still followed (not aborted).
+    expect(priceText()).not.toHaveTextContent("· updating ·");
+    expect(((fetchMock.mock.calls[0] as unknown[])[1] as RequestInit | undefined)?.signal ?? null).toBeNull();
+    await advance(30_000);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
+    // It answers after the deadline having stored new closes: one rebuild follows.
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 2, valuationStale: true }));
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
-    expect(prepareCalls).toBe(2);
   });
 
-  it("waits for the refresh's answer no longer than its own deadline", async () => {
-    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
-      if (url === "/api/market-data/refresh") return hanging(init);
-      return Promise.resolve(json({ result: { status: "BUILT", runId: "run-2" }, valuation: rebuilt }));
-    });
+  it("starts a stale page's rebuild only when a slow refresh has answered, and only once", async () => {
+    const { fetchMock, answer } = deferredFetch();
     vi.stubGlobal("fetch", fetchMock);
     await mount(<Page valuation={stale} />);
-    await advance(PRICE_REFRESH_WAIT_MS - 1);
+    await advance(PRICE_REFRESH_WAIT_MS);
+    expect(priceText()).not.toHaveTextContent("· updating ·");
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
-    await advance(1);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 1, valuationStale: true }));
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
-    expect(screen.queryByText(/The update (failed|could not)|could not be finished/)).not.toBeInTheDocument();
+  });
+
+  it("stops showing prepare steps at the deadline, starts no further step, and rebuilds once after the step in flight finishes", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<Page valuation={stale} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ instrumentsPending: 3 }));
+    await advance(80_000);
+    await answer("/api/market-data/prepare", json({ status: "WORKING", valuation: null }));
+    expect(callsTo(fetchMock, "/api/market-data/prepare")).toHaveLength(2);
+    await advance(PREPARE_ON_OPEN_MAX_MS - 80_000 - 1);
+    expect(priceText()).toHaveTextContent("· updating ·");
+    await advance(1);
+    // At the deadline the page stops showing it, but the step in flight is still followed.
+    expect(priceText()).not.toHaveTextContent("· updating ·");
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
+    await advance(20_000);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
+    // It finishes having stored prices and with work left: no third step, and exactly one rebuild.
+    await answer("/api/market-data/prepare", json({ status: "WORKING", valuation: null }));
+    expect(callsTo(fetchMock, "/api/market-data/prepare")).toHaveLength(2);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+    await advance(60_000);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+  });
+
+  it("starts one rebuild between two consumers under StrictMode when browser storage throws", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    for (const [valuation, valuationStale] of [
+      [current, true],
+      [stale, false]
+    ] as const) {
+      const { fetchMock, answer } = deferredFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const view = await mount(
+        <StrictMode>
+          <AutoValuationUpdates enabled>
+            <UpdatingNotice valuation={valuation} />
+            <UpdatingNotice valuation={valuation} />
+          </AutoValuationUpdates>
+        </StrictMode>
+      );
+      expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+      await answer("/api/market-data/refresh", refreshAnswer({ valuationStale }));
+      expect([valuation.state, callsTo(fetchMock, "/api/analytics/recompute").length]).toEqual([valuation.state, 1]);
+      view.unmount();
+    }
   });
 });

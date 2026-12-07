@@ -5,6 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
 import { createYahooProvider, parseYahooSpark, SPARK_MAX_BODY_BYTES, SPARK_MAX_SYMBOLS, yahooSparkUrl } from "@/lib/market-data/providers/yahoo";
+import { decideTopUp } from "@/lib/market-data/top-up";
+import { D } from "@/lib/decimal";
 import { fakeFetch, rawExchange, sparkBody, sparkEntry, virtualClock, type SparkListing } from "../../__tests__/fixture-helpers";
 
 const UA = "synthetic-agent/1.0";
@@ -64,6 +66,48 @@ describe("the recent-sessions request", () => {
       sessionEnd: new Date(SESSION.end),
       exchangeTimezone: "America/New_York"
     });
+  });
+
+  it("decides an overnight session by the bar's own instant, in the chart and the spark answer alike (WP30 second reading)", async () => {
+    // A session from 23:00 on 3 December to 01:00 on 4 December (London, UTC in December): its
+    // bar is dated 3 December, the day before its end's date.
+    const days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"];
+    const night: SparkListing = { symbol: "SYNN.L", timeZone: "Europe/London", days, closes: [20, 20.5, 21, 21.5], openUtc: "23:00:00", session: { start: "2026-12-03T23:00:00Z", end: "2026-12-04T01:00:00Z" } };
+    const stored = new Map(days.slice(0, 3).map((day, i) => [day, D([20, 20.5, 21][i])]));
+    const listing = { historyTo: "2026-12-02", providerCurrencyRaw: "USD", exchangeTimezone: "Europe/London" };
+    const read = async (entry: SparkListing, now: string) => {
+      const { yahoo } = provider(
+        [
+          { status: 200, body: sparkBody([entry]) },
+          { status: 200, body: JSON.stringify({ chart: { result: [(sparkEntry(entry).response as unknown[])[0]], error: null } }) }
+        ],
+        new Date(now)
+      );
+      const spark = await yahoo.fetchRecentSessions!([entry.symbol]);
+      const chart = await yahoo.fetchDaily(entry.symbol, { from: "2026-11-30", to: "2026-12-05" });
+      if (spark.kind !== "ok" || chart.kind !== "ok") throw new Error("expected answers");
+      const sessions = spark.listings.get(entry.symbol)!;
+      return { sessions, sparkLast: sessions.bars.at(-1)?.date, chartLast: chart.bars.at(-1)?.date };
+    };
+    // At 00:30 the session is open: its 3 December bar is kept by neither, and nothing is appended.
+    const open = await read(night, "2026-12-04T00:30:00Z");
+    expect([open.sparkLast, open.chartLast, open.sessions.openSession]).toEqual(["2026-12-02", "2026-12-02", "2026-12-03"]);
+    expect(decideTopUp(listing, stored, open.sessions)).toEqual({ kind: "current" });
+    // Twenty minutes after its end it is finished, and appended.
+    const settled = await read(night, "2026-12-04T01:20:00Z");
+    expect([settled.sparkLast, settled.chartLast]).toEqual(["2026-12-03", "2026-12-03"]);
+    expect(decideTopUp(listing, stored, settled.sessions)).toMatchObject({ kind: "append" });
+    // With no trading period, the bar is held back until a day and the settle time after its own
+    // instant, though its local date ended at midnight.
+    const unnamed = { ...night, session: null };
+    for (const [now, last] of [
+      ["2026-12-04T00:40:00Z", "2026-12-02"],
+      ["2026-12-04T23:19:59Z", "2026-12-02"],
+      ["2026-12-04T23:20:00Z", "2026-12-03"]
+    ] as const) {
+      const at = await read(unnamed, now);
+      expect([now, at.sparkLast, at.chartLast]).toEqual([now, last, last]);
+    }
   });
 
   it("drops the open session's bar until twenty minutes after its end, and names that session", async () => {

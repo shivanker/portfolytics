@@ -146,11 +146,13 @@ describe("Yahoo chart adapter", () => {
       if (result.kind !== "ok") throw new Error("expected ok");
       return result;
     };
-    // With the exchange's zone: kept only once its local date, less the settle time, has passed.
+    // With the exchange's zone: kept only once its local date, less the settle time, has passed and
+    // its own instant (08:00) is a day and the settle time old: no session is longer than a day.
     for (const [now, last] of [
       ["2026-11-20T15:00:00Z", "2026-11-19"],
-      ["2026-11-21T00:19:59Z", "2026-11-19"],
-      ["2026-11-21T00:20:00Z", "2026-11-20"]
+      ["2026-11-21T00:20:00Z", "2026-11-19"],
+      ["2026-11-21T08:19:59Z", "2026-11-19"],
+      ["2026-11-21T08:20:00Z", "2026-11-20"]
     ] as const) {
       const result = await fetchAt(noPeriod, now);
       expect([now, result.bars.at(-1)?.date]).toEqual([now, last]);
