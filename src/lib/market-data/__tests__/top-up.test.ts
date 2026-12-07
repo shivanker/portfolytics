@@ -250,4 +250,25 @@ describe("layoutRequests (WP31)", () => {
     expect(layoutRequests(names("L", 5), names("P", 2), 20)).toEqual([[...names("L", 5), "P01", "P02"]]);
     expect(layoutRequests(names("L", 45), [], 20).flat()).toEqual(names("L", 45));
   });
+
+  it("turns which row-less pairs get the spare places from one offset to the next, so a pair past the first nineteen is reached", () => {
+    const rowless = names("P", 25);
+    const pairsAt = (offset: number) => layoutRequests(["L01"], rowless, 20, offset).flat().filter((slot) => slot.startsWith("P"));
+    expect(pairsAt(0)).toEqual(names("P", 19));
+    // The next offset starts where the last left off, wrapping round.
+    expect(pairsAt(1)).toEqual([...rowless.slice(19), ...rowless.slice(0, 13)]);
+    expect(new Set([...pairsAt(0), ...pairsAt(1)])).toEqual(new Set(rowless));
+    // Successive offsets reach every pair, whatever the first one is.
+    for (const start of [7, 1_234_567]) expect(new Set([...pairsAt(start), ...pairsAt(start + 1)]).size).toBe(25);
+    // Every request still holds its claimable slot first and at most twenty slots.
+    expect(layoutRequests(["L01"], rowless, 20, 3)[0][0]).toBe("L01");
+  });
+
+  it("is the earlier layout whatever the offset when there are no row-less pairs or room for all of them", () => {
+    for (const offset of [0, 1, 29_000_000]) {
+      expect(layoutRequests(names("L", 45), [], 20, offset)).toEqual(layoutRequests(names("L", 45), [], 20));
+      expect(layoutRequests(names("L", 3), names("P", 25), 20, offset)).toEqual(layoutRequests(names("L", 3), names("P", 25), 20));
+      expect(layoutRequests(names("L", 20), names("P", 1), 20, offset)).toEqual([[...names("L", 19), "P01"], ["L20"]]);
+    }
+  });
 });

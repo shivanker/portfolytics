@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RateLimiter } from "@/lib/market-data/http";
+import { wellFormedFxRates } from "@/lib/market-data/fx";
 import { createFrankfurterProvider } from "@/lib/market-data/providers/frankfurter";
 import { fakeFetch, fixture, virtualClock } from "../../__tests__/fixture-helpers";
 
@@ -80,6 +81,30 @@ describe("Frankfurter adapter", () => {
     const { fx } = provider([{ status: 200, body }]);
     const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "USD"]);
     expect(result).toMatchObject({ kind: "ok", malformed: 1, malformedQuotes: ["USD"] });
+  });
+
+  it("takes a rate its numeric(24,10) column cannot hold exactly as that currency's malformed entry, so none of its rates are stored", async () => {
+    const body = JSON.stringify({
+      amount: 1,
+      base: "EUR",
+      rates: {
+        "2024-06-03": { GBP: 0.85175, USD: 1.0842, CHF: 0.9772 },
+        "2024-06-04": { GBP: 0.8517, USD: 100000000000000, CHF: "0.12345678901" },
+        "2024-06-05": { GBP: 0.8516, USD: 1.0851, CHF: 0.9771 }
+      }
+    });
+    const { fx } = provider([{ status: 200, body }]);
+    const result = await fx.fetchRange({ from: "2024-06-03", to: "2024-06-05" }, ["GBP", "USD", "CHF"]);
+    if (result.kind !== "ok") throw new Error("expected ok");
+    expect(result).toMatchObject({ malformed: 2, malformedQuotes: ["CHF", "USD"] });
+    expect(result.rates.some((row) => row.rate === "100000000000000" || row.rate === "0.12345678901")).toBe(false);
+    // The answer's rates that would be stored: GBP's only.
+    const kept = wellFormedFxRates(result, ["CHF", "GBP", "USD"]);
+    expect([...new Set(kept.rates.map((row) => row.quote))]).toEqual(["GBP"]);
+    // Fourteen integer digits and ten places still fit.
+    const edge = JSON.stringify({ amount: 1, base: "EUR", rates: { "2024-06-03": { GBP: 99999999999999, USD: "0.1234567891" } } });
+    const fits = await provider([{ status: 200, body: edge }]).fx.fetchRange({ from: "2024-06-03", to: "2024-06-03" }, ["GBP", "USD"]);
+    expect(fits).toMatchObject({ kind: "ok", malformed: 0, rates: [{ quote: "GBP", rate: "99999999999999" }, { quote: "USD", rate: "0.1234567891" }] });
   });
 
   it("takes a day given as an array, even an empty one, as malformed for every requested currency", async () => {

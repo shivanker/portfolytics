@@ -58,6 +58,28 @@ describe("Yahoo chart adapter", () => {
     expect(result.splits).toEqual([{ exDate: "2024-06-10", numerator: "10", denominator: "1" }]);
   });
 
+  it("reads a close or a split part its numeric(24,10) column cannot hold as malformed, and keeps the rest", () => {
+    const range = { from: "2024-05-31", to: "2024-06-14" };
+    const now = new Date("2026-11-21T12:00:00Z");
+    const plain = parseYahooChart(fixture("yahoo/NVDA-2024-06.json"), "NVDA", range, now, rawExchange(null));
+    const body = JSON.parse(fixture("yahoo/NVDA-2024-06.json"));
+    const result = body.chart.result[0];
+    const closes = result.indicators.quote[0].close as number[];
+    // Fourteen integer digits fit; 1e14 does not, nor a value that rounds to it at seven significant digits.
+    closes[1] = 1e14; // 2024-06-03
+    closes[2] = 99999996000000; // 2024-06-04
+    closes[3] = 99999990000000; // 2024-06-05: fits
+    const at = (date: string) => Math.floor(Date.parse(`${date}T13:30:00Z`) / 1_000);
+    result.events.splits[at("2024-06-12")] = { date: at("2024-06-12"), numerator: 1e14, denominator: 1 };
+    result.events.splits[at("2024-06-13")] = { date: at("2024-06-13"), numerator: 2, denominator: "1.00000000001" };
+    const parsed = parseYahooChart(JSON.stringify(body), "NVDA", range, now, rawExchange(null));
+    if (plain.kind !== "ok" || parsed.kind !== "ok") throw new Error("expected ok");
+    expect(parsed.bars.map((bar) => bar.date)).toEqual(plain.bars.map((bar) => bar.date).filter((date) => date !== "2024-06-03" && date !== "2024-06-04"));
+    expect(parsed.bars.find((bar) => bar.date === "2024-06-05")?.adjustedClose).toBe("99999990000000");
+    expect(parsed.skipped?.nullCloses).toBe((plain.skipped?.nullCloses ?? 0) + 2);
+    expect(parsed.splits).toEqual([{ exDate: "2024-06-10", numerator: "10", denominator: "1" }]);
+  });
+
   it("dates London and Paris sessions in their own zones and normalises nothing itself", async () => {
     const { yahoo } = provider([
       { status: 200, body: fixture("yahoo/IITU.L-GBp.json") },

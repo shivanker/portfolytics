@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseYahooChart } from "@/lib/market-data/providers/yahoo";
 import type { DailyBarsResult } from "@/lib/market-data/providers/types";
+import { processDailyBars } from "@/lib/market-data/store";
 import { unadjustCloses, unadjustRanges } from "@/lib/market-data/unadjust";
 import { fixture, rawExchange } from "./fixture-helpers";
 
@@ -84,5 +85,21 @@ describe("unadjustCloses", () => {
   it("rounds to the column scale of 10 decimal places", () => {
     const [row] = unadjustCloses([{ date: "2024-01-02", adjustedClose: "1" }], [{ exDate: "2024-02-01", numerator: "1", denominator: "3" }]);
     expect(row.close.toFixed()).toBe("0.3333333333");
+  });
+});
+
+describe("processDailyBars", () => {
+  it("leaves out a close that un-adjustment takes past its numeric(24,10) column, and names it", () => {
+    const bars = [
+      { date: "2024-06-06", adjustedClose: "9999999999999", adjustedLow: "9999999999990", adjustedHigh: "9999999999999" },
+      { date: "2024-06-07", adjustedClose: "10000000000000", adjustedLow: "10000000000000", adjustedHigh: "10000000000000" },
+      { date: "2024-06-10", adjustedClose: "6" }
+    ];
+    // A 10:1 split on 2024-06-10: the earlier closes are ×10, and 1e14 does not fit.
+    const processed = processDailyBars({ bars, splits: [{ exDate: "2024-06-10", numerator: "10", denominator: "1" }] });
+    expect(closesByDate(processed.closes)).toEqual({ "2024-06-06": "99999999999990", "2024-06-10": "6" });
+    expect(processed.ranges.map((row) => row.date)).toEqual(["2024-06-06"]);
+    expect(processed.unstorable).toEqual(["2024-06-07"]);
+    expect(processDailyBars({ bars, splits: [] }).unstorable).toEqual([]);
   });
 });
