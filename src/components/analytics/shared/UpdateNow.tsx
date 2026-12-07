@@ -249,7 +249,8 @@ async function preparePending(over: () => boolean): Promise<{ stepped: boolean; 
 type PriceOutcome = Exclude<PageOpenFlow["afterPrices"], "pending">;
 
 /**
- * The tab's price refresh in flight: the page-open refresh and its prepare steps. It lives in the page's memory (this module),
+ * The tab's price refresh in flight: the page-open refresh and its prepare steps, or a press of
+ * the evidence strip's Refresh whose control has gone. It lives in the page's memory (this module),
  * not in a page's component, so it survives client navigation between pages that run the flow: the
  * page navigated to follows it (`AutoValuationUpdates`) instead of starting another, and applies
  * its answer exactly once. It holds no figures, only whether pages show it as running and what it
@@ -766,7 +767,9 @@ function refreshChangedPrices(answer: PriceRefreshAnswer): boolean {
  * still there (`takeRebuild`), so the page's automatic rebuild does not start beside or after it;
  * a build already running answers BUSY and is followed, never doubled. The request has no
  * deadline: like the page-open refresh it is followed to its answer (the route's `maxDuration`
- * bounds it), and the control says what is running until then.
+ * bounds it), and the control says what is running until then. It is the page's operation while it
+ * runs: if the control goes (the user moved to another page), the page now open follows it and
+ * applies its answer (one rebuild when the valuation is stale), instead of starting another.
  */
 export async function refreshPricesNow({
   valuation,
@@ -784,8 +787,18 @@ export async function refreshPricesNow({
   takeRebuild?: () => boolean;
 }): Promise<ManualRefreshOutcome> {
   onStep?.("prices");
+  const op = beginOperation();
+  const shown = setTimeout(() => stopShowing(op), PRICE_REFRESH_WAIT_MS);
   const response = await postPriceRefresh("manual");
-  if (!alive()) return "GONE";
+  clearTimeout(shown);
+  if (!alive()) {
+    // The control has gone: the page open now (or the next to open) applies the answer.
+    const stale = response.kind === "answer" && response.answer.valuationStale === true && response.answer.status !== "RATE_LIMITED" && response.answer.status !== "FAILED";
+    finishOperation(op, stale ? "rebuild" : "none");
+    return "GONE";
+  }
+  // The control answers for its own refresh; no page is left to follow it.
+  finishOperation(op, "none");
   if (response.kind === "failed") return "FAILED";
   if (response.kind === "refused") return response.status === 429 ? "RATE_LIMITED" : "FAILED";
   const answer = response.answer;
