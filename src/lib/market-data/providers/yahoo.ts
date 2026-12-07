@@ -56,15 +56,36 @@ export const LATEST_ZONE = "Etc/GMT+12";
 /** No session is longer than a day: a bar this long (plus the settle time) after its instant is finished. */
 export const MAX_SESSION_MS = 24 * 60 * 60 * 1_000;
 
+/** The first instant a provider time may name: 0001-01-01T00:00:00Z (epoch ms). */
+export const FIRST_PROVIDER_INSTANT_MS = -62_135_596_800_000;
+/** The first instant past what a provider time may name: 10000-01-01T00:00:00Z (epoch ms). */
+export const END_PROVIDER_INSTANT_MS = 253_402_300_800_000;
+
+/**
+ * A provider's time (epoch ms) as a usable instant, or null. A finite number is not enough: one
+ * outside JavaScript's date range (1e20 seconds) makes an invalid Date, whose comparisons are all
+ * false and whose formatting throws, and one past year 9999 formats as an extended year the
+ * database does not read. Years 1 to 9999 only.
+ */
+export function providerInstant(ms: number): Date | null {
+  if (!Number.isFinite(ms) || ms < FIRST_PROVIDER_INSTANT_MS || ms >= END_PROVIDER_INSTANT_MS) return null;
+  return new Date(ms);
+}
+
+/** Whether a Date is one `providerInstant` would give (a usable instant). */
+export function isProviderInstant(date: Date | null | undefined): date is Date {
+  return date instanceof Date && providerInstant(date.getTime()) !== null;
+}
+
 /**
  * The start of the regular trading period an answer names (epoch ms): its stated start when that is
- * a number no later than its end, else `MAX_SESSION_MS` before the end. The parser holds back every
+ * a usable instant no later than its end, else `MAX_SESSION_MS` before the end. The parser holds back every
  * bar from this instant until the period has ended and settled, and names that session by this
  * instant's local date; a live quote is for this session too (WP31).
  */
 export function regularPeriodStart(startText: string | null, regularSessionEnd: Date): number {
-  const statedStart = startText === null ? NaN : Number(startText) * 1_000;
-  return Number.isFinite(statedStart) && statedStart <= regularSessionEnd.getTime() ? statedStart : regularSessionEnd.getTime() - MAX_SESSION_MS;
+  const statedStart = startText === null ? null : providerInstant(Number(startText) * 1_000);
+  return statedStart !== null && statedStart.getTime() <= regularSessionEnd.getTime() ? statedStart.getTime() : regularSessionEnd.getTime() - MAX_SESSION_MS;
 }
 
 export function firstUnsettledDate(exchangeTimezone: string | null, now: Date): LocalDate {
@@ -111,9 +132,8 @@ function chartError(body: string | null): { code: string | null; description: st
 
 function unixToLocalDate(text: string | null, timeZone: string): LocalDate | null {
   if (text === null) return null;
-  const seconds = Number(text);
-  if (!Number.isFinite(seconds)) return null;
-  return toLocalDate(new Date(seconds * 1_000), timeZone);
+  const instant = providerInstant(Number(text) * 1_000);
+  return instant ? toLocalDate(instant, timeZone) : null;
 }
 
 function validTimeZone(zone: string | null): string | null {
@@ -206,7 +226,8 @@ function interpretChartResult(
   const places = Math.max((Number.isInteger(priceHint) ? priceHint : 2) + 4, 6);
   const regular = asObject(asObject(meta.currentTradingPeriod)?.regular);
   const endText = asNumberText(regular?.end);
-  const regularSessionEnd = endText === null ? null : new Date(Number(endText) * 1_000);
+  // An end that is not a usable instant is no end: the session is then established by the bars' own instants.
+  const regularSessionEnd = endText === null ? null : providerInstant(Number(endText) * 1_000);
   const startText = asNumberText(regular?.start);
 
   const parsedMeta: DailyBarsMeta = {
@@ -376,8 +397,9 @@ function interpretChartResult(
 
 /**
  * The latest regular-market quote a chart result's metadata reports (`ProviderQuote`), or null
- * without a positive price and a time. Kept apart from the closes: nothing here is stored (WP31
- * will store it).
+ * without a positive price and a usable time (`providerInstant`). Kept apart from the closes: a
+ * quote is stored only as a quote or a live rate (WP31). A period start that is not a usable instant
+ * is no start (`sessionStart` null).
  */
 export function parseProviderQuote(meta: Json, parsed: Pick<DailyBarsMeta, "currencyRaw" | "exchangeTimezone" | "regularSessionEnd">): ProviderQuote | null {
   const priceText = asNumberText(meta.regularMarketPrice);
@@ -385,7 +407,8 @@ export function parseProviderQuote(meta: Json, parsed: Pick<DailyBarsMeta, "curr
   if (priceText === null || timeText === null) return null;
   const price = D(priceText);
   const seconds = Number(timeText);
-  if (!price.isFinite() || price.lte(0) || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const quotedAt = seconds > 0 ? providerInstant(seconds * 1_000) : null;
+  if (!price.isFinite() || price.lte(0) || quotedAt === null) return null;
   const hint = Number(asNumberText(meta.priceHint) ?? Number.NaN);
   const end = parsed.regularSessionEnd;
   const startText = asNumberText(asObject(asObject(meta.currentTradingPeriod)?.regular)?.start);
@@ -393,9 +416,9 @@ export function parseProviderQuote(meta: Json, parsed: Pick<DailyBarsMeta, "curr
     price: priceText,
     priceHint: Number.isInteger(hint) && hint >= 0 && hint <= 12 ? hint : null,
     currencyRaw: parsed.currencyRaw,
-    quotedAt: new Date(seconds * 1_000),
-    sessionStart: end && Number.isFinite(end.getTime()) ? new Date(regularPeriodStart(startText, end)) : null,
-    sessionEnd: end,
+    quotedAt,
+    sessionStart: isProviderInstant(end) ? providerInstant(regularPeriodStart(startText, end)) : null,
+    sessionEnd: isProviderInstant(end) ? end : null,
     exchangeTimezone: parsed.exchangeTimezone
   };
 }

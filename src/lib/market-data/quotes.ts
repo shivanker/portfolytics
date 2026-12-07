@@ -12,7 +12,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { fromDbDate, toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
-import { cleanClose, MAX_SESSION_MS, SESSION_SETTLE_MS } from "@/lib/market-data/providers/yahoo";
+import { cleanClose, isProviderInstant, MAX_SESSION_MS, providerInstant, SESSION_SETTLE_MS } from "@/lib/market-data/providers/yahoo";
 import type { ProviderQuote } from "@/lib/market-data/providers/types";
 
 /** A quote fetched while its session is open and at least this long after its trade is "delayed". */
@@ -36,7 +36,7 @@ export type MarketQuoteRow = {
   fetchedAt: Date;
   fetchId: string | null;
 };
-export const QUOTE_DROPS = ["BAD_PRICE", "NO_TIME_ZONE", "NO_SESSION", "OTHER_SESSION", "FUTURE_TIME"] as const;
+export const QUOTE_DROPS = ["BAD_PRICE", "BAD_TIME", "NO_TIME_ZONE", "NO_SESSION", "OTHER_SESSION", "FUTURE_TIME"] as const;
 export type QuoteDrop = (typeof QUOTE_DROPS)[number];
 
 /**
@@ -73,8 +73,11 @@ function validZone(zone: string | null): string | null {
  * `exchangeTimezone`. The rules, in order:
  *
  * - price: positive, finite, cleaned as closes are (`BAD_PRICE`);
+ * - time: the trade time is a usable instant (`BAD_TIME`, `providerInstant`: an invalid Date passes
+ *   every comparison below and throws when stored, which would roll back the whole answer);
  * - time zone: the answer's, else the listing's stored zone (`NO_TIME_ZONE`);
- * - session: the answer names its session's end (`NO_SESSION`), and the trade is that session's:
+ * - session: the answer names its session's end as a usable instant (`NO_SESSION`; a start that is
+ *   not one counts as none), and the trade is that session's:
  *   at or after the period's start (`ProviderQuote.sessionStart`, the instant from which the chart
  *   parser holds the session's bar back) and less than `MAX_SESSION_MS` plus `SESSION_SETTLE_MS`
  *   after it (`OTHER_SESSION`). The session is named by its start's exchange-local date, as the
@@ -92,10 +95,12 @@ export function quoteRow(write: QuoteWrite, storedTimeZone: string | null): { ro
   const { quote, fetchedAt } = write;
   const price = storedProviderPrice(quote.price, quote.priceHint);
   if (!price) return { dropped: "BAD_PRICE" };
+  if (!isProviderInstant(quote.quotedAt)) return { dropped: "BAD_TIME" };
   const zone = validZone(quote.exchangeTimezone) ?? validZone(storedTimeZone);
   if (!zone) return { dropped: "NO_TIME_ZONE" };
-  if (!quote.sessionEnd || !Number.isFinite(quote.sessionEnd.getTime())) return { dropped: "NO_SESSION" };
-  const start = quote.sessionStart && Number.isFinite(quote.sessionStart.getTime()) ? quote.sessionStart.getTime() : quote.sessionEnd.getTime() - MAX_SESSION_MS;
+  if (!isProviderInstant(quote.sessionEnd)) return { dropped: "NO_SESSION" };
+  const start = providerInstant(isProviderInstant(quote.sessionStart) ? quote.sessionStart.getTime() : quote.sessionEnd.getTime() - MAX_SESSION_MS)?.getTime();
+  if (start === undefined) return { dropped: "NO_SESSION" };
   const traded = quote.quotedAt.getTime();
   if (traded < start || traded >= start + MAX_SESSION_MS + SESSION_SETTLE_MS) return { dropped: "OTHER_SESSION" };
   const sessionDate = toLocalDate(new Date(start), zone);

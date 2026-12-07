@@ -14,7 +14,7 @@ import type { Decimal } from "@/lib/decimal";
 import { D } from "@/lib/decimal";
 import { newestPerKey, QUOTE_CLOCK_SKEW_MS, storedProviderPrice } from "@/lib/market-data/quotes";
 import type { ProviderQuote } from "@/lib/market-data/providers/types";
-import { FX_PAIR_SHAPE } from "@/lib/market-data/providers/yahoo";
+import { FX_PAIR_SHAPE, isProviderInstant } from "@/lib/market-data/providers/yahoo";
 
 /** A pair's trading day, as the provider describes it (every pair probed answered with the London day). */
 export const LIVE_FX_DAY_ZONE = "Europe/London";
@@ -38,13 +38,14 @@ export function pairCurrency(symbol: string): string | null {
 
 export type LiveFxWrite = { quote: string; answer: ProviderQuote; fetchedAt: Date; fetchId: string | null };
 export type LiveFxRow = { quote: string; rate: Decimal; quotedAt: Date; sessionEnd: Date; fetchedAt: Date; fetchId: string | null };
-export const LIVE_FX_DROPS = ["BAD_PRICE", "WRONG_CURRENCY", "NO_SESSION", "OTHER_SESSION", "FUTURE_TIME"] as const;
+export const LIVE_FX_DROPS = ["BAD_PRICE", "BAD_TIME", "WRONG_CURRENCY", "NO_SESSION", "OTHER_SESSION", "FUTURE_TIME"] as const;
 export type LiveFxDrop = (typeof LIVE_FX_DROPS)[number];
 
 /**
  * Pure: the row a pair's answer becomes, or why it is dropped. In order: the answer states the
  * pair's own currency (`WRONG_CURRENCY`); its price is positive, finite, and cleaned as closes are
- * (`BAD_PRICE`); it names its trading day's end and the trade falls on that London day
+ * (`BAD_PRICE`); its trade time is a usable instant (`BAD_TIME`, `providerInstant`); it names its
+ * trading day's end (a usable instant) and the trade falls on that London day
  * (`NO_SESSION`, `OTHER_SESSION`: a stray weekend tick with Friday's day is dropped); the trade is no
  * more than `QUOTE_CLOCK_SKEW_MS` after the fetch (`FUTURE_TIME`). No delayed flag: pair times were
  * seconds old in every probe.
@@ -54,7 +55,8 @@ export function liveFxRow(write: LiveFxWrite): { row: LiveFxRow } | { dropped: L
   if (answer.currencyRaw !== write.quote) return { dropped: "WRONG_CURRENCY" };
   const rate = storedProviderPrice(answer.price, answer.priceHint);
   if (!rate) return { dropped: "BAD_PRICE" };
-  if (!answer.sessionEnd || !Number.isFinite(answer.sessionEnd.getTime())) return { dropped: "NO_SESSION" };
+  if (!isProviderInstant(answer.quotedAt)) return { dropped: "BAD_TIME" };
+  if (!isProviderInstant(answer.sessionEnd)) return { dropped: "NO_SESSION" };
   if (toLocalDate(answer.quotedAt, LIVE_FX_DAY_ZONE) !== toLocalDate(answer.sessionEnd, LIVE_FX_DAY_ZONE)) return { dropped: "OTHER_SESSION" };
   if (answer.quotedAt.getTime() - fetchedAt.getTime() > QUOTE_CLOCK_SKEW_MS) return { dropped: "FUTURE_TIME" };
   return { row: { quote: write.quote, rate, quotedAt: answer.quotedAt, sessionEnd: answer.sessionEnd, fetchedAt, fetchId: write.fetchId } };
