@@ -90,16 +90,19 @@ const BACKFILL_LAST_START_MS = POST_IMPORT_BUDGET_MS - BUDGET_RESERVE_MS;
 const LISTING_LAST_START_MS = LISTING_REQUEST_BUDGET_MS - BUDGET_RESERVE_MS;
 /**
  * The page-open refresh (WP30). Before its budget starts the route reads the user's instrument ids
- * and listing choices and the shared links they name (an allowance like the summary's); its last
- * provider request starts by budget less reserve, and the longest thing that can start is a
- * fallback's per-listing fetch: the incremental request, the full refetch a revised overlap
- * starts with no budget check between, and its transaction (a recent-sessions request and the FX
- * fill are one request and one transaction each). Then the pending-instrument count, which may
- * decrypt the whole ledger, and the valuation state (a second allowance of the same size).
+ * and listing choices and the shared links they name (an allowance like the summary's). Its last
+ * provider request starts by budget less reserve: the budget is checked after each chunk's claim,
+ * which never waits for a row lock (`SKIP LOCKED`), and immediately before each per-listing
+ * request, a revised overlap's full refetch included, and before the FX request. What can follow
+ * that start is one provider request and one transaction under a request's limits: a
+ * recent-sessions answer's store, a per-listing fetch's write (or its audit row, written in a
+ * transaction under the same limits), or the FX fill's. Claims are released without waiting for a
+ * row lock. Then the pending-instrument count, which may decrypt the whole ledger, and the valuation
+ * state (a second allowance of the same size).
  */
 const OPEN_REFRESH_READ_ALLOWANCE_MS = 20_000;
 const OPEN_REFRESH_LAST_START_MS = OPEN_REFRESH_BUDGET_MS - BUDGET_RESERVE_MS;
-const OPEN_REFRESH_WORST_MS = OPEN_REFRESH_READ_ALLOWANCE_MS + OPEN_REFRESH_LAST_START_MS + 2 * PROVIDER_UNIT_MS + MARKET_TX + OPEN_REFRESH_READ_ALLOWANCE_MS;
+const OPEN_REFRESH_WORST_MS = OPEN_REFRESH_READ_ALLOWANCE_MS + OPEN_REFRESH_LAST_START_MS + PROVIDER_UNIT_MS + MARKET_TX + OPEN_REFRESH_READ_ALLOWANCE_MS;
 /**
  * What one price request costs a budgeted run besides the pacing: the provider's answer (about
  * 0.1 to 0.5 s measured from the development host) and storing it. A deliberately loose 1.25 s.

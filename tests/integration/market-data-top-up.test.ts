@@ -5,14 +5,16 @@
  * gap, the per-listing fetch, the FX fill, and the valuation rebuild after are exercised together.
  * All tickers, prices, and dates are synthetic.
  */
-import { MarketDataFetchOutcome, MarketLinkStatus, PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
+import { MarketDataFetchOutcome, MarketLinkStatus, Prisma, PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { addDays, eachDay, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import { loadLedgerInstrumentIds, loadListingChoices } from "@/lib/ledger/loader";
+import { timeBudget } from "@/lib/market-data/budget";
 import { RateLimiter } from "@/lib/market-data/http";
 import { mayHavePendingInstruments, refreshOnOpen } from "@/lib/market-data/jobs";
+import { fetchListingsNow } from "@/lib/market-data/refresh";
 import type { FxProvider, MarketDataProviders } from "@/lib/market-data/providers/types";
 import { createYahooProvider } from "@/lib/market-data/providers/yahoo";
 import { openRefreshScope, topUpListings, TOP_UP_MIN_GAP_MS } from "@/lib/market-data/top-up";
@@ -45,6 +47,9 @@ function weekdays(from: LocalDate, to: LocalDate): LocalDate[] {
 }
 const seconds = (iso: string) => Math.floor(Date.parse(iso) / 1_000);
 
+/** A held answer: computed when its request arrives, returned only when the test releases it. */
+type Hold = { arrived: Promise<void>; release: () => void };
+
 type Series = { closes: Map<LocalDate, string>; splits: Array<{ exDate: LocalDate; numerator: string; denominator: string }>; currency: string };
 
 /** A synthetic exchange in Yahoo's shapes, answering at the test's clock. */
@@ -54,7 +59,29 @@ class SyntheticExchange {
   /** Symbols the spark answer leaves out (the chart still knows them). */
   readonly sparkOmits = new Set<string>();
   sparkStatus: number | null = null;
+  /** Answers without `currentTradingPeriod` (the session's end unknown), spark and chart alike. */
+  noTradingPeriod = false;
   clock = at("2026-12-03T17:00:00Z");
+  private readonly holds = new Map<"spark" | "chart", { arrive: () => void; released: Promise<void> }>();
+
+  /** Holds the next spark or chart answer, built from the series as they are when its request arrives. */
+  hold(kind: "spark" | "chart"): Hold {
+    let arrive!: () => void;
+    let release!: () => void;
+    const arrived = new Promise<void>((resolve) => (arrive = resolve));
+    const released = new Promise<void>((resolve) => (release = resolve));
+    this.holds.set(kind, { arrive, released });
+    return { arrived, release };
+  }
+
+  private async held(kind: "spark" | "chart", response: Response): Promise<Response> {
+    const hold = this.holds.get(kind);
+    if (!hold) return response;
+    this.holds.delete(kind);
+    hold.arrive();
+    await hold.released;
+    return response;
+  }
 
   set(symbol: string, closes: Record<LocalDate, string>, options: Partial<Omit<Series, "closes">> = {}) {
     this.series.set(symbol, { closes: new Map(Object.entries(closes)), splits: options.splits ?? [], currency: options.currency ?? "GBP" });
@@ -88,7 +115,7 @@ class SyntheticExchange {
       instrumentType: "EQUITY",
       exchangeTimezoneName: "Europe/London",
       priceHint: 2,
-      currentTradingPeriod: { regular: { start: session.start, end: session.end, timezone: "GMT", gmtoffset: 0 } },
+      ...(this.noTradingPeriod ? {} : { currentTradingPeriod: { regular: { start: session.start, end: session.end, timezone: "GMT", gmtoffset: 0 } } }),
       ...(last ? { regularMarketPrice: Number(last), regularMarketTime: Math.min(seconds(this.clock.toISOString()), session.end) } : {})
     };
     const result: Record<string, unknown> = { meta, timestamp: shown.map((day) => seconds(`${day}T${OPEN}Z`)), indicators: { quote: [{ close: adjusted }] } };
@@ -107,7 +134,7 @@ class SyntheticExchange {
       const days = weekdays(addDays(this.today(), -7), this.today()).slice(-5);
       const symbols = (url.searchParams.get("symbols") ?? "").split(",");
       const result = symbols.filter((symbol) => this.series.has(symbol) && !this.sparkOmits.has(symbol)).map((symbol) => ({ symbol, response: [this.result(symbol, days, false)] }));
-      return new Response(JSON.stringify({ spark: { result, error: null } }), { status: 200 });
+      return this.held("spark", new Response(JSON.stringify({ spark: { result, error: null } }), { status: 200 }));
     }
     const symbol = decodeURIComponent(url.pathname.split("/").pop() ?? "");
     if (!url.pathname.startsWith("/v8/finance/chart/") || !this.series.has(symbol)) {
@@ -115,7 +142,7 @@ class SyntheticExchange {
     }
     const from = new Date(Number(url.searchParams.get("period1")) * 1_000).toISOString().slice(0, 10);
     const to = new Date(Number(url.searchParams.get("period2")) * 1_000).toISOString().slice(0, 10);
-    return new Response(JSON.stringify({ chart: { result: [this.result(symbol, [...eachDay(from, to)], true)], error: null } }), { status: 200 });
+    return this.held("chart", new Response(JSON.stringify({ chart: { result: [this.result(symbol, [...eachDay(from, to)], true)], error: null } }), { status: 200 }));
   }) as typeof fetch;
 
   sparkCalls() {
@@ -194,6 +221,8 @@ async function closesOf(id: string) {
 
 async function resetAll() {
   await prisma.user.deleteMany();
+  // Its own broker only: other suites read the catalogue's slugs as they left them.
+  await prisma.institution.deleteMany({ where: { slug: "top-up-broker" } });
   await prisma.instrument.deleteMany();
   await resetReferenceData(prisma);
 }
@@ -234,7 +263,8 @@ describe.sequential("the page-open top-up", () => {
     for (const [date, row] of before) expect(after.get(date)).toEqual(row);
     const listing = await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } });
     expect(fromDbDate(listing.historyTo!)).toBe(THURSDAY);
-    expect(listing.lastChangedAt).toEqual(now);
+    // Stamped with the database's time of the write: later than the version it read.
+    expect(listing.lastChangedAt.getTime()).toBeGreaterThan(at("2026-12-03T05:00:00Z").getTime());
     expect(listing.lastTopUpAt).toEqual(now);
     // The cron's own fetch time is left alone, so tomorrow's full per-listing fetch still runs.
     expect(listing.lastFetchedAt).toEqual(at("2026-12-03T05:00:00Z"));
@@ -392,10 +422,177 @@ describe.sequential("the page-open top-up", () => {
   });
 });
 
+describe.sequential("what the review found (WP30)", () => {
+  const changedAt = async (id: string) => (await prisma.marketSymbol.findUniqueOrThrow({ where: { id } })).lastChangedAt;
+
+  it("stores no bar of an unfinished session through the fallback when the answer names no trading period", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    exchange.noTradingPeriod = true;
+    // Thursday 15:00 in London: Thursday's bar is the session in progress.
+    exchange.clock = at("2026-12-03T15:00:00Z");
+    const open = await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    expect(open.fallbacks).toEqual([{ symbol: "SYNA.L", reason: "session_unknown" }]);
+    expect(exchange.chartCalls("SYNA.L")).toHaveLength(1);
+    expect(open.fallbackRun).toMatchObject({ listingsFetched: 1, rowsWritten: 0, fullRefetches: [] });
+    expect((await closesOf(a.id)).has(THURSDAY)).toBe(false);
+    expect(fromDbDate((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } })).historyTo!)).toBe(STORED_TO);
+
+    // Twenty minutes after Thursday has ended in London, it is finished whatever the session's hours.
+    exchange.clock = at("2026-12-04T00:19:59Z");
+    await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    expect((await closesOf(a.id)).has(THURSDAY)).toBe(false);
+    exchange.clock = at("2026-12-04T00:20:00Z");
+    await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    expect((await closesOf(a.id)).get(THURSDAY)?.close).toBe(D(history()[THURSDAY]).toString());
+  });
+
+  it("a full fetch whose request started before a top-up published is discarded, and the newer close stays", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    const hold = exchange.hold("chart");
+    const full = fetchListingsNow({ prisma, providers: providers(), now: exchange.clock, ids: [a.id], transactions: { timeout: 30_000, maxWait: 5_000 } });
+    await hold.arrived;
+    // While its answer is on the way, the provider revises Thursday and a top-up publishes it.
+    exchange.set("SYNA.L", { ...history(), [THURSDAY]: "10.6" });
+    const top = await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    expect(top).toMatchObject({ appended: 1, fallbacks: [] });
+    const published = await changedAt(a.id);
+    hold.release();
+    const run = await full;
+    expect(run).toMatchObject({ superseded: ["SYNA.L"], rowsWritten: 0, changedMarketSymbolIds: [] });
+    const closes = await closesOf(a.id);
+    const spark = await prisma.marketDataFetch.findFirstOrThrow({ where: { requestKey: { startsWith: "spark " } } });
+    expect(closes.get(THURSDAY)).toEqual({ close: D("10.6").toString(), fetchId: spark.id });
+    // The version never goes back: the discarded answer wrote nothing to the listing.
+    expect(await changedAt(a.id)).toEqual(published);
+    const audit = await prisma.marketDataFetch.findFirstOrThrow({ where: { marketSymbolId: a.id, startedAt: { gte: at("2026-12-02T00:00:00Z") } } });
+    expect(audit).toMatchObject({ rowsWritten: 0, report: { action: "superseded: another writer published since this request started" } });
+    // It stays due: the next full fetch finds Thursday as the top-up stored it.
+    expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } })).lastFetchedAt).toEqual(at("2026-12-03T05:00:00Z"));
+  });
+
+  it("a top-up whose request started before a full fetch published is discarded, and the newer close stays", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    const hold = exchange.hold("spark");
+    const top = topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    await hold.arrived;
+    exchange.set("SYNA.L", { ...history(), [THURSDAY]: "10.6" });
+    const run = await fetchListingsNow({ prisma, providers: providers(), now: exchange.clock, ids: [a.id] });
+    expect(run).toMatchObject({ superseded: [], rowsWritten: 1 });
+    const published = await changedAt(a.id);
+    hold.release();
+    const report = await top;
+    expect(report).toMatchObject({ appended: 0, rowsWritten: 0, changedMarketSymbolIds: [] });
+    const spark = await prisma.marketDataFetch.findFirstOrThrow({ where: { requestKey: { startsWith: "spark " } } });
+    expect(spark).toMatchObject({ rowsWritten: 0, report: { outcomes: { "SYNA.L": "superseded" } } });
+    const closes = await closesOf(a.id);
+    expect(closes.get(THURSDAY)?.close).toBe(D("10.6").toString());
+    expect(closes.get(THURSDAY)?.fetchId).not.toBe(spark.id);
+    expect(await changedAt(a.id)).toEqual(published);
+  });
+
+  it("a revision published between the top-up's read of the stored closes and its lock supersedes the answer", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    // Just after the top-up reads the stored closes its decision compares, a full fetch publishes a
+    // revised Wednesday. The listing's history still ends on Wednesday: only the version moved.
+    let revised = false;
+    const revisedMeanwhile = new Proxy(prisma, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (key !== "marketPrice") return typeof value === "function" ? (value as (...rest: unknown[]) => unknown).bind(target) : value;
+        return new Proxy(value as object, {
+          get(model, method) {
+            const fn = Reflect.get(model, method) as unknown;
+            if (method !== "findMany" || typeof fn !== "function") return typeof fn === "function" ? (fn as (...rest: unknown[]) => unknown).bind(model) : fn;
+            return async (...args: unknown[]) => {
+              const rows = await (fn as (...rest: unknown[]) => Promise<unknown>).apply(model, args);
+              if (!revised) {
+                revised = true;
+                exchange.set("SYNA.L", { ...history(STORED_TO), [STORED_TO]: "10.9" });
+                const run = await fetchListingsNow({ prisma, providers: providers(), now: exchange.clock, ids: [a.id] });
+                expect(run).toMatchObject({ fullRefetches: ["SYNA.L"], superseded: [] });
+              }
+              return rows;
+            };
+          }
+        });
+      }
+    });
+    const report = await topUpListings({ prisma: revisedMeanwhile, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], gapMs: 0, fx: false });
+    expect(revised).toBe(true);
+    expect(report).toMatchObject({ appended: 0, rowsWritten: 0, fallbacks: [] });
+    const spark = await prisma.marketDataFetch.findFirstOrThrow({ where: { requestKey: { startsWith: "spark " } } });
+    expect(spark.report).toMatchObject({ outcomes: { "SYNA.L": "superseded" } });
+    // Thursday was not appended onto a Wednesday the answer no longer agrees with.
+    const closes = await closesOf(a.id);
+    expect(closes.get(STORED_TO)?.close).toBe(D("10.9").toString());
+    expect(closes.has(THURSDAY)).toBe(false);
+  });
+
+  it("the claim skips a listing another writer holds instead of waiting for it", async () => {
+    const a = await storedListing("SYNA.L");
+    const b = await storedListing("SYNB.L");
+    exchange.set("SYNA.L", history());
+    exchange.set("SYNB.L", history());
+    let held!: () => void;
+    let finish!: () => void;
+    const holding = new Promise<void>((resolve) => (held = resolve));
+    const done = new Promise<void>((resolve) => (finish = resolve));
+    // Another writer's transaction holds A's row (as a fetch's publication does).
+    const writer = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw(Prisma.sql`SELECT id FROM "MarketSymbol" WHERE id = ${a.id} FOR UPDATE`);
+        held();
+        await done;
+      },
+      { timeout: 60_000, maxWait: 5_000 }
+    );
+    await holding;
+    const started = Date.now();
+    const report = await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id, b.id], gapMs: 0, fx: false });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(report).toMatchObject({ claimed: 1, appended: 1 });
+    expect(exchange.sparkCalls()).toEqual([`${BASE}/v7/finance/spark?symbols=SYNB.L&range=5d&interval=1d`]);
+    finish();
+    await writer;
+    // A was left as the other writer leaves it: unclaimed, due at the next open.
+    expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } })).lastTopUpAt).toBeNull();
+  });
+
+  it("starts no request when the claim used up the budget, and gives the claims back", async () => {
+    const a = await storedListing("SYNA.L");
+    const b = await storedListing("SYNB.L");
+    exchange.set("SYNA.L", history());
+    exchange.set("SYNB.L", history());
+    let clockMs = 0;
+    const budget = timeBudget(20_000, { reserveMs: 4_000, now: () => clockMs });
+    // The claim statement takes two minutes (a slow pool, a slow database).
+    const slowClaims = new Proxy(prisma, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (key !== "$queryRaw" || typeof value !== "function") return typeof value === "function" ? (value as (...rest: unknown[]) => unknown).bind(target) : value;
+        return async (...args: unknown[]) => {
+          const result = await (value as (...rest: unknown[]) => Promise<unknown>).apply(target, args);
+          if (/SET "lastTopUpAt" = /.test((args[0] as { sql?: string }).sql ?? "")) clockMs += 120_000;
+          return result;
+        };
+      }
+    });
+    const report = await topUpListings({ prisma: slowClaims, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id, b.id], budget });
+    expect(report).toMatchObject({ claimed: 2, requests: 0, appended: 0, budgetExhausted: true, fx: null });
+    expect(exchange.calls).toEqual([]);
+    expect(fxCalls).toBe(0);
+    for (const id of [a.id, b.id]) expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id } })).lastTopUpAt).toBeNull();
+  });
+});
+
 describe.sequential("the refresh a user's page opens", () => {
   it("tops up exactly the user's listings, leaves the valuation stale, and the rebuild prices the new session", async () => {
     const { user, vault } = await createVaultUser(prisma, { email: "top-up-owner@example.test" });
-    const institution = await prisma.institution.upsert({ where: { slug: "trading212" }, create: { slug: "trading212", name: "Trading 212" }, update: {} });
+    const institution = await prisma.institution.upsert({ where: { slug: "top-up-broker" }, create: { slug: "top-up-broker", name: "Top-up Broker" }, update: {} });
     const account = await seedAccount(prisma, vault, { institutionSlug: institution.slug, name: "Synthetic ISA", currency: "GBP", durableKey: "top-up" });
     const held = await storedListing("SYNA.L");
     const chosenFor = await storedListing("SYNB.L");

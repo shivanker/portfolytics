@@ -136,6 +136,38 @@ describe("Yahoo chart adapter", () => {
     expect(late.skipped?.currentSession).toBeNull();
   });
 
+  it("keeps no bar for a session it cannot establish as finished when the answer names no trading period (WP30 review)", async () => {
+    // The same London answer without its trading period: today's 08:00 bar is the session in progress.
+    const noPeriod = JSON.parse(fixture("yahoo/intraday-current-session.json"));
+    delete noPeriod.chart.result[0].meta.currentTradingPeriod;
+    const fetchAt = async (body: unknown, now: string) => {
+      const { yahoo } = provider([{ status: 200, body: JSON.stringify(body) }], new Date(now));
+      const result = await yahoo.fetchDaily("IITU.L", { from: "2026-11-02", to: "2026-11-21" });
+      if (result.kind !== "ok") throw new Error("expected ok");
+      return result;
+    };
+    // With the exchange's zone: kept only once its local date, less the settle time, has passed.
+    for (const [now, last] of [
+      ["2026-11-20T15:00:00Z", "2026-11-19"],
+      ["2026-11-21T00:19:59Z", "2026-11-19"],
+      ["2026-11-21T00:20:00Z", "2026-11-20"]
+    ] as const) {
+      const result = await fetchAt(noPeriod, now);
+      expect([now, result.bars.at(-1)?.date]).toEqual([now, last]);
+      expect(result.skipped?.currentSession).toBe(last === "2026-11-19" ? "2026-11-20" : null);
+    }
+    // With no usable zone either (bars dated in UTC): only once the date has ended in UTC-12.
+    const noZone = JSON.parse(JSON.stringify(noPeriod));
+    delete noZone.chart.result[0].meta.exchangeTimezoneName;
+    for (const [now, last] of [
+      ["2026-11-21T00:30:00Z", "2026-11-19"],
+      ["2026-11-21T12:19:59Z", "2026-11-19"],
+      ["2026-11-21T12:20:00Z", "2026-11-20"]
+    ] as const) {
+      expect([now, (await fetchAt(noZone, now)).bars.at(-1)?.date]).toEqual([now, last]);
+    }
+  });
+
   it("keeps only bars inside the requested range", async () => {
     const { yahoo } = provider([{ status: 200, body: fixture("yahoo/NVDA-2024-06.json") }]);
     const result = await yahoo.fetchDaily("NVDA", { from: "2024-06-05", to: "2024-06-07" });

@@ -295,7 +295,8 @@ describe("market-data refresh", () => {
     expect(listing).toMatchObject({ symbol: "XYZ", quoteCurrency: "USD", providerCurrencyRaw: "USD", status: MarketSymbolStatus.ACTIVE, exchangeTimezone: "America/New_York" });
     expect(fromDbDate(listing.historyFrom!)).toBe("2023-12-04");
     expect(fromDbDate(listing.historyTo!)).toBe("2024-01-10");
-    expect(listing.lastChangedAt.getTime()).toBe(NOW_1.getTime());
+    // A change is stamped with the database's time of the write, never the run's (WP30 review).
+    expect(listing.lastChangedAt.getTime()).toBeGreaterThan(NOW_1.getTime());
 
     const closes = await storedCloses(listing.id);
     expect(closes.get("2024-01-05")?.close).toBe("100");
@@ -341,7 +342,7 @@ describe("market-data refresh", () => {
     for (const [date, row] of before) expect(after.get(date)).toEqual(row);
     const updated = await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listing.id } });
     expect(fromDbDate(updated.historyTo!)).toBe("2024-01-12");
-    expect(updated.lastChangedAt.getTime()).toBe(now2.getTime());
+    expect(updated.lastChangedAt.getTime()).toBeGreaterThan(listing.lastChangedAt.getTime());
     expect(report.changedMarketSymbolIds).toContain(listing.id);
   });
 
@@ -368,7 +369,7 @@ describe("market-data refresh", () => {
     expect(revision?.report).toMatchObject({ overlapMismatchCount: 1, overlapMismatches: [{ date: "2024-01-05", stored: "100", fetched: "103" }] });
     const full = fetches.filter((fetch) => fetch.isFullHistory).at(-1)!;
     expect(full.report).toMatchObject({ fullRefetchReason: { overlapMismatchCount: 1 } });
-    expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listing.id } })).lastChangedAt.getTime()).toBe(now2.getTime());
+    expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listing.id } })).lastChangedAt.getTime()).toBeGreaterThan(listing.lastChangedAt.getTime());
   });
 
   it("refetches the full history when a past split appears", async () => {
@@ -393,12 +394,13 @@ describe("market-data refresh", () => {
     const { context, instrument } = await setupXyz(prices);
     await refreshMarketData({ prisma, providers, now: NOW_1, resolveFor: await factsOf(context) });
     const listingId = (await prisma.instrumentMarketLink.findUniqueOrThrow({ where: { instrumentId: instrument.id } })).marketSymbolId!;
+    const changedAt = (await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listingId } })).lastChangedAt;
     const later = new Date("2024-01-10T23:30:00Z");
     const report = await refreshMarketData({ prisma, providers, now: later });
     expect(report.rowsWritten).toBe(0);
     expect(report.changedMarketSymbolIds).toEqual([]);
     const listing = await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listingId } });
-    expect(listing.lastChangedAt.getTime()).toBe(NOW_1.getTime());
+    expect(listing.lastChangedAt).toEqual(changedAt);
     expect(listing.lastFetchedAt?.getTime()).toBe(later.getTime());
   });
 
@@ -1521,6 +1523,7 @@ describe("currency provenance, manual-link races, and malformed FX answers", () 
     // An admin's statement for a listing whose provider states none is not an inference.
     await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "ADMQ", quoteCurrency: "USD", providerCurrencyRaw: null, currencyInferred: false } });
     const tiq = await listing("TIQ");
+    const tiqChangedAt = tiq.lastChangedAt;
     const closes = await prisma.marketPrice.count({ where: { marketSymbolId: tiq.id } });
 
     // Today's chart still states no currency.
@@ -1534,7 +1537,7 @@ describe("currency provenance, manual-link races, and malformed FX answers", () 
     // Its history is kept, and valuations built on the old unit are stale.
     expect(await prisma.marketPrice.count({ where: { marketSymbolId: tiq.id } })).toBeGreaterThanOrEqual(closes);
     expect(report.changedMarketSymbolIds).toEqual(expect.arrayContaining([tiq.id, (await listing("TIB")).id]));
-    expect((await listing("TIQ")).lastChangedAt.getTime()).toBe(NOW_2.getTime());
+    expect((await listing("TIQ")).lastChangedAt.getTime()).toBeGreaterThan(tiqChangedAt.getTime());
 
     // A provider's answer gives it a currency again.
     prices.set("TIQ", flat("20.1", "2023-12-01", "2024-01-12"), { currency: "USD" });
