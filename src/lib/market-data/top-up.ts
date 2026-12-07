@@ -343,9 +343,12 @@ async function fxDue(prisma: PrismaClient, now: Date, gapMs: number): Promise<bo
  * of its own and only rides beside one that goes out anyway. With more of them than spare places,
  * the requests grow in number, each still around at least one claimable slot (so at most one per
  * claimable slot); what still does not fit waits for a later refresh. No claimable slot, no request.
+ * When they do not all fit, the spare places take them from position `offset` times the number of
+ * spare places (wrapping round), so successive offsets give successive runs of them and none waits
+ * for ever behind the same first ones; when they all fit, or there are none, `offset` changes nothing.
  * Pure; every group holds at most `size` slots.
  */
-export function layoutRequests<T>(claimable: readonly T[], unclaimed: readonly T[], size: number): T[][] {
+export function layoutRequests<T>(claimable: readonly T[], unclaimed: readonly T[], size: number, offset = 0): T[][] {
   if (claimable.length === 0) return [];
   const count = Math.min(claimable.length, Math.ceil((claimable.length + unclaimed.length) / size));
   const groups: T[][] = [];
@@ -355,8 +358,11 @@ export function layoutRequests<T>(claimable: readonly T[], unclaimed: readonly T
     groups.push(claimable.slice(next, next + take));
     next += take;
   }
+  const places = count * size - claimable.length;
+  const start = places < unclaimed.length ? (((offset * places) % unclaimed.length) + unclaimed.length) % unclaimed.length : 0;
+  const rotated = start === 0 ? unclaimed : [...unclaimed.slice(start), ...unclaimed.slice(0, start)];
   let spare = 0;
-  for (const group of groups) while (group.length < size && spare < unclaimed.length) group.push(unclaimed[spare++]);
+  for (const group of groups) while (group.length < size && spare < rotated.length) group.push(rotated[spare++]);
   return groups;
 }
 
@@ -473,7 +479,10 @@ export async function topUpListings(p: {
     ...batchable.map((listing) => ({ kind: "listing" as const, listing }))
   ];
   const rowless: Slot[] = pairs.filter((pair) => !pairRows.has(pair.currency)).map((pair) => ({ kind: "pair" as const, pair }));
-  for (const group of layoutRequests(claimable, rowless, size)) {
+  // Which row-less pairs get the spare places turns from one refresh to the next: the offset is the
+  // refresh's start in units of the gap, so a pair past the first spare places is asked in time.
+  const turn = gapMs > 0 ? Math.floor(now.getTime() / gapMs) : 0;
+  for (const group of layoutRequests(claimable, rowless, size, turn)) {
     if (!hasTimeFor(p.budget)) {
       report.budgetExhausted = true;
       break;
