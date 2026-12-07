@@ -72,7 +72,8 @@ export function GrowthPanel({
   benchmark,
   accountNames,
   error,
-  provisional
+  provisional,
+  benchmarkProvisional
 }: {
   growth: Growth;
   /** The window starts after inception: the reference is opening value + net flows. */
@@ -80,8 +81,14 @@ export function GrowthPanel({
   benchmark: { name: string; symbol: string } | null;
   accountNames: Record<string, string>;
   error: SectionError | null;
-  /** Today's point when it includes live quotes or rates (WP31): drawn hollow, with its readout line. */
+  /** Today's point when the portfolio's figures include live quotes or rates (WP31): drawn hollow, with its readout line. */
   provisional?: { date: string; label: string };
+  /**
+   * Today's point when the benchmark's own point includes its live quote or rates
+   * (`BenchmarkCoverage.live`): it rings and labels the benchmark's return line, whatever the
+   * portfolio's inputs.
+   */
+  benchmarkProvisional?: { date: string; label: string };
 }) {
   const [mode, setMode] = useLocalParam<GrowthMode>("growth", "value", GROWTH_MODES);
   const titleId = useId();
@@ -184,7 +191,10 @@ export function GrowthPanel({
                 ? (d) => [{ key: "gap", label: "Gap", value: formatGbp(d.periodGain as number | null, { decimals: 2, signed: true }) }]
                 : undefined
             }
-            provisional={provisional ? { ...provisional, keys: ["value", "periodGain", "twrReturn", "benchmarkReturn"] } : undefined}
+            provisional={[
+              ...(provisional ? [{ ...provisional, keys: ["value", "periodGain", "twrReturn"] }] : []),
+              ...(benchmarkProvisional ? [{ ...benchmarkProvisional, keys: ["benchmarkReturn"] }] : [])
+            ]}
           />
           <ChartLegend series={series} markers={mode === "return" ? undefined : "Deposits / withdrawals (rail below the chart)"} surface="pine" />
           {mode === "return" && !hasBenchmarkPath && benchmark ? (

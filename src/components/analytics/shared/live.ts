@@ -6,7 +6,7 @@
  * A quote's session may be open ("Live · 15:42") or over with its close not stored yet
  * ("Latest · 16:35"); either way the figure is provisional until the close replaces it.
  */
-import type { LiveMark, LiveQuoteMark, LiveRateMark, LocalDate, ResolvedQuery } from "@/lib/analytics/types";
+import type { BenchmarkCoverage, LiveMark, LiveQuoteMark, LiveRateMark, LocalDate, ResolvedQuery } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import { formatLocalDate } from "@/lib/ui/format";
 
@@ -108,6 +108,18 @@ export function liveOfView(query: Pick<ResolvedQuery, "live" | "run" | "period">
   return live;
 }
 
+/**
+ * The live inputs behind a benchmark's valuation-date point (`BenchmarkCoverage.live`) when the view
+ * ends on the valuation date, else null. A benchmark's point is marked by its own inputs, never by
+ * the portfolio's: a portfolio valued from closes alone can sit beside a benchmark at its live quote.
+ */
+export function benchmarkLiveOfView(coverage: Pick<BenchmarkCoverage, "live"> | null | undefined, query: Pick<ResolvedQuery, "run" | "period">): LiveMark | null {
+  const live = coverage?.live;
+  if (!live || (!live.quote && live.rates.length === 0)) return null;
+  if (!query.run || query.run.valuationDate !== query.period.end) return null;
+  return live;
+}
+
 /** The newest live rate's time, for a scope with live rates only. */
 function newestRateTime(rates: readonly LiveRateMark[]): string | null {
   if (!rates.length) return null;
@@ -136,6 +148,40 @@ export function provisionalLabel(live: LiveMark, subject: "portfolio" | "holding
   return subject === "holding" && live.rates.length === 1
     ? "Live exchange rate; this point can move until tomorrow."
     : "Live exchange rates; this point can move until tomorrow.";
+}
+
+/**
+ * The readout line for a benchmark's provisional point, named: "S&P 500: live quote at 15:40; its
+ * point moves until the close."
+ */
+export function benchmarkProvisionalLabel(live: LiveMark, name: string): string {
+  const quote = live.quote;
+  if (quote) {
+    return quote.sessionOpen
+      ? `${name}: live quote at ${quote.localTime}; its point moves until the close.`
+      : `${name}: latest quote at ${quote.localTime}; its point moves until the close is stored.`;
+  }
+  return `${name}: live exchange rate; its point can move until tomorrow.`;
+}
+
+/**
+ * A chart's provisional entries for its last point, each series group ringed and labelled by its own
+ * live inputs: the portfolio's series (`portfolioKeys`) by the view's mark, the benchmark's
+ * (`benchmarkKeys`) by the benchmark's. Empty when neither is live.
+ */
+export function provisionalEntries(p: {
+  date: LocalDate | null | undefined;
+  portfolio: LiveMark | null;
+  portfolioKeys: readonly string[];
+  benchmark: LiveMark | null;
+  benchmarkKeys: readonly string[];
+  benchmarkName: string;
+}): Array<{ date: LocalDate; label: string; keys: readonly string[] }> {
+  if (!p.date) return [];
+  const entries: Array<{ date: LocalDate; label: string; keys: readonly string[] }> = [];
+  if (p.portfolio) entries.push({ date: p.date, label: provisionalLabel(p.portfolio), keys: p.portfolioKeys });
+  if (p.benchmark) entries.push({ date: p.date, label: benchmarkProvisionalLabel(p.benchmark, p.benchmarkName), keys: p.benchmarkKeys });
+  return entries;
 }
 
 /** The chart's `provisional` prop for a view's last point, or undefined when nothing on it is live. */

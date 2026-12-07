@@ -3,7 +3,7 @@
 import { useId, useMemo } from "react";
 import type { AnalyticsFilters, PerformanceData, SectionError } from "@/lib/analytics/types";
 import { BenchmarkPicker } from "@/components/analytics/shell/BenchmarkPicker";
-import { ChartLegend, TimeSeriesChart, type ChartDatum, type SeriesSpec } from "@/components/analytics/shared/TimeSeriesChart";
+import { ChartLegend, TimeSeriesChart, type ChartDatum, type ProvisionalPoint, type SeriesSpec } from "@/components/analytics/shared/TimeSeriesChart";
 import { ViewFigures, type FigureTableData } from "@/components/analytics/shared/ViewFigures";
 import { EmptyState, SectionErrorState } from "@/components/analytics/shared/states";
 import { coverageMessage, flowsByObservation } from "@/components/analytics/performance/logic";
@@ -34,8 +34,11 @@ export function ShadowChart({
   selectedBenchmark: string | null;
   accountNames: Record<string, string>;
   error: SectionError | null;
-  /** Today's point when it includes live quotes or rates (WP31); the shadow uses its benchmark's own quote. */
-  provisional?: { date: string; label: string };
+  /**
+   * Today's point when it includes live quotes or rates (WP31): the portfolio's line (`actual`) by
+   * the portfolio's live inputs, the shadow's (`shadow`) by its benchmark's own quote and rates.
+   */
+  provisional?: ProvisionalPoint | readonly ProvisionalPoint[];
 }) {
   const titleId = useId();
   const picker = (

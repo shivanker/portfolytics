@@ -4,8 +4,8 @@ import { InspectorButton } from "@/components/analytics/shared/Inspector";
 import { GrowthPanel } from "@/components/analytics/overview/GrowthPanel";
 import { timingSentence } from "@/components/analytics/shared/TimingCallout";
 import { LiveTag } from "@/components/analytics/shared/LiveTag";
-import { liveOfView, provisionalPoint } from "@/components/analytics/shared/live";
-import { displaySign, formatDateRange, formatGbp, formatLocalDate, formatPp, formatPpWords, formatReturn, returnBasis, returnReason } from "@/lib/ui/format";
+import { benchmarkLiveOfView, benchmarkProvisionalLabel, liveOfView, provisionalPoint } from "@/components/analytics/shared/live";
+import { benchmarkShortName, displaySign, formatDateRange, formatGbp, formatLocalDate, formatPp, formatPpWords, formatReturn, returnBasis, returnReason } from "@/lib/ui/format";
 
 type Headline = OverviewData["headline"];
 
@@ -74,6 +74,11 @@ export function OverviewLead({
   // While the view ends today, the return and the growth chart's last point include live prices (WP31).
   const live = liveOfView(data.query);
   const lastPoint = data.growth.points.at(-1);
+  const lastDate = lastPoint?.date === data.query.period.end ? lastPoint.date : null;
+  // The benchmark's line is marked by the benchmark's own live inputs, whatever the portfolio's.
+  const benchmarkLive = benchmarkLiveOfView(h.benchmark?.coverage, data.query);
+  const benchmarkProvisional =
+    benchmarkLive && lastDate && data.query.benchmark ? { date: lastDate, label: benchmarkProvisionalLabel(benchmarkLive, benchmarkShortName(data.query.benchmark.name)) } : undefined;
   return (
     <PineLead
       label="Return and growth"
@@ -105,7 +110,8 @@ export function OverviewLead({
         benchmark={benchmark}
         accountNames={accountNames}
         error={growthError}
-        provisional={provisionalPoint(live, lastPoint?.date === data.query.period.end ? lastPoint.date : null)}
+        provisional={provisionalPoint(live, lastDate)}
+        benchmarkProvisional={benchmarkProvisional}
       />
     </PineLead>
   );
