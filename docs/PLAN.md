@@ -3748,13 +3748,31 @@ earlier shape in places); `src/lib/analytics/types.ts` is unchanged:
   asked on every call. Quotes and rates are stamped with the run's clock (the one the claims
   compare with), not the HTTP layer's start time. Quotes are stored from any top-up answer; pairs
   are asked only with a trigger. The cron writes neither table.
+- **A quote's session** is the one the chart parser holds back as unfinished (WP30's second review
+  round): its period's start is the parser's (`regularPeriodStart`: the stated start, else a day
+  before the end, `ProviderQuote.sessionStart`), the trade must fall from that start to less than a
+  day and the settle time after it (`OTHER_SESSION`), and the session is named by the start's
+  exchange-local date, as the parser names `openSession`. An overnight session therefore keeps its
+  own date, and once its close is stored the quote is not newer than it (`NOT_NEWER`); the plan's
+  "the trade falls on the session end's date" would have named it the next day. The parser is
+  unchanged.
+- **Locks.** An answer's quotes and live rates are written after the transaction's
+  `FOR NO KEY UPDATE` lock on the listings it appends (a quote row references its listing), and
+  unused pair claims are given back with `SKIP LOCKED`, never waiting. The live-rate request is the
+  recent-sessions request itself, so it starts only after the budget check that follows the claims;
+  the refresh route's worst case stays 20 + 16 + 32.5 + 35 + 20 = 123.5 s (`docs/DEPLOYMENT.md`).
 - **Stored prices** are cleaned as closes are (`cleanClose`: seven significant digits, at most
   `max(priceHint + 4, 6)` places, at most 10), rates included.
-- **The benchmark's live point** reads its listing's `MarketQuote` and the `LiveFxRate` rows at
-  request time under the same two rules (`loadBaseCurrencySeries` with `live`), instead of the
-  build's `liveFx` overlay: the build stores no benchmark quote, and a benchmark's currency may be
-  one the build never converted. Between a refresh that moved a rate and the rebuild the page then
-  starts, the benchmark's last point can use a newer rate than the portfolio's.
+- **The benchmark's live point** (revised on the rebase onto WP32 phase 1 and WP30's second review
+  round): it converts at the build's live rates (the summary's `liveFx`, as `loadCashRows` does),
+  never at a newer `LiveFxRate` row, so the benchmark's shadow and the portfolio convert at the
+  same rates; a cross whose leg the build did not convert live (a benchmark in a currency the
+  portfolio has none of) is daily on both legs, as the engine's would be. Its own quote is still
+  read at request time (the build stores none; the benchmark is chosen per request) under the
+  quote rule, and only when it traded no later than the build was stored (`quotedAt <= builtAt`);
+  otherwise the point is the last close, at the build's rates. The trade time is compared, not the
+  fetch time: a refresh stamps `fetchedAt` again on an unchanged quote without making the build
+  stale, so a fetch-time rule would drop the benchmark to its close after almost every refresh.
 - **The fallback chain** builds its anchors with a daily-only FX resolver, so an estimate never
   moves with a live rate.
 - **Issue texts** are shorter than the plan's, within the 200 characters the message test allows,

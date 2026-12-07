@@ -315,7 +315,7 @@ and the FX store (100 s); "resolution's tail" is the check and the two publicati
 | `POST /api/analytics/recompute` | 120 | a forced rebuild | 5.4 s (18,000 trades over ten years, 20 instruments) |
 | `POST /api/transfers` | 120 | one transaction recording the decisions (5 s wait + 30 s) and the rebuild | not measured; at most 100 decisions of each kind |
 | `POST /api/market-data/prepare` | 245 | one 16 s step's last start at 12 s, resolution's tail (170 s), then the 60 s rebuild allowance: 242 s. A step normally ends within its 16 s | not measured separately |
-| `POST /api/market-data/refresh` | 130 | reading the user's instrument ids, listing choices, and the links they name (a 20 s allowance); the 20 s page-open budget's last start at 16 s (no claim waits for a row lock, `SKIP LOCKED`, and the budget is checked after each claim, immediately before each per-listing request, a full refetch included, and inside the FX fill after its planning reads, immediately before its request); then one provider request (32.5 s) and one transaction (5 s wait + 30 s); then the pending-instrument count, which may decrypt the ledger, and the valuation state (a second 20 s allowance): 123.5 s. The pool's wait for plain reads is not counted. It never rebuilds. A refresh normally ends in a second or two | not measured |
+| `POST /api/market-data/refresh` | 130 | reading the body (at most 256 bytes, the trigger), the user's instrument ids, listing choices, and the links they name (a 20 s allowance); the 20 s page-open budget's last start at 16 s (no claim waits for a row lock, `SKIP LOCKED`, listings and WP31's currency pairs alike; the budget is checked after each chunk's claims, immediately before its recent-sessions request, which carries the pairs beside the listings, immediately before each per-listing request, a full refetch included, and inside the FX fill after its planning reads, immediately before its request; the pairs' planning reads come before the first check); then one provider request (32.5 s) and one transaction (5 s wait + 30 s), which also stores that answer's quotes and live rates; then the pending-instrument count, which may decrypt the ledger, and the valuation state, whose fingerprint also digests the quote and live-rate tables (a second 20 s allowance): 20 + 16 + 32.5 + 35 + 20 = 123.5 s, as before WP31 (unused claims of listings and pairs are given back without waiting for a row lock). The pool's wait for plain reads is not counted. It never rebuilds. A refresh normally ends in a second or two | not measured |
 | `GET /api/export` | 300 | streaming for as long as the client downloads | 63 MB in 5.1 s |
 | `GET /api/listings/summary` | 30 | one read of the user's ledger and the listings it names (a 20 s allowance); no provider request | not measured |
 | `POST /api/listings/check` | 195 | the fetch starts within the 30 s listing budget less its 4 s reserve (26 s), then the check (100 s) and the choice transaction (5 s wait + 60 s): 191 s | not measured |
@@ -382,8 +382,9 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   every 5 minutes on page open and every minute on a press of Refresh (by anyone); per-listing
   fallback fetches and FX keep the hour. A rebuild follows a refresh that moved a quote or a
   rate the user's build used, so on a trading day a page open is usually followed by one
-  rebuild. Nothing new in Vercel: no new environment variable, route, cron, or duration; the
-  migration `20261209010000_live_market_data` only creates the two tables. The pair requests are
+  rebuild. Nothing new in Vercel: no new environment variable, route, or cron, and the refresh
+  route's duration is unchanged (its derivation in the durations table counts the pairs and the
+  live rows); the migration `20261209010000_live_market_data` only creates the two tables. The pair requests are
   the part not checked from Vercel's addresses: watch `market_data.open_refresh` for
   `rateLimited` after the first trading day, and its `rateDropWrongCurrencyCount` and
   `quoteDrop…Count` fields.

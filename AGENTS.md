@@ -571,7 +571,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   dropped answer moves only `fetchedAt`, the pair's claim), and `live-gaps.ts` (the triggers
   `open` and `manual` and their gaps, `liveDue`). The top-up (`topUpListings({ trigger })`) asks
   for the pairs of every needed currency beside the listings (pairs first; a pair with no row only
-  beside a request that goes out anyway), stores quotes and rates in the answer's transaction,
+  beside a request that goes out anyway), stores quotes and rates in the answer's transaction
+  after its listing lock (a quote's session is the parser's `regularPeriodStart`, named by its
+  local date),
   keeps WP30's hourly pace for per-listing fallbacks and FX, and `refreshStatus` gives the route's
   `MarketRefreshAnswer` status. The valuation's rules are pure: `src/lib/valuation/live-quote.ts`
   (`decideQuote`, `MARKET_LIVE` on the valuation date) and `src/lib/valuation/live-fx.ts`
@@ -581,7 +583,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   engine records `liveQuotes` and `liveFx` in the summary (format 4) and raises
   `LIVE_DATA_SET_ASIDE` for a held instrument's or a needed currency's value out of its band.
   `src/lib/analytics/services/live.ts` turns the build's lists into the DTO marks (`query.live`,
-  `coverage.live`, holding rows, the holding page); `zonedInstant` and `toLocalTime` are in
+  `coverage.live`, holding rows, the holding page); a benchmark's valuation-date point converts at
+  the build's `liveFx` and takes no quote traded after `builtAt` (`BaseCurrencySeriesLive` in
+  `src/lib/valuation/reference-series.ts`); `zonedInstant` and `toLocalTime` are in
   `src/lib/analytics/dates.ts`.
 - Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
   instrument, which wins over the shared link for that user and never writes it.

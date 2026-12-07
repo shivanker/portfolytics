@@ -1461,9 +1461,14 @@ listing review) reads them, and every earlier day is valued exactly as without t
   counts as changed only a row whose price, currency text, trade time, session date or end, or
   delayed flag moved, never a refetch). A provider quote becomes a row by `quoteRow`, in order:
   a positive, finite price cleaned as closes are (`BAD_PRICE`); a time zone, the answer's or the
-  listing's (`NO_TIME_ZONE`); a named session end (`NO_SESSION`) whose exchange-local date the
-  trade falls on (`OTHER_SESSION`: before today's open the period is today's while the price is
-  the previous session's); a trade no more than 5 minutes after the fetch (`FUTURE_TIME`). It is
+  listing's (`NO_TIME_ZONE`); a named session end (`NO_SESSION`); a trade in that session, at or
+  after the period's start and less than a day and the settle time after it (`OTHER_SESSION`:
+  before today's open the period is today's while the price is the previous session's); a trade
+  no more than 5 minutes after the fetch (`FUTURE_TIME`). The period's start is the one the chart
+  parser holds the session's bar back from (`regularPeriodStart` in `providers/yahoo.ts`: the
+  stated start, else a day before the end; `ProviderQuote.sessionStart`), and the session is named
+  by that start's exchange-local date, as the parser names `openSession`: a session that ends on
+  the next local date keeps its own date, so its stored close later wins over its quote. It is
   `delayed` when fetched before its session's end and 10 minutes or more after its trade.
 - **Live rates** (`LiveFxRate`, `src/lib/market-data/live-fx.ts`): one row per currency, units
   of it per euro, from the pair `EUR<CCY>=X` (`fxPairSymbol`; never EUR or pence), asked beside
@@ -1475,8 +1480,10 @@ listing review) reads them, and every earlier day is valued exactly as without t
   still moves the row's `fetchedAt`, which is the pair's claim (as `lastTopUpAt` is a
   listing's). A pair with no row yet is sent only beside a request that goes out anyway, so a
   pair the provider never answers is not asked on every call.
-- Both are stored in the transaction that records the answer, stamped with the run's clock. The
-  cron writes neither.
+- Both are stored in the transaction that records the answer, after its lock on the appended
+  listings (`FOR NO KEY UPDATE`; a quote's row references its listing, and no insert that
+  references a row is followed by a stronger lock on it), stamped with the run's clock. Unused
+  pair claims are given back without waiting for a row lock. The cron writes neither.
 - **The quote rule** (`decideQuote`, `src/lib/valuation/live-quote.ts`): a listing's quote
   prices an instrument on day D only when D is the valuation date, the listing has a stored close
   on or before D, the quote's session is after that close and on or before D, D minus the
@@ -1507,8 +1514,12 @@ listing review) reads them, and every earlier day is valued exactly as without t
   is base currency per unit of the currency. Request-time conversions on the valuation date use
   the build's live rates (`SimpleFx` with the `liveFx` overlay), so `loadCashRows` ties with the
   engine's cash. The holding page's price series ends with the `MARKET_LIVE` point. A
-  benchmark's series reads its own quote and the live rates at request time under the same two
-  rules (`loadBaseCurrencySeries` with `live`), since the build stores no benchmark quote.
+  benchmark's valuation-date point (`loadBaseCurrencySeries` with `live`,
+  `BaseCurrencySeriesLive`) converts at the build's live rates (its `liveFx`, never a newer
+  `LiveFxRate` row), so the benchmark and the portfolio convert at the same rates, and takes the
+  listing's stored quote under the quote rule only when that quote traded no later than the build
+  was stored (`builtAt`); otherwise its last close. The build stores no benchmark quote (the
+  benchmark is chosen per request), so the quote is read at request time.
 
 ### Listing Choices
 
