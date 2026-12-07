@@ -1063,15 +1063,17 @@ shards, the Postgres suite as three shards, and the Postgres files that time dat
 Measured on GitHub's hosted runners on 2026-12-07. Before the split, the last twenty green
 runs took 111 to 184 s, about 155 s in the middle: two jobs, one after the other inside each
 (`npm ci` 13 s, typecheck 17 s, lint 17 s, unit tests 49 s, build 28 s of which about 18 s was
-the repeated type check; and the Postgres suite 77 s after 37 s of setup). After it, three
-runs of the pull request that made the change took 70 s (nothing kept between runs yet), 106 s
-(the run that first stored `node_modules`, in which two finished jobs were reported complete
-45 s late), and 61 s (everything restored; one job on a runner that took 21 s to install where
-the others took 5 to 10 s). In the last one, a job's steps were: install 5 to 10 s, typecheck
-4 s from kept incremental state (since removed; 20 s cold), lint 15 s, build 15 s, a unit shard 11 to 17 s, a Postgres shard 12 to 20 s, the files that
-run alone 20 s, and `CI passed` 6 s after the slowest job. A run is as slow as its slowest
-runner, so more shards would not make it much faster: the longest single test files
-(`market-data.test.ts` at about 15 s, `statement-upload.test.ts` at about 14 s) and the 15 s of
+the repeated type check; and the Postgres suite 77 s after 37 s of setup). After it, six runs of the pull request that made
+the change took 70, 106, 61, 90, 57, and 78 s. The 57 s run is what a run costs when nothing
+goes wrong: about 8 s to install from the kept `node_modules`, then typecheck 21 s, lint 13 s,
+build 16 s, a unit shard 13 to 19 s, a Postgres shard 14 to 18 s, the files that run alone 20 s,
+and `CI passed` 8 s after the slowest job. The slower runs were slower for reasons outside the
+workflow: in two of them GitHub reported some finished jobs complete 20 to 45 s after their last
+step (never more than 4 s in the runs before the split or in the other four), one waited 24 s
+for runners, and in most a runner or two took twice as long as the rest to install. A run is as
+slow as its slowest job, so twelve jobs meet such a delay more often than two did, and more
+shards would not make a run much faster: the longest single test files (`market-data.test.ts`
+at about 15 s, `statement-upload.test.ts` at about 14 s), the 21 s type check, and the 15 s of
 lint and of build are what is left.
 
 Three audits of the slowest test files found no large duplication between tests, and no test
