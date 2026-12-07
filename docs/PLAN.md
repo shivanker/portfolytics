@@ -3603,6 +3603,775 @@ None blocks the build. One the owner may want to change:
    rates only while a held share's session is open? **Recommended: keep it; it is the simpler rule
    and the value is truthful at the rates of the moment.**
 
+## WP32: an import that carries on without the page (planned 2026-12-07)
+
+After an import's ledger rows are committed, two things remain: finding a market listing for
+each new instrument (the identifier providers' candidates, each candidate's price history, and the
+check of every candidate against the user's own trade prices), and rebuilding the valuation. The
+import form drives both from the browser (`POST /api/market-data/prepare` in a loop of short
+steps), so a user who closes the tab part-way leaves the rest until the next import. WP30 (in
+progress) finishes that work when the user next opens an analytics page and makes the providers'
+pacing much shorter. WP32 is what remains: the part that needs no key should not wait for the user
+at all.
+
+The owner's decision (2026-12-07), which binds this package:
+
+- **Fetching needs no key and may run without the user.** Asking the identifier providers and
+  fetching candidate listings' histories uses only the instrument's shared catalogue identifiers
+  and date ranges. It may run after the import's response, in a later request, or in a scheduled
+  run, with nobody signed in.
+- **Checking and rebuilding need the key, and normally no network.** Comparing stored candidates
+  with the user's trades, publishing the link, and rebuilding run inside the user's next signed-in
+  request and take seconds.
+- **The privacy promise does not change.** No key, wrapped or not, and no fact of a user's ledger
+  is stored for a job, queued, or handed to work that outlives the request. The keyless part reads
+  only what shared tables already record (`InstrumentMarketNeed`, `neededFrom`, the catalogue,
+  `FxCurrencyNeed`).
+- **The user can leave the page** once the rows are committed. The form says so and still shows
+  progress to a user who stays.
+
+WP32 builds on WP30's merged code (its pacing, its on-open preparation through the prepare route,
+and the hook that drives it). Where WP30's names differ from those used here, the builder follows
+WP30's.
+
+### Is it worth building after WP30?
+
+**What WP32 adds beyond WP30.** WP30 already finishes an interrupted import when the user next
+opens an analytics page: the page shows the stored figures, in which the new instruments are valued
+from trade prices, runs the prepare steps in the background, and refreshes when they are done.
+WP30's pacing measured about 0.08 s per unpaced single-listing request from the development host,
+so an instrument's search, mapping, and five candidate fetches take about a second. The
+background work on the first visit after an import is therefore about one second per new
+instrument plus a rebuild of a few seconds: about 15 s for 10 new instruments, about a minute for
+50. With WP32 the candidates are already fetched, so that visit's work is the offline check (well
+under a second per instrument: re-reading five stored answers and comparing trades) and the
+rebuild: about 5 s for 10 instruments, about 15 s for 50. The user who stays on the form gains
+little beyond an earlier commit answer (the commit no longer waits for the 10 s backfill).
+
+The gain is larger in three situations: a large first import (hundreds of instruments); providers
+that are slow, failing, or throttling at the moment the user returns (the work was done earlier,
+by the import's own request or the cron); and providers that throttle Vercel's shared addresses,
+which no deployment has measured yet (`docs/DEPLOYMENT.md` section 13, fact 4). If WP30's short
+pacing cannot hold from Vercel and requests must stay 1.5 s apart, an instrument takes about 10 s,
+and WP32 saves about 10 s per new instrument on the return visit.
+
+**What it costs.** A migration with two shared tables, a split of `resolution.ts` (the most
+reviewed and most intricate module, about 1,500 lines) into a fetching part and a checking part, a
+replay of stored provider answers, claims so two passes do not fetch the same instrument, work
+after the response with its own duration arithmetic, and a parity suite proving that the split
+decides exactly as the one-pass resolution does. Roughly a day of one strong builder and a review
+round, and from then on a second state ("fetched, not checked") that every later change to
+resolution must respect.
+
+**Recommendation: build it in two phases.** Phase 1 is small and worth doing at once: the commit
+answers without the in-request backfill, the form tells the user they can leave (true with WP30,
+since the next visit finishes the work), and the Instrument prices page starts the same
+preparation as WP30's analytics pages. Phase 2 is the keyless split below. Build it when, after
+WP30 is deployed, the on-open preparation for the owner's typical import measures above about 15 s
+from Vercel, or the providers throttle Vercel's addresses. The plan for phase 2 is complete either
+way, so it can be built without a further design round.
+
+### Decisions
+
+1. **Where the keyless work runs: `after()` in the commit request, the daily cron as the backstop,
+   and the user's own requests as the fallback.** The commit route registers the keyless pass with
+   `after()` from `next/server`; it runs after the response, within the same invocation's
+   `maxDuration` (300 s), under a budget clamped to the time left. The daily cron runs the same
+   pass with the budget the listing refresh leaves. Any signed-in request that prepares market
+   data (the import form's loop, WP30's on-open preparation, the Instrument prices page) checks
+   what is ready and runs the pass itself for instruments still without candidates. The work is
+   idempotent and resumable (an instrument whose set was not written stays due), so a lost
+   `after()` costs only time: the next request or the next cron run does the rest. It adds no
+   dependency, no cost beyond the function time the commit already has, and one failure mode (the
+   function stopped at its limit or the instance gone), which leaves state no worse than a tab
+   closed today.
+   - Rejected: **Vercel Queues** (public beta; a new dependency and a consumer route; its push
+     consumer is bound by the same 300 s; the message would carry nothing but "go", so it adds only
+     delivery retries that the resumable pass does not need, and local development and tests need
+     an emulation of it).
+   - Rejected: **Vercel Workflows** (durable steps for work that is already idempotent and
+     resumable; a new SDK and build integration and an event budget, each step still limited to
+     300 s).
+   - Rejected: **the daily cron alone** (a user who leaves waits up to a day; WP30's next visit is
+     sooner).
+   - Rejected: **Vercel Schedules** every 15 minutes (beta; `docs/DEPLOYMENT.md` "The daily cron").
+     A possible later backstop, not needed with `after()` and WP30.
+   - Rejected by the owner: a background job holding the key for a few minutes.
+2. **"Fetched, not checked" is its own shared table, and a candidate's history is the provider's
+   stored answer.** `InstrumentCandidateSet` holds, per instrument, the identifiers the pass asked
+   about, which providers answered, the candidates in the order `candidateSymbols` gave them, and
+   for each one the `MarketDataFetch` row holding the chart answer. The check re-parses that
+   retained answer (`responseGzip`, kept 90 days) with the instant it was first parsed, so it sees
+   exactly the closes and session ranges a live fetch would have given. Nothing else reads the
+   table: valuation, planning, the review, and `linkIsDue` never do, so a set cannot be taken for
+   a link. `CandidateFetchClaim` marks an instrument a pass is working on, so the commit's
+   `after()` and a staying user's prepare loop do not ask the providers twice.
+   - Rejected: storing candidates' closes in `MarketPrice` (session lows and highs are not stored,
+     so the check would be stricter than resolution's and the two paths would disagree; and five
+     listing rows per instrument that nothing refreshes).
+   - Rejected: a status such as "candidates ready" on `InstrumentMarketLink` (every reader of the
+     link would have to learn it, and publication's first claim of a missing link depends on
+     there being no row).
+   - Rejected: a read-through cache over the fetch audit with no table (implicit state; OpenFIGI's
+     batched answer cannot be found per identifier; nothing records which instruments are done,
+     so a pass could not tell what is left).
+3. **The check is resolution's own decision code, run on stored answers.** The keyed check
+   evaluates each stored candidate with the same function a live fetch uses (`evaluateFetched`),
+   chooses with `chooseCandidate`, and keeps or publishes with the same rules, transaction, locks,
+   and revision guard. It makes no chart request. It makes the run's one FX request only when a
+   conversion it needs has no stored rate and the caller may make requests (every keyed caller
+   today may; see "The check").
+4. **One resolution path.** `resolveInstrumentLinks` keeps its signature and callers (the prepare
+   route, the command line's `resolve`, the suggest route, WP29's suggestions) and becomes: for
+   each due instrument, use its usable stored set, else discover one now with the same function
+   the keyless pass uses, then decide. The keyless pass and the one-pass caller share discovery
+   (`discoverCandidates`), evaluation (`evaluateFetched`), the decision (`decideLink`), and
+   publication (`publishDecision`); no decision rule exists twice. Listing checks, choices, and
+   lookups (WP28) and the manual link keep `evaluateCandidate`, which becomes `fetchCandidate`
+   then `evaluateFetched`.
+5. **Nothing of the request reaches the keyless pass, not even which instruments were imported.**
+   The pass chooses its instruments from shared rows (a recorded need with no link, or a link that
+   is due), which the commit's own transaction has just written. `after()` is registered from a
+   module-level helper whose callback closes over nothing of the route handler (so no closure
+   keeps the vault context alive), and it is registered on every commit while market data is
+   enabled, so not even "this user has instruments pending" decides whether it runs.
+
+### Phase 1: the commit answers sooner, and the user may leave
+
+Small, independent of phase 2, and built first.
+
+- **Commit route.** `rebuildAfterLedgerChange(prisma, vault, { backfill: false, countPending:
+  true })`: no market-data request in the commit. `countPending` loads the user's instrument facts
+  and counts `pendingInstruments` (the resolver's own rule, no provider request). The command-line
+  import (`statement-cli.ts`) keeps its `backfill` option.
+- **Answer.** `afterCommit.marketData` becomes `{ status: "ON_NEXT_VISIT" | "NOTHING_TO_DO" |
+  "DISABLED"; instrumentsPending: number } | { status: "FAILED" }` (phase 2 adds `"SCHEDULED"`;
+  the type below has both).
+- **Form.** When `instrumentsPending > 0`, under the commit message: "Your rows are saved. You can
+  leave this page: market prices for 12 new instruments are found the next time you open
+  Portfolytics, or now if you stay." The prepare loop runs as today. It is bounded by time (five
+  minutes) instead of thirty calls, and waits `retryAfterMs` between calls when the answer gives
+  one (phase 2).
+- **Instrument prices page.** When `counts.pending > 0`, the page starts WP30's on-open
+  preparation (the same hook, the same per-tab throttle) and reloads its rows when it is done.
+- **Post-import summary.** When the loop ended with instruments still pending (time bound, rate
+  limit, a failed call), the pending sentence adds "They are matched the next time you open
+  Portfolytics."
+- **Durations.** The commit's worst case before the answer becomes every ledger attempt, the facts
+  read, and the rebuild (`LEDGER_WORST_MS + FACTS_READ_ALLOWANCE_MS + REBUILD_ALLOWANCE_MS` =
+  140 + 20 + 60 = 220 s of the route's 300 s). The note that every attempt and the backfill's tail
+  together (376 s) do not fit goes away.
+- **Tests.** Route test: the commit calls the rebuild without backfill and answers the pending
+  count and status; with market data off, `DISABLED`. Component tests: the leave sentence (shown
+  with pending instruments, hidden with none and with market data off), the time-bounded loop,
+  the summary's added sentence, the Instrument prices page starting preparation only with pending
+  rows. `platform-config.test.ts` takes the new commit sum. The log canary is unchanged (same
+  routes).
+
+### Phase 2 schema (one migration, `20261208010000_candidate_sets`)
+
+```prisma
+/// WP32: candidate listings found for an instrument from its shared catalogue identifiers, fetched
+/// and not yet checked against anyone's trades (src/lib/market-data/candidate-sets.ts). No user id,
+/// day-granular. Read only by the check (resolution.ts); valuation, planning, and the review never
+/// read it, so it is never taken for a link.
+model InstrumentCandidateSet {
+  instrumentId  String     @id
+  /// The ISIN and FIGI the pass asked about (column or canonical alias, `withCanonicalIdentifiers`).
+  isin          String?
+  figi          String?
+  /// The instrument's recorded need the pass fetched from (less the 30-day lead): 1 January of a year.
+  neededFrom    DateTime   @db.Date
+  /// The day the pass ran.
+  fetchedOn     DateTime   @db.Date
+  /// Every source answered, every candidate was fetched or answered for good, and the budget did not cut it short.
+  complete      Boolean
+  /// { openfigi: "answered" | "failed" | "not_asked", search: "answered" | "failed" | "not_asked", cutShort: boolean }
+  sources       Json
+  /// StoredCandidate[] in the order `candidateSymbols` gave them.
+  candidates    Json
+  /// `figiHints` of OpenFIGI's answer, shape-checked (name included); null without an answer.
+  providerHints Json?
+  instrument    Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+}
+
+/// WP32: a candidate pass is working on this instrument, so another pass does not ask the providers
+/// again. No user id. Renewed before each provider request, deleted when the instrument's set is
+/// written or the pass ends; a row whose time has passed counts as absent.
+model CandidateFetchClaim {
+  instrumentId String     @id
+  claimedUntil DateTime
+  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+}
+```
+
+Back-relations: `Instrument.candidateSet InstrumentCandidateSet?`, `Instrument.candidateClaim
+CandidateFetchClaim?`. The migration only creates the two tables; the running build never reads
+them, so it is safe to run before the new code goes live. After a rollback of the code the rows are
+ignored and the one-pass resolution runs as before; nothing fails (`docs/DEPLOYMENT.md` section 10
+gets that sentence).
+
+Vault manifest:
+
+| Model | Class |
+|---|---|
+| `InstrumentCandidateSet` | `sharedModel("candidate listings found from an instrument's catalogue identifiers, not yet checked against anyone's trades; day-granular", { instrumentId: "system", isin: "statement", figi: "statement", neededFrom: null, fetchedOn: null, complete: null, sources: "system", candidates: "provider", providerHints: "provider" })` |
+| `CandidateFetchClaim` | `sharedModel("a candidate pass working on an instrument now; deleted when it ends", { instrumentId: "system", claimedUntil: null })` |
+
+`candidates` holds provider-named symbols, fetch ids, ranges derived from the shared need, the
+provider's stated currency, and the provider's error text (as `InstrumentMarketLink.candidates`
+does), never a cross-check figure. A unit test (`candidate-set-readers.test.ts`, like
+`no-module-cache.test.ts`) fails when any module other than `candidate-sets.ts` and
+`resolution.ts` names `instrumentCandidateSet` or `candidateFetchClaim`.
+
+### Phase 2 contracts
+
+**Stored sets and the keyless pass** (`src/lib/market-data/candidate-sets.ts`, new):
+
+```ts
+import type { PrismaClient } from "@prisma/client";
+import type { LocalDate, ProviderHints } from "@/lib/analytics/types";
+import type { TimeBudget } from "@/lib/market-data/budget";
+import type { MarketDataProviders } from "@/lib/market-data/providers/types";
+import type { CandidateMethod } from "@/lib/market-data/resolution";
+import type { Db, OkBars, TransactionLimits } from "@/lib/market-data/store";
+
+/** How long after its fetch a set may be checked: far inside the bodies' retention (`RAW_RETENTION_DAYS`, 90). */
+export const CANDIDATE_SET_FRESH_DAYS = 3;
+/** A claim lasts this long after its last renewal; the pass renews its claims before every provider request. */
+export const CANDIDATE_CLAIM_MS = 60_000;
+/** At most this many instruments in one pass. */
+export const CANDIDATE_PASS_MAX_INSTRUMENTS = 100;
+
+export type CandidateSourceStatus = "answered" | "failed" | "not_asked";
+/** `fetched`: the chart answered with bars (the check replays it); `not_fetched`: the budget stopped the pass before it. */
+export type StoredCandidateOutcome = "fetched" | "not_found" | "error" | "transient" | "not_fetched";
+
+export type StoredCandidate = {
+  /** As requested; a ticker's shape. */
+  symbol: string;
+  /** Never `user_lookup` or `model_suggestion`: a stored set holds only the catalogue's candidates. */
+  method: CandidateMethod;
+  sources: CandidateMethod[];
+  outcome: StoredCandidateOutcome;
+  /** The `MarketDataFetch` row whose retained body the check replays; set exactly when `outcome` is "fetched". */
+  fetchId: string | null;
+  /** The range requested: 30 days before the set's need, to the fetch day. */
+  range: { from: LocalDate; to: LocalDate };
+  /** The chart's stated quote currency (`normalizeQuoteCurrency`); null when it stated none. */
+  providerCurrency: string | null;
+  /** The provider's error text, at most 300 characters, for "error" and "transient"; else null. */
+  detail: string | null;
+};
+
+export type CandidateSet = {
+  instrumentId: string;
+  isin: string | null;
+  figi: string | null;
+  neededFrom: Date;
+  fetchedOn: Date;
+  complete: boolean;
+  sources: { openfigi: CandidateSourceStatus; search: CandidateSourceStatus; cutShort: boolean };
+  candidates: StoredCandidate[];
+  providerHints: ProviderHints | null;
+};
+
+/** Counts only: safe for a log line and a route answer (no symbols, ids, or provider text). */
+export type CandidatePassReport = {
+  status: "COMPLETE" | "PARTIAL" | "NOTHING_TO_DO" | "DISABLED";
+  considered: number;
+  setsWritten: number;
+  setsIncomplete: number;
+  /** Due instruments not started, or cut short after the pass's first. */
+  deferred: number;
+  /** Due instruments another pass held a live claim on. */
+  claimedElsewhere: number;
+  rateLimited: boolean;
+  budgetExhausted: boolean;
+  requests: { yahoo: number; openfigi: number; frankfurter: number };
+  fx: { rowsWritten: number; failed: boolean } | null;
+  listingsBackfilled: number;
+};
+
+export type KeylessDeps = { prisma: PrismaClient; providers?: MarketDataProviders; now?: () => Date; clock?: () => number };
+
+/**
+ * Instruments due for a pass, from shared rows only (see "The keyless pass"), in the pass's order.
+ * `among` narrows them to ids a signed-in request names (its own due instruments); the keyless
+ * callers (`after()`, the cron) never pass it.
+ */
+export function instrumentsDueForCandidates(db: Db, now: Date, options?: { among?: readonly string[]; limit?: number }): Promise<string[]>;
+
+/**
+ * The keyless pass: claims, one batched OpenFIGI request, then per instrument the search and every
+ * candidate's chart, and the instrument's set written in one transaction; then, unless
+ * `fxAndBackfill` is false, the FX fill and the history backfill of linked listings whose stored
+ * history does not reach their need. Reads and writes shared rows only and takes nothing of a user's.
+ */
+export function runCandidatePass(
+  deps: KeylessDeps,
+  options: { budget: TimeBudget; transactions: TransactionLimits; among?: readonly string[]; fxAndBackfill?: boolean }
+): Promise<CandidatePassReport>;
+
+export function loadCandidateSets(db: Db, instrumentIds: readonly string[]): Promise<Map<string, CandidateSet>>;
+
+/**
+ * Whether a set may be checked now for one user's instrument (see "The check"): `current` is the
+ * catalogue's identifiers as the user's facts read them, the user's need (`InstrumentFacts.neededFrom`,
+ * already the earlier of theirs and the recorded one), and the link's retry day when the link is due.
+ */
+export function candidateSetUsable(
+  set: CandidateSet,
+  current: { isin: string | null; figi: string | null; neededFrom: Date; linkRetryDay: Date | null },
+  now: Date
+): boolean;
+
+/** A stored candidate's chart answer, parsed again from its retained body at the instant it was first parsed. Null when the body is gone. No network. */
+export function replayStoredCandidate(db: Db, candidate: StoredCandidate): Promise<OkBars | null>;
+```
+
+**Resolution** (`src/lib/market-data/resolution.ts`):
+
+```ts
+/** A candidate whose chart answer is in hand: fetched now (`fetchCandidate`) or replayed from a stored set. */
+export type FetchedCandidate = {
+  symbol: string;
+  method: CandidateMethod;
+  sources: CandidateMethod[];
+  result: DailyBarsResult;
+  fetchId: string | null;
+  range: { from: LocalDate; to: LocalDate };
+};
+
+/**
+ * `evaluateCandidate`'s checks on an answer in hand: closes in the ledger's range, the currency
+ * (`candidateCurrency`, a database read), and the cross-check with stored FX rates, then this run's
+ * one FX request only when `ctx.providers` is set and a rate is missing.
+ */
+export function evaluateFetched(ctx: ResolutionContext, facts: InstrumentFacts, fetched: FetchedCandidate, options?: { statedCurrency?: string | null }): Promise<CandidateEvaluation>;
+
+/** Unchanged signature: `fetchCandidate`, then `evaluateFetched`. */
+export function evaluateCandidate(ctx: ResolutionContext, facts: InstrumentFacts, symbol: string, method: CandidateMethod, options?: { sources?: CandidateMethod[]; statedCurrency?: string | null }): Promise<CandidateEvaluation>;
+
+/** One instrument's identifier pass and candidate fetches, with no user's facts: the set to store (or keep in memory in a dry run). */
+export function discoverCandidates(
+  ctx: ResolutionContext,
+  instrument: InstrumentFacts["instrument"],
+  neededFrom: Date,
+  figiListings: FigiListing[] | null | undefined,
+  options: { budget?: TimeBudget; renewClaims?: () => Promise<void> }
+): Promise<CandidateSet | "rate_limited">;
+
+// ResolutionContext.providers becomes `MarketDataProviders | null` (null: no provider request at all).
+
+// resolveInstrumentLinks: same parameters, plus
+//   claims?: boolean      // WP32: skip instruments another pass holds a live claim on (prepare passes true)
+//   sets?: Map<string, CandidateSet> // in-memory sets for a dry run; otherwise read from the table
+// LinkResolutionReport gains:
+//   checkedFromSets: number   // decided from a stored set, with no chart request
+//   discovered: number        // sets fetched in this request
+//   claimedElsewhere: number  // left due because another pass held the claim
+```
+
+`decideLink` (the choice, the kept-link rules, the status, and the retry day, taken out of today's
+loop body unchanged) and `publishDecision` (today's keep and publish transactions and the fallback
+after a changed currency, unchanged) are internal to `resolution.ts`.
+
+**After the response** (`src/lib/market-data/after-response.ts`, new):
+
+```ts
+/** The longest keyless pass after a commit's response. */
+export const KEYLESS_AFTER_BUDGET_MS = 120_000;
+/** Time the platform may count before the handler's first line, and the pass's log line after it ends. */
+export const AFTER_RESPONSE_MARGIN_MS = 10_000;
+/** What can follow the pass's last start: one provider request (`providerUnitMs`), one transaction under a request's limits, and the claims' release (5 s). */
+export const KEYLESS_TAIL_MS: number;
+/**
+ * The pass's budget for a route whose handler started at `startedAt` (epoch ms), so that its last
+ * start plus `KEYLESS_TAIL_MS` ends `AFTER_RESPONSE_MARGIN_MS` before `maxDurationS`. Null when
+ * that leaves no time to start a unit (less than the reserve).
+ */
+export function afterResponseBudgetMs(startedAt: number, nowMs: number, maxDurationS: number): number | null;
+/**
+ * Registers `runCandidatePass` to run after this response (`register` defaults to `after` from
+ * next/server; tests inject a collector). Takes no value of the request but its start time; the
+ * callback is built here, at module level, and closes over nothing of the route handler.
+ */
+export function scheduleKeylessPass(options: { startedAt: number; maxDurationS: number; register?: (task: () => Promise<void>) => void }): "SCHEDULED" | "NO_TIME" | "DISABLED";
+```
+
+`providerUnitMs(policy)` moves from `platform-config.test.ts` into `src/lib/market-data/http.ts`, so
+the code and the test compute one provider request's worst case the same way.
+
+**Answers:**
+
+```ts
+// src/lib/valuation/jobs.ts
+export type LedgerChangeOutcome = {
+  /** null when the caller asked neither for a backfill nor for the pending count. */
+  marketData:
+    | MarketDataRunSummary // the command line's backfill
+    | { status: "SCHEDULED" | "ON_NEXT_VISIT" | "NOTHING_TO_DO" | "DISABLED"; instrumentsPending: number }
+    | { status: "FAILED" }
+    | null;
+  valuation: { status: RebuildStatus; runId?: string } | { status: "FAILED" };
+};
+// The commit route sets SCHEDULED when `scheduleKeylessPass` answered SCHEDULED and instruments
+// are pending, ON_NEXT_VISIT when it answered NO_TIME (phase 1: always, with instruments pending).
+
+// src/lib/market-data/jobs.ts
+export type PrepareProgress = {
+  status: "WORKING" | "DONE" | "DISABLED";
+  instrumentsPending: number;
+  /** Of those, held by another pass's live claim: being fetched now. */
+  instrumentsFetching: number;
+  listingsPending: number;
+  fxPending: boolean;
+  /** Set when only claimed work is left: the client waits this long before calling again. */
+  retryAfterMs: number | null;
+  /** Instruments this call decided from stored sets, with no chart request. */
+  checkedFromSets: number;
+  run: MarketDataRunSummary | null;
+};
+```
+
+### The keyless pass
+
+**Which instruments.** `instrumentsDueForCandidates` takes an instrument when all of these hold,
+reading shared rows only:
+
+1. Some ledger needs it: an `InstrumentMarketNeed` row or a link `neededFrom`.
+2. Its link is missing, or due by `dueForResolution`, with `identifiersFromAliases` computed from
+   the catalogue's canonical aliases (`canonicalIdentifiers`). `MANUAL` and `NO_MARKET_DATA` links
+   never are.
+3. It has no current set. A set is not current when its ISIN or FIGI differs from the catalogue's
+   now, its need is later than the recorded need (`instrumentNeeds`), it is incomplete and was
+   fetched before today (an incomplete comparison is retried the next day, as today), or the link
+   is due and its retry day is after the set's fetch day (the set is what an earlier decision
+   used). A set does not stop being current only because it is old: an instrument whose importer
+   never returns is fetched once, not every few days.
+4. No live claim.
+
+Order: instruments with no link first (new imports), then newest catalogue row first
+(`Instrument.createdAt`, a day), then id; at most `CANDIDATE_PASS_MAX_INSTRUMENTS`.
+
+**Per pass.** Claim the chosen instruments (`INSERT … ON CONFLICT DO UPDATE … WHERE claimedUntil <
+now() RETURNING`; the instruments not returned count as `claimedElsewhere`), make the one batched
+OpenFIGI request for those with a FIGI or ISIN, then per instrument: the search (when the ISIN's
+check digit agrees), `candidateSymbols` from the catalogue row and the two answers, and each
+candidate's chart over `candidateRange` of the recorded need (30 days before it, to today), each
+recorded in `MarketDataFetch` as today (`purpose: "resolution"`). Each provider request is a unit:
+it starts only while the budget admits it, and the claims are renewed just before it. Every
+candidate is fetched, even ones a user with no priced trade would not need (the check applies
+today's early stop; see below). The instrument's set is written in one transaction under
+`REQUEST_TRANSACTION_OPTIONS`, and its claim is deleted in the same transaction.
+
+**Budget, the first instrument, and rate limits.** An instrument whose candidates were not all
+fetched is written only when it was the pass's first (`complete: false`, `cutShort: true`, the
+unfetched candidates `not_fetched`), so repeated passes always move on; a later one is left with no
+set and stays due, as the one-pass rule does today. A 429 stops the pass: nothing is written for the
+instrument being worked on, and every claim is released. A provider error is recorded in the set
+(`sources.openfigi` or `sources.search` `failed`, or the candidate's `transient` or `error`) and
+makes the set incomplete.
+
+**FX and listing histories.** After the instruments, `refreshFx` runs when the budget admits it;
+`neededFxCurrencies` adds the provider-stated currencies of current sets' fetched candidates, so a
+candidate quoted in a currency no ledger moves cash in has its rates before anyone checks it (the
+cron then keeps those few currencies current too). Then
+the history backfill of linked listings that do not reach their need (`planListings` with
+`newOnly`), as the commit's backfill did. All of it is shared.
+
+**The parse instant.** The Yahoo adapter parses a chart with the instant the answer finished
+(`raw.startedAt + raw.durationMs`) instead of a fresh clock reading, so the parse is a function of
+what `MarketDataFetch` records (`startedAt`, `durationMs`, the body) and `replayStoredCandidate`
+gives the same bars, closes, ranges, and splits. A set's check therefore sees what a live fetch at
+that moment saw, including the settled-close rule (`SESSION_SETTLE_MS`).
+
+**Callers.**
+
+| Caller | Budget | Transactions | Instruments |
+|---|---|---|---|
+| Commit route, after its response | `afterResponseBudgetMs`, at most 120 s | request limits | the shared due set |
+| Cron, after the listing refresh | what is left of the 210 s | request limits for set writes; the refresh keeps its own | the shared due set |
+| Prepare step and `resolveInstrumentLinks` (inline) | the caller's (16 s for prepare) | the caller's | the user's due instruments with no usable set and no live claim |
+| `scripts/market-data.ts resolve` | none | `TRANSACTION_OPTIONS` | the named user's, as today |
+
+The inline caller first lowers the instrument's recorded need to the user's (`lowerInstrumentNeed`,
+which publication already does today) and then fetches from the recorded need, so a stored set's
+need is always one the shared tables record.
+
+### The check
+
+**When a set is usable** (`candidateSetUsable`): its ISIN and FIGI are the ones the user's facts
+read (which are the catalogue's at that read), its need is no later than the user's need, it was
+fetched within `CANDIDATE_SET_FRESH_DAYS` (three days: a trade after the set's last close plus the
+cross-check's four-day carry is not compared), and, when the link is due for a retry day, it was
+fetched on or after that day. A usable set whose replay finds a body gone (it cannot happen inside
+three days of a 90-day retention; a test pins the margin) treats that candidate as `transient`.
+
+**Who checks.** Every signed-in caller of `resolveInstrumentLinks`: the prepare step (the import
+form's loop, WP30's on-open preparation, the Instrument prices page), the suggest route, and the
+command line. The commit route does not check: at commit time the new instruments have no sets yet,
+and the form's first prepare call follows at once.
+
+**One instrument.** In the order of the set's candidates: a `fetched` candidate is replayed and
+evaluated with `evaluateFetched` against this user's facts; `not_found`, `error`, and `transient`
+give the records and failures a live fetch gives (`transient` makes the comparison incomplete); a
+`not_fetched` candidate ends the list as a budget cut does (`cutShort`). A failed OpenFIGI or search
+answer makes the comparison incomplete, as today. Today's early stop holds: with no priced trade,
+the first unverified candidate from a trusted source is taken and later candidates are not
+evaluated, so the stored records and the retry day are the ones the one-pass run writes. Then
+`decideLink` and `publishDecision`, unchanged: the choice (`chooseCandidate`, the own listing, the
+near-tie margin, the own listing in the trades' currency), the kept-link rules, the status and
+retry days, publication only over the revision the facts were read with and while the catalogue's
+identifiers are the facts', the listing's currency re-check, the lock order (instrument, link,
+listing), the need lowered whether or not it publishes, and the provider hints and name from the
+set's `providerHints`.
+
+**FX.** The cross-check reads stored rates first. When a conversion has none, a caller with
+providers (all of today's) makes the run's one FX request, as today; the reasons and retry days are
+today's (`fxSkipReasons`). After a keyless pass has filled FX this does not happen, except for a
+trade priced in a currency no ledger's cash moves in and no candidate is quoted in (Trading 212's
+`priceCurrency`), which the shared needs do not record. No caller resolves with no providers
+(`ctx.providers` null); if one is added, such a conversion gets the new reason `not_stored`
+(retried the next day).
+
+**Another user decided first.** Links are shared. If another user's check published a decision
+after this user's facts were read, this user's publication is skipped (`publication: "skipped"`,
+the revision guard). If it happened before, the link is no longer due and this user's request
+checks nothing for it; their valuation still runs their own cross-check against the shared link
+(`applyUserPriceChecks`), and a listing choice of theirs (WP28) overrides the link for them alone.
+Nothing about listing choices changes.
+
+**Model suggestions (WP29).** Unchanged: with `suggest`, an instrument where no candidate passed
+asks the source while the budget admits it and fetches the suggested listings in that request (the
+suggest route and the command line are requests that may make provider requests). Suggestions are
+never stored in a set.
+
+**Budget.** Deciding from a set makes no chart request, so it needs no first-instrument rule; the
+prepare step's budget still bounds it: no instrument's check starts once the budget is spent, so a
+step that has fifty ready sets checks as many as fit and answers WORKING.
+
+### Routes and the cron
+
+- **`POST /api/imports/[id]/commit`.** Records `startedAt` on its first line; commits; rebuilds
+  with `{ backfill: false, countPending: true }`; calls `scheduleKeylessPass({ startedAt,
+  maxDurationS: maxDuration })` whenever market data is enabled; answers. The answer is the batch
+  outcome plus `afterCommit` (above). `maxDuration` stays 300.
+- **`POST /api/market-data/prepare`.** One step: `resolveInstrumentLinks` over the user's due
+  instruments with `claims: true` and the step's 16 s budget (ready sets first, then inline
+  discovery of unclaimed ones), then, when no instrument is left to resolve, the listing backfills
+  and FX fill as today; the rebuild when nothing is left. It answers WORKING with `retryAfterMs:
+  2_000` when the only instruments left are claimed by another pass, so a staying form waits for
+  the commit's `after()` instead of fetching the same instruments. `maxDuration` becomes 280 (see
+  "Durations").
+- **`GET /api/cron/market-data`.** Prune, the listing refresh (stalest first, as today), then
+  `runCandidatePass` with the budget left, then one more FX fill only when the pass made a currency
+  unfilled. Counts only in the answer (`candidates: CandidatePassReport` without `requests`).
+- **`scripts/market-data.ts`.** `resolve` runs through `resolveInstrumentLinks` as today; its table
+  gains a FROM SET column (decided from a stored set or fetched now). `status` lists how many
+  instruments have a current set and how many a live claim. A new `candidates` command runs
+  `runCandidatePass` once from the host (no `--user`, no unlock).
+- **Listing check, choice, lookup, suggest, manual link.** No change in behaviour or duration.
+
+### The import form and the post-import summary
+
+- **At commit.** The commit message, then, with `instrumentsPending > 0` and status `SCHEDULED`:
+  "Your rows are saved. You can leave this page: market prices for 12 new instruments are being
+  found on our side, and your figures will include them the next time you open Portfolytics." With
+  `ON_NEXT_VISIT`, phase 1's sentence. With none pending, or market data off, no sentence.
+- **Staying.** The prepare loop as in phase 1, with progress "Finding market prices: 7 of 12
+  instruments matched…" from `instrumentsPending` and the count at commit; while
+  `instrumentsFetching > 0`, "…the rest are being fetched". Then `PostImportListings` as today.
+- **Leaving and returning.** Nothing on leaving. On return, WP30's on-open preparation (or the
+  Instrument prices page's) calls prepare, whose first step decides from the sets the commit's
+  `after()` or the cron stored, rebuilds, and refreshes the page. Until then the review shows those
+  instruments as `PENDING` ("still being matched"): an unchecked set is not a listing.
+- **`PostImportListings`** is unchanged apart from phase 1's sentence for instruments still
+  pending when the loop ended.
+
+### Durations
+
+`platform-config.test.ts` gains, with today's `PROVIDER_UNIT_MS` (now `providerUnitMs` from
+`http.ts`), `MARKET_TX` (5 + 30 s), `RESOLUTION_TAIL_MS` (170 s), and `REBUILD_ALLOWANCE_MS`:
+
+- **Commit, before the answer:** `LEDGER_WORST_MS + FACTS_READ_ALLOWANCE_MS + REBUILD_ALLOWANCE_MS`
+  = 140 + 20 + 60 = 220 s ≤ 300 s.
+- **Commit, after the answer:** `afterResponseBudgetMs` puts the pass's last start no later than
+  `startedAt + 300 s − AFTER_RESPONSE_MARGIN_MS − KEYLESS_TAIL_MS`, where `KEYLESS_TAIL_MS =
+  PROVIDER_UNIT_MS + MARKET_TX + 5_000` = 72.5 s. A test runs it for handlers that took 0, 20,
+  100, 200, and 290 s and asserts that the last start plus the tail plus the margin is at most
+  300 s, that the budget is at most 120 s, and that it is null when less than the reserve would be
+  left. A typical commit (about 20 s) leaves the whole 120 s.
+- **Prepare:** the step's last provider request starts by 12 s; if it is a candidate chart, the set
+  write follows, then that instrument's check with today's tail (the FX request, its store, the
+  publication, its fallback): `PREPARE_LAST_START_MS + RESOLUTION_TAIL_MS + MARKET_TX +
+  REBUILD_ALLOWANCE_MS` = 12 + 170 + 35 + 60 = 277 s, so `maxDuration` 280 (from 245). A step
+  normally ends within its 16 s.
+- **Cron:** `CRON_BUDGET_MS + PROVIDER_UNIT_MS + MARKET_TX` = 210 + 32.5 + 35 = 277.5 s ≤ 300 s:
+  the candidate pass's set write runs under a request's limits, so the cron's sum now counts the
+  transaction after its last request when that request was a candidate's. (A listing store after
+  the last request still keeps `TRANSACTION_OPTIONS`; that gap is today's and is recorded.)
+- **Unchanged:** check, choice, lookup, suggest, summary, rollback, discard, preview, recompute,
+  transfers, export.
+- **A new check:** "one pass after a commit has time for many instruments at the providers' pace":
+  at WP30's measured pace, `(KEYLESS_AFTER_BUDGET_MS − BUDGET_RESERVE_MS) / instrumentPassMs ≥ 50`,
+  where `instrumentPassMs` is `(MAX_CANDIDATES + 1)` requests at WP30's minimum interval plus a
+  second for OpenFIGI and the set write.
+
+`docs/DEPLOYMENT.md` "Function durations" gets the three rows and a paragraph: work after a
+response counts toward the same `maxDuration`, is lost when the function stops, and resumes on the
+next trigger.
+
+### Privacy
+
+- **What leaves the host is unchanged in kind:** Yahoo's search (an ISIN whose check digit
+  agrees), OpenFIGI's mapping (a FIGI or an ISIN), Yahoo's chart (a ticker and a range from the
+  recorded need less 30 days to today), and Frankfurter (currency codes and a range from the
+  earliest need less 30 days). No new provider, no new parameter. What changes is when: the
+  requests for a new instrument may run just after the import's response, in the cron, or for a
+  due instrument whose holder is not signed in.
+- **Nothing of a user's is stored for the keyless part.** The pass's inputs are the catalogue, the
+  recorded needs, the links, and `FxCurrencyNeed`, all written today. It receives no argument from
+  the request but the request's start time, and the callback cannot reach the vault context (built
+  at module level). Its outputs are provider answers and fetch ids. The one fact the design could
+  have wanted, a trade's quoted price currency for the FX fill, is not recorded: that conversion
+  keeps the in-request FX request it has today.
+- **The check stores what resolution stores today**: the outcome on the shared link, never a
+  figure.
+- **Rule 6** of the privacy model ("Background jobs (cron) have no user key") is widened to work
+  after a response: it reads and writes shared reference data only, takes no value from the
+  request it follows, and is registered from code that cannot reach the request's vault context.
+- **Residual leak, added to "Known residual leaks":** "**Unchecked candidates.**
+  `InstrumentCandidateSet` says, by day, that an instrument some ledger needs was looked up without
+  anyone's trades, which listings the providers named for it, and whether every provider answered.
+  A set with no link says that someone imported the instrument and has not opened the app since
+  (or their check could not publish); a need with no link already says the first part, and the
+  fetch audit's exact times already time the lookup. `CandidateFetchClaim` exists only while a pass
+  runs; its exact expiry times the pass as the fetch audit does. Neither has a user id or a
+  figure." The "Catalogue timing" paragraph gains: the pass that follows an import's response
+  fetches that import's new instruments within seconds of it, as the commit's backfill does today.
+
+### Tests
+
+- **The parity suite** (unit, `resolution-split.test.ts`): every scenario of today's resolution
+  tests (each `chooseCandidate` case, the own listing and near ties, the own listing in the trades'
+  currency, the kept-link rules, OpenFIGI and search failures, transient and not-found fetches,
+  each FX skip reason, the early stop with no priced trade, the first-instrument rule, the budget
+  cut, suggestions over a usable and an unusable link) run twice, once one-pass (no stored set)
+  and once as `runCandidatePass` then `resolveInstrumentLinks` reading the stored sets with a
+  provider that fails on any chart request, and the reports must be equal except `requests`,
+  `checkedFromSets`, and `discovered`. This is the test that keeps the two phases one rule.
+- **Unit:** replay equals the live parse for recorded answers (a settled null close filled from the
+  quote, a current session dropped, splits); `instrumentsDueForCandidates` (no link, due link,
+  changed identifiers, lowered need, incomplete from yesterday, retry day after the set, an old
+  set with no link not refetched, live and expired claims, the order); `candidateSetUsable` (each
+  rule); `afterResponseBudgetMs` (above); `CANDIDATE_SET_FRESH_DAYS` far inside
+  `RAW_RETENTION_DAYS`; the reader scan; a static scan that `after-response.ts` and
+  `candidate-sets.ts` import nothing from `src/lib/vault/`, `src/lib/ledger/`, or
+  `src/lib/security/`.
+- **Route:** the commit registers the pass on every commit with market data on and answers
+  SCHEDULED, ON_NEXT_VISIT (no time left), NOTHING_TO_DO, or DISABLED; the registered callback runs
+  with no request context; prepare answers `retryAfterMs` when only claimed work is left.
+- **Postgres** (`tests/integration/market-data.test.ts` and a new `candidate-sets.test.ts`): a
+  commit whose collected `after()` callback writes sets through a recording client that fails on
+  any private table, with no link written; the user's next prepare publishes with no chart request
+  and rebuilds once; two users importing one instrument (the first check publishes, the second user
+  checks nothing and is valued with their own cross-check); an identifier learned after the set
+  (unusable, refetched); a need lowered after the set; the claim (prepare waits while the commit's
+  pass holds it, fetches inline once it expires); the first instrument cut short is written
+  incomplete and a later one is not; a 429 writes nothing for the instrument; the cron runs the pass
+  after its refresh and touches shared tables only; candidates' currencies are filled before the
+  check; a dry run stores no set.
+- **Guardrails:** the manifest test covers both models; the at-rest test with market data runs the
+  pass and the check and searches shared tables (sets included) for trade dates, margins around
+  them, ratios, and anchor counts; the privacy test asserts that every request the pass makes
+  carries only an identifier, a ticker, currency codes, or a range starting at a recorded need less
+  30 days; the log canary drives the commit with its collected `after()` callbacks run, and the
+  prepare route in the waiting state, and finds no canary and no user id in the pass's log line.
+- **Component:** the commit's SCHEDULED sentence, the progress text while instruments are being
+  fetched, the wait between calls.
+
+### Documentation
+
+`docs/ARCHITECTURE.md`: "Inline Jobs And The Cron Route" (work after the commit's response, the
+cron's candidate pass, prepare's new first step), "Market Data" (resolution in two phases, stored
+sets, the replay, claims, the parity rule; "Resolution runs in a user's request with that user's
+trades" becomes "the check runs in a user's request; the fetch may run without one"), "Ingestion
+Flow" ("the commit route then also backfills market data" becomes the after-response pass).
+`docs/PRIVACY_MODEL.md`: the shared data list (the two models), rule 6, the new residual leak, the
+"Catalogue timing" sentence, the guardrail list. `docs/DEPLOYMENT.md`: durations, the cron
+paragraph ("Instruments new to a user are not left to the cron" is rewritten), section 10's
+rollback sentence. `AGENTS.md`: the code map (`candidate-sets.ts`, `after-response.ts`, the split
+in `resolution.ts`) and the invariant "a market link is decided only in a user's request; candidate
+sets are fetched without one and are never read as a link". This file's status table.
+
+### Known limits
+
+- Work after a response is lost when the function stops or its instance goes away; whatever did not
+  finish stays due for the next request or the cron. Nothing reports the loss beyond the pass's
+  missing log line.
+- Two passes can fetch one instrument twice when a claim expires while its pass still runs (a
+  provider request longer than 60 s between renewals).
+- A pass fetches every candidate, also for an instrument no holder has a priced trade for: up to
+  four requests per instrument that today's early stop saves.
+- The cron spends what its budget leaves on every due instrument, including weekly retries no
+  holder is waiting for, so the providers see more requests than today (all shared, and bounded by
+  the budget and `CANDIDATE_PASS_MAX_INSTRUMENTS`).
+- A set is checkable for three days; a user who returns later gets the inline fetch of today's
+  one-pass resolution in their request.
+- Sets are never deleted, only replaced by a later pass; an instrument whose importer never returns
+  keeps its first set.
+- A trade priced in a currency the shared needs do not record still needs the in-request FX request,
+  so its check is not network-free.
+- The prepare route's worst case grows to 277 s on paper; a step normally ends within 16 s.
+- Phase 1's "found the next time you open Portfolytics" depends on WP30's on-open preparation; if
+  WP30 has not landed, phase 1 waits for it.
+
+### Builder packages
+
+**Phase 1:** one builder, from WP30's merged commit. Edits the commit route, `src/lib/valuation/
+jobs.ts`, `src/components/ImportForm.tsx`, `src/components/listings/{PostImportListings.tsx,
+review-model.ts,InstrumentReview.tsx}`, their tests, `src/app/api/imports/import-routes.test.ts`,
+`platform-config.test.ts`, `docs/ARCHITECTURE.md`, `docs/DEPLOYMENT.md`, this file's status table.
+A few hours.
+
+**Phase 2:** one builder for the backend, because the split of `resolution.ts` is one coupled
+change whose parity must be shown as a whole. In order, each a green commit:
+
+1. The refactor with no behaviour change: `evaluateFetched`, `discoverCandidates`, `decideLink`,
+   `publishDecision` taken out of today's code; every existing resolution test passes unchanged
+   (the WP3 rule: refactor first, then change).
+2. Schema, migration, manifest, `candidate-sets.ts`, the parse instant, replay, the parity suite.
+3. `runCandidatePass`, claims, `after-response.ts`, the commit route, prepare, the cron, the CLI,
+   `platform-config.test.ts`.
+4. Postgres, privacy, at-rest, and log-canary tests.
+5. Documentation.
+
+The form's phase-2 text and progress (`ImportForm.tsx` and its tests) can go to a second builder in
+parallel against the `LedgerChangeOutcome` and `PrepareProgress` types above; it is small enough
+that the backend builder may take it last instead. Only one Postgres test database exists, so
+integration runs take `flock /tmp/portfolytics-pg-test.lock`. A separate model reviews the merged
+result before deploy, starting from the parity suite and the claim and after-response code.
+
+### Open questions for the owner
+
+1. Build phase 1 now and phase 2 only after WP30's on-open preparation is measured on the
+   deployment? **Recommended: yes.**
+2. The threshold for phase 2: typical on-open preparation above 15 s from Vercel, or Yahoo
+   throttling Vercel's addresses? **Recommended: yes, either one.**
+3. May the cron spend its leftover budget fetching candidates for every due instrument, weekly
+   retries included, with nobody waiting? **Recommended: yes, after the listing refresh, at most
+   100 instruments a run.**
+4. Accept the claim row's exact expiry time, which times a pass as the fetch audit already does?
+   **Recommended: yes.**
+5. Record trades' quoted price currencies (Trading 212) in `FxCurrencyNeed` so every check can be
+   network-free? **Recommended: no; keep that edge case's in-request FX request and record nothing
+   new.**
+6. Keep Vercel Queues, Workflows, and Schedules out until a measured need? **Recommended: yes.**
+7. Should the Instrument prices page start the preparation on open when rows are pending, as
+   WP30's analytics pages do? **Recommended: yes, in phase 1.**
+
 ## Later: identity questions, saved account profiles, model extraction (sketch)
 
 **Identity questions in the preview.** Today an ambiguous identity (a ticker several instruments
