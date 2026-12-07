@@ -50,8 +50,12 @@ export const LATEST_ZONE = "Etc/GMT+12";
 /**
  * The first date whose bar may still be an unfinished session, for an answer that names no regular
  * session end: the exchange's local date `SESSION_SETTLE_MS` ago, or with no usable exchange zone,
- * that date in `LATEST_ZONE`. A bar on or after it is not kept (`interpretChartResult`).
+ * that date in `LATEST_ZONE`. A bar on or after it is not kept (`interpretChartResult`), nor one
+ * whose own instant is less than `MAX_SESSION_MS` plus the settle time old.
  */
+/** No session is longer than a day: a bar this long (plus the settle time) after its instant is finished. */
+export const MAX_SESSION_MS = 24 * 60 * 60 * 1_000;
+
 export function firstUnsettledDate(exchangeTimezone: string | null, now: Date): LocalDate {
   return toLocalDate(new Date(now.getTime() - SESSION_SETTLE_MS), exchangeTimezone ?? LATEST_ZONE);
 }
@@ -192,6 +196,7 @@ function interpretChartResult(
   const regular = asObject(asObject(meta.currentTradingPeriod)?.regular);
   const endText = asNumberText(regular?.end);
   const regularSessionEnd = endText === null ? null : new Date(Number(endText) * 1_000);
+  const startText = asNumberText(regular?.start);
 
   const parsedMeta: DailyBarsMeta = {
     currencyRaw: shaped(asString(meta.currency), CURRENCY_SHAPE),
@@ -223,6 +228,8 @@ function interpretChartResult(
   let nullCloses = 0;
   let outsideRange = 0;
   const byDate = new Map<LocalDate, DailyBar>();
+  /** Each kept bar's own instant (epoch ms), which says which session it belongs to. */
+  const instantOf = new Map<LocalDate, number>();
   // The newest bar when its close is null: Yahoo publishes a session's close some hours late.
   let pendingClose: { date: LocalDate; index: number } | null = null;
   timestamps.forEach((stamp, index) => {
@@ -255,30 +262,43 @@ function interpretChartResult(
       bar.adjustedHigh = cleanClose(D(highText), places);
     }
     byDate.set(date, bar);
+    instantOf.set(date, Number(asNumberText(stamp)) * 1_000);
   });
 
   // A bar is kept only for a session established as finished and settled, for every caller (the
-  // cron's fetches, resolution, the listing routes, and the top-up):
-  // - with a regular session end in the answer, the session that ends then has no bar until
-  //   `SESSION_SETTLE_MS` after that end (and is named `openSession`);
-  // - with none, a bar is kept only when its date is before `firstUnsettledDate`: the exchange's
-  //   local date `SESSION_SETTLE_MS` ago, or, with no usable exchange zone either (bars are then
-  //   dated in UTC), that date in UTC-12, where every date ends last.
+  // cron's fetches, resolution, the listing routes, and the top-up), decided by the bar's own
+  // instant, never by its date alone (a session can start on one local date and end on the next):
+  // - with a regular trading period in the answer, until `SESSION_SETTLE_MS` after the period's end
+  //   a bar is kept only when its instant is before the period's start (an earlier session); the
+  //   period's session is named `openSession` by its start's local date. A period without a start
+  //   is taken to start `MAX_SESSION_MS` before its end;
+  // - with none, a bar is kept only when its date is before `firstUnsettledDate` (the exchange's
+  //   local date `SESSION_SETTLE_MS` ago, or, with no usable exchange zone either, bars then dated
+  //   in UTC, that date in UTC-12, where every date ends last) and its instant is at least
+  //   `MAX_SESSION_MS` plus `SESSION_SETTLE_MS` old. Such an answer can hold a close back up to a day.
   let currentSession: LocalDate | null = null;
   let filledFromQuote: LocalDate | null = null;
   let openSession: LocalDate | null = null;
   if (!regularSessionEnd) {
     const firstUnsettled = firstUnsettledDate(parsedMeta.exchangeTimezone, now);
+    const oldEnough = now.getTime() - MAX_SESSION_MS - SESSION_SETTLE_MS;
     for (const date of [...byDate.keys()].sort()) {
-      if (date < firstUnsettled) continue;
+      const instant = instantOf.get(date);
+      if (date < firstUnsettled && instant !== undefined && Number.isFinite(instant) && instant <= oldEnough) continue;
       byDate.delete(date);
       currentSession = date;
       openSession = date;
     }
   } else if (now.getTime() < regularSessionEnd.getTime() + SESSION_SETTLE_MS) {
-    const sessionDate = toLocalDate(regularSessionEnd, timeZone);
-    openSession = sessionDate;
-    if (byDate.delete(sessionDate)) currentSession = sessionDate;
+    const statedStart = startText === null ? NaN : Number(startText) * 1_000;
+    const periodStart = Number.isFinite(statedStart) && statedStart <= regularSessionEnd.getTime() ? statedStart : regularSessionEnd.getTime() - MAX_SESSION_MS;
+    openSession = toLocalDate(new Date(periodStart), timeZone);
+    for (const date of [...byDate.keys()].sort()) {
+      const instant = instantOf.get(date);
+      if (instant !== undefined && Number.isFinite(instant) && instant < periodStart) continue;
+      byDate.delete(date);
+      currentSession = date;
+    }
   } else if (pendingClose) {
     // The latest regular session has ended and settled, but its daily close is still null.
     // The quote's regular-market price is then that session's last regular price, which is

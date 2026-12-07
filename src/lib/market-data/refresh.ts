@@ -34,6 +34,7 @@ import {
   incrementalFrom,
   lastFullFetchFrom,
   loadStoredCloses,
+  lockForPublication,
   markListingFailure,
   overlapMismatches,
   processDailyBars,
@@ -246,20 +247,27 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
   }
 
   await prisma.$transaction(async (tx) => {
+    // The publication lock comes before the audit row, which references the listing (see `lockForPublication`).
+    const publishable = await lockForPublication(tx, listing.id, version);
     const fetch = await recordFetch(tx, {
       provider: "yahoo",
       marketSymbolId: listing.id,
       requestKey: key,
       raw: result.raw,
       outcome: MarketDataFetchOutcome.OK,
-      isFullHistory: full
+      // A superseded answer is no coverage: `lastFullFetchFrom` and the planner must not count it.
+      isFullHistory: full && publishable
     });
-    const written = await writeListingFetch(tx, { listing, result, processed, range, fetchId: fetch.id, now, isFullHistory: full, version });
-    if (written.superseded) {
+    const written = publishable ? await writeListingFetch(tx, { listing, result, processed, range, fetchId: fetch.id, now, isFullHistory: full, version }) : null;
+    if (!written || written.superseded) {
       // Another writer published this listing's closes after this request started: this answer
-      // may be the older one. Nothing is written and the listing stays due (its fetch time is not set).
+      // may be the older one. Nothing is written and the listing stays due (its fetch time is not
+      // set, and a full fetch is recorded as not full-history, so a backfill stays pending).
       report.superseded.push(listing.symbol);
-      await tx.marketDataFetch.update({ where: { id: fetch.id }, data: { rowsWritten: 0, report: { range, action: "superseded: another writer published since this request started" } } });
+      await tx.marketDataFetch.update({
+        where: { id: fetch.id },
+        data: { rowsWritten: 0, isFullHistory: false, report: { range, requestedFullHistory: full, superseded: true, action: "superseded: another writer published since this request started" } }
+      });
       return;
     }
     const rows = written.inserted + written.changed + written.splitsInserted + written.splitsChanged;

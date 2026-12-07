@@ -7,6 +7,7 @@ import { MarketDataFetchOutcome, type PrismaClient } from "@prisma/client";
 import { addDays, fromDbDate, todayIn, toDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
+import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { majorCurrency } from "@/lib/market-data/currency";
 import { earliestNeededFrom } from "@/lib/market-data/needs";
 import type { FxProvider } from "@/lib/market-data/providers/types";
@@ -38,6 +39,8 @@ export type FxRefreshReport = {
    */
   incomplete: boolean;
   malformedQuotes: string[];
+  /** A budgeted caller's budget was spent after planning: no request was sent (`refreshFx`'s `budget`). */
+  budgetExhausted?: true;
 };
 
 /**
@@ -229,10 +232,18 @@ export async function writeFxRates(
  * which store none of the answer's rates and stay unfilled for the next run), and the run's clock
  * (`checkedAt`).
  */
-export async function refreshFx(prisma: PrismaClient, fx: FxProvider, now: Date, transactions: TransactionLimits = TRANSACTION_OPTIONS): Promise<FxRefreshReport> {
+export async function refreshFx(
+  prisma: PrismaClient,
+  fx: FxProvider,
+  now: Date,
+  transactions: TransactionLimits = TRANSACTION_OPTIONS,
+  /** A budgeted caller's budget, checked again after planning, immediately before the request. */
+  budget?: TimeBudget
+): Promise<FxRefreshReport> {
   const plan = await planFx(prisma, now);
   const report: FxRefreshReport = { currencies: plan.currencies, missing: [], range: null, full: false, rowsWritten: 0, changed: false, rateLimited: false, error: null, incomplete: false, malformedQuotes: [] };
   if (plan.from === null) return report;
+  if (budget && !hasTimeFor(budget)) return { ...report, budgetExhausted: true };
   const { currencies, from, to } = plan;
   report.full = plan.full;
   report.range = { from, to };

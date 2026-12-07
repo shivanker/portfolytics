@@ -42,6 +42,7 @@ import {
   YAHOO,
   fetchOutcome,
   listingCurrencyOrigin,
+  lockForPublication,
   NO_LISTING_CURRENCY,
   processDailyBars,
   recordFetch,
@@ -838,6 +839,9 @@ export async function storeAcceptedListing(
     update: {},
     create: { provider: YAHOO, symbol }
   });
+  // The publication lock comes before the audit row, which references the listing (see
+  // `lockForPublication`); `writeListingFetch` takes it again, a no-op in this transaction.
+  await lockForPublication(tx, listing.id, params.version);
   let fetchId = params.fetchId;
   if (!fetchId) {
     const fetch = await recordFetch(tx, {
@@ -866,11 +870,13 @@ export async function storeAcceptedListing(
     where: { id: fetchId },
     data: {
       marketSymbolId: listing.id,
-      isFullHistory: true,
+      // A superseded answer is no coverage: `lastFullFetchFrom` and the planner must not count it.
+      isFullHistory: !written.superseded,
       rowsWritten: { increment: written.inserted + written.changed + written.splitsInserted + written.splitsChanged },
       report: {
         range: params.range,
         purpose: "resolution",
+        ...(written.superseded ? { superseded: true, action: "superseded: another writer published since this request started" } : {}),
         bars: params.processed.closes.length,
         droppedGlitches: params.processed.dropped,
         skipped: params.result.skipped ?? null,

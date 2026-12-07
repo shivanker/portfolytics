@@ -27,25 +27,19 @@ export const PRICE_REFRESH_THROTTLE_MS = 10 * 60_000;
 /** The tab's `sessionStorage` key holding when its last price refresh started (epoch ms). */
 export const PRICE_REFRESH_STORAGE_KEY = "portfolytics.priceRefreshAt";
 /**
- * How long a page waits for its price refresh's answer before it goes on without it. The refresh's
+ * How long a page shows its price refresh as running before it goes on without it. The refresh's
  * budget is 20 s and one request may still be running after it; a refresh normally answers in a
- * second or two. The server finishes the refresh either way and its closes stay stored.
+ * second or two. The request is not abandoned: when it answers, its answer is applied then.
  */
 export const PRICE_REFRESH_WAIT_MS = 45_000;
 /** At most this many prepare steps run after a page opens with instruments still without a listing. */
 export const PREPARE_ON_OPEN_MAX_STEPS = 4;
 /**
- * And the page waits for them at most this long in all: at the deadline it stops waiting for the
- * step in flight (that step still finishes on the server and its work stays stored) and goes on.
+ * And the page shows them as running at most this long in all: at the deadline it stops showing
+ * the step in flight as running and starts no further step; that step is still followed, and its
+ * answer is applied when it finishes.
  */
 export const PREPARE_ON_OPEN_MAX_MS = 90_000;
-
-/** Aborts a page-side wait after `ms` (the request itself is not taken back from the server). */
-function deadline(ms: number): { signal: AbortSignal; clear: () => void } {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, clear: () => clearTimeout(timer) };
-}
 
 /** Claims a once-per-window slot in the tab's `sessionStorage` (see `claimAutoUpdate`). */
 function claimSlot(key: string, windowMs: number, now: number): boolean {
@@ -158,13 +152,18 @@ type PageOpenFlow = {
    */
   prices: "pending" | "running" | "settled";
   /**
-   * What the refresh left the page owing: `rebuild` when it (or a prepare step that did not build)
-   * says the valuation no longer matches its inputs, so one rebuild runs whatever state the page
-   * opened in (`takeRebuild`); `built` when a prepare step built the valuation, so no automatic
-   * rebuild starts during this mount (the refreshed page brings the build); else `none`.
+   * What the refresh left the page owing, known once its requests have finished (not at a
+   * deadline): `pending` until then, and no automatic rebuild starts; `rebuild` when it (or a
+   * prepare step that did not build) says the valuation no longer matches its inputs, so one
+   * rebuild runs whatever state the page opened in; `built` when a prepare step built the
+   * valuation, so no automatic rebuild starts during this mount (the refreshed page brings the
+   * build); else `none`.
    */
-  afterPrices: "none" | "rebuild" | "built";
-  /** Hands out the one rebuild `afterPrices: "rebuild"` owes: true once per page load, then false. */
+  afterPrices: "pending" | "none" | "rebuild" | "built";
+  /**
+   * Hands out the page load's one automatic rebuild: true once, then false. Kept in the page's
+   * memory, so it holds with browser storage blocked or full; the tab's throttle is a separate record.
+   */
   takeRebuild: () => boolean;
   /** An automatic rebuild started under this flow is running (or its refreshed page is on its way). */
   rebuilding: boolean;
@@ -180,51 +179,38 @@ const OFF: PageOpenFlow = { enabled: false, prices: "settled", afterPrices: "non
  */
 const AutoUpdateContext = createContext<PageOpenFlow>(OFF);
 
-/**
- * Posts the page-open price refresh; null when it fails in any way or does not answer within
- * `PRICE_REFRESH_WAIT_MS` (the stored figures stay).
- */
+/** Posts the page-open price refresh; null when it fails in any way (the stored figures stay). */
 async function requestPriceRefresh(): Promise<PriceRefreshAnswer | null> {
-  const wait = deadline(PRICE_REFRESH_WAIT_MS);
   try {
-    const response = await fetch("/api/market-data/refresh", { method: "POST", cache: "no-store", signal: wait.signal });
+    const response = await fetch("/api/market-data/refresh", { method: "POST", cache: "no-store" });
     if (!response.ok) return null;
     return ((await response.json().catch(() => null)) ?? null) as PriceRefreshAnswer | null;
   } catch {
     return null;
-  } finally {
-    wait.clear();
   }
 }
 
 /**
  * Drives the prepare steps for instruments still without a listing: at most
- * `PREPARE_ON_OPEN_MAX_STEPS`, and waited for at most `PREPARE_ON_OPEN_MAX_MS` in all (a real
- * deadline: the step in flight then is no longer waited for, though it still finishes on the
- * server). Answers whether a step ran (or was started and not waited for) and whether the last one
+ * `PREPARE_ON_OPEN_MAX_STEPS`, none started once `over()` (the page's deadline); the step in
+ * flight then is still followed to its answer. Answers whether a step ran and whether the last one
  * built the valuation (prepare rebuilds once nothing is left).
  */
-async function preparePending(alive: () => boolean): Promise<{ stepped: boolean; built: boolean }> {
-  const wait = deadline(PREPARE_ON_OPEN_MAX_MS);
+async function preparePending(alive: () => boolean, over: () => boolean): Promise<{ stepped: boolean; built: boolean }> {
   let stepped = false;
-  try {
-    for (let step = 0; step < PREPARE_ON_OPEN_MAX_STEPS && !wait.signal.aborted && alive(); step += 1) {
-      let answer: PrepareAnswer | null;
-      try {
-        const response = await fetch("/api/market-data/prepare", { method: "POST", cache: "no-store", signal: wait.signal });
-        if (!response.ok) return { stepped, built: false };
-        answer = ((await response.json().catch(() => null)) ?? null) as PrepareAnswer | null;
-      } catch {
-        // At the deadline the step was started: its work may change the valuation's inputs.
-        return { stepped: stepped || wait.signal.aborted, built: false };
-      }
-      stepped = true;
-      if (answer?.status !== "WORKING") return { stepped, built: answer?.valuation?.status === "BUILT" };
+  for (let step = 0; step < PREPARE_ON_OPEN_MAX_STEPS && !over() && alive(); step += 1) {
+    let answer: PrepareAnswer | null;
+    try {
+      const response = await fetch("/api/market-data/prepare", { method: "POST", cache: "no-store" });
+      if (!response.ok) return { stepped, built: false };
+      answer = ((await response.json().catch(() => null)) ?? null) as PrepareAnswer | null;
+    } catch {
+      return { stepped, built: false };
     }
-    return { stepped, built: false };
-  } finally {
-    wait.clear();
+    stepped = true;
+    if (answer?.status !== "WORKING") return { stepped, built: answer?.valuation?.status === "BUILT" };
   }
+  return { stepped, built: false };
 }
 
 /**
@@ -258,14 +244,34 @@ export function AutoValuationUpdates({ enabled, children }: { enabled: boolean; 
       return;
     }
     setPrices("running");
+    setAfterPrices("pending");
+    // The page shows the refresh as running for at most `PRICE_REFRESH_WAIT_MS`, then the prepare
+    // steps for at most `PREPARE_ON_OPEN_MAX_MS`; a deadline only ends that. The requests are
+    // followed to their answers, which decide what follows (`afterPrices`) when they come.
+    let showing = true;
+    const stopShowing = () => {
+      if (!showing || !alive.current) return;
+      showing = false;
+      setPrices("settled");
+    };
+    const refreshShown = setTimeout(stopShowing, PRICE_REFRESH_WAIT_MS);
     void (async () => {
       const answer = await requestPriceRefresh();
+      clearTimeout(refreshShown);
       let prepared = { stepped: false, built: false };
-      if (alive.current && (answer?.instrumentsPending ?? 0) > 0) prepared = await preparePending(() => alive.current);
+      if (alive.current && (answer?.instrumentsPending ?? 0) > 0) {
+        let over = false;
+        const prepareShown = setTimeout(() => {
+          over = true;
+          stopShowing();
+        }, PREPARE_ON_OPEN_MAX_MS);
+        prepared = await preparePending(() => alive.current, () => over);
+        clearTimeout(prepareShown);
+      }
       if (!alive.current) return;
       if (prepared.built) router.refresh();
       setAfterPrices(prepared.built ? "built" : answer?.valuationStale === true || prepared.stepped ? "rebuild" : "none");
-      setPrices("settled");
+      stopShowing();
     })();
   }, [router]);
 
@@ -422,23 +428,28 @@ export function useValuationUpdate(valuation: Valuation | null, { auto = false }
     [router]
   );
 
-  // Nothing starts while the page's price refresh runs (WP30), nor during a mount whose prepare
-  // step already built the valuation (its refreshed page is on the way). When the refresh says the
-  // valuation no longer matches its inputs, one update runs whether the page opened current, stale,
-  // or not built (never after a failed build, nor while one runs).
+  // Nothing starts while the page's price refresh runs (WP30) or until its requests have
+  // answered, nor during a mount whose prepare step already built the valuation (its refreshed
+  // page is on the way). When the refresh says the valuation no longer matches its inputs, one
+  // update runs whether the page opened current, stale, or not built (never after a failed
+  // build, nor while one runs).
   const owed = flow.afterPrices === "rebuild" && (valuation?.state === "CURRENT" || shouldAutoUpdate(valuation));
-  const eligible = auto && autoEnabled && flow.prices === "settled" && flow.afterPrices !== "built" && (shouldAutoUpdate(valuation) || owed);
+  const eligible =
+    auto && autoEnabled && flow.prices === "settled" && flow.afterPrices !== "pending" && flow.afterPrices !== "built" && (shouldAutoUpdate(valuation) || owed);
   const takeRebuild = flow.takeRebuild;
   useEffect(() => {
     // The first eligible state this mount sees starts one update or is throttled; never again,
-    // so a build that leaves the valuation out of date cannot start a loop. The update a price
-    // refresh owes is handed out once per page load (`takeRebuild`) and is bounded by the
-    // refresh's own throttle, so the tab's update throttle does not hold it off (it is still
-    // recorded, which keeps another consumer on the page from starting a second one).
+    // so a build that leaves the valuation out of date cannot start a loop. The page load's one
+    // automatic update is handed out by `takeRebuild` (page memory, so two consumers start one
+    // even with storage blocked). The update a price refresh owes is bounded by the refresh's own
+    // throttle, so the tab's update throttle does not hold it off; it is still recorded.
     if (!eligible || autoSeen.current) return;
     autoSeen.current = true;
-    const ticket = owed && takeRebuild();
-    if (claimAutoUpdate() || ticket) run(valuation, true);
+    if (owed) {
+      if (!takeRebuild()) return;
+      claimAutoUpdate();
+    } else if (!claimAutoUpdate() || !takeRebuild()) return;
+    run(valuation, true);
   }, [eligible, owed, takeRebuild, run, valuation]);
 
   // A finished update is over once the page shows another valuation (the refresh arrived): the

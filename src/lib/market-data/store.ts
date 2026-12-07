@@ -54,10 +54,16 @@ export async function readListingVersion(db: Db, where: { id: string } | { symbo
  * Locks the listing's row for the rest of the transaction and says whether a writer that read
  * `version` before its request may publish: the listing's `lastChangedAt` is still the one it read,
  * or, when no listing existed then, the listing still holds no closes.
+ *
+ * Take it before anything in the transaction inserts a row that references the listing (a fetch
+ * audit row, a close): such an insert holds the foreign key's `KEY SHARE` lock, and two writers
+ * each holding it while asking for a stronger lock deadlock. The lock is `FOR NO KEY UPDATE` (no
+ * writer changes the listing's key), which still excludes every other publisher and the top-up's
+ * claim (`FOR UPDATE SKIP LOCKED`) but not another transaction's foreign-key check.
  */
 export async function lockForPublication(tx: Db, marketSymbolId: string, version: ListingVersion): Promise<boolean> {
   const rows = await tx.$queryRaw<Array<{ lastChangedAt: Date; historyTo: Date | null }>>(Prisma.sql`
-    SELECT "lastChangedAt", "historyTo" FROM "MarketSymbol" WHERE id = ${marketSymbolId} FOR UPDATE`);
+    SELECT "lastChangedAt", "historyTo" FROM "MarketSymbol" WHERE id = ${marketSymbolId} FOR NO KEY UPDATE`);
   const row = rows[0];
   if (!row) return false;
   if (version === null) return row.historyTo === null;
@@ -393,7 +399,10 @@ export async function markListingFailure(
   });
 }
 
-/** The start of the latest successful full-history fetch for a listing, if recorded. */
+/**
+ * The start of the latest successful full-history fetch for a listing, if recorded. A full fetch
+ * whose answer another writer superseded is recorded as not full-history, so it never counts here.
+ */
 export async function lastFullFetchFrom(db: Db, marketSymbolId: string): Promise<LocalDate | null> {
   const row = await db.marketDataFetch.findFirst({
     where: { marketSymbolId, isFullHistory: true, outcome: MarketDataFetchOutcome.OK },

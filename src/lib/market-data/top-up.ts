@@ -379,7 +379,10 @@ export async function topUpListings(p: {
 
   if (p.fx !== false && !report.rateLimited && (await fxDue(prisma, now, gapMs))) {
     if (!hasTimeFor(p.budget)) report.budgetExhausted = true;
-    else report.fx = await refreshFx(prisma, providers.fx, now, transactions);
+    else {
+      report.fx = await refreshFx(prisma, providers.fx, now, transactions, p.budget);
+      if (report.fx.budgetExhausted) report.budgetExhausted = true;
+    }
   }
   report.changedMarketSymbolIds = [...changed].sort();
   return report;
@@ -436,7 +439,7 @@ async function storeAnswer(
     // this answer may be the older one, so it is left to that writer (`lockForPublication`'s rule).
     const locked = appending.length
       ? await tx.$queryRaw<Array<{ id: string; historyTo: Date | null; providerCurrencyRaw: string | null; exchangeTimezone: string | null; lastChangedAt: Date }>>(Prisma.sql`
-          SELECT id, "historyTo", "providerCurrencyRaw", "exchangeTimezone", "lastChangedAt" FROM "MarketSymbol" WHERE id = ANY(${appending}::text[]) ORDER BY id FOR UPDATE`)
+          SELECT id, "historyTo", "providerCurrencyRaw", "exchangeTimezone", "lastChangedAt" FROM "MarketSymbol" WHERE id = ANY(${appending}::text[]) ORDER BY id FOR NO KEY UPDATE`)
       : [];
     const lockedById = new Map(locked.map((row) => [row.id, row]));
     let rowsWritten = 0;
