@@ -17,6 +17,7 @@ import { isEmptyContext, type AnalyticsContext } from "@/lib/analytics/services/
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
 import { contributionStrings, noReturn, pennies, prefetch, section, ZERO_MONEY } from "@/lib/analytics/services/shared";
 import type { HoldingRow, HoldingsData, LocalDate, ResolvedQuery, SectionError, Sparkline } from "@/lib/analytics/types";
+import { isMarketPriced } from "@/lib/analytics/math/estimates";
 import { D, Decimal } from "@/lib/decimal";
 
 const ZERO = new Decimal(0);
@@ -118,7 +119,7 @@ export async function loadSparklines(ctx: AnalyticsContext, instruments: Map<str
         const snap = [...(snapshots.get(d)?.values() ?? [])].find((s) => s.instrumentId === id && s.price !== null);
         if (!snap) return null;
         currency = currency ?? snap.priceCurrency;
-        if (snap.priceSource !== "MARKET") estimated = true;
+        if (!isMarketPriced(snap.priceSource)) estimated = true;
         return snap.price;
       });
       finish(id, currency, path, estimated);
@@ -199,6 +200,9 @@ async function computeHoldings(ctx: AnalyticsContext, status: HoldingStatus): Pr
         priceCurrency: price?.priceCurrency ?? null,
         priceDate: price?.priceDate ?? null,
         priceSource: isOpen ? closing!.priceSource : f.priceSource,
+        // WP31 package 1 fills these from the stored build's live quotes and rates.
+        liveQuote: null,
+        liveRate: null,
         priceBase: base ? exactString(base, 6) : null,
         value: moneyString(value),
         weight: isOpen ? (total.gt(0) ? statRatio(value, total) : null) : 0,

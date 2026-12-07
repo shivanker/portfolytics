@@ -12,6 +12,7 @@ import { memo } from "@/lib/analytics/services/memo";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import {
   ESTIMATED_PRICE_SOURCES,
+  MARKET_PRICE_SOURCES,
   PRICE_SOURCES,
   VALUATION_ISSUE_KINDS,
   type CoveragePosition,
@@ -44,7 +45,8 @@ const ISSUE_MESSAGES: Record<ValuationIssueKind, string> = {
   UNKNOWN_TRANSACTION: "A transaction of unknown type changed cash; it lands in market gain.",
   VALUE_JUMP: "The value moved more than 50% in a day with no trade, split, or transfer.",
   SHADOW_CLAMPED: "A withdrawal was larger than the shadow portfolio's value.",
-  PRICE_NOT_CHECKED: "Valued from a market listing that has not been checked against your own trade prices."
+  PRICE_NOT_CHECKED: "Valued from a market listing that has not been checked against your own trade prices.",
+  LIVE_DATA_SET_ASIDE: "A live quote or exchange rate was set aside; today's figures use the last close or the daily rate."
 };
 
 const SEVERITY_RANK: Record<ValuationIssueSeverity, number> = { info: 0, warn: 1, error: 2 };
@@ -86,7 +88,8 @@ function emptyCoverage(asOf: LocalDate | null): TrustSummary["coverage"] {
     unpriced: [],
     estimated: [],
     missingFxCurrencies: [],
-    complete: true
+    complete: true,
+    live: null
   };
 }
 
@@ -119,20 +122,23 @@ async function coverage(ctx: AnalyticsContext, asOf: LocalDate | null, missingCa
   const estimatedValue = ESTIMATED_PRICE_SOURCES.reduce((s, src) => s.plus(bySource[src]), ZERO);
   const unpriced = rows.filter((r) => r.priceSource === "UNPRICED");
   const complete = unpriced.length === 0 && missingFx.size === 0;
-  const denominator = bySource.MARKET.plus(estimatedValue);
+  const marketValue = MARKET_PRICE_SOURCES.reduce((s, src) => s.plus(bySource[src]), ZERO);
+  const denominator = marketValue.plus(estimatedValue);
   return {
     asOf,
-    marketShare: complete && rows.length > 0 && denominator.gt(0) ? statRatio(bySource.MARKET, denominator) : null,
+    marketShare: complete && rows.length > 0 && denominator.gt(0) ? statRatio(marketValue, denominator) : null,
     bySource: Object.fromEntries(PRICE_SOURCES.map((s) => [s, moneyString(bySource[s])])) as Record<PriceSource, string>,
     securitiesValue: moneyString(securities),
-    marketValue: moneyString(bySource.MARKET),
+    marketValue: moneyString(marketValue),
     estimatedValue: moneyString(estimatedValue),
     cashValue: moneyString(seriesIndex(series, asOf) >= 0 ? series.cash[seriesIndex(series, asOf)] : ZERO),
     unpricedCount: unpriced.length,
     unpriced: unpriced.map(toPosition),
     estimated: rows.filter((r) => (ESTIMATED_PRICE_SOURCES as readonly string[]).includes(r.priceSource)).map(toPosition).sort((a, b) => new Decimal(b.value).comparedTo(new Decimal(a.value))),
     missingFxCurrencies: [...missingFx].sort(),
-    complete
+    complete,
+    // WP31 package 1 fills this from the stored build's live quotes and rates.
+    live: null
   };
 }
 

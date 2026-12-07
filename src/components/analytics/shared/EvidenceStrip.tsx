@@ -9,6 +9,7 @@ import { formatGbp, formatInstant, formatLocalDate, plural, transfersToReviewTex
 
 export const PRICE_SOURCE_LABELS: Record<PriceSource, string> = {
   MARKET: "Market close",
+  MARKET_LIVE: "Live quote",
   MARKET_STALE: "Stale market close",
   BROKER_SNAPSHOT: "Broker snapshot",
   TRADE_INTERPOLATED: "Interpolated between trades",
@@ -30,7 +31,8 @@ const ISSUE_LABELS: Record<ValuationIssueKind, string> = {
   UNKNOWN_TRANSACTION: "Unrecognised transaction",
   VALUE_JUMP: "Unusual change in value",
   SHADOW_CLAMPED: "Benchmark withdrawal limited to its value",
-  PRICE_NOT_CHECKED: "Market price not checked against your trades"
+  PRICE_NOT_CHECKED: "Market price not checked against your trades",
+  LIVE_DATA_SET_ASIDE: "Live price or rate set aside"
 };
 
 const TONE_CLASS: Record<EvidenceItem["tone"], string> = { gain: "text-gain-ink", loss: "text-loss-ink font-[600]", warn: "text-estimated", neutral: "" };

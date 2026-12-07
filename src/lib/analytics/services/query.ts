@@ -160,7 +160,9 @@ export async function resolveAnalyticsContext(vault: VaultContext, input: Analyt
           valuationDate,
           latestPriceDate: run.latestPriceDate
         }
-      : null
+      : null,
+    // WP31 package 1 fills this from the stored build's live quotes and rates.
+    live: null
   };
 
   return {

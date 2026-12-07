@@ -1,6 +1,7 @@
 import { TransactionType } from "@prisma/client";
 import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
 import { PRICE_SOURCES } from "@/lib/analytics/types";
+import { isMarketPriced } from "@/lib/analytics/math/estimates";
 import { addDays, daysBetween, eachDay } from "@/lib/analytics/dates";
 import { D, Decimal } from "@/lib/decimal";
 import { settledCash, type SettledCash } from "@/lib/ledger/settlement";
@@ -83,6 +84,13 @@ export type PositionDayRow = {
   inKindFlow: Decimal;
 };
 
+/**
+ * A per-price-source record as a build stores it in its stats: `MARKET_LIVE` (WP31) is present
+ * only when it is not zero, so a build with no live quote stores exactly the keys builds stored
+ * before `MARKET_LIVE` existed, and a reader takes a missing `MARKET_LIVE` as zero.
+ */
+export type StoredBySource<T> = Omit<Record<PriceSource, T>, "MARKET_LIVE"> & { MARKET_LIVE?: T };
+
 export type ValuationStats = {
   transactions: number;
   /** Transactions dated after the valuation date, applied on the valuation date. */
@@ -93,7 +101,7 @@ export type ValuationStats = {
   portfolioDayRows: number;
   positionDayRows: number;
   /** Position-days with a non-zero quantity, by price source. */
-  positionDaysBySource: Record<PriceSource, number>;
+  positionDaysBySource: StoredBySource<number>;
   issues: ReturnType<typeof countIssues>;
   splitCheck: { matched: number; missingInLedger: number; missingInMarketData: number };
   /** Instruments in the ledger with no `InstrumentMarketLink` row (WP1 has not resolved them). */
@@ -107,7 +115,7 @@ export type ValuationStats = {
     cashValue: string;
     totalValue: string;
     marketPricedValue: string;
-    valueBySource: Record<PriceSource, string>;
+    valueBySource: StoredBySource<string>;
     openPositions: number;
     unpricedPositions: number;
   } | null;
@@ -220,6 +228,13 @@ function emptyAccountAcc(): AccountDayAcc {
 
 function zeroBySource<T>(value: () => T): Record<PriceSource, T> {
   return Object.fromEntries(PRICE_SOURCES.map((source) => [source, value()])) as Record<PriceSource, T>;
+}
+
+/** `record` with `MARKET_LIVE` left out while it is zero (`StoredBySource`); key order is `PRICE_SOURCES`'. */
+function storedBySource<T>(record: Record<PriceSource, T>, isZero: (value: T) => boolean): StoredBySource<T> {
+  return Object.fromEntries(
+    PRICE_SOURCES.filter((source) => source !== "MARKET_LIVE" || !isZero(record[source])).map((source) => [source, record[source]])
+  ) as StoredBySource<T>;
 }
 
 /**
@@ -627,7 +642,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
           accountPositions.get(track.accountId) ??
           { holdings: ZERO, market: ZERO, realised: ZERO, costBasis: ZERO, fx: ZERO, unpriced: 0 };
         totals.holdings = totals.holdings.plus(valued.value);
-        if (valued.source === "MARKET") totals.market = totals.market.plus(valued.value);
+        if (isMarketPriced(valued.source)) totals.market = totals.market.plus(valued.value);
         totals.realised = totals.realised.plus(pacc.realisedGain);
         totals.costBasis = totals.costBasis.plus(costBasis);
         totals.fx = totals.fx.plus(fxEffect);
@@ -689,7 +704,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
               }
             });
           }
-          if (date === toDate && valued.source === "MARKET" && resolved.priceDate) {
+          if (date === toDate && isMarketPriced(valued.source) && resolved.priceDate) {
             if (!latestPriceDate || resolved.priceDate > latestPriceDate) latestPriceDate = resolved.priceDate;
           }
         }
@@ -782,8 +797,8 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
           totalValue: dayHoldings.plus(dayCash).toFixed(),
           marketPricedValue: dayMarket.toFixed(),
           valueBySource: Object.fromEntries(
-            PRICE_SOURCES.map((source) => [source, valueBySource[source].toFixed()])
-          ) as Record<PriceSource, string>,
+            Object.entries(storedBySource(valueBySource, (value) => value.isZero())).map(([source, value]) => [source, value.toFixed()])
+          ) as StoredBySource<string>,
           openPositions,
           unpricedPositions: dayUnpriced
         };
@@ -1063,7 +1078,7 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
       positions: tracks.size,
       portfolioDayRows: portfolioDays.length,
       positionDayRows: positionDays.length,
-      positionDaysBySource,
+      positionDaysBySource: storedBySource(positionDaysBySource, (count) => count === 0),
       issues: countIssues(issues),
       splitCheck: {
         matched: splitCheck.matched.length,

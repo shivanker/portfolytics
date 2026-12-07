@@ -38,6 +38,8 @@ export type Instant = string;
  * How a valuation price was obtained; every position-day in the valuation snapshot keeps one.
  *
  * - MARKET: a provider close no more than 5 calendar days old on the day.
+ * - MARKET_LIVE: the listing's live quote, on the valuation date only (WP31). Market-priced, not
+ *   an estimate; its price date is the quote's session date.
  * - MARKET_STALE: a provider close carried more than 5 days (suspension, data gap).
  * - BROKER_SNAPSHOT: market value / quantity from a broker position snapshot.
  * - TRADE_INTERPOLATED: log-linear between two ledger trade prices.
@@ -46,6 +48,7 @@ export type Instant = string;
  */
 export const PRICE_SOURCES = [
   "MARKET",
+  "MARKET_LIVE",
   "MARKET_STALE",
   "BROKER_SNAPSHOT",
   "TRADE_INTERPOLATED",
@@ -53,7 +56,9 @@ export const PRICE_SOURCES = [
   "UNPRICED"
 ] as const;
 export type PriceSource = (typeof PRICE_SOURCES)[number];
-/** Sources the design labels "estimated" (everything that is not a fresh market close). */
+/** Sources that count as market-priced (the market-priced share, `PointQuality` "MARKET"). */
+export const MARKET_PRICE_SOURCES = ["MARKET", "MARKET_LIVE"] as const satisfies readonly PriceSource[];
+/** Sources the design labels "estimated" (everything that is not a fresh market close or a live quote, and not UNPRICED). */
 export const ESTIMATED_PRICE_SOURCES = [
   "MARKET_STALE",
   "BROKER_SNAPSHOT",
@@ -63,9 +68,30 @@ export const ESTIMATED_PRICE_SOURCES = [
 
 /** Data quality of one chart point or aggregate. */
 export type PointQuality =
-  | "MARKET" // every security valued from a fresh market close (cash needs no price)
+  | "MARKET" // every security valued from a fresh market close or a live quote (cash needs no price)
   | "ESTIMATED" // at least one security used an estimated price (see ESTIMATED_PRICE_SOURCES)
   | "INCOMPLETE"; // at least one security is UNPRICED or missing FX (valued at 0 and flagged)
+
+/** One live security quote as a page shows it. */
+export type LiveQuoteMark = {
+  quotedAt: Instant;
+  /** `quotedAt` in the valuation time zone: its date and "15:42". */
+  localDate: LocalDate;
+  localTime: string;
+  /** Its session is still open at the time of the request. */
+  sessionOpen: boolean;
+  /** Fetched 10 minutes or more after its trade while its session was open. */
+  delayed: boolean;
+};
+/** One live exchange rate applied on the valuation date: base currency per 1 unit of `currency`. */
+export type LiveRateMark = { currency: string; rate: DecimalString; quotedAt: Instant; localTime: string };
+/** Live inputs behind figures on the valuation date, for a scope. */
+export type LiveMark = {
+  /** The newest of the scope's live quotes (with `sessionOpen` and `delayed` true when any is); null when none. */
+  quote: LiveQuoteMark | null;
+  /** The live rates applied to the scope's holdings and cash; empty when none. */
+  rates: LiveRateMark[];
+};
 
 /** A per-section failure, so one broken section never blanks a page. */
 export type SectionError = {
@@ -134,6 +160,8 @@ export type ResolvedQuery = {
   baseCurrency: string;
   /** null → the "Valuation is being built" state; every computed section is then empty. */
   run: { id: string; builtAt: Instant; valuationDate: LocalDate; latestPriceDate: LocalDate | null } | null;
+  /** Live quotes and rates behind the scope's figures on the valuation date; null when it has none (WP31). */
+  live: LiveMark | null;
 };
 
 export type ReturnStatus =
@@ -267,7 +295,8 @@ export type ValuationIssueKind =
   | "UNKNOWN_TRANSACTION"
   | "VALUE_JUMP"
   | "SHADOW_CLAMPED"
-  | "PRICE_NOT_CHECKED";
+  | "PRICE_NOT_CHECKED"
+  | "LIVE_DATA_SET_ASIDE";
 export const VALUATION_ISSUE_KINDS = [
   "UNRESOLVED_SYMBOL",
   "PRICE_CHECK_FAILED",
@@ -282,7 +311,8 @@ export const VALUATION_ISSUE_KINDS = [
   "UNKNOWN_TRANSACTION",
   "VALUE_JUMP",
   "SHADOW_CLAMPED",
-  "PRICE_NOT_CHECKED"
+  "PRICE_NOT_CHECKED",
+  "LIVE_DATA_SET_ASIDE"
 ] as const satisfies readonly ValuationIssueKind[];
 export type ValuationIssueSeverity = "info" | "warn" | "error";
 
@@ -303,6 +333,10 @@ export type CoveragePosition = {
   priceSource: PriceSource;
   priceDate: LocalDate | null;
   value: DecimalString; // 0 for UNPRICED
+  /** Present when the position is priced from a live quote (`MARKET_LIVE`). */
+  liveQuote?: LiveQuoteMark;
+  /** Present when the position's currency was converted at a live rate. */
+  liveRate?: LiveRateMark;
 };
 
 export type TrustAccountRow = {
@@ -331,7 +365,7 @@ export type TrustSummary = {
     marketShare: number | null;
     bySource: Record<PriceSource, DecimalString>; // sums to securitiesValue
     securitiesValue: DecimalString;
-    marketValue: DecimalString; // bySource.MARKET
+    marketValue: DecimalString; // bySource.MARKET + bySource.MARKET_LIVE (MARKET_PRICE_SOURCES)
     estimatedValue: DecimalString; // sum over ESTIMATED_PRICE_SOURCES
     cashValue: DecimalString;
     unpricedCount: number;
@@ -339,6 +373,8 @@ export type TrustSummary = {
     estimated: CoveragePosition[];
     missingFxCurrencies: string[];
     complete: boolean; // no UNPRICED position and no missing FX on this date
+    /** Live quotes and rates behind this coverage; only when `asOf` is the valuation date, else null. */
+    live: (LiveMark & { positions: CoveragePosition[] }) | null;
   };
   issues: ValuationIssueSummary[];
   reconciliation: { status: ReconciliationState; asOf: Instant | null; mismatches: number };
@@ -770,6 +806,10 @@ export type HoldingRow = {
   priceCurrency: string | null;
   priceDate: LocalDate | null;
   priceSource: PriceSource;
+  /** The live quote behind `price` (`MARKET_LIVE`), else null. */
+  liveQuote: LiveQuoteMark | null;
+  /** The live rate `priceBase` was converted at, else null. */
+  liveRate: LiveRateMark | null;
   priceBase: DecimalString | null; // one unit's price in base currency, for cross-currency sorting
   value: DecimalString;
   weight: number | null; // of total portfolio value incl. cash; 0 when closed
@@ -834,7 +874,8 @@ export type HoldingDetail = {
   };
   accounts: Array<{ id: string; name: string; wrapper: AccountType; isOpen: boolean }>;
   /** Raw quotes in the quote currency for the period. Divide by `splitFactor` for today's
-   *  (period-end) share units; splitFactor = product of later split ratios, 1 after the last. */
+   *  (period-end) share units; splitFactor = product of later split ratios, 1 after the last.
+   *  May end with a `MARKET_LIVE` point on the valuation date. */
   priceSeries: Array<{ date: LocalDate; price: number; source: PriceSource; splitFactor: number }>;
   splits: Array<{ date: LocalDate; ratio: number; source: "ledger" | "market" | "both" }>;
   trades: Array<{
@@ -887,7 +928,14 @@ export type HoldingDetail = {
     capitalDeployed: DecimalString; // in the period
     proceeds: DecimalString; // sales and in-kind transfers out in the period, base
     irr: ReturnFigure; // period-scoped
-    lastPrice: { price: DecimalString; currency: string; date: LocalDate; source: PriceSource } | null;
+    lastPrice: {
+      price: DecimalString;
+      currency: string;
+      date: LocalDate;
+      source: PriceSource;
+      liveQuote?: LiveQuoteMark;
+      liveRate?: LiveRateMark;
+    } | null;
     firstDate: LocalDate; // first acquisition
     lastDate: LocalDate | null; // last disposal when closed
   };

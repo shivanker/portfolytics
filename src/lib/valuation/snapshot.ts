@@ -23,7 +23,7 @@
  */
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { z } from "zod";
-import { zInteger } from "@/lib/zod-compat";
+import { zInteger, zIsoDateTime } from "@/lib/zod-compat";
 import type { LocalDate, PriceSource, ValuationIssueKind, ValuationIssueSeverity } from "@/lib/analytics/types";
 import { PRICE_SOURCES, VALUATION_ISSUE_KINDS } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
@@ -45,6 +45,11 @@ export const PRICE_ROUNDING = PRICE_DECIMALS;
  * no applied links and no review), and 2, whose transfers have no digest (their links read as not
  * yet applied as shown); such builds are from engine version 9 or earlier, so their fingerprint
  * never matches and they are rebuilt.
+ *
+ * A reader also accepts 4 (WP31), whose summary may carry `liveQuotes` and `liveFx` (the live
+ * quotes and rates the build used on its valuation date, each left out when empty) and whose
+ * stats may count `MARKET_LIVE` position-days. This reader shipped before any writer of format 4,
+ * so code rolled back past the writer still reads every build it stored.
  */
 export const SNAPSHOT_FORMAT = 3;
 /**
@@ -54,6 +59,8 @@ export const SNAPSHOT_FORMAT = 3;
  */
 export const SERIES_FORMAT = 2;
 const zFormat = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+/** Formats a summary may have: the series' and 4 (WP31: live quotes and rates). */
+const zSummaryFormat = z.union([zFormat, z.literal(4)]);
 /** At most this many suggested transfer pairs are kept in a build (the count is kept whole). */
 export const SNAPSHOT_MAX_TRANSFER_SUGGESTIONS = 500;
 
@@ -202,9 +209,31 @@ const zTransferSummary = z
  */
 export type SnapshotTransferSummary = z.infer<typeof zTransferSummary>;
 
+/**
+ * One instrument held on the valuation date and priced from a live quote (`MARKET_LIVE`), once
+ * per instrument across accounts: when the quote traded, when its session ends, and whether it
+ * was delayed. Instants are ISO text.
+ */
+export type LiveQuoteUse = { instrumentId: string; quotedAt: string; sessionEnd: string | null; delayed: boolean };
+/** One currency whose live rate the build used on its valuation date: units of it per euro (exact decimal text). */
+export type LiveFxUse = { currency: string; perEuro: string; quotedAt: string; sessionEnd: string };
+
+const zLiveQuoteUse = z
+  .object({ instrumentId: z.string().min(1), quotedAt: zIsoDateTime(), sessionEnd: zIsoDateTime().nullable(), delayed: z.boolean() })
+  .strict() satisfies z.ZodType<LiveQuoteUse>;
+
+const zLiveFxUse = z
+  .object({
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    perEuro: z.string().regex(/^\d+(?:\.\d+)?$/),
+    quotedAt: zIsoDateTime(),
+    sessionEnd: zIsoDateTime()
+  })
+  .strict() satisfies z.ZodType<LiveFxUse>;
+
 const zSummary = z
   .object({
-    format: zFormat,
+    format: zSummaryFormat,
     fromDate: zLocalDate.nullable(),
     toDate: zLocalDate,
     latestPriceDate: zLocalDate.nullable(),
@@ -212,7 +241,10 @@ const zSummary = z
     issues: z.array(zIssue),
     // Format 2 and later (a format 1 summary has neither).
     transfers: z.array(zTransfer).optional(),
-    transferSummary: zTransferSummary.nullable().optional()
+    transferSummary: zTransferSummary.nullable().optional(),
+    // Format 4 (WP31), each left out when empty.
+    liveQuotes: z.array(zLiveQuoteUse).optional(),
+    liveFx: z.array(zLiveFxUse).optional()
   })
   .strict();
 
@@ -828,6 +860,10 @@ export function decodeSummary(bytes: Uint8Array): {
   transfers: SnapshotTransfer[];
   /** Null for a build made without a transfer review (format 1, or a build seeded without one). */
   transferSummary: SnapshotTransferSummary | null;
+  /** The live quotes the build used on its valuation date; empty before format 4 or when none. */
+  liveQuotes: LiveQuoteUse[];
+  /** The live rates the build used on its valuation date; empty before format 4 or when none. */
+  liveFx: LiveFxUse[];
 } {
   const summary = summaryCodec.decode(inflate(bytes));
   if (summary.format >= 2 && (summary.transfers === undefined || summary.transferSummary === undefined)) {
@@ -835,6 +871,9 @@ export function decodeSummary(bytes: Uint8Array): {
   }
   if (summary.format >= 3 && summary.transfers!.some((t) => t.legs === undefined)) {
     throw new SnapshotFormatError("A snapshot transfer lacks its legs");
+  }
+  if (summary.format < 4 && (summary.liveQuotes !== undefined || summary.liveFx !== undefined)) {
+    throw new SnapshotFormatError("A snapshot summary of an earlier format carries live data");
   }
   return {
     transfers: (summary.transfers ?? []).map(({ transit, amount, ...t }): SnapshotTransfer => ({
@@ -845,6 +884,8 @@ export function decodeSummary(bytes: Uint8Array): {
       ...(transit ? { transit: transit.map((v) => D(v)) } : {})
     })),
     transferSummary: summary.transferSummary ?? null,
+    liveQuotes: summary.liveQuotes ?? [],
+    liveFx: summary.liveFx ?? [],
     fromDate: summary.fromDate,
     toDate: summary.toDate,
     latestPriceDate: summary.latestPriceDate,

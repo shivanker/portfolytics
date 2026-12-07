@@ -13,6 +13,8 @@ import {
   PositionDaysBlob,
   type AccountSeries,
   type EncodedSnapshot,
+  type LiveFxUse,
+  type LiveQuoteUse,
   type SnapshotTransfer,
   type SnapshotTransferSummary
 } from "@/lib/valuation/snapshot";
@@ -71,6 +73,16 @@ export class ValuationSnapshotView {
   summary(): ReturnType<typeof decodeSummary> {
     if (!this.summaryValue) this.summaryValue = decodeSummary(this.open("summary"));
     return this.summaryValue;
+  }
+
+  /** The live quotes the build used on its valuation date (summary format 4); empty when none. */
+  liveQuotes(): LiveQuoteUse[] {
+    return this.summary().liveQuotes;
+  }
+
+  /** The live rates the build used on its valuation date (summary format 4); empty when none. */
+  liveFx(): LiveFxUse[] {
+    return this.summary().liveFx;
   }
 
   accounts(): Map<string, AccountSeries> {

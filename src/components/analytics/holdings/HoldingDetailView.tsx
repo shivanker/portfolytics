@@ -55,7 +55,8 @@ const ISSUE_LABELS: Record<ValuationIssueKind, string> = {
   UNKNOWN_TRANSACTION: "Unrecognised transaction",
   VALUE_JUMP: "Unusual change in value",
   SHADOW_CLAMPED: "Benchmark withdrawal limited to its value",
-  PRICE_NOT_CHECKED: "Market price not checked against your trades"
+  PRICE_NOT_CHECKED: "Market price not checked against your trades",
+  LIVE_DATA_SET_ASIDE: "Live price or rate set aside"
 };
 
 function capitalise(text: string): string {

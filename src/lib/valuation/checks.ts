@@ -1,4 +1,5 @@
 import type { LocalDate } from "@/lib/analytics/types";
+import { isMarketPriced } from "@/lib/analytics/math/estimates";
 import { addDays } from "@/lib/analytics/dates";
 import { Decimal } from "@/lib/decimal";
 import type { LedgerCash, LedgerHolding } from "@/lib/ledger/holdings";
@@ -88,7 +89,7 @@ export function checkDailyIdentity(result: Pick<ValuationResult, "portfolioDays"
     const yesterday = addDays(day.date, -1);
     for (const row of positions) {
       holdings = holdings.plus(row.value);
-      if (row.priceSource === "MARKET") market = market.plus(row.value);
+      if (isMarketPriced(row.priceSource)) market = market.plus(row.value);
       realised = realised.plus(row.realisedGain);
       costBasis = costBasis.plus(row.costBasis);
       inKind = inKind.plus(row.inKindFlow);

@@ -1,0 +1,186 @@
+/**
+ * WP31 step 0 against Postgres: a build stored the way a WP31 build stores it (summary format 4
+ * with live quotes and live rates, a position series ending in a `MARKET_LIVE` day) is read by
+ * the services that ship before any writer: the trust strip, holdings, and allocation.
+ *
+ * One user, valuation date 2026-12-07, base GBP. Account "Live ISA" holds 1000 GBP, 100 USD, and
+ * 5 LIVE (a USD share). Daily rates on 2026-12-04: 0.84 GBP and 1.05 USD per euro (USD→GBP 0.8).
+ * The build's live rates on 2026-12-07: 0.825 GBP and 1.1 USD per euro (USD→GBP 0.75). LIVE
+ * closes at 100 USD to 2026-12-04 and is priced 104 USD from a live quote on 2026-12-07:
+ * 5 × 104 × 0.75 = 390 GBP; the USD cash is 75 GBP at the live rate, 80 at the daily rate.
+ */
+import { AccountType } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createRun, dayList, insertPortfolioDays, insertPositionDays, insertTransactions, storeSummaryAsFormat4 } from "./helpers/analytics-seed";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
+const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
+if (databaseName !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
+
+vi.mock("@/lib/prisma", async () => {
+  const { PrismaClient: Client } = await import("@prisma/client");
+  return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
+});
+
+import { getDiversification, getHoldings, getTrustSummary } from "@/lib/analytics/services";
+import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
+import { prisma } from "@/lib/prisma";
+import { readSnapshotState, openSnapshot } from "@/lib/valuation/snapshot-store";
+import type { VaultContext } from "@/lib/vault/context";
+import { seedAccount } from "./helpers/ledger-seed";
+import { createVaultUser } from "./helpers/vault-user";
+
+const FROM = "2026-12-01";
+const END = "2026-12-07";
+const QUOTE = { quotedAt: "2026-12-07T15:42:10.000Z", sessionEnd: "2026-12-07T21:00:00.000Z", delayed: false };
+const LIVE_FX = [
+  { currency: "GBP", perEuro: "0.825", quotedAt: "2026-12-07T15:41:58.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" },
+  { currency: "USD", perEuro: "1.1", quotedAt: "2026-12-07T15:41:59.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" }
+];
+
+let vault: VaultContext;
+let ids: { account: string; live: string; run: string };
+
+async function resetDatabase() {
+  await prisma.user.deleteMany();
+  await prisma.instrument.deleteMany();
+  await prisma.institution.deleteMany();
+  await prisma.fxRate.deleteMany();
+}
+
+async function seed() {
+  const created = await createVaultUser(prisma, { email: "live-reader@example.test" });
+  vault = created.vault;
+  const broker = await prisma.institution.create({ data: { slug: "live-broker", name: "Live Broker" } });
+  const account = await seedAccount(prisma, vault, { institutionSlug: broker.slug, name: "Live ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${vault.userId}:live` });
+  const live = await prisma.instrument.create({ data: { name: "Livewire Corp", symbol: "LIVE", currency: "USD" } });
+  await prisma.fxRate.createMany({
+    data: [
+      { source: "frankfurter-ecb", base: "EUR", quote: "GBP", date: new Date("2026-12-04T00:00:00Z"), rate: "0.84", fetchedAt: new Date() },
+      { source: "frankfurter-ecb", base: "EUR", quote: "USD", date: new Date("2026-12-04T00:00:00Z"), rate: "1.05", fetchedAt: new Date() }
+    ]
+  });
+  await insertTransactions(prisma, vault, [
+    { accountId: account.id, type: "DEPOSIT", date: FROM, amount: "1000" },
+    { accountId: account.id, type: "DEPOSIT", date: FROM, amount: "600", currency: "USD" },
+    { accountId: account.id, type: "BUY", date: FROM, amount: "-500", currency: "USD", instrumentId: live.id, quantity: "5", price: "100" }
+  ]);
+
+  const run = await createRun(prisma, vault, { fromDate: FROM, toDate: END, latestPriceDate: END });
+  const days = dayList(FROM, END);
+  const isLive = (d: string) => d === END;
+  await insertPositionDays(
+    prisma,
+    run.id,
+    vault.userId,
+    account.id,
+    live.id,
+    days.map((d) => ({
+      date: d,
+      quantity: "5",
+      price: isLive(d) ? "104" : "100",
+      priceCurrency: "USD",
+      priceSource: isLive(d) ? "MARKET_LIVE" : "MARKET",
+      priceDate: isLive(d) ? END : d > "2026-12-04" ? "2026-12-04" : d,
+      fxRate: isLive(d) ? "0.75" : "0.8",
+      value: isLive(d) ? "390" : "400",
+      costBasis: "400",
+      ...(d === FROM ? { tradeCash: "-400" } : {})
+    }))
+  );
+  await insertPortfolioDays(
+    prisma,
+    run.id,
+    vault.userId,
+    account.id,
+    days.map((d) => {
+      const holdings = isLive(d) ? 390 : 400;
+      const cash = isLive(d) ? 1075 : 1080;
+      return {
+        date: d,
+        holdingsValue: String(holdings),
+        cashValue: String(cash),
+        totalValue: String(holdings + cash),
+        costBasis: "400",
+        ...(isLive(d) ? { fxEffect: "-15" } : {}),
+        ...(d === FROM ? { deposits: "1480", externalFlow: "1480" } : {})
+      };
+    })
+  );
+  await storeSummaryAsFormat4(prisma, run.id, {
+    liveQuotes: [{ instrumentId: live.id, ...QUOTE }],
+    liveFx: LIVE_FX,
+    stats: { positionDaysBySource: { MARKET: 6, MARKET_LIVE: 1, MARKET_STALE: 0, BROKER_SNAPSHOT: 0, TRADE_INTERPOLATED: 0, TRADE_CARRIED: 0, UNPRICED: 0 } }
+  });
+  return { account: account.id, live: live.id, run: run.id };
+}
+
+beforeAll(async () => {
+  await resetDatabase();
+  ids = await seed();
+  setAnalyticsDeps({
+    prisma,
+    // A seeded snapshot has no real inputs fingerprint, so treat any stored build as current.
+    getValuationState: async (db, v) => {
+      const { snapshot } = await readSnapshotState(db, v);
+      return { snapshot, currentHash: snapshot?.inputsHash ?? "", isCurrent: snapshot !== null, running: false, lastFailedAt: null };
+    },
+    loadBaseCurrencySeries: async () => []
+  });
+});
+
+afterAll(async () => {
+  resetAnalyticsDeps();
+  await resetDatabase();
+  await prisma.$disconnect();
+});
+
+describe("a WP31 build read by the step-0 code", () => {
+  it("the stored summary is format 4 and its live lists read back", async () => {
+    const view = await openSnapshot(prisma, vault, ids.run);
+    expect(view.liveQuotes()).toEqual([{ instrumentId: ids.live, ...QUOTE }]);
+    expect(view.liveFx()).toEqual(LIVE_FX);
+    expect(view.summary().stats.positionDaysBySource.MARKET_LIVE).toBe(1);
+  });
+
+  it("the trust strip counts the live-priced position as market-priced", async () => {
+    const trust = await getTrustSummary(vault, undefined, { asOf: END });
+    expect(trust.valuation).toMatchObject({ state: "CURRENT", valuationDate: END });
+    expect(trust.coverage).toMatchObject({
+      asOf: END,
+      securitiesValue: "390.00",
+      marketValue: "390.00",
+      estimatedValue: "0.00",
+      marketShare: 1,
+      estimated: [],
+      complete: true,
+      live: null
+    });
+    expect(trust.coverage.bySource).toMatchObject({ MARKET: "0.00", MARKET_LIVE: "390.00" });
+  });
+
+  it("holdings read the MARKET_LIVE day, and cash converts at the build's live rate on the valuation date", async () => {
+    const holdings = await getHoldings(vault, {});
+    expect(holdings.errors).toEqual([]);
+    expect(holdings.query.live).toBeNull();
+    expect(holdings.rows).toHaveLength(1);
+    expect(holdings.rows[0]).toMatchObject({ instrumentId: ids.live, priceSource: "MARKET_LIVE", price: "104", priceDate: END, value: "390.00", liveQuote: null, liveRate: null });
+    expect(holdings.rows[0].irr.estimated).toBe(false);
+    expect(holdings.summary.cash.find((c) => c.currency === "USD")).toMatchObject({ balance: "100.00", value: "75.00", fxMissing: false });
+
+    // A day before the valuation date converts at the daily rate.
+    const earlier = await getHoldings(vault, { period: "CUSTOM", from: FROM, to: "2026-12-04" });
+    expect(earlier.errors).toEqual([]);
+    expect(earlier.rows[0]).toMatchObject({ priceSource: "MARKET", value: "400.00" });
+    expect(earlier.summary.cash.find((c) => c.currency === "USD")).toMatchObject({ value: "80.00" });
+  });
+
+  it("allocation reads the build and does not flag the live-priced holding as estimated", async () => {
+    const byCurrency = await getDiversification(vault, { dimension: "currency" });
+    expect(byCurrency.errors).toEqual([]);
+    const usd = byCurrency.breakdowns.currency.find((s) => s.bucket === "USD");
+    expect(usd).toMatchObject({ estimated: false });
+    expect(byCurrency.breakdowns.holding.find((s) => s.bucket === ids.live)).toMatchObject({ value: "390.00", estimated: false });
+  });
+});

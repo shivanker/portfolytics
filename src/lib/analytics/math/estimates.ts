@@ -9,7 +9,7 @@
  *
  * Every threshold is here.
  */
-import type { LocalDate, PriceSource } from "@/lib/analytics/types";
+import { MARKET_PRICE_SOURCES, type LocalDate, type PriceSource } from "@/lib/analytics/types";
 import { daysBetween } from "@/lib/analytics/dates";
 import { Decimal } from "@/lib/decimal";
 
@@ -22,6 +22,17 @@ export const MATERIAL_ESTIMATE_DAY_SHARE = 0.05;
 /** A holding is flagged when estimate-priced on more than this share of the days it was held. */
 export const HOLDING_ESTIMATE_DAY_SHARE = 0.05;
 
+const MARKET_PRICED = new Set<string>(MARKET_PRICE_SOURCES);
+
+/**
+ * Whether a price source counts as market-priced: a fresh close (`MARKET`) or a live quote
+ * (`MARKET_LIVE`, WP31). Every test of a price source against "MARKET" goes through this
+ * (`is-market-priced.test.ts`).
+ */
+export function isMarketPriced(source: string): boolean {
+  return MARKET_PRICED.has(source);
+}
+
 /** Estimated sources other than a carried market close (always estimates for the flag). */
 export const ALWAYS_ESTIMATED_SOURCES = ["BROKER_SNAPSHOT", "TRADE_INTERPOLATED", "TRADE_CARRIED"] as const satisfies readonly PriceSource[];
 
@@ -31,7 +42,7 @@ export const ALWAYS_ESTIMATED_SOURCES = ["BROKER_SNAPSHOT", "TRADE_INTERPOLATED"
  * `MARKET_CARRY_TOLERANCE_DAYS` (a `MARKET_STALE` close within it counts as market-priced).
  */
 export function countsAsEstimate(source: PriceSource, date: LocalDate, priceDate: LocalDate | null): boolean {
-  if (source === "MARKET") return false;
+  if (isMarketPriced(source)) return false;
   if (source === "MARKET_STALE") return priceDate === null || daysBetween(priceDate, date) > MARKET_CARRY_TOLERANCE_DAYS;
   return true;
 }

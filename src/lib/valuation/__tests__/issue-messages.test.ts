@@ -103,7 +103,8 @@ describe("valuation issue messages", () => {
   it("covers every issue kind the engine raises", () => {
     const raised = new Set(issues.map((i) => i.kind));
     // SHADOW_CLAMPED belongs to the analytics benchmark comparison, not the engine.
-    const engineKinds = VALUATION_ISSUE_KINDS.filter((k: ValuationIssueKind) => k !== "SHADOW_CLAMPED");
+    // LIVE_DATA_SET_ASIDE is read since WP31's step 0; the engine raises it once WP31 writes live quotes.
+    const engineKinds = VALUATION_ISSUE_KINDS.filter((k: ValuationIssueKind) => k !== "SHADOW_CLAMPED" && k !== "LIVE_DATA_SET_ASIDE");
     expect([...raised].sort()).toEqual([...engineKinds].sort());
   });
 

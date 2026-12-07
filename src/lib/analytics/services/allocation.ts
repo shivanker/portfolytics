@@ -12,11 +12,11 @@ import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { chainExposureSources, wholeInstrumentExposure, type ExposureSource } from "@/lib/analytics/classification/exposure";
 import { taxonomyLabel } from "@/lib/analytics/classification/taxonomy";
 import { statRatio, weightToDecimal } from "@/lib/analytics/math/boundary";
-import { countsAsEstimate } from "@/lib/analytics/math/estimates";
+import { countsAsEstimate, isMarketPriced } from "@/lib/analytics/math/estimates";
 import { moneyString } from "@/lib/analytics/math/boundary";
 import type { InstrumentInfo } from "@/lib/analytics/services/instruments";
-import { cashBalancesAt, combineAccountSeries, loadAccountCashAt, loadScopeTransfers, transitCashAt, type AccountDaily, type PositionTrack, type ScopeSeries, type SnapshotRow } from "@/lib/analytics/services/load";
-import { loadFxRows, majorUnit, SimpleFx } from "@/lib/analytics/services/fx";
+import { cashBalancesAt, combineAccountSeries, loadAccountCashAt, loadScopeTransfers, loadSnapshotView, transitCashAt, type AccountDaily, type PositionTrack, type ScopeSeries, type SnapshotRow } from "@/lib/analytics/services/load";
+import { liveFxOverlay, loadFxRows, majorUnit, SimpleFx } from "@/lib/analytics/services/fx";
 import { summarizeTracks, type HoldingPeriodData } from "@/lib/analytics/services/positions";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
@@ -60,7 +60,8 @@ export const IN_TRANSIT_LABEL = "Moving between your accounts";
 /**
  * Cash by account and currency at each date. An account holding one currency takes the
  * valuation's own cash value (so totals tie exactly); several currencies are converted with
- * the ECB rows, and a missing rate leaves the value unknown. Money moving between two of the
+ * the ECB rows (on the valuation date, the live rates the stored build used, so the lines tie
+ * with the engine's cash), and a missing rate leaves the value unknown. Money moving between two of the
  * scope's accounts on a date is one more line per currency (`IN_TRANSIT_ACCOUNT`), so the
  * lines add up to the scope's cash as the combined value holds it.
  */
@@ -70,7 +71,9 @@ export async function loadCashRows(ctx: AnalyticsContext, dates: LocalDate[]): P
   for (const list of balances.values()) for (const b of list) if (!b.balance.isZero()) currencies.add(b.currency);
   const needsFx = [...currencies].some((c) => majorUnit(c).major !== majorUnit(ctx.baseCurrency).major);
   const latest = [...dates].sort().pop() ?? ctx.valuationDate;
-  const fx = needsFx ? new SimpleFx(await loadFxRows(ctx.prisma, currencies, latest)) : new SimpleFx([]);
+  const fx = needsFx
+    ? new SimpleFx(await loadFxRows(ctx.prisma, currencies, latest), liveFxOverlay(ctx.valuationDate, (await loadSnapshotView(ctx)).liveFx()))
+    : new SimpleFx([]);
   const out = new Map<LocalDate, CashRow[]>();
   for (const [date, list] of balances) {
     const rows: CashRow[] = [];
@@ -186,7 +189,7 @@ export function openPositions(data: HoldingPeriodData): Array<{ track: PositionT
 }
 
 export function isEstimatedSource(source: string): boolean {
-  return source !== "MARKET";
+  return !isMarketPriced(source);
 }
 
 export function buildBreakdown(a: AllocationContext, dimension: Dimension, cash: CashRow[], total: Decimal, returns: SliceReturns): AllocationSlice[] {

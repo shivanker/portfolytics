@@ -6,12 +6,13 @@
  * row-by-row seeding: a "run" is one snapshot build, and every insert re-encodes it.
  */
 import { randomUUID } from "node:crypto";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { AccountType, TransactionSource, type Prisma, type PrismaClient, type TransactionType } from "@prisma/client";
 import type { PriceSource } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
 import type { PortfolioDayRow, PositionDayRow } from "@/lib/valuation/engine";
 import type { ValuationIssueRow } from "@/lib/valuation/issues";
-import { encodeValuationSnapshot } from "@/lib/valuation/snapshot";
+import { encodeValuationSnapshot, type LiveFxUse, type LiveQuoteUse } from "@/lib/valuation/snapshot";
 import { claimBuildLease, storeBuild } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedTransactions, type TransactionSeed } from "./ledger-seed";
@@ -71,7 +72,26 @@ type SeededBuild = {
   portfolioDays: PortfolioDayRow[];
   positionDays: PositionDayRow[];
   issues: ValuationIssueRow[];
+  /** Set by `storeSummaryAsFormat4`: the summary is stored in format 4 with these additions. */
+  format4?: SummaryFormat4;
 };
+
+/** What a WP31 build adds to its summary (format 4): its live quotes and rates, and stats. */
+export type SummaryFormat4 = { liveQuotes?: LiveQuoteUse[]; liveFx?: LiveFxUse[]; stats?: Record<string, unknown> };
+
+/**
+ * Today's writer stores format 3; a WP31 build stores format 4. The summary is JSON text, raw
+ * DEFLATE compressed (`snapshot.ts`), so the seed edits what the writer made, as a WP31 writer
+ * would have written it.
+ */
+function asFormat4(summary: Buffer, extras: SummaryFormat4): Buffer {
+  const value = JSON.parse(inflateRawSync(summary).toString("utf8")) as Record<string, unknown>;
+  value.format = 4;
+  if (extras.liveQuotes?.length) value.liveQuotes = extras.liveQuotes;
+  if (extras.liveFx?.length) value.liveFx = extras.liveFx;
+  if (extras.stats) value.stats = extras.stats;
+  return deflateRawSync(Buffer.from(JSON.stringify(value), "utf8"));
+}
 
 /** Seeded builds by run id; each insert re-encodes and stores the user's snapshot. */
 const seeded = new Map<string, SeededBuild>();
@@ -88,6 +108,7 @@ async function writeSnapshot(prisma: PrismaClient, runId: string) {
     issues: build.issues,
     stats: {} as never
   });
+  if (build.format4) blobs.summary = asFormat4(blobs.summary, build.format4);
   // Stored through the snapshot store, sealed exactly as a build stores it.
   if (!(await claimBuildLease(prisma, build.userId, runId))) throw new Error("seeded snapshot: the build lease is held");
   const stored = await storeBuild(prisma, build.vault, {
@@ -110,6 +131,12 @@ async function writeSnapshot(prisma: PrismaClient, runId: string) {
 
 const dec = (value: string) => D(value);
 const decOrNull = (value: string | null | undefined) => (value === null || value === undefined ? null : D(value));
+
+/** Stores the seeded run's summary in format 4 (WP31) with these additions, from now on. */
+export async function storeSummaryAsFormat4(prisma: PrismaClient, runId: string, extras: SummaryFormat4) {
+  seeded.get(runId)!.format4 = extras;
+  await writeSnapshot(prisma, runId);
+}
 
 /** Seeds valuation issues for a seeded run, in the order given (the engine's order). */
 export async function insertIssues(prisma: PrismaClient, runId: string, issues: ValuationIssueRow[]) {

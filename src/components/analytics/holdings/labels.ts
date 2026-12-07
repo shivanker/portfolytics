@@ -8,6 +8,7 @@ import type { PriceSource } from "@/lib/analytics/types";
 /** How a price was obtained, in the evidence strip's words. */
 export const PRICE_SOURCE_LABELS: Record<PriceSource, string> = {
   MARKET: "Market close",
+  MARKET_LIVE: "Live quote",
   MARKET_STALE: "Stale market close",
   BROKER_SNAPSHOT: "Broker snapshot",
   TRADE_INTERPOLATED: "Interpolated between trades",

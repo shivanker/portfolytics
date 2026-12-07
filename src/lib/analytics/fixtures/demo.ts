@@ -15,6 +15,7 @@
 import { D, Decimal } from "@/lib/decimal";
 import { addDays, addMonths, daysBetween, endOfMonth, startOfMonth } from "@/lib/analytics/dates";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
+import { isMarketPriced } from "@/lib/analytics/math/estimates";
 import { dayFactor } from "@/lib/analytics/math/twr";
 import type {
   AccountType,
@@ -761,7 +762,7 @@ for (const date of GRID) {
       if (!p.qty.isZero() || (before && !before.qty.isZero())) p.series.set(date, { qty: p.qty, value, pool: p.pool });
     }
     agg.holdings = agg.holdings.plus(value);
-    if (source === "MARKET") agg.marketValue = agg.marketValue.plus(value);
+    if (isMarketPriced(source)) agg.marketValue = agg.marketValue.plus(value);
     else agg.estimatedValue = agg.estimatedValue.plus(value);
     if (previousDate && instrument.currency === "USD") {
       const splitToday = instrument.split?.date === date ? instrument.split.ratio : 1;
@@ -954,7 +955,8 @@ export const demoQuery: ResolvedQuery = {
   },
   benchmark: { code: "FTSE_ALL_WORLD", name: "FTSE All-World (VWRP)", symbol: "VWRP.L" },
   baseCurrency: "GBP",
-  run: { id: RUN_ID, builtAt: BUILT_AT, valuationDate: END, latestPriceDate: LATEST_PRICE_DATE }
+  run: { id: RUN_ID, builtAt: BUILT_AT, valuationDate: END, latestPriceDate: LATEST_PRICE_DATE },
+  live: null
 };
 
 const LABELS: Record<string, Record<string, string>> = {
@@ -1142,7 +1144,7 @@ export const demoTrust: TrustSummary = {
     cashValue: money(CASH_VALUE),
     unpricedCount: 0,
     unpriced: [],
-    estimated: POSITION_RESULTS.filter((r) => r.isOpen && r.source !== "MARKET").map((r) => ({
+    estimated: POSITION_RESULTS.filter((r) => r.isOpen && !isMarketPriced(r.source)).map((r) => ({
       instrumentId: r.instrument.id,
       accountId: r.account.id,
       name: r.instrument.name,
@@ -1152,7 +1154,8 @@ export const demoTrust: TrustSummary = {
       value: money(r.value)
     })),
     missingFxCurrencies: [],
-    complete: true
+    complete: true,
+    live: null
   },
   issues: DEMO_ISSUES,
   reconciliation: { status: "MATCHED", asOf: EVIDENCE_AT, mismatches: 0 },
@@ -1959,6 +1962,8 @@ const HOLDING_ROWS_ALL: HoldingRow[] = POSITION_RESULTS.map((r) => {
     priceCurrency: instrument.currency,
     priceDate: r.priceDate,
     priceSource: r.source,
+    liveQuote: null,
+    liveRate: null,
     priceBase: priceBase ? priceBase.toString() : null,
     value: money(r.value),
     weight: r.isOpen ? weightOf(r.value) : 0,
