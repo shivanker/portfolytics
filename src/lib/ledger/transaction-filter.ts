@@ -57,24 +57,9 @@ export async function resolveTransactionFilter(prisma: PrismaClient, vault: Vaul
   };
 }
 
-/**
- * The link to this page filtered to one holding, by the user's instrument token (and one account
- * when the view is narrowed to it).
- */
-export function transactionsHref(instrumentToken: string, accountId?: string | null, eventId?: string | null): string {
-  const params = new URLSearchParams({ instrument: instrumentToken });
-  if (accountId) params.set("accountId", accountId);
-  if (eventId) params.set("event", eventId);
-  return `/transactions?${params.toString()}`;
-}
-
-/** `href` (a /transactions link) with `event=<id>` added or replaced. */
-export function withLedgerEvent(href: string, eventId: string): string {
-  const [path, query = ""] = href.split("?");
-  const params = new URLSearchParams(query);
-  params.set("event", eventId);
-  return `${path}?${params.toString()}`;
-}
+// The link builders are in `transaction-links.ts`, which client components import: this module
+// reads the vault and must stay out of the browser bundle.
+export { transactionsHref, withLedgerEvent } from "@/lib/ledger/transaction-links";
 
 /** The `event` parameter: one ledger event id, or null when absent or malformed. */
 export function parseLedgerEvent(params: Record<string, ParamValue>): string | null {

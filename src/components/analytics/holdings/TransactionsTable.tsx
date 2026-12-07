@@ -6,7 +6,7 @@ import type { HoldingDetail } from "@/lib/analytics/types";
 import { useLocalParam } from "@/components/analytics/shared/SegmentedControl";
 import { ExpandButton, TableScroller } from "@/components/analytics/shared/table";
 import { changesPosition, hasTradePrice, rawFieldLabels, transactionLabel } from "@/components/analytics/holdings/detail";
-import { withLedgerEvent } from "@/lib/ledger/transaction-filter";
+import { withLedgerEvent } from "@/lib/ledger/transaction-links";
 import { formatAmount, formatGbp, formatLocalDate, formatPrice, formatQuantity } from "@/lib/ui/format";
 
 type Tx = HoldingDetail["transactions"][number];
