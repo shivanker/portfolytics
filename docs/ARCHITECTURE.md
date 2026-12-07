@@ -1024,20 +1024,24 @@ shards, the Postgres suite as three shards, and the Postgres files that measure 
 - **Every test file runs exactly once.** Each shard records the files it ran
   (`scripts/ci/shard-evidence.ts record`), and `CI passed` compares all the records with the
   test files git tracks (`verify`): a file no shard ran, a file two shards ran, a shard that
-  never reported, or a file that did not pass fails the run. The expected list comes from git,
-  not from vitest's configuration or the splitting code.
+  never reported, a file that did not pass, or a test that was skipped fails the run (a skipped
+  test is not coverage, so CI allows only those written in `tests/shards/allowed-skips.json`
+  with their reason: today one test that runs the host's `pdftotext`, which the runner lacks). The expected list comes from git, not from vitest's
+  configuration or the splitting code.
 - **The Postgres suite.** Each run makes its own template database and migrates it from
   nothing, so every run also applies the migrations to an empty database. Each test file then
   runs in a fresh process on its own copy of that template (`tests/integration/setup/`), so a
   file starts from the migrated schema and the rows the migrations seed, whichever files ran
   before it; several files run at once. A run's databases carry its id, are created and never
-  replaced, and are dropped by that run only, so two runs against one Postgres do not meet.
+  replaced, and are dropped by that run only, so two runs against one Postgres do not meet. A
+  run that is killed outright leaves its databases behind; recreating the throwaway Postgres
+  clears them.
   Every file still refuses any database but its own (`isTestDatabase`,
   `tests/integration/helpers/test-database.ts`). `TEST_DATABASE_URL` names `portfolytics_test`
   as before; the run uses its address and credentials and never opens that database.
 - **Files that measure time run alone.** `analytics-latency.test.ts` holds each page to its
-  target and falls back to a looser bound on a busy host, so it runs by itself (`ALONE` in
-  `tests/integration/setup/workers.ts`): the script's second phase, and CI's `latency` job on a
+  target and falls back to a looser bound on a busy host, so it runs by itself (the list in
+  `tests/integration/setup/alone.json`): the script's second phase, and CI's `latency` job on a
   Postgres with default settings on disk. The other Postgres jobs use a memory-backed server
   with crash safety off; no test observes durability, and locks, isolation, and serialization
   failures do not depend on it.
