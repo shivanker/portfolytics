@@ -879,6 +879,7 @@ export async function storeAcceptedListing(
         ...(written.superseded ? { superseded: true, action: "superseded: another writer published since this request started" } : {}),
         bars: params.processed.closes.length,
         droppedGlitches: params.processed.dropped,
+        ...(params.processed.unstorable.length ? { unstorableCloses: params.processed.unstorable } : {}),
         skipped: params.result.skipped ?? null,
         splits: params.processed.splits.length,
         inserted: written.inserted,

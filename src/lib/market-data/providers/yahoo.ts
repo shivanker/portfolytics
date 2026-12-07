@@ -24,6 +24,7 @@ import { addDays, isLocalDate, toDbDate, toLocalDate } from "@/lib/analytics/dat
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import { httpExchange, type Clock, type HttpPolicy, type RateLimiter, DEFAULT_HTTP_POLICY } from "@/lib/market-data/http";
+import { fitsMarketNumeric, MARKET_NUMERIC_LIMIT } from "@/lib/market-data/numeric";
 import { isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 import type {
   DailyBar,
@@ -169,6 +170,11 @@ export function cleanClose(close: Decimal, places: number): string {
   return close.toSignificantDigits(FLOAT32_SIGNIFICANT_DIGITS).toDecimalPlaces(places).toFixed();
 }
 
+/** Whether a close, cleaned as it is kept, stays inside its column's range (`MARKET_NUMERIC_LIMIT`). */
+function storableClose(close: Decimal, places: number): boolean {
+  return D(cleanClose(close, places)).lt(MARKET_NUMERIC_LIMIT);
+}
+
 /**
  * Parses a 2xx chart body. Exported for tests; `now` decides whether the current session's
  * bar has settled.
@@ -280,7 +286,9 @@ function interpretChartResult(
       return;
     }
     const close = D(closeText);
-    if (!close.isFinite() || close.lte(0)) {
+    // A close too large for its column (`numeric(24,10)`, `numeric.ts`) is malformed like one that
+    // is not positive: never stored, and its date counts as a missing close.
+    if (!close.isFinite() || close.lte(0) || !storableClose(close, places)) {
       nullCloses += 1;
       noteNull(date);
       return;
@@ -348,7 +356,7 @@ function interpretChartResult(
       sessionDate <= range.to
     ) {
       const close = D(quotePrice);
-      if (close.isFinite() && close.gt(0)) {
+      if (close.isFinite() && close.gt(0) && storableClose(close, places)) {
         const bar: DailyBar = { date: sessionDate, adjustedClose: cleanClose(close, places) };
         const lowText = lows ? asNumberText(lows[pending.index]) : null;
         const highText = highs ? asNumberText(highs[pending.index]) : null;
@@ -372,7 +380,8 @@ function interpretChartResult(
     const numerator = asNumberText(split?.numerator);
     const denominator = asNumberText(split?.denominator);
     if (!exDate || !isLocalDate(exDate) || numerator === null || denominator === null) continue;
-    if (D(numerator).lte(0) || D(denominator).lte(0)) continue;
+    // A part that is not positive, or that its column cannot hold exactly, makes the event malformed.
+    if (D(numerator).lte(0) || D(denominator).lte(0) || !fitsMarketNumeric(D(numerator)) || !fitsMarketNumeric(D(denominator))) continue;
     splits.push({ exDate, numerator: D(numerator).toFixed(), denominator: D(denominator).toFixed() });
   }
   splits.sort((a, b) => a.exDate.localeCompare(b.exDate));

@@ -287,6 +287,7 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
           splitsChanged: written.splitsChanged,
           splitsMissingFromProvider: written.splitsMissingFromProvider,
           droppedGlitches: processed.dropped,
+          ...(processed.unstorable.length ? { unstorableCloses: processed.unstorable } : {}),
           skipped: result.skipped ?? null,
           currencyChange: written.currencyChange,
           fullRefetchReason: fullReason

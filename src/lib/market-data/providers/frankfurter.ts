@@ -7,6 +7,7 @@ import { parse as parseLossless } from "lossless-json";
 import { isLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
+import { fitsMarketNumeric } from "@/lib/market-data/numeric";
 import { DEFAULT_HTTP_POLICY, httpExchange, type Clock, type HttpPolicy, type RateLimiter } from "@/lib/market-data/http";
 import type { FxProvider, FxResult, RawExchange } from "@/lib/market-data/providers/types";
 
@@ -64,7 +65,9 @@ export function parseFrankfurterRange(body: string, requested: string[], raw: Ra
         continue;
       }
       const rate = D(value);
-      if (!rate.isFinite() || rate.lte(0)) {
+      // A rate its column (`numeric(24,10)`) cannot hold exactly is malformed: stored, it would be
+      // rounded or would abort the whole answer's write.
+      if (!rate.isFinite() || rate.lte(0) || !fitsMarketNumeric(rate)) {
         malformed += 1;
         malformedQuotes.add(quote);
         continue;

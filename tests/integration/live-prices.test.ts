@@ -320,7 +320,7 @@ describe.sequential("what the review of live prices found (WP31)", () => {
         splits: [],
         raw: { url: "https://prices.example.invalid/full", status: 200, body: "{}", startedAt: now, durationMs: 1 }
       },
-      processed: { closes: days.map((date) => ({ date, close: D(100) })), ranges: [], splits: [], dropped: [] },
+      processed: { closes: days.map((date) => ({ date, close: D(100) })), ranges: [], splits: [], dropped: [], unstorable: [] },
       range: { from: "2026-12-01", to: "2026-12-04" },
       fetchId: fetch.id,
       now,

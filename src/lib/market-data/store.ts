@@ -23,6 +23,7 @@ import { D, type Decimal } from "@/lib/decimal";
 import { normalizeQuoteCurrency } from "@/lib/market-data/currency";
 import { filterGlitches, type DroppedBar } from "@/lib/market-data/glitch";
 import type { DailyBarsResult, ProviderSplit, RawExchange } from "@/lib/market-data/providers/types";
+import { fitsMarketNumeric } from "@/lib/market-data/numeric";
 import { unadjustCloses, unadjustRanges } from "@/lib/market-data/unadjust";
 
 export type Db = PrismaClient | Prisma.TransactionClient;
@@ -161,12 +162,27 @@ export type ProcessedBars = {
   ranges: Array<{ date: LocalDate; low: Decimal; high: Decimal }>;
   splits: ProviderSplit[];
   dropped: DroppedBar[];
+  /** Sessions whose un-adjusted close its column (`numeric(24,10)`) cannot hold: not stored. */
+  unstorable: LocalDate[];
 };
 
-/** Glitch filter on the adjusted series, then un-adjustment with the same response's splits. */
+/**
+ * Glitch filter on the adjusted series, then un-adjustment with the same response's splits. A
+ * close the un-adjustment takes out of its column's range (`fitsMarketNumeric`) is left out, as a
+ * malformed bar is, so it never reaches the transaction that stores the others.
+ */
 export function processDailyBars(result: Pick<OkBars, "bars" | "splits">): ProcessedBars {
   const { kept, dropped } = filterGlitches(result.bars);
-  return { closes: unadjustCloses(kept, result.splits), ranges: unadjustRanges(kept, result.splits), splits: result.splits, dropped };
+  const unadjusted = unadjustCloses(kept, result.splits);
+  const unstorable = unadjusted.filter((row) => !fitsMarketNumeric(row.close)).map((row) => row.date);
+  const left = new Set(unstorable);
+  return {
+    closes: unadjusted.filter((row) => !left.has(row.date)),
+    ranges: unadjustRanges(kept, result.splits).filter((row) => !left.has(row.date)),
+    splits: result.splits,
+    dropped,
+    unstorable
+  };
 }
 
 export async function loadStoredCloses(db: Db, marketSymbolId: string, from: LocalDate, to: LocalDate): Promise<Map<LocalDate, Decimal>> {

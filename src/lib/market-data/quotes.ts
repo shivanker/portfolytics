@@ -12,6 +12,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { fromDbDate, toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
+import { MARKET_NUMERIC_LIMIT, MARKET_NUMERIC_SCALE } from "@/lib/market-data/numeric";
 import { cleanClose, isProviderInstant, MAX_SESSION_MS, providerInstant, SESSION_SETTLE_MS } from "@/lib/market-data/providers/yahoo";
 import type { ProviderQuote } from "@/lib/market-data/providers/types";
 
@@ -19,10 +20,6 @@ import type { ProviderQuote } from "@/lib/market-data/providers/types";
 export const QUOTE_DELAYED_AFTER_MS = 10 * 60_000;
 /** A trade time more than this after its fetch is refused (clock error). */
 export const QUOTE_CLOCK_SKEW_MS = 5 * 60_000;
-/** Decimal places a stored price may have (`Decimal(24, 10)`). */
-const STORED_PLACES = 10;
-/** A stored price stays below this (`Decimal(24, 10)` has 14 integer digits). */
-const STORED_LIMIT = D("1e14");
 
 export type QuoteWrite = { marketSymbolId: string; quote: ProviderQuote; fetchedAt: Date; fetchId: string | null };
 export type MarketQuoteRow = {
@@ -52,9 +49,9 @@ export function storedProviderPrice(text: string, priceHint: number | null): Dec
     return null;
   }
   if (!price.isFinite() || price.lte(0)) return null;
-  const places = Math.min(Math.max((priceHint ?? 2) + 4, 6), STORED_PLACES);
+  const places = Math.min(Math.max((priceHint ?? 2) + 4, 6), MARKET_NUMERIC_SCALE);
   const cleaned = D(cleanClose(price, places));
-  if (cleaned.lte(0) || cleaned.gte(STORED_LIMIT)) return null;
+  if (cleaned.lte(0) || cleaned.gte(MARKET_NUMERIC_LIMIT)) return null;
   return cleaned;
 }
 
