@@ -18,6 +18,7 @@ import {
   PRICE_REFRESH_STORAGE_KEY,
   PRICE_REFRESH_THROTTLE_MS,
   PRICE_REFRESH_WAIT_MS,
+  UPDATE_POLL_MS,
   forgetPriceOperation
 } from "@/components/analytics/shared/UpdateNow";
 import { UpdatingNotice } from "@/components/analytics/shared/ValuationStates";
@@ -462,5 +463,77 @@ describe("the page-open refresh across client navigation (third reading)", () =>
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(0);
     await answer("/api/market-data/refresh", refreshAnswer({ valuationStale: true }));
     expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+  });
+});
+
+describe("the rebuild a page-open refresh owes, beside a build already running (review finding A)", () => {
+  /** A build another tab started before this page's refresh stored its prices: it ends out of date. */
+  const olderBuild: V = { ...current, state: "STALE", runId: "run-2", builtAt: "2026-12-04T21:00:00.000Z" };
+  const bodies = (fetchMock: ReturnType<typeof vi.fn>) => callsTo(fetchMock, "/api/analytics/recompute").map(([, init]) => JSON.parse(String((init as RequestInit).body)) as unknown);
+
+  it("is still owed when the build it followed ends stale: one unforced retry, and 'updating' until that build is shown", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const view = await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 2, valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUSY" } }));
+    await advance(UPDATE_POLL_MS);
+    await answer("/api/analytics/status", json({ ...current, state: "UPDATING" }));
+    await advance(UPDATE_POLL_MS);
+    await answer("/api/analytics/status", json(olderBuild));
+    // The other tab's build is stored but did not read this refresh's prices: no refresh yet.
+    expect(nav.refresh).not.toHaveBeenCalled();
+    expect(bodies(fetchMock)).toEqual([{ force: false }, { force: false }]);
+    expect(priceText()).toHaveTextContent("· updating ·");
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-3" } }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(priceText()).toHaveTextContent("· updating ·");
+    await act(async () => view.rerender(<Page valuation={{ ...rebuilt, runId: "run-3" }} />));
+    expect(priceText()).toHaveTextContent("Prices at 3 Dec 2026 · 100.0% market-priced");
+    await advance(UPDATE_POLL_MS * 10);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(2);
+  });
+
+  it("follows a second BUSY once and then stops, whatever state that build ends in", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<Page valuation={stale} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 1, valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUSY" } }));
+    await advance(UPDATE_POLL_MS);
+    await answer("/api/analytics/status", json(olderBuild));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUSY" } }));
+    await advance(UPDATE_POLL_MS);
+    await answer("/api/analytics/status", json({ ...olderBuild, runId: "run-3", builtAt: "2026-12-04T21:05:00.000Z" }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    await advance(UPDATE_POLL_MS * 10);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(2);
+    expect(callsTo(fetchMock, "/api/analytics/status")).toHaveLength(2);
+  });
+
+  it("is done at once when the build it followed ends current", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ listingsUpdated: 2, valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUSY" } }));
+    await advance(UPDATE_POLL_MS);
+    await answer("/api/analytics/status", json(rebuilt));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
+  });
+});
+
+describe("a page-open refresh the provider refused part-way (review finding B)", () => {
+  it("rebuilds once, unforced, for what its earlier requests stored", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await mount(<Page valuation={current} />);
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "RATE_LIMITED", quotesChanged: 2, ratesChanged: 1, listingsUpdated: 0, valuationStale: true }));
+    const recomputes = callsTo(fetchMock, "/api/analytics/recompute");
+    expect(recomputes).toHaveLength(1);
+    expect(JSON.parse(String((recomputes[0][1] as RequestInit).body))).toEqual({ force: false });
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" }, valuation: rebuilt }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
   });
 });

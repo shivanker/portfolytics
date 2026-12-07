@@ -47,6 +47,14 @@ describe("update now rules", () => {
     expect(updateStep(null, { state: "CURRENT", runId: "run-1", builtAt: "2026-11-21T05:00:00.000Z" }, false)).toBe("done");
   });
 
+  it("tells a followed build that ended out of date apart from the update being done", () => {
+    // A different run is stored, but the valuation still does not match its inputs: the build read
+    // them before this update's reason, so the update is still owed.
+    expect(updateStep(stale, { state: "STALE", runId: "run-2", builtAt: "2026-11-21T05:00:00.000Z" }, true)).toBe("stale");
+    expect(updateStep(stale, { ...stale, builtAt: "2026-11-21T05:00:00.000Z" }, true)).toBe("stale");
+    expect(updateStep(stale, { ...stale }, true)).toBe("waiting");
+  });
+
   it("explains a failed request", () => {
     expect(requestFailureText(401)).toMatch(/Sign in again/);
     expect(requestFailureText(500)).toBe("The update failed. The figures shown are from the previous build.");
@@ -94,6 +102,24 @@ describe("Update now button", () => {
     expect(nav.refresh).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("status")).toHaveTextContent("Valuation updated.");
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("retries once, unforced, when the build it followed ends out of date, and is done only after that", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json({ result: { status: "BUSY" }, valuation: { ...stale, state: "UPDATING" } }))
+      .mockResolvedValueOnce(json({ ...stale, runId: "run-2", builtAt: "2026-11-21T05:00:00.000Z" }))
+      .mockResolvedValueOnce(json({ result: { status: "BUILT", runId: "run-3" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<UpdateNowButton valuation={stale} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Update now" })));
+    await act(async () => vi.advanceTimersByTimeAsync(UPDATE_POLL_MS));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/analytics/recompute", expect.objectContaining({ body: JSON.stringify({ force: false }) }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status")).toHaveTextContent("Valuation updated.");
+    await act(async () => vi.advanceTimersByTimeAsync(UPDATE_POLL_MS * 5));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("says why when the inline build fails, and offers to try again", async () => {
