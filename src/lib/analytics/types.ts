@@ -162,6 +162,13 @@ export type ResolvedQuery = {
   run: { id: string; builtAt: Instant; valuationDate: LocalDate; latestPriceDate: LocalDate | null } | null;
   /** Live quotes and rates behind the scope's figures on the valuation date; null when it has none (WP31). */
   live: LiveMark | null;
+  /**
+   * The IANA time zone the query's local dates and every live quote and rate time on the page were
+   * computed in: the displayed build's own zone, else (no build) the user's setting. A page names
+   * this zone beside those times, never the current setting, which may have changed since the
+   * build was made.
+   */
+  timeZone: string;
 };
 
 export type ReturnStatus =

@@ -959,7 +959,8 @@ export const demoQuery: ResolvedQuery = {
   benchmark: { code: "FTSE_ALL_WORLD", name: "FTSE All-World (VWRP)", symbol: "VWRP.L" },
   baseCurrency: "GBP",
   run: { id: RUN_ID, builtAt: BUILT_AT, valuationDate: END, latestPriceDate: LATEST_PRICE_DATE },
-  live: null
+  live: null,
+  timeZone: "Europe/London"
 };
 
 const LABELS: Record<string, Record<string, string>> = {

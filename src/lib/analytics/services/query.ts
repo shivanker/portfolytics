@@ -163,7 +163,9 @@ export async function resolveAnalyticsContext(vault: VaultContext, input: Analyt
         }
       : null,
     // Filled below from the stored build's live quotes and rates (WP31).
-    live: null
+    live: null,
+    // The zone those marks are formatted in (the build's, `loadScopeLive` through `ctx.timeZone`).
+    timeZone
   };
 
   const ctx: AnalyticsContext = {

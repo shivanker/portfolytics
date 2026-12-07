@@ -86,9 +86,11 @@ export function AnalyticsShell({
             </AnalyticsControls>
           ) : null}
           {/* Out-of-date valuations update by themselves when a page opens, except on demo data.
-              With market data on, the evidence strip offers "Refresh" (WP31). */}
+              With market data on, the evidence strip offers "Refresh" (WP31). The strip names the
+              zone the page's live times were formatted in: the displayed build's, which can differ
+              from the user's current setting. */}
           <AutoValuationUpdates enabled={!demo}>
-            <PageFactsProvider marketData={!demo && env.MARKET_DATA_ENABLED} timeZone={filters.settings.timeZone || null}>
+            <PageFactsProvider marketData={!demo && env.MARKET_DATA_ENABLED} timeZone={query.timeZone || null}>
               <PendingRegion>{children}</PendingRegion>
             </PageFactsProvider>
           </AutoValuationUpdates>

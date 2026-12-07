@@ -9,7 +9,11 @@ import { createContext, useContext, type ReactNode } from "react";
 export type PageFacts = {
   /** Market data is on (`MARKET_DATA_ENABLED`) and the page is not serving demo data: the evidence strip offers "Refresh". */
   marketData: boolean;
-  /** The user's valuation time zone, which every quote and rate time on the page is shown in; null when unknown. */
+  /**
+   * The zone every quote and rate time on the page was formatted in: the query's `timeZone` (the
+   * displayed build's zone, not the user's current setting, which may have changed since the
+   * build); null when unknown.
+   */
   timeZone: string | null;
 };
 
