@@ -13,7 +13,8 @@ import { MARKET_FRESH_DAYS } from "@/lib/valuation/market-fresh";
 /**
  * The live inputs a valuation-date point used (WP31): the listing's quote it was priced from (null
  * when the carried close was used), and each live euro leg its conversion used (EUR never appears;
- * empty when it converted at daily rates). Set only on a point that used at least one.
+ * empty when it converted at daily rates; in currency order, as a build's `liveFx`). Set only on a
+ * point that used at least one.
  */
 export type BaseCurrencyLiveUse = {
   quote: { quotedAt: Date; sessionEnd: Date | null; delayed: boolean } | null;
@@ -93,7 +94,7 @@ function liveUse(
   date: LocalDate,
   quote: ValuationQuote | null
 ): BaseCurrencyLiveUse | null {
-  const legs = [...new Set([majorCurrency(quoteCurrency), majorCurrency(params.base)])].filter((currency) => currency !== "EUR");
+  const legs = [...new Set([majorCurrency(quoteCurrency), majorCurrency(params.base)])].filter((currency) => currency !== "EUR").sort();
   const convertedLive = legs.length > 0 && params.fx.rate(quoteCurrency, params.base, date)?.source === "LIVE";
   const byCurrency = new Map((params.live?.rates ?? []).map((use) => [use.currency, use]));
   const rates = convertedLive ? legs.flatMap((currency) => (byCurrency.has(currency) ? [byCurrency.get(currency)!] : [])) : [];
