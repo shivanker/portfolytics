@@ -8,7 +8,7 @@ import { statRatio, toStatFloat } from "@/lib/analytics/math/boundary";
 import { annualise, unavailableReturn, windowMwr } from "@/lib/analytics/math/returns";
 import { shadowCashFlows, shadowPortfolio, type ShadowResult } from "@/lib/analytics/math/shadow";
 import { memo } from "@/lib/analytics/services/memo";
-import { valueAt, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
+import { loadSnapshotView, valueAt, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
 import { pennies } from "@/lib/analytics/services/shared";
@@ -45,9 +45,10 @@ export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkClo
   const userInception = ctx.accounts.map((a) => a.firstActivity).filter((d): d is LocalDate => d !== null).sort()[0] ?? ctx.valuationDate;
   const from = addDays(userInception, -10);
   return memo(ctx, ["benchmark", ctx.run?.id ?? "none", benchmark.code, ctx.baseCurrency, from, ctx.valuationDate].join("|"), async () => {
-    // On the stored build's valuation date the benchmark takes its own live quote and the live rates,
-    // by the holdings' rules (WP31), so "ahead" or "behind" compares the two at the same time.
-    const live = ctx.run ? { live: { valuationDate: ctx.valuationDate, timeZone: ctx.timeZone } } : {};
+    // On the stored build's valuation date the benchmark takes its own live quote (one traded no
+    // later than the build was stored) and converts at the live rates the build converted at, by the
+    // holdings' rules (WP31), so "ahead" or "behind" compares the two at the same rates and time.
+    const live = ctx.run ? { live: { valuationDate: ctx.valuationDate, timeZone: ctx.timeZone, rates: (await loadSnapshotView(ctx)).liveFx(), builtAt: ctx.run.builtAt } } : {};
     const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate, live);
     const closes = raw
       .map((r) => ({ date: r.date, close: D(r.close.toString()) }))

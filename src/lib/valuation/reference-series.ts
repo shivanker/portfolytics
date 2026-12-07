@@ -7,6 +7,7 @@ import { createFxResolver, majorCurrency, type FxResolver } from "@/lib/valuatio
 import { listingCurrencyOrigin } from "@/lib/market-data/store";
 import { decideQuote, type ValuationQuote } from "@/lib/valuation/live-quote";
 import type { ValuationLiveRate } from "@/lib/valuation/live-fx";
+import type { LiveFxUse } from "@/lib/valuation/snapshot";
 import { MARKET_FRESH_DAYS } from "@/lib/valuation/market-fresh";
 
 export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolean };
@@ -23,8 +24,8 @@ export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolea
  * - `stale` when the close is more than 5 days old or the FX rate is stale.
  * - With `live` (WP31), on its valuation date the listing's live quote replaces the carried close
  *   under the holdings' rule (`decideQuote`, with the listing's stored splits), so a benchmark is
- *   compared at the same time as the portfolio; `fx` then carries the live rates (`createFxResolver`
- *   with live options), converting by the holdings' rule too.
+ *   compared at the same time as the portfolio; `fx` then carries the build's live rates
+ *   (`createFxResolver` with live options), converting by the holdings' rule too.
  */
 export function buildBaseCurrencySeries(params: {
   closes: Array<{ date: LocalDate; close: Decimal }>;
@@ -70,9 +71,19 @@ export function buildBaseCurrencySeries(params: {
 }
 
 /**
+ * What a benchmark's valuation-date point may use (WP31): the stored build's valuation date and
+ * zone, the live euro rates the build converted at (its summary's `liveFx`), and when the build was
+ * stored. The point converts at those rates only, never at a newer `LiveFxRate` row, so it and the
+ * portfolio's figures convert at the same rates; and it takes the listing's stored quote only when
+ * that quote traded no later than `builtAt`, so it is never a later price than the build could
+ * have seen. Otherwise the point is the last close, as on any other day.
+ */
+export type BaseCurrencySeriesLive = { valuationDate: LocalDate; timeZone: string; rates: readonly LiveFxUse[]; builtAt: Date };
+
+/**
  * Daily, calendar-filled close of a listing converted to `base`; used for benchmarks by WP3. With
  * `live` and `to` its valuation date (WP31), the last day takes the listing's live quote and the
- * live rates by the holdings' rules.
+ * build's live rates by the holdings' rules (`BaseCurrencySeriesLive`).
  */
 export async function loadBaseCurrencySeries(
   prisma: PrismaClient,
@@ -80,7 +91,7 @@ export async function loadBaseCurrencySeries(
   base: string,
   from: LocalDate,
   to: LocalDate,
-  opts: { live?: { valuationDate: LocalDate; timeZone: string } } = {}
+  opts: { live?: BaseCurrencySeriesLive } = {}
 ): Promise<BaseCurrencyPoint[]> {
   if (from > to) return [];
   const listing = await prisma.marketSymbol.findUnique({ where: { id: marketSymbolId }, select: { quoteCurrency: true, providerCurrencyRaw: true, currencyInferred: true } });
@@ -115,11 +126,8 @@ export async function loadBaseCurrencySeries(
   let quote: ValuationQuote | null = null;
   const liveRates = new Map<string, ValuationLiveRate>();
   if (live) {
-    const [quoteRow, rateRows] = await Promise.all([
-      prisma.marketQuote.findUnique({ where: { marketSymbolId } }),
-      currencies.length ? prisma.liveFxRate.findMany({ where: { quote: { in: currencies } } }) : Promise.resolve([])
-    ]);
-    if (quoteRow) {
+    const quoteRow = await prisma.marketQuote.findUnique({ where: { marketSymbolId } });
+    if (quoteRow && quoteRow.quotedAt.getTime() <= live.builtAt.getTime()) {
       quote = {
         marketSymbolId,
         price: D(quoteRow.price),
@@ -130,7 +138,7 @@ export async function loadBaseCurrencySeries(
         delayed: quoteRow.delayed
       };
     }
-    for (const row of rateRows) liveRates.set(row.quote, { quote: row.quote, rate: D(row.rate), quotedAt: row.quotedAt, sessionEnd: row.sessionEnd });
+    for (const use of live.rates) liveRates.set(use.currency, { quote: use.currency, rate: D(use.perEuro), quotedAt: new Date(use.quotedAt), sessionEnd: new Date(use.sessionEnd) });
   }
   return buildBaseCurrencySeries({
     closes,

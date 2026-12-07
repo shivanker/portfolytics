@@ -12,7 +12,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { fromDbDate, toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
-import { cleanClose } from "@/lib/market-data/providers/yahoo";
+import { cleanClose, MAX_SESSION_MS, SESSION_SETTLE_MS } from "@/lib/market-data/providers/yahoo";
 import type { ProviderQuote } from "@/lib/market-data/providers/types";
 
 /** A quote fetched while its session is open and at least this long after its trade is "delayed". */
@@ -74,10 +74,15 @@ function validZone(zone: string | null): string | null {
  *
  * - price: positive, finite, cleaned as closes are (`BAD_PRICE`);
  * - time zone: the answer's, else the listing's stored zone (`NO_TIME_ZONE`);
- * - session: the answer names its session's end (`NO_SESSION`), and the trade is on that
- *   session's exchange-local date (`OTHER_SESSION`). This keeps a late report (a London trade
- *   reported after the close, a fund's evening price) on its session, and drops an answer whose
- *   period is today's session while its price is the previous session's, whose close is stored;
+ * - session: the answer names its session's end (`NO_SESSION`), and the trade is that session's:
+ *   at or after the period's start (`ProviderQuote.sessionStart`, the instant from which the chart
+ *   parser holds the session's bar back) and less than `MAX_SESSION_MS` plus `SESSION_SETTLE_MS`
+ *   after it (`OTHER_SESSION`). The session is named by its start's exchange-local date, as the
+ *   parser names the session it holds back, so a session that ends on the next local date keeps
+ *   its own date and its stored close later wins over its quote (the valuation's `NOT_NEWER`). This
+ *   keeps a late report (a London trade reported after the close, a fund's evening price) on its
+ *   session, and drops an answer whose period is today's session while its price is the previous
+ *   session's, whose close is stored;
  * - time: the trade is no more than `QUOTE_CLOCK_SKEW_MS` after the fetch (`FUTURE_TIME`).
  *
  * It is `delayed` when fetched before its session's end and `QUOTE_DELAYED_AFTER_MS` or more after
@@ -90,8 +95,10 @@ export function quoteRow(write: QuoteWrite, storedTimeZone: string | null): { ro
   const zone = validZone(quote.exchangeTimezone) ?? validZone(storedTimeZone);
   if (!zone) return { dropped: "NO_TIME_ZONE" };
   if (!quote.sessionEnd || !Number.isFinite(quote.sessionEnd.getTime())) return { dropped: "NO_SESSION" };
-  const sessionDate = toLocalDate(quote.sessionEnd, zone);
-  if (toLocalDate(quote.quotedAt, zone) !== sessionDate) return { dropped: "OTHER_SESSION" };
+  const start = quote.sessionStart && Number.isFinite(quote.sessionStart.getTime()) ? quote.sessionStart.getTime() : quote.sessionEnd.getTime() - MAX_SESSION_MS;
+  const traded = quote.quotedAt.getTime();
+  if (traded < start || traded >= start + MAX_SESSION_MS + SESSION_SETTLE_MS) return { dropped: "OTHER_SESSION" };
+  const sessionDate = toLocalDate(new Date(start), zone);
   if (quote.quotedAt.getTime() - fetchedAt.getTime() > QUOTE_CLOCK_SKEW_MS) return { dropped: "FUTURE_TIME" };
   const delayed = fetchedAt.getTime() < quote.sessionEnd.getTime() && fetchedAt.getTime() - quote.quotedAt.getTime() >= QUOTE_DELAYED_AFTER_MS;
   return {

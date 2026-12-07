@@ -294,11 +294,20 @@ async function claimPairs(prisma: PrismaClient, currencies: string[], now: Date,
   return { claimed, previous: new Map(rows.map((row) => [row.quote, row.previous])) };
 }
 
-/** Gives back pair claims whose request did not start: each row's `fetchedAt` goes back to what it was, unless another writer moved it since. */
+/**
+ * Gives back pair claims whose request did not start: each row's `fetchedAt` goes back to what it
+ * was, unless another writer moved it since. It never waits for a row lock (as `releaseClaims`): a
+ * pair another writer holds keeps its claim for the gap.
+ */
 async function releasePairs(prisma: PrismaClient, previous: Map<string, Date>, now: Date): Promise<void> {
-  for (const [quote, at] of previous) {
-    await prisma.liveFxRate.updateMany({ where: { quote, fetchedAt: now }, data: { fetchedAt: at } });
-  }
+  if (previous.size === 0) return;
+  const quotes = [...previous.keys()];
+  await prisma.$executeRaw(Prisma.sql`
+    UPDATE "LiveFxRate" AS r SET "fetchedAt" = (v.previous::timestamptz AT TIME ZONE 'UTC')
+    FROM unnest(${quotes}::text[], ${quotes.map((quote) => previous.get(quote)!.toISOString())}::text[]) AS v(quote, previous)
+    WHERE r."quote" = v.quote AND r."quote" IN (
+      SELECT "quote" FROM "LiveFxRate" WHERE "quote" = ANY(${quotes}::text[]) AND "fetchedAt" = ${now} FOR UPDATE SKIP LOCKED
+    )`);
 }
 
 /**
@@ -562,15 +571,6 @@ async function storeAnswer(
       if (quote) quotes.set(listing.id, quote);
     }
     report.quotes.push({ fetchId: fetch.id, fetchedAt, quotes });
-    // Quotes and live rates (WP31): shared rows apart from the closes, each kept only when newer.
-    // Stamped with the run's clock, the one the claims and gaps compare with.
-    const quoteWrites: QuoteWrite[] = [...quotes].map(([marketSymbolId, quote]) => ({ marketSymbolId, quote, fetchedAt: now, fetchId: fetch.id }));
-    const quoteResult = await storeQuotes(tx, quoteWrites, new Map(listings.map((listing) => [listing.id, listing.exchangeTimezone])));
-    const rateWrites: LiveFxWrite[] = p.pairs.flatMap((pair) => {
-      const answer = entries.get(pair.symbol)?.quote;
-      return answer ? [{ quote: pair.currency, answer, fetchedAt: now, fetchId: fetch.id }] : [];
-    });
-    const rateResult = await storeLiveFx(tx, rateWrites);
     const appending = decisions.filter((entry) => entry.decision.kind === "append").map((entry) => entry.listing.id);
     // Writers of a listing's closes wait for this one. A listing whose version moved since it was
     // read (before the claim and the request) had closes published by another writer meanwhile:
@@ -580,6 +580,17 @@ async function storeAnswer(
           SELECT id, "historyTo", "providerCurrencyRaw", "exchangeTimezone", "lastChangedAt" FROM "MarketSymbol" WHERE id = ANY(${appending}::text[]) ORDER BY id FOR NO KEY UPDATE`)
       : [];
     const lockedById = new Map(locked.map((row) => [row.id, row]));
+    // Quotes and live rates (WP31): shared rows apart from the closes, each kept only when newer,
+    // written after the listings' lock (a quote's row references its listing, and an insert that
+    // references a row is never followed by a stronger lock on it; `lockForPublication`). Stamped
+    // with the run's clock, the one the claims and gaps compare with.
+    const quoteWrites: QuoteWrite[] = [...quotes].map(([marketSymbolId, quote]) => ({ marketSymbolId, quote, fetchedAt: now, fetchId: fetch.id }));
+    const quoteResult = await storeQuotes(tx, quoteWrites, new Map(listings.map((listing) => [listing.id, listing.exchangeTimezone])));
+    const rateWrites: LiveFxWrite[] = p.pairs.flatMap((pair) => {
+      const answer = entries.get(pair.symbol)?.quote;
+      return answer ? [{ quote: pair.currency, answer, fetchedAt: now, fetchId: fetch.id }] : [];
+    });
+    const rateResult = await storeLiveFx(tx, rateWrites);
     let rowsWritten = 0;
     for (const { listing, decision } of decisions) {
       if (decision.kind === "fallback") {

@@ -56,6 +56,17 @@ export const LATEST_ZONE = "Etc/GMT+12";
 /** No session is longer than a day: a bar this long (plus the settle time) after its instant is finished. */
 export const MAX_SESSION_MS = 24 * 60 * 60 * 1_000;
 
+/**
+ * The start of the regular trading period an answer names (epoch ms): its stated start when that is
+ * a number no later than its end, else `MAX_SESSION_MS` before the end. The parser holds back every
+ * bar from this instant until the period has ended and settled, and names that session by this
+ * instant's local date; a live quote is for this session too (WP31).
+ */
+export function regularPeriodStart(startText: string | null, regularSessionEnd: Date): number {
+  const statedStart = startText === null ? NaN : Number(startText) * 1_000;
+  return Number.isFinite(statedStart) && statedStart <= regularSessionEnd.getTime() ? statedStart : regularSessionEnd.getTime() - MAX_SESSION_MS;
+}
+
 export function firstUnsettledDate(exchangeTimezone: string | null, now: Date): LocalDate {
   return toLocalDate(new Date(now.getTime() - SESSION_SETTLE_MS), exchangeTimezone ?? LATEST_ZONE);
 }
@@ -290,8 +301,7 @@ function interpretChartResult(
       openSession = date;
     }
   } else if (now.getTime() < regularSessionEnd.getTime() + SESSION_SETTLE_MS) {
-    const statedStart = startText === null ? NaN : Number(startText) * 1_000;
-    const periodStart = Number.isFinite(statedStart) && statedStart <= regularSessionEnd.getTime() ? statedStart : regularSessionEnd.getTime() - MAX_SESSION_MS;
+    const periodStart = regularPeriodStart(startText, regularSessionEnd);
     openSession = toLocalDate(new Date(periodStart), timeZone);
     for (const date of [...byDate.keys()].sort()) {
       const instant = instantOf.get(date);
@@ -377,12 +387,15 @@ export function parseProviderQuote(meta: Json, parsed: Pick<DailyBarsMeta, "curr
   const seconds = Number(timeText);
   if (!price.isFinite() || price.lte(0) || !Number.isFinite(seconds) || seconds <= 0) return null;
   const hint = Number(asNumberText(meta.priceHint) ?? Number.NaN);
+  const end = parsed.regularSessionEnd;
+  const startText = asNumberText(asObject(asObject(meta.currentTradingPeriod)?.regular)?.start);
   return {
     price: priceText,
     priceHint: Number.isInteger(hint) && hint >= 0 && hint <= 12 ? hint : null,
     currencyRaw: parsed.currencyRaw,
     quotedAt: new Date(seconds * 1_000),
-    sessionEnd: parsed.regularSessionEnd,
+    sessionStart: end && Number.isFinite(end.getTime()) ? new Date(regularPeriodStart(startText, end)) : null,
+    sessionEnd: end,
     exchangeTimezone: parsed.exchangeTimezone
   };
 }

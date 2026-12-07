@@ -73,6 +73,12 @@ export type ProviderQuote = {
   currencyRaw: string | null;
   /** When the price traded (the provider's regular-market time). */
   quotedAt: Date;
+  /**
+   * The start of that period (`regularPeriodStart`: the stated start, else a day before its end), or
+   * null without an end. The session is named by this instant's exchange-local date, as the chart
+   * parser names the session it holds back.
+   */
+  sessionStart: Date | null;
   /** The end of the regular session the provider's current trading period names, or null. */
   sessionEnd: Date | null;
   /** The exchange's IANA time zone, when valid. */

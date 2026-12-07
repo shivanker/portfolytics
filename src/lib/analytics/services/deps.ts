@@ -10,7 +10,7 @@ import type { LocalDate } from "@/lib/analytics/types";
 import type { Decimal } from "@/lib/decimal";
 import { prisma as defaultPrisma } from "@/lib/prisma";
 import { getValuationState, type ValuationState } from "@/lib/valuation/persist";
-import { loadBaseCurrencySeries } from "@/lib/valuation/reference-series";
+import { loadBaseCurrencySeries, type BaseCurrencySeriesLive } from "@/lib/valuation/reference-series";
 import type { VaultContext } from "@/lib/vault/context";
 
 export type ValuationStateSnapshot = ValuationState;
@@ -25,8 +25,8 @@ export type LoadBaseCurrencySeries = (
   base: string,
   from: LocalDate,
   to: LocalDate,
-  /** With `live` and `to` its valuation date: the last day takes the listing's live quote and live rates (WP31). */
-  opts?: { live?: { valuationDate: LocalDate; timeZone: string } }
+  /** With `live` and `to` its valuation date: the last day takes the listing's live quote and the build's live rates (WP31, `BaseCurrencySeriesLive`). */
+  opts?: { live?: BaseCurrencySeriesLive }
 ) => Promise<BaseCurrencyClose[]>;
 
 export type AnalyticsDeps = {
