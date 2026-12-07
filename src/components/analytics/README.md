@@ -217,9 +217,10 @@ Props: `user`, `title`, `filters`, `query`, `valuation` (`TrustSummary["valuatio
 Trading 212 ISA"), `demo?`, `showControls?`, `toolbarExtra?` (controls after the account
 control), `children`. It wraps the content in `AutoValuationUpdates` (off on demo data) and
 `PageFactsProvider` (`shared/PageFacts.tsx`, WP31): `marketData` (`MARKET_DATA_ENABLED` and not
-demo data, which turns on the evidence strip's Refresh) and `timeZone`
-(`filters.settings.timeZone`, named in the strip's live heading). Read them with
-`usePageFacts()`; outside the shell both are off.
+demo data, which turns on the evidence strip's Refresh) and `timeZone` (`query.timeZone`, named
+in the strip's live heading: the zone the displayed build's live times were formatted in, which is
+not the user's current setting once they change it, so never `filters.settings.timeZone`). Read
+them with `usePageFacts()`; outside the shell both are off.
 
 **`FallbackShell`** (server) — header + title for "services unavailable" or page failures.
 Props: `user`, `title`, `subtitle?`, `children`.
@@ -318,7 +319,14 @@ build started elsewhere is running. `UpdatingNotice` (a client component in
 request is running (state `UPDATING`) and refreshes once its run is current; it stops quietly
 on 404. `UpdateNowButton` posts `POST /api/analytics/recompute`, which rebuilds inline and
 answers `{ result: { status, runId? }, valuation }`; it refreshes the page on the answer, and
-follows the status route only when the answer is `BUSY` (another build was running).
+follows the status route only when the answer is `BUSY` (another build was running). A followed
+build that ends with the valuation still `STALE` (`updateStep` answers `stale`: it read its inputs
+before this update's reason, such as a refresh's new prices) does not finish the update: one
+unforced request follows, sent only once that build's lease has ended (the status reads `UPDATING`
+while any build holds it). A second `BUSY` is followed once more, and the build it ends with is
+final whatever its state, because its lease was taken after the first build had ended. So the page
+refreshes, and the Refresh control announces, only when a build that includes the update's reason
+is stored. There is no third request and no loop.
 
 The request lives in `useValuationUpdate(valuation, { auto })` (`shared/UpdateNow.tsx`), and
 `UpdateNowControl` draws its button and status line; `UpdateNowButton` is the two together.
@@ -342,7 +350,8 @@ and the whole prepare loop for at most `PREPARE_ON_OPEN_MAX_MS` (90 s, after whi
 starts): at each deadline `prices` settles, but the requests are followed to their answers, and
 `afterPrices` stays `"pending"` (no automatic update) until they come. Then `afterPrices` says
 what follows: `"built"` (a prepare step built; no automatic update follows),
-`"rebuild"` (the answer said `valuationStale`, or a step stored prices: exactly one unforced
+`"rebuild"` (the answer said `valuationStale`, whatever its `status`: a refresh the provider
+refused part-way, `RATE_LIMITED`, may have stored prices first; or a step stored prices: exactly one unforced
 update, through `takeRebuild`, on a CURRENT or STALE page alike and past the two-minute throttle;
 never on FAILED or UPDATING), or `"none"` (the usual rules). Either way a page load starts at
 most one automatic update: `takeRebuild` hands it out from page memory, so it holds with browser
@@ -364,13 +373,17 @@ its `<summary>`. A press runs `refreshPricesNow` (`shared/UpdateNow.tsx`): the s
 request as the page open with `{ "trigger": "manual" }` (the server asks the provider only for
 listings and pairs last asked a minute or more ago), then, when the answer says
 `valuationStale`, one unforced rebuild (`{ "force": false }`, following a running build when
-BUSY), then `router.refresh()` when anything new was stored. Its words replace "Refresh" in place
+BUSY, with the one retry above when that build ends stale), then `router.refresh()` when anything
+new was stored. The rebuild and the page refresh follow from `valuationStale` and the changed
+counts whatever the answer's `status`. A `RATE_LIMITED` answer whose earlier requests stored quotes,
+rates, or closes still rebuilds and refreshes, so the figures that did change show. The status
+decides only the control's words. Its words replace "Refresh" in place
 and are announced in a polite live region: "Refreshing prices…" and "Updating figures…"
 (disabled, `aria-busy`), "Prices are up to date" for 5 s (`REFRESH_UP_TO_DATE_MS`), "Couldn't
 refresh prices. Try again." (loss ink, enabled), "The price provider is busy. Try again in a
 few minutes." (disabled for two minutes, `REFRESH_RATE_LIMITED_MS`, on the route's
-`RATE_LIMITED` or an HTTP 429); a refresh that brought something new announces "Prices
-refreshed". A failed rebuild refreshes the page, so the strip shows "last build failed", and
+`RATE_LIMITED` or an HTTP 429; it is shown, and announced, after any rebuild that answer owed);
+a refresh that brought something new announces "Prices refreshed". A failed rebuild refreshes the page, so the strip shows "last build failed", and
 the control returns to idle. Disabled until the page's own refresh has answered (also after its
 45 s display deadline, when the strip no longer says "updating": that answer still decides whether
 a rebuild is owed) and while its automatic rebuild runs (`useRefreshGate`). A press is the user's
@@ -380,7 +393,8 @@ there, so no automatic rebuild starts beside or after it, and rebuilds without i
 build already running answers BUSY and is followed. The press's request has no deadline: it is
 followed to its answer (the route's `maxDuration` bounds it) and the control says "Refreshing
 prices…" until then. If the user moves to another page before it answers, that page follows the
-press's refresh (as it follows a page-open refresh still running) and applies its answer. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
+press's refresh (as it follows a page-open refresh still running) and applies its answer: one
+rebuild when it says `valuationStale`, whatever its status. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
 strip shows it only when `useAutomaticUpdatesEnabled()` and `usePageFacts().marketData` are
 both true, and then leaves out its expanded "Update now"; the Update now in `UpdatingNotice`
 and on the Instrument prices page stays.
@@ -452,7 +466,8 @@ Live prices (WP31, from `coverage.live`): with a live quote the item reads "Pric
 the sessions are over, "Prices at 5 Dec 2026, 16:35"); with live exchange rates alone "Prices at
 5 Dec 2026 · live exchange rates · …". Rates never set the time. Expanded: the heading "Prices at
 5 Dec 2026, 15:42: live quotes for 3 holdings, closing prices for the rest (times in
-Europe/London)" (`priceHeading`; the zone from `PageFacts`), a "Priced from live quotes" list
+Europe/London)" (`priceHeading`; the zone from `PageFacts`, which the shell fills from
+`query.timeZone`: the zone the build's times were formatted in), a "Priced from live quotes" list
 ("Live quote · 15:42", " · delayed"), "Exchange rates: live for USD (1.3007 at 08:10); the
 European Central Bank's daily rate for the rest.", and `LIVE_EXPLANATION`. The bed is a flex row:
 the `<details>` takes the remaining width and `RefreshPricesButton` sits at its right when market
