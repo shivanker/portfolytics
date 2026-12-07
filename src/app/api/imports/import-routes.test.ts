@@ -26,7 +26,7 @@ import { setLogSink } from "@/lib/log";
 
 const params = { params: Promise.resolve({ id: "batch-1" }) };
 const request = () => new Request("http://localhost/api/imports/batch-1", { method: "POST" });
-const outcome = { marketData: { status: "NOTHING_TO_DO" }, valuation: { status: "BUILT", runId: "run-1" } };
+const outcome = { marketData: { status: "NOTHING_TO_DO", instrumentsPending: 0 }, valuation: { status: "BUILT", runId: "run-1" } };
 
 /** A synthetic batch as the ingestion functions return it (rows included for a commit). */
 function batchOf(overrides: Record<string, unknown> = {}) {
@@ -79,13 +79,27 @@ beforeEach(() => {
 });
 
 describe("POST /api/imports/[id]/commit", () => {
-  it("commits, then backfills and rebuilds in the same request", async () => {
+  it("commits, then counts pending instruments without a backfill and rebuilds (WP32 phase 1)", async () => {
     mocks.commitImportBatch.mockResolvedValue({ ...batchOf(), rows: [] });
     const response = await commit(request(), params);
     expect(response.status).toBe(200);
     expect(mocks.commitImportBatch).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, "batch-1", { acceptSelfCheckFailure: false });
-    expect(mocks.rebuildAfterLedgerChange).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, { backfill: true });
+    // No market-data request in the commit: the pending count only.
+    expect(mocks.rebuildAfterLedgerChange).toHaveBeenCalledWith({ marker: "prisma" }, mocks.vault, { backfill: false, countPending: true });
     expect(await response.json()).toEqual({ ...answerFor(), afterCommit: outcome });
+  });
+
+  it.each([
+    ["instruments pending", { status: "ON_NEXT_VISIT", instrumentsPending: 12 }],
+    ["none pending", { status: "NOTHING_TO_DO", instrumentsPending: 0 }],
+    ["market data off", { status: "DISABLED", instrumentsPending: 0 }],
+    ["a count that failed", { status: "FAILED" }]
+  ])("answers the pending count and its status with %s", async (_name, marketData) => {
+    mocks.commitImportBatch.mockResolvedValue({ ...batchOf(), rows: [] });
+    mocks.rebuildAfterLedgerChange.mockResolvedValue({ marketData, valuation: { status: "BUILT", runId: "run-1" } });
+    const response = await commit(request(), params);
+    expect(response.status).toBe(200);
+    expect((await response.json()).afterCommit).toEqual({ marketData, valuation: { status: "BUILT", runId: "run-1" } });
   });
 
   // The platform refuses a buffered response above 4.5 MB; a 20,000-row commit that had stood

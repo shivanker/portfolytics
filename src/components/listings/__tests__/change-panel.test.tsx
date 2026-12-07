@@ -7,6 +7,7 @@ import { InstrumentReview } from "@/components/listings/InstrumentReview";
 import type { InstrumentReviewPage, InstrumentReviewRow } from "@/lib/listings/types";
 import { ROW_CHOSEN, ROW_NO_LISTING, ROW_PENCE, ROW_UNVERIFIED, alternative, demoInstrumentReview, failedEvidence, passedEvidence } from "@/lib/listings/fixtures";
 import { actionsOf, bodiesOf, json, rowOf, routeFetch, type Handler } from "./harness";
+import { PRICE_REFRESH_STORAGE_KEY } from "@/components/analytics/shared/UpdateNow";
 
 const nav = vi.hoisted(() => ({ search: "", listeners: new Set<() => void>(), refresh: vi.fn() }));
 vi.mock("next/navigation", async () => {
@@ -38,6 +39,9 @@ beforeEach(() => {
   nav.search = "";
   nav.refresh.mockReset();
   window.sessionStorage.clear();
+  // The demo page has a row still being matched, which starts the page-open preparation (WP32);
+  // this tab ran it a moment ago, so its throttle holds it off unless a test is about it.
+  window.sessionStorage.setItem(PRICE_REFRESH_STORAGE_KEY, String(Date.now()));
   replaceState = vi.spyOn(window.history, "replaceState").mockImplementation((_data, _unused, url) => {
     nav.search = new URL(String(url), "http://localhost").search;
     nav.listeners.forEach((listener) => listener());

@@ -1,5 +1,5 @@
 import { ImportBatchStatus, PrismaClient, RawPayloadKind, TransactionSource, type MarketLinkStatus, type TransactionType } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalDate } from "@/lib/analytics/types";
 import { toDbDate } from "@/lib/analytics/dates";
 import { getLedgerHoldings } from "@/lib/ledger/holdings";
@@ -17,6 +17,7 @@ import { listLedger } from "@/lib/vault/repos/transactions";
 import { readSnapshotBlobs, readSnapshotState } from "@/lib/valuation/snapshot-store";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
+import { env } from "@/lib/env";
 import { resetReferenceData } from "./helpers/reference-data";
 import type { VaultContext } from "@/lib/vault/context";
 import { seedAccount, seedCommittedBatch, seedTransaction } from "./helpers/ledger-seed";
@@ -710,6 +711,43 @@ describe.sequential("valuation against Postgres", () => {
 
     const second = await rebuildAfterLedgerChange(prisma, user.vault, { backfill: false, now });
     expect(second).toEqual({ marketData: null, valuation: { status: "SKIPPED_UNCHANGED", runId: first.runId } });
+  });
+
+  it("the import commit's follow-up counts pending instruments with no provider request (WP32 phase 1)", async () => {
+    const user = await createUser("pending-count@example.com");
+    const account = await createT212Account(user.vault);
+    const fund = await createInstrument("PND", "GBP");
+    const other = await createInstrument("PNE", "GBP");
+    await addTransaction({ vault: user.vault, accountId: account.id, type: "DEPOSIT", date: "2026-11-01", amount: "200" });
+    await addTransaction({ vault: user.vault, accountId: account.id, instrumentId: fund.id, type: "BUY", date: "2026-11-02", quantity: "1", price: "50", amount: "-50" });
+    await addTransaction({ vault: user.vault, accountId: account.id, instrumentId: other.id, type: "BUY", date: "2026-11-02", quantity: "1", price: "40", amount: "-40" });
+    const now = () => new Date("2026-11-21T09:30:00.000Z");
+    const saved = { MARKET_DATA_ENABLED: env.MARKET_DATA_ENABLED, ANALYTICS_DEMO_DATA: env.ANALYTICS_DEMO_DATA };
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      // Off under test: DISABLED, and nothing read.
+      const off = await rebuildAfterLedgerChange(prisma, user.vault, { backfill: false, countPending: true, now });
+      expect(off.marketData).toEqual({ status: "DISABLED", instrumentsPending: 0 });
+      expect(off.valuation.status).toBe("BUILT");
+
+      Object.assign(env, { MARKET_DATA_ENABLED: true, ANALYTICS_DEMO_DATA: false });
+      // Neither instrument has a link: both pending, by the resolver's own rule.
+      const pending = await rebuildAfterLedgerChange(prisma, user.vault, { backfill: false, countPending: true, now });
+      expect(pending.marketData).toEqual({ status: "ON_NEXT_VISIT", instrumentsPending: 2 });
+
+      // A decision that is never due leaves one pending; both decided leaves none.
+      await linkInstrument(fund.id, null, "NO_MARKET_DATA");
+      expect((await rebuildAfterLedgerChange(prisma, user.vault, { backfill: false, countPending: true, now })).marketData).toEqual({ status: "ON_NEXT_VISIT", instrumentsPending: 1 });
+      await linkInstrument(other.id, null, "NO_MARKET_DATA");
+      expect((await rebuildAfterLedgerChange(prisma, user.vault, { backfill: false, countPending: true, now })).marketData).toEqual({ status: "NOTHING_TO_DO", instrumentsPending: 0 });
+
+      // No link was written, and nothing left the host.
+      expect(await prisma.instrumentMarketLink.count({ where: { instrumentId: { in: [fund.id, other.id] }, method: { not: "manual" } } })).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      Object.assign(env, saved);
+      fetchSpy.mockRestore();
+    }
   });
 
   it("stores UNPRICED rows with null price fields and counts them on the account", async () => {

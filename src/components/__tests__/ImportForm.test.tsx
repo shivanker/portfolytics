@@ -3,8 +3,8 @@
 import "@testing-library/jest-dom/vitest";
 import { gunzipSync } from "node:zlib";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ImportForm } from "@/components/ImportForm";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ImportForm, PREPARE_MAX_MS } from "@/components/ImportForm";
 import type { StatementPreview } from "@/lib/import/statements";
 
 const refresh = vi.fn();
@@ -41,6 +41,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
+  refresh.mockReset();
   fetchMock = vi.fn(async (url: string) => {
     if (url === "/api/imports/preview") return json(PREVIEW);
     if (url === "/api/imports/batch-1/commit") return json({ insertedCount: 1, duplicateCount: 1, conflictCount: 0, evidence: { stored: 1, duplicate: 0, conflict: 0 } });
@@ -118,5 +119,111 @@ describe("ImportForm", () => {
     fireEvent.submit(screen.getByRole("button", { name: "Preview import" }).closest("form")!);
     expect(await screen.findByText(/larger than 16 MB/)).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("ImportForm after a commit (WP32 phase 1)", () => {
+  const LEAVE = "Your rows are saved. You can leave this page: market prices for 12 new instruments are found the next time you open Portfolytics, or now if you stay.";
+
+  /** A commit answering `marketData`, with prepare calls held until the test answers them. */
+  function serve(marketData: unknown) {
+    const prepares: Array<(response: Response) => void> = [];
+    fetchMock = vi.fn((url: string) => {
+      if (url === "/api/imports/preview") return Promise.resolve(json(PREVIEW));
+      if (url === "/api/imports/batch-1/commit")
+        return Promise.resolve(json({ insertedCount: 1, duplicateCount: 1, conflictCount: 0, evidence: { stored: 1, duplicate: 0, conflict: 0 }, afterCommit: { marketData, valuation: { status: "BUILT", runId: "run-1" } } }));
+      if (url === "/api/market-data/prepare") return new Promise<Response>((resolve) => prepares.push(resolve));
+      return Promise.resolve(json({ status: "DONE" }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return prepares;
+  }
+
+  async function commitIt() {
+    await preview();
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Commit 1 new row" }));
+    expect(await screen.findByText(/1 new rows added/)).toBeInTheDocument();
+  }
+
+  it("says the user can leave while instruments are pending, and drops it once the loop ends", async () => {
+    const prepares = serve({ status: "ON_NEXT_VISIT", instrumentsPending: 12 });
+    await commitIt();
+    expect(screen.getByTestId("import-leave-note")).toHaveTextContent(LEAVE);
+    await waitFor(() => expect(prepares).toHaveLength(1));
+    prepares[0](json({ status: "DONE", instrumentsPending: 0, listingsPending: 0 }));
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(screen.queryByTestId("import-leave-note")).not.toBeInTheDocument();
+  });
+
+  it("says one new instrument in the singular", async () => {
+    serve({ status: "ON_NEXT_VISIT", instrumentsPending: 1 });
+    await commitIt();
+    expect(screen.getByTestId("import-leave-note")).toHaveTextContent("market prices for 1 new instrument are found the next time you open Portfolytics");
+  });
+
+  it.each([
+    ["no instrument pending", { status: "NOTHING_TO_DO", instrumentsPending: 0 }],
+    ["market data off", { status: "DISABLED", instrumentsPending: 0 }],
+    ["a count that failed", { status: "FAILED" }],
+    ["an answer without a count", undefined]
+  ])("says nothing about leaving with %s", async (_name, marketData) => {
+    const prepares = serve(marketData);
+    await commitIt();
+    await waitFor(() => expect(prepares).toHaveLength(1));
+    expect(screen.queryByTestId("import-leave-note")).not.toBeInTheDocument();
+    expect(screen.queryByText(/You can leave this page/)).not.toBeInTheDocument();
+  });
+
+  it("bounds the prepare loop by five minutes, not by a number of calls", async () => {
+    expect(PREPARE_MAX_MS).toBe(5 * 60_000);
+    let clock = Date.now();
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    onTestFinished(() => now.mockRestore());
+    let calls = 0;
+    fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/imports/preview") return json(PREVIEW);
+      if (url === "/api/imports/batch-1/commit") return json({ insertedCount: 1, duplicateCount: 1, conflictCount: 0, evidence: { stored: 1, duplicate: 0, conflict: 0 }, afterCommit: { marketData: { status: "ON_NEXT_VISIT", instrumentsPending: 3 } } });
+      if (url === "/api/market-data/prepare") {
+        calls += 1;
+        // Each call takes two minutes of the five.
+        clock += 2 * 60_000;
+        return json({ status: "WORKING", instrumentsPending: 3, listingsPending: 0 });
+      }
+      return json({ status: "DONE" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await commitIt();
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    // Calls start at 0, 2, and 4 minutes; none starts at 6.
+    expect(calls).toBe(3);
+  });
+
+  it("gives up waiting for the call in flight at the time bound", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let aborted = false;
+      fetchMock = vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/imports/preview") return Promise.resolve(json(PREVIEW));
+        if (url === "/api/imports/batch-1/commit") return Promise.resolve(json({ insertedCount: 1, duplicateCount: 1, conflictCount: 0, evidence: { stored: 1, duplicate: 0, conflict: 0 }, afterCommit: { marketData: { status: "ON_NEXT_VISIT", instrumentsPending: 2 } } }));
+        if (url === "/api/market-data/prepare")
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new DOMException("aborted", "AbortError"));
+            });
+          });
+        return Promise.resolve(json({ status: "DONE" }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      await commitIt();
+      await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url === "/api/market-data/prepare")).toBe(true));
+      expect(refresh).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(PREPARE_MAX_MS);
+      await waitFor(() => expect(refresh).toHaveBeenCalled());
+      expect(aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

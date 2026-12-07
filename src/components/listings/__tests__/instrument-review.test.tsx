@@ -16,6 +16,7 @@ import {
   passedEvidence
 } from "@/lib/listings/fixtures";
 import { SEARCH_STORAGE_KEY } from "@/components/listings/review-model";
+import { PRICE_REFRESH_STORAGE_KEY } from "@/components/analytics/shared/UpdateNow";
 import { actionsOf, json, listedNames, rowOf, routeFetch } from "./harness";
 
 const nav = vi.hoisted(() => ({ search: "", listeners: new Set<() => void>(), refresh: vi.fn() }));
@@ -42,6 +43,9 @@ beforeEach(() => {
   nav.search = "";
   nav.refresh.mockReset();
   window.sessionStorage.clear();
+  // The demo page has a row still being matched, which starts the page-open preparation (WP32);
+  // this tab ran it a moment ago, so its throttle holds it off unless a test is about it.
+  window.sessionStorage.setItem(PRICE_REFRESH_STORAGE_KEY, String(Date.now()));
   replaceState = vi.spyOn(window.history, "replaceState").mockImplementation((_data, _unused, url) => {
     nav.search = new URL(String(url), "http://localhost").search;
     nav.listeners.forEach((listener) => listener());
@@ -212,5 +216,67 @@ describe("a pending action", () => {
     await act(async () => answer(json({ error: "The price provider could not be reached. Try again later.", code: "PROVIDER_ERROR" }, 502)));
     expect(await screen.findByRole("alert")).toHaveTextContent("The price provider could not be reached. Try again later.");
     expect(rowOf("Harbourline Global Equity Index Fund")).not.toHaveAttribute("aria-busy");
+  });
+});
+
+describe("matching on open (WP32 phase 1)", () => {
+  beforeEach(() => window.sessionStorage.removeItem(PRICE_REFRESH_STORAGE_KEY));
+
+  /** The page-open flow's two routes, the refresh's answer held until the test releases it. */
+  function serveOpenFlow(prepare: unknown) {
+    let release: (() => void) | null = null;
+    const answered = new Promise<void>((resolve) => (release = resolve));
+    const fetchMock = routeFetch({
+      "POST /api/market-data/refresh": async () => {
+        await answered;
+        return json({ status: "COMPLETE", listingsUpdated: 0, instrumentsPending: 1, valuationStale: false });
+      },
+      "POST /api/market-data/prepare": () => json(prepare)
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { fetchMock, release: () => release!() };
+  }
+  const paths = (fetchMock: ReturnType<typeof vi.fn>) => fetchMock.mock.calls.map(([url, init]) => `${(init as RequestInit | undefined)?.method ?? "GET"} ${url}`);
+
+  it("with rows still being matched, starts the on-open preparation and reloads its rows when it is done", async () => {
+    const { fetchMock, release } = serveOpenFlow({ status: "DONE", instrumentsPending: 0, listingsPending: 0, valuation: { status: "SKIPPED_UNCHANGED" } });
+    show(demoInstrumentReview);
+    expect(await screen.findByText(/Matching them now; this list updates when it is done\./)).toBeInTheDocument();
+    expect(nav.refresh).not.toHaveBeenCalled();
+    release();
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalledTimes(1));
+    expect(paths(fetchMock)).toEqual(["POST /api/market-data/refresh", "POST /api/market-data/prepare"]);
+    expect(screen.getByText(/Matching runs after each import; refresh in a minute to see the result\./)).toBeInTheDocument();
+  });
+
+  it("reloads once when the preparation built the valuation (the flow refreshes the page itself)", async () => {
+    const { release } = serveOpenFlow({ status: "DONE", instrumentsPending: 0, listingsPending: 0, valuation: { status: "BUILT", runId: "run-9" } });
+    show(demoInstrumentReview);
+    release();
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["no rows pending", allMatchedInstrumentReview],
+    ["market data off", { ...marketDataOffReview, counts: { ...marketDataOffReview.counts, pending: 1 } }]
+  ])("starts nothing with %s", async (_name, page) => {
+    const fetchMock = routeFetch({});
+    vi.stubGlobal("fetch", fetchMock);
+    show(page as InstrumentReviewPage);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(paths(fetchMock).filter((path) => path.includes("/api/market-data/"))).toEqual([]);
+    expect(nav.refresh).not.toHaveBeenCalled();
+  });
+
+  it("keeps the analytics pages' per-tab throttle: a refresh this tab started minutes ago holds it off", async () => {
+    window.sessionStorage.setItem(PRICE_REFRESH_STORAGE_KEY, String(Date.now() - 60_000));
+    const fetchMock = routeFetch({});
+    vi.stubGlobal("fetch", fetchMock);
+    show(demoInstrumentReview);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(paths(fetchMock).filter((path) => path.includes("/api/market-data/"))).toEqual([]);
+    expect(screen.getByText(/Matching runs after each import; refresh in a minute to see the result\./)).toBeInTheDocument();
   });
 });

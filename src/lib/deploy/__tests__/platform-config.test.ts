@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import { LEDGER_TRANSACTION_LIMITS } from "@/lib/ledger/ingestion";
 import { TRANSFER_TRANSACTION_LIMITS } from "@/lib/ledger/transfer-links";
 import { LISTING_CHOICE_TRANSACTION_LIMITS } from "@/lib/listings/choose";
-import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS, OPEN_REFRESH_BUDGET_MS, POST_IMPORT_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
+import { BUDGET_RESERVE_MS, CRON_BUDGET_MS, LISTING_REQUEST_BUDGET_MS, LISTING_SUGGEST_BUDGET_MS, LISTING_SUGGEST_RESERVE_MS, OPEN_REFRESH_BUDGET_MS, PREPARE_BUDGET_MS } from "@/lib/market-data/jobs";
 import { env } from "@/lib/env";
 import { REQUEST_TRANSACTION_OPTIONS, TRANSACTION_OPTIONS } from "@/lib/market-data/store";
 import { INTERACTIVE_HTTP_POLICY } from "@/lib/market-data/http";
@@ -48,6 +48,13 @@ const PARSE_ALLOWANCE_MS = 60_000;
 const CHOICE_TX = LISTING_CHOICE_TRANSACTION_LIMITS.maxWaitMs + LISTING_CHOICE_TRANSACTION_LIMITS.timeoutMs;
 /** Reading the user's ledger and the shared listings it names for the listing summary, with no provider request. */
 const SUMMARY_READ_ALLOWANCE_MS = 20_000;
+/**
+ * The commit's pending-instrument count (WP32 phase 1), with no provider request: the ledger's
+ * instrument ids, the shared links they name, and, when one may be pending, the user's instrument
+ * facts (the whole ledger decrypted) and the links again. The same allowance as the page-open
+ * refresh's count.
+ */
+const FACTS_READ_ALLOWANCE_MS = 20_000;
 /** One market-data transaction inside a user's request, waiting for a connection and then running to its timeout. */
 const MARKET_TX = REQUEST_TRANSACTION_OPTIONS.maxWait + REQUEST_TRANSACTION_OPTIONS.timeout;
 /**
@@ -86,7 +93,6 @@ const SUGGEST_WORST_MS = Math.max(
 );
 /** A budgeted run's last provider request starts while more than the reserve is left. */
 const PREPARE_LAST_START_MS = PREPARE_BUDGET_MS - BUDGET_RESERVE_MS;
-const BACKFILL_LAST_START_MS = POST_IMPORT_BUDGET_MS - BUDGET_RESERVE_MS;
 const LISTING_LAST_START_MS = LISTING_REQUEST_BUDGET_MS - BUDGET_RESERVE_MS;
 /**
  * The page-open refresh (WP30). Before its budget starts the route reads the user's instrument ids
@@ -118,14 +124,9 @@ function maxDurationOf(route: string): number | null {
 
 const EXPECTED: Record<string, number> = {
   "api/cron/market-data/route.ts": CRON_BUDGET_MS + PROVIDER_UNIT_MS,
-  // Every retry of the ledger commit with the backfill's usual overrun of one provider unit, or one
-  // attempt with the backfill's whole worst case. Both at their worst together (376 s) are more
-  // than the plan allows: the commit stands before the backfill starts, and a page that opens on
-  // a stale valuation rebuilds it.
-  "api/imports/[id]/commit/route.ts": Math.max(
-    LEDGER_WORST_MS + POST_IMPORT_BUDGET_MS + PROVIDER_UNIT_MS + REBUILD_ALLOWANCE_MS,
-    ONE_LEDGER_TRANSACTION_MS + BACKFILL_LAST_START_MS + RESOLUTION_TAIL_MS + REBUILD_ALLOWANCE_MS
-  ),
+  // Every attempt of the ledger commit, the pending count (no provider request: the commit no
+  // longer backfills, WP32 phase 1), and the rebuild: 140 + 20 + 60 = 220 s.
+  "api/imports/[id]/commit/route.ts": LEDGER_WORST_MS + FACTS_READ_ALLOWANCE_MS + REBUILD_ALLOWANCE_MS,
   "api/imports/[id]/rollback/route.ts": LEDGER_WORST_MS + REBUILD_ALLOWANCE_MS,
   "api/imports/[id]/discard/route.ts": LEDGER_WORST_MS,
   "api/imports/preview/route.ts": ONE_LEDGER_TRANSACTION_MS + PARSE_ALLOWANCE_MS,
@@ -154,6 +155,15 @@ describe("function durations", () => {
     expect(seconds).not.toBeNull();
     expect(seconds).toBeLessThanOrEqual(HOBBY_MAX_DURATION_S);
     expect((seconds as number) * 1000).toBeGreaterThanOrEqual(worstMs);
+  });
+
+  it("the import commit answers with no provider request before it (WP32 phase 1)", () => {
+    // docs/DEPLOYMENT.md "Function durations" records this sum: four ledger attempts of 5 + 30 s,
+    // the 20 s pending count, and the 60 s rebuild.
+    expect(EXPECTED["api/imports/[id]/commit/route.ts"]).toBe(220_000);
+    const source = fs.readFileSync(path.join(APP, "api/imports/[id]/commit/route.ts"), "utf8");
+    expect(source).toContain("{ backfill: false, countPending: true }");
+    expect(source).not.toMatch(/from "@\/lib\/market-data\//);
   });
 
   it("one cron run a day can refresh a portfolio's listings at the providers' pace", () => {

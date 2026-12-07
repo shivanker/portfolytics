@@ -139,6 +139,16 @@ describe("post-import summary sentence", () => {
     });
   });
 
+  it("adds when they are matched once the import form's loop ended with instruments still pending (WP32)", () => {
+    expect(summarySentence(summaryPending, { leftPending: true })?.text).toBe(
+      "8 of 12 instruments are priced from market listings; 1 wants a look. 3 are still being matched. They are matched the next time you open Portfolytics."
+    );
+    // Only beside the pending sentence: with none of the import's instruments pending it adds nothing.
+    expect(summarySentence(summaryWithAttention, { leftPending: true })?.text).toBe("10 of 12 instruments are priced from market listings; 2 want a look.");
+    expect(summarySentence(summaryAllMatched, { leftPending: true })?.text).toBe("All 12 instruments are priced from market listings.");
+    expect(summarySentence(summaryPending, { leftPending: false })?.text).toBe("8 of 12 instruments are priced from market listings; 1 wants a look. 3 are still being matched.");
+  });
+
   it("prints nothing for an import without instruments, and accepts only a well-formed summary", () => {
     expect(summarySentence(summaryNoInstruments)).toBeNull();
     expect(isListingSummary(summaryWithAttention)).toBe(true);
