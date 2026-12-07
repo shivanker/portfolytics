@@ -13,12 +13,15 @@ import { MARKET_FRESH_DAYS } from "@/lib/valuation/market-fresh";
 /**
  * The live inputs a valuation-date point used (WP31): the listing's quote it was priced from (null
  * when the carried close was used), and each live euro leg its conversion used (EUR never appears;
- * empty when it converted at daily rates; in currency order, as a build's `liveFx`). Set only on a
- * point that used at least one.
+ * empty when it converted at daily rates; in currency order, as a build's `liveFx`), with the
+ * listing currency the point was converted from (`currency`, as the conversion read it: "GBX" for
+ * pence). Set only on a point that used at least one. A mark of the point is built from this alone,
+ * never from a second read of the listing, whose shared currency a full fetch may change meanwhile.
  */
 export type BaseCurrencyLiveUse = {
   quote: { quotedAt: Date; sessionEnd: Date | null; delayed: boolean } | null;
   rates: LiveFxUse[];
+  currency: string;
 };
 
 export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolean; live?: BaseCurrencyLiveUse };
@@ -99,7 +102,7 @@ function liveUse(
   const byCurrency = new Map((params.live?.rates ?? []).map((use) => [use.currency, use]));
   const rates = convertedLive ? legs.flatMap((currency) => (byCurrency.has(currency) ? [byCurrency.get(currency)!] : [])) : [];
   if (!quote && rates.length === 0) return null;
-  return { quote: quote ? { quotedAt: quote.quotedAt, sessionEnd: quote.sessionEnd, delayed: quote.delayed } : null, rates };
+  return { quote: quote ? { quotedAt: quote.quotedAt, sessionEnd: quote.sessionEnd, delayed: quote.delayed } : null, rates, currency: quoteCurrency };
 }
 
 /**

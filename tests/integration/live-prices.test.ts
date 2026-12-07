@@ -355,7 +355,7 @@ describe.sequential("what the review of live prices found (WP31)", () => {
     const point = (await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", MONDAY, { live })).at(-1)!;
     // The last close at the build's rates (100 × 0.85 / 1.0625), never at the newer daily fixing.
     expect(point.close.toFixed()).toBe("80");
-    expect(point.live).toEqual({ quote: null, rates: summary.liveFx });
+    expect(point.live).toEqual({ quote: null, rates: summary.liveFx, currency: "USD" });
 
     // The services' cash on the same date converts at the same rates.
     setAnalyticsDeps({ prisma, now: () => at("2026-12-07T15:00:00Z") });

@@ -29,14 +29,15 @@ export type BenchmarkCloses = {
 /**
  * The benchmark point's live inputs as a `LiveMark`, by the builders the portfolio's marks use: the
  * quote's times in the valuation time zone, `sessionOpen` by the request clock, and the rate it was
- * converted at as base currency per unit of the benchmark's currency. null when it used none.
+ * converted at as base currency per unit of the currency the point was converted from (the series
+ * result's own `currency`, never the listing read again). null when it used none.
  */
-export function benchmarkLiveMark(used: BaseCurrencyLiveUse | undefined, quoteCurrency: string | null, base: string, timeZone: string, now: Date): LiveMark | null {
+export function benchmarkLiveMark(used: BaseCurrencyLiveUse | undefined, base: string, timeZone: string, now: Date): LiveMark | null {
   if (!used) return null;
   const quote = used.quote
     ? quoteMark({ quotedAt: used.quote.quotedAt.toISOString(), sessionEnd: used.quote.sessionEnd?.toISOString() ?? null, delayed: used.quote.delayed }, timeZone, now)
     : null;
-  const rate = quoteCurrency && used.rates.length > 0 ? rateMark(quoteCurrency, base, used.rates, timeZone) : null;
+  const rate = used.rates.length > 0 ? rateMark(used.currency, base, used.rates, timeZone) : null;
   if (!quote && !rate) return null;
   return { quote, rates: rate ? [rate] : [] };
 }
@@ -69,11 +70,9 @@ export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkClo
     // holdings' rules (WP31), so "ahead" or "behind" compares the two at the same rates and time.
     const live = ctx.run ? { live: { valuationDate: ctx.valuationDate, timeZone: ctx.timeZone, rates: (await loadSnapshotView(ctx)).liveFx(), builtAt: ctx.run.builtAt } } : {};
     const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate, live);
+    // The mark comes from the series result alone: it names the currency the point was converted from.
     const used = raw.find((r) => r.date === ctx.valuationDate)?.live;
-    const quoteCurrency = used?.rates.length
-      ? ((await ctx.prisma.marketSymbol.findUnique({ where: { id: benchmark.marketSymbolId }, select: { quoteCurrency: true } }))?.quoteCurrency ?? null)
-      : null;
-    const mark = benchmarkLiveMark(used, quoteCurrency, ctx.baseCurrency, ctx.timeZone, ctx.deps.now());
+    const mark = benchmarkLiveMark(used, ctx.baseCurrency, ctx.timeZone, ctx.deps.now());
     const closes = raw
       .map((r) => ({ date: r.date, close: D(r.close.toString()) }))
       .filter((r) => r.close.gt(0))

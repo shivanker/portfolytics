@@ -114,18 +114,18 @@ describe("the benchmark's own live mark (WP31)", () => {
   const now = new Date("2026-12-07T16:00:00Z");
 
   it("turns the point's quote and legs into a mark in the valuation time zone, its session decided by the request clock", () => {
-    expect(benchmarkLiveMark({ quote, rates: [gbp, usd] }, "USD", "GBP", "Europe/London", now)).toEqual({
+    expect(benchmarkLiveMark({ quote, rates: [gbp, usd], currency: "USD" }, "GBP", "Europe/London", now)).toEqual({
       quote: { quotedAt: "2026-12-07T15:42:10.000Z", localDate: "2026-12-07", localTime: "15:42", sessionOpen: true, delayed: false },
       // Base currency per dollar, at the older leg's time.
       rates: [{ currency: "USD", rate: "0.8", quotedAt: "2026-12-07T15:40:00.000Z", localTime: "15:40" }]
     });
-    const afterClose = benchmarkLiveMark({ quote, rates: [] }, "USD", "GBP", "America/New_York", new Date("2026-12-07T21:30:00Z"));
+    const afterClose = benchmarkLiveMark({ quote, rates: [], currency: "USD" }, "GBP", "America/New_York", new Date("2026-12-07T21:30:00Z"));
     expect(afterClose).toEqual({ quote: { quotedAt: "2026-12-07T15:42:10.000Z", localDate: "2026-12-07", localTime: "10:42", sessionOpen: false, delayed: false }, rates: [] });
   });
 
   it("is null when the point used nothing live", () => {
-    expect(benchmarkLiveMark(undefined, "USD", "GBP", "Europe/London", now)).toBeNull();
-    expect(benchmarkLiveMark({ quote: null, rates: [] }, "USD", "GBP", "Europe/London", now)).toBeNull();
+    expect(benchmarkLiveMark(undefined, "GBP", "Europe/London", now)).toBeNull();
+    expect(benchmarkLiveMark({ quote: null, rates: [], currency: "USD" }, "GBP", "Europe/London", now)).toBeNull();
   });
 
   it("puts the mark on the coverage only for a window that ends on its point, and never on an unavailable comparison", () => {
