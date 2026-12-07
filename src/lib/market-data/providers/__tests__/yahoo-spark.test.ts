@@ -4,7 +4,17 @@
  */
 import { describe, expect, it } from "vitest";
 import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
-import { createYahooProvider, parseYahooSpark, SPARK_MAX_BODY_BYTES, SPARK_MAX_SYMBOLS, yahooSparkUrl } from "@/lib/market-data/providers/yahoo";
+import {
+  createYahooProvider,
+  END_PROVIDER_INSTANT_MS,
+  FIRST_PROVIDER_INSTANT_MS,
+  parseYahooSpark,
+  providerInstant,
+  regularPeriodStart,
+  SPARK_MAX_BODY_BYTES,
+  SPARK_MAX_SYMBOLS,
+  yahooSparkUrl
+} from "@/lib/market-data/providers/yahoo";
 import { quoteRow } from "@/lib/market-data/quotes";
 import { decideTopUp } from "@/lib/market-data/top-up";
 import { D } from "@/lib/decimal";
@@ -235,5 +245,34 @@ describe("euro pairs in the recent-sessions request (WP31)", () => {
     const { yahoo } = provider([{ status: 200, body: JSON.stringify({ spark: { result: [other], error: null } }) }]);
     const result = await yahoo.fetchRecentSessions!(["SYNA"]);
     expect(result).toMatchObject({ kind: "ok", missing: ["SYNA"] });
+  });
+});
+
+describe("provider times outside the usable range (WP31)", () => {
+  it("reads years 1 to 9999 as instants and nothing else", () => {
+    expect(new Date(FIRST_PROVIDER_INSTANT_MS).toISOString()).toBe("0001-01-01T00:00:00.000Z");
+    expect(new Date(END_PROVIDER_INSTANT_MS).toISOString()).toBe("+010000-01-01T00:00:00.000Z");
+    expect(providerInstant(Date.parse("2026-12-07T15:42:10Z"))).toEqual(new Date("2026-12-07T15:42:10Z"));
+    expect(providerInstant(-1e9 * 1_000)).toEqual(new Date(-1e12)); // a first trade in 1938
+    for (const bad of [1e20 * 1_000, -1e20 * 1_000, END_PROVIDER_INSTANT_MS, FIRST_PROVIDER_INSTANT_MS - 1, Number.NaN, Number.POSITIVE_INFINITY]) expect(providerInstant(bad), String(bad)).toBeNull();
+    const end = new Date("2026-12-07T21:00:00Z");
+    expect(regularPeriodStart(String(-1e20), end)).toBe(end.getTime() - 24 * 60 * 60 * 1_000);
+  });
+
+  it("reads one entry's out-of-range quote time as no quote and its out-of-range period as none, keeping the other entries", async () => {
+    const bad = sparkEntry({ ...SYNA, symbol: "SYNB" });
+    const meta = (bad.response as Array<{ meta: Record<string, unknown> }>)[0].meta;
+    meta.regularMarketTime = 1e20;
+    const period = sparkEntry({ ...SYNA, symbol: "SYNC" });
+    (period.response as Array<{ meta: Record<string, unknown> }>)[0].meta.currentTradingPeriod = { regular: { start: -1e20, end: 1e20 } };
+    const { yahoo } = provider([{ status: 200, body: JSON.stringify({ spark: { result: [sparkEntry(SYNA), bad, period], error: null } }) }]);
+    const result = await yahoo.fetchRecentSessions!(["SYNA", "SYNB", "SYNC"]);
+    if (result.kind !== "ok") throw new Error("expected an answer");
+    expect(result.listings.get("SYNA")?.quote).toMatchObject({ price: "11.25", quotedAt: new Date(SYNA.priceTime!) });
+    expect(result.listings.get("SYNB")?.quote).toBeNull();
+    expect(result.listings.get("SYNB")?.bars.length).toBe(result.listings.get("SYNA")?.bars.length);
+    const sync = result.listings.get("SYNC")!;
+    expect(sync.quote).toMatchObject({ sessionStart: null, sessionEnd: null });
+    expect(quoteRow({ marketSymbolId: "mkt-sync", quote: sync.quote!, fetchedAt: new Date("2026-12-05T12:00:00Z"), fetchId: null }, null)).toEqual({ dropped: "NO_SESSION" });
   });
 });

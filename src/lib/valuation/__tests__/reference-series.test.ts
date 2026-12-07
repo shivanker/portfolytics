@@ -79,3 +79,52 @@ describe("buildBaseCurrencySeries", () => {
     expect(points).toEqual([]);
   });
 });
+
+describe("buildBaseCurrencySeries with a valuation-date live point (WP31)", () => {
+  const MONDAY = "2026-12-07";
+  const rows = fxRows({ "2026-12-04": { GBP: "0.84", USD: "1.12" }, "2026-12-07": { GBP: "0.845", USD: "1.1" } });
+  const uses = [
+    { currency: "GBP", perEuro: "0.85", quotedAt: "2026-12-07T09:00:00.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" },
+    { currency: "USD", perEuro: "1.0625", quotedAt: "2026-12-07T09:00:00.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" }
+  ];
+  const sealed = (list = uses) =>
+    createFxResolver(rows, "EUR", [], {
+      rates: new Map(list.map((u) => [u.currency, { quote: u.currency, rate: D(u.perEuro), quotedAt: new Date(u.quotedAt), sessionEnd: new Date(u.sessionEnd) }])),
+      valuationDate: MONDAY,
+      timeZone: "Europe/London",
+      sealed: true
+    });
+  const quote = { marketSymbolId: "mkt-syn", price: D("103.25"), currencyRaw: "USD", quotedAt: new Date("2026-12-07T15:42:10Z"), sessionDate: MONDAY, sessionEnd: new Date("2026-12-07T21:00:00Z"), delayed: true };
+  const build = (fx: ReturnType<typeof sealed>, q: typeof quote | null, quoteCurrency = "USD", rates = uses) =>
+    buildBaseCurrencySeries({
+      closes: closes({ "2026-12-04": "100" }),
+      splits: [],
+      quoteCurrency,
+      base: "GBP",
+      fx,
+      from: "2026-12-04",
+      to: MONDAY,
+      live: { valuationDate: MONDAY, quote: q, providerCurrency: true, rates }
+    });
+
+  it("converts at the build's sealed rates although a newer daily fixing is stored, and reports the quote and both legs", () => {
+    const points = build(sealed(), quote);
+    const monday = points.at(-1)!;
+    expect(monday.close.toFixed()).toBe("82.6"); // 103.25 × 0.85 / 1.0625
+    expect(monday.live).toEqual({ quote: { quotedAt: quote.quotedAt, sessionEnd: quote.sessionEnd, delayed: true }, rates: uses });
+    // Earlier days carry no live report.
+    expect(points.slice(0, -1).every((p) => p.live === undefined)).toBe(true);
+  });
+
+  it("reports only what the point used: the quote alone at daily rates, the rates alone over the last close, nothing over both daily", () => {
+    const quoteOnly = build(sealed([]), quote, "USD", []).at(-1)!;
+    expect(quoteOnly.live).toEqual({ quote: { quotedAt: quote.quotedAt, sessionEnd: quote.sessionEnd, delayed: true }, rates: [] });
+    const ratesOnly = build(sealed(), null).at(-1)!;
+    expect(ratesOnly.close.toFixed()).toBe("80");
+    expect(ratesOnly.live).toEqual({ quote: null, rates: uses });
+    expect(build(sealed([]), null, "USD", []).at(-1)!.live).toBeUndefined();
+    // A pound listing needs no rate: a quote's point names no leg.
+    const pounds = build(sealed(), { ...quote, currencyRaw: "GBP" }, "GBP").at(-1)!;
+    expect(pounds.live).toEqual({ quote: { quotedAt: quote.quotedAt, sessionEnd: quote.sessionEnd, delayed: true }, rates: [] });
+  });
+});

@@ -9,7 +9,7 @@ import { D, type Decimal } from "@/lib/decimal";
 import type { RecentSessions } from "@/lib/market-data/providers/types";
 import { LIVE_FX_DROPS } from "@/lib/market-data/live-fx";
 import { QUOTE_DROPS } from "@/lib/market-data/quotes";
-import { decideTopUp, noSessionSince, refreshStatus, SUSPECT_MOVE_RATIO, type TopUpListing, type TopUpReport } from "@/lib/market-data/top-up";
+import { decideTopUp, layoutRequests, noSessionSince, refreshStatus, SUSPECT_MOVE_RATIO, type TopUpListing, type TopUpReport } from "@/lib/market-data/top-up";
 
 const LISTING: TopUpListing = { historyTo: "2026-12-02", providerCurrencyRaw: "USD", exchangeTimezone: "America/New_York" };
 const STORED: ReadonlyMap<LocalDate, Decimal> = new Map([
@@ -216,5 +216,38 @@ describe("refreshStatus (WP31)", () => {
 
   it("is FAILED when requests were made and nothing answered", () => {
     expect(refreshStatus(report({ quotes: [], quotesStored: 0, ratesStored: 0 }))).toBe("FAILED");
+  });
+});
+
+describe("layoutRequests (WP31)", () => {
+  const names = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${String(i + 1).padStart(2, "0")}`);
+
+  it("puts every row-less pair beside a claimable slot when twenty or more of them come with a few listings", () => {
+    const listings = names("L", 3);
+    const rowless = names("P", 25);
+    const groups = layoutRequests(listings, rowless, 20);
+    expect(groups).toHaveLength(2);
+    for (const group of groups) {
+      expect(group.length).toBeLessThanOrEqual(20);
+      expect(group.some((slot) => slot.startsWith("L"))).toBe(true);
+    }
+    expect(groups.flat().filter((slot) => slot.startsWith("P")).sort()).toEqual(rowless);
+    expect(groups.flat().filter((slot) => slot.startsWith("L"))).toEqual(listings);
+  });
+
+  it("forms no request of row-less pairs alone, and none at all without a claimable slot", () => {
+    expect(layoutRequests([], names("P", 25), 20)).toEqual([]);
+    // One listing and forty pairs: one request, the listing and nineteen pairs; the rest wait.
+    const one = layoutRequests(["L01"], names("P", 40), 20);
+    expect(one).toEqual([["L01", ...names("P", 19)]]);
+  });
+
+  it("keeps the claimable slots in order, in as few requests as hold them (WP30's chunks without row-less pairs), and fills spare places", () => {
+    expect(layoutRequests(names("L", 45), [], 20).map((g) => g.length)).toEqual([20, 20, 5]);
+    expect(layoutRequests(names("L", 23), [], 20).map((g) => g.length)).toEqual([20, 3]);
+    // A row-less pair that does not fit beside twenty: a second request around the last claimable slot.
+    expect(layoutRequests(names("L", 20), names("P", 1), 20)).toEqual([[...names("L", 19), "P01"], ["L20"]]);
+    expect(layoutRequests(names("L", 5), names("P", 2), 20)).toEqual([[...names("L", 5), "P01", "P02"]]);
+    expect(layoutRequests(names("L", 45), [], 20).flat()).toEqual(names("L", 45));
   });
 });

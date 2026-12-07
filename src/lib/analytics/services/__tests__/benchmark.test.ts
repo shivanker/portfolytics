@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { addDays, daysBetween } from "@/lib/analytics/dates";
 import { windowMwr } from "@/lib/analytics/math/returns";
-import { compareWithBenchmark, type BenchmarkCloses } from "@/lib/analytics/services/benchmark";
+import { benchmarkLiveMark, compareWithBenchmark, type BenchmarkCloses } from "@/lib/analytics/services/benchmark";
 import { buildScopeSeries, valueAt } from "@/lib/analytics/services/load";
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
 import { D, type Decimal } from "@/lib/decimal";
@@ -104,5 +104,38 @@ describe("compareWithBenchmark with a proxy whose history starts inside the wind
     expect(none.matchedIrr).toBeNull();
     expect(none.matchedNetFlows).toBeNull();
     expect(none.irrGap).toBeNull();
+  });
+});
+
+describe("the benchmark's own live mark (WP31)", () => {
+  const usd = { currency: "USD", perEuro: "1.0625", quotedAt: "2026-12-07T15:41:59.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" };
+  const gbp = { currency: "GBP", perEuro: "0.85", quotedAt: "2026-12-07T15:40:00.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" };
+  const quote = { quotedAt: new Date("2026-12-07T15:42:10Z"), sessionEnd: new Date("2026-12-07T21:00:00Z"), delayed: false };
+  const now = new Date("2026-12-07T16:00:00Z");
+
+  it("turns the point's quote and legs into a mark in the valuation time zone, its session decided by the request clock", () => {
+    expect(benchmarkLiveMark({ quote, rates: [gbp, usd] }, "USD", "GBP", "Europe/London", now)).toEqual({
+      quote: { quotedAt: "2026-12-07T15:42:10.000Z", localDate: "2026-12-07", localTime: "15:42", sessionOpen: true, delayed: false },
+      // Base currency per dollar, at the older leg's time.
+      rates: [{ currency: "USD", rate: "0.8", quotedAt: "2026-12-07T15:40:00.000Z", localTime: "15:40" }]
+    });
+    const afterClose = benchmarkLiveMark({ quote, rates: [] }, "USD", "GBP", "America/New_York", new Date("2026-12-07T21:30:00Z"));
+    expect(afterClose).toEqual({ quote: { quotedAt: "2026-12-07T15:42:10.000Z", localDate: "2026-12-07", localTime: "10:42", sessionOpen: false, delayed: false }, rates: [] });
+  });
+
+  it("is null when the point used nothing live", () => {
+    expect(benchmarkLiveMark(undefined, "USD", "GBP", "Europe/London", now)).toBeNull();
+    expect(benchmarkLiveMark({ quote: null, rates: [] }, "USD", "GBP", "Europe/London", now)).toBeNull();
+  });
+
+  it("puts the mark on the coverage only for a window that ends on its point, and never on an unavailable comparison", () => {
+    const series = portfolio();
+    const irr = scopeMwr(series, START, END);
+    const mark = { quote: { quotedAt: "2026-02-04T15:42:10.000Z", localDate: END, localTime: "15:42", sessionOpen: true, delayed: false }, rates: [] };
+    const bench = { ...proxy(START), live: { date: END, mark } };
+    expect(compareWithBenchmark(series, bench, START, END, irr).coverage.live).toEqual(mark);
+    expect(compareWithBenchmark(series, bench, START, addDays(END, -1), scopeMwr(series, START, addDays(END, -1))).coverage.live).toBeNull();
+    const late = { ...proxy(addDays(END, 10)), live: { date: END, mark } };
+    expect(compareWithBenchmark(series, late, START, END, irr).coverage).toMatchObject({ status: "UNAVAILABLE", live: null });
   });
 });

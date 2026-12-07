@@ -80,3 +80,37 @@ describe("createFxResolver", () => {
     expect(withEcb.rate("SEK", "GBP", "2024-01-02")).toBeNull();
   });
 });
+
+describe("createFxResolver with sealed live rates (WP31)", () => {
+  // A build at 09:00 London on Monday 7 Dec decided these against Friday's daily rates.
+  const live = new Map([
+    ["GBP", { quote: "GBP", rate: D("0.85"), quotedAt: new Date("2026-12-07T09:00:00Z"), sessionEnd: new Date("2026-12-07T23:59:00Z") }],
+    ["USD", { quote: "USD", rate: D("1.0625"), quotedAt: new Date("2026-12-07T09:00:00Z"), sessionEnd: new Date("2026-12-07T23:59:00Z") }]
+  ]);
+  // Monday's daily fixing (14:15 Frankfurt) is stored after the build.
+  const rows = fxRows({ "2026-12-04": { GBP: "0.84", USD: "1.12" }, "2026-12-07": { GBP: "0.845", USD: "1.1" } });
+  const options = { rates: live, valuationDate: "2026-12-07", timeZone: "Europe/London" };
+
+  it("decides live rates again against the newest daily rate without sealed: a newer fixing sets them aside", () => {
+    const decided = createFxResolver(rows, "EUR", [], options);
+    expect(decided.rate("USD", "GBP", "2026-12-07")).toMatchObject({ source: "ECB" });
+    expect(decided.liveSetAside().get("USD")).toBe("OLDER_THAN_DAILY");
+  });
+
+  it("applies sealed rates on the valuation date as they are, whatever daily rate was stored since", () => {
+    const sealed = createFxResolver(rows, "EUR", [], { ...options, sealed: true });
+    const rate = sealed.rate("USD", "GBP", "2026-12-07");
+    expect(rate).toMatchObject({ source: "LIVE", rateDate: "2026-12-07", stale: false });
+    expect(rate!.rate.toFixed()).toBe("0.8");
+    expect([...sealed.liveUsed().keys()].sort()).toEqual(["GBP", "USD"]);
+    // Every other day is daily.
+    expect(sealed.rate("USD", "GBP", "2026-12-04")).toMatchObject({ source: "ECB" });
+  });
+
+  it("is live only when every leg that is not EUR is sealed; otherwise both legs are daily", () => {
+    const onlyUsd = createFxResolver(rows, "EUR", [], { ...options, rates: new Map([["USD", live.get("USD")!]]), sealed: true });
+    expect(onlyUsd.rate("USD", "GBP", "2026-12-07")).toMatchObject({ source: "ECB" });
+    expect(onlyUsd.rate("USD", "EUR", "2026-12-07")).toMatchObject({ source: "LIVE" });
+    expect(onlyUsd.liveDecision("GBP", "2026-12-07")).toEqual({ use: false, reason: "NO_LIVE_RATE" });
+  });
+});

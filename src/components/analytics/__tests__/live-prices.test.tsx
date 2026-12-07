@@ -14,6 +14,8 @@ import { LiveTag } from "@/components/analytics/shared/LiveTag";
 import { PageFactsProvider } from "@/components/analytics/shared/PageFacts";
 import { TimeSeriesChart } from "@/components/analytics/shared/TimeSeriesChart";
 import {
+  benchmarkLiveOfView,
+  benchmarkProvisionalLabel,
   exchangeRatesLine,
   formatLiveRate,
   liveOfView,
@@ -41,9 +43,13 @@ import {
   demoLivePerformance,
   demoLiveQuery,
   demoLiveTrust,
+  demoBenchmarkLiveMark,
   demoOverview,
+  demoPerformance,
   demoQuery,
   demoTrust,
+  withBenchmarkLive,
+  withDuelLive,
   type DemoLiveState
 } from "@/lib/analytics/fixtures/demo";
 import type { LiveMark, LiveQuoteMark, LiveRateMark, TrustSummary } from "@/lib/analytics/types";
@@ -254,6 +260,82 @@ describe("the chart's provisional point", () => {
     expect(container.querySelector("circle[data-provisional]")).toBeNull();
     rerender(<TimeSeriesChart label="Growth" data={data} series={series} provisional={{ date: "2026-11-21", label: "x" }} />);
     expect(container.querySelector("circle[data-provisional]")).toBeNull();
+  });
+});
+
+describe("a chart with a provisional point per series group (WP31)", () => {
+  const data = [
+    { date: "2026-11-19", actual: 100, shadow: 98 },
+    { date: DEMO_VALUATION_DATE, actual: 103, shadow: 99 }
+  ];
+  const series = [
+    { key: "actual", label: "Portfolio", color: "mint" as const },
+    { key: "shadow", label: "Shadow", color: "pine-benchmark" as const, style: "dashed" as const }
+  ];
+  const benchmarkLine = "Synthetic index shadow: live quote at 15:40; its point moves until the close.";
+
+  it("rings only the series whose own inputs are live, and reads out only that series' line", () => {
+    const { container } = render(
+      <TimeSeriesChart label="Duel" data={data} series={series} provisional={[{ date: DEMO_VALUATION_DATE, label: benchmarkLine, keys: ["shadow"] }]} />
+    );
+    const rings = container.querySelectorAll("circle[data-provisional]");
+    expect(rings).toHaveLength(1);
+    expect(rings[0].getAttribute("stroke")).toContain("pine-benchmark");
+    fireEvent.keyDown(screen.getByRole("group", { name: /^Duel\./ }), { key: "End" });
+    expect(screen.getAllByText(benchmarkLine).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/^Live quotes at/)).not.toBeInTheDocument();
+  });
+
+  it("rings and reads out both groups by their own lines, and leaves out a line whose series is not drawn", () => {
+    const both = [
+      { date: DEMO_VALUATION_DATE, label: "Live quotes at 15:42; this point moves until the close.", keys: ["actual"] },
+      { date: DEMO_VALUATION_DATE, label: benchmarkLine, keys: ["shadow"] }
+    ];
+    const { container, rerender } = render(<TimeSeriesChart label="Duel" data={data} series={series} provisional={both} />);
+    expect(container.querySelectorAll("circle[data-provisional]")).toHaveLength(2);
+    fireEvent.keyDown(screen.getByRole("group", { name: /^Duel\./ }), { key: "End" });
+    expect(screen.getAllByText(benchmarkLine).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Live quotes at 15:42; this point moves until the close.").length).toBeGreaterThan(0);
+    rerender(<TimeSeriesChart label="Duel" data={data} series={series.slice(0, 1)} provisional={both} />);
+    expect(container.querySelectorAll("circle[data-provisional]")).toHaveLength(1);
+    expect(screen.queryByText(benchmarkLine)).not.toBeInTheDocument();
+  });
+});
+
+describe("a live benchmark beside a portfolio valued from closes (WP31)", () => {
+  const mark = demoBenchmarkLiveMark("live")!;
+
+  it("names the benchmark's own point and only while the view ends on the valuation date", () => {
+    expect(benchmarkProvisionalLabel(mark, "FTSE All-World")).toBe("FTSE All-World: live quote at 15:40; its point moves until the close.");
+    expect(benchmarkProvisionalLabel({ quote: null, rates: [{ currency: "USD", rate: "0.8", quotedAt: "x", localTime: "15:41" }] }, "S&P 500")).toBe(
+      "S&P 500: live exchange rate; its point can move until tomorrow."
+    );
+    expect(benchmarkLiveOfView({ live: mark }, demoQuery)).toEqual(mark);
+    expect(benchmarkLiveOfView({ live: mark }, { ...demoQuery, period: { ...demoQuery.period, end: "2026-10-30" } })).toBeNull();
+    expect(benchmarkLiveOfView({ live: null }, demoQuery)).toBeNull();
+  });
+
+  it("rings the shadow's last point, not the portfolio's, on Performance", () => {
+    expect(demoPerformance.query.live).toBeNull();
+    const data = withDuelLive(demoPerformance, mark);
+    const { container } = render(<PerformanceView data={data} filters={demoFilters} trust={demoTrust} trustError={null} accountNames={names} linkQuery="" />);
+    const rings = container.querySelectorAll("circle[data-provisional]");
+    expect(rings).toHaveLength(1);
+    expect(rings[0].getAttribute("stroke")).toContain("pine-benchmark");
+    expect(container.querySelector("[data-live-tag]")).toBeNull();
+  });
+
+  it("rings the benchmark's return line, not the portfolio's, on Overview's return chart", () => {
+    nav.params = new URLSearchParams("growth=return");
+    const data = withBenchmarkLive(demoOverview, mark);
+    const { container } = render(
+      <OverviewView data={data} filters={demoFilters} accountNames={names} links={{ linkQuery: "", performance: "/p", holdings: "/h", diversification: "/d" }} />
+    );
+    const lead = screen.getByRole("region", { name: "Return and growth" });
+    const rings = lead.querySelectorAll("circle[data-provisional]");
+    expect(rings).toHaveLength(1);
+    expect(rings[0].getAttribute("stroke")).toContain("pine-benchmark");
+    expect(container.querySelector("[data-live-tag]")).toBeNull();
   });
 });
 

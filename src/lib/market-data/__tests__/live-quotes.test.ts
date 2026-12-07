@@ -178,3 +178,25 @@ describe("a pair's answer as a stored live rate", () => {
     expect(liveFxRow(pair({ quotedAt: new Date(NOW.getTime() + QUOTE_CLOCK_SKEW_MS + 1) }))).toEqual({ dropped: "FUTURE_TIME" });
   });
 });
+
+describe("a provider time that is not a usable instant (WP31)", () => {
+  // Finite, but past JavaScript's date range (1e20 seconds) or past year 9999.
+  const outOfRange = new Date(1e20 * 1_000);
+  const year10000 = new Date("+010000-01-01T00:00:00Z");
+
+  it("drops a quote whose trade time is unusable by itself, and needs a usable session end", () => {
+    expect(Number.isNaN(outOfRange.getTime())).toBe(true);
+    expect(quoteRow(write(answer({ quotedAt: outOfRange })), null)).toEqual({ dropped: "BAD_TIME" });
+    expect(quoteRow(write(answer({ quotedAt: year10000 })), null)).toEqual({ dropped: "BAD_TIME" });
+    expect(quoteRow(write(answer({ sessionEnd: outOfRange })), null)).toEqual({ dropped: "NO_SESSION" });
+    expect(quoteRow(write(answer({ sessionEnd: year10000 })), null)).toEqual({ dropped: "NO_SESSION" });
+    // An unusable period start counts as none: the period is the day before its end.
+    expect(quoteRow(write(answer({ sessionStart: outOfRange })), null)).toEqual(quoteRow(write(answer({ sessionStart: null })), null));
+  });
+
+  it("drops a pair's answer whose trade time or day's end is unusable", () => {
+    expect(liveFxRow(pair({ quotedAt: outOfRange }))).toEqual({ dropped: "BAD_TIME" });
+    expect(liveFxRow(pair({ quotedAt: year10000 }))).toEqual({ dropped: "BAD_TIME" });
+    expect(liveFxRow(pair({ sessionEnd: outOfRange }))).toEqual({ dropped: "NO_SESSION" });
+  });
+});
