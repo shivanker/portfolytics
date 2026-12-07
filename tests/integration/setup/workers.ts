@@ -11,9 +11,12 @@ import { availableParallelism } from "node:os";
 import alone from "./alone.json";
 
 /**
- * Files that measure wall-clock time against a target and so run with nothing beside them:
- * under parallel load `analytics-latency.test.ts` would fall back to its busy-host bound.
- * The list is `alone.json`, which CI's last job also reads to check where each file ran.
+ * Files that hold database work to a wall-clock bound and so run one at a time with nothing
+ * beside them, on a Postgres with its default settings on disk: under parallel load
+ * `analytics-latency.test.ts` would fall back to its busy-host bound, and
+ * `market-data-top-up.test.ts` times a claim and its writes, which a memory-backed server
+ * without crash safety would make easier to meet. The list is `alone.json`, which CI's last
+ * job also reads to check where each file ran.
  */
 export const ALONE: readonly string[] = alone;
 

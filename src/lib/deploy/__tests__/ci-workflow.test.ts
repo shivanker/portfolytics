@@ -43,7 +43,7 @@ const GATE_NAME = "CI passed";
 
 describe("the CI workflow", () => {
   it("has the jobs this file knows", () => {
-    expect([...jobs.keys()].sort()).toEqual(["build", "integration", "latency", "lint", "passed", "typecheck", "unit"]);
+    expect([...jobs.keys()].sort()).toEqual(["alone", "build", "integration", "lint", "passed", "typecheck", "unit"]);
   });
 
   it("ends in one job that needs every other job, always runs, and fails unless each succeeded", () => {
@@ -85,7 +85,10 @@ describe("the CI workflow", () => {
     const wanted = Object.entries(PHASES).flatMap(([suite, phases]) => phases.map((phase) => `${suite} ${phase}`));
     expect(recorded.sort()).toEqual(wanted.sort());
     expect(jobs.get("integration")).toContain("INTEGRATION_ONLY: parallel");
-    expect(jobs.get("latency")).toContain("INTEGRATION_ONLY: alone");
+    expect(jobs.get("alone")).toContain("INTEGRATION_ONLY: alone");
+    // The files that time database work get a Postgres with default settings; the shards a throwaway one.
+    expect(jobs.get("alone")).not.toMatch(/fsync|tmpfs|synchronous_commit/);
+    expect(jobs.get("integration")).toContain("--tmpfs /var/lib/postgresql/data");
     expect(ALONE.length).toBeGreaterThan(0);
     for (const file of ALONE) expect([file, fs.existsSync(path.join(ROOT, file))]).toEqual([file, true]);
     const script = read("scripts/test-integration.sh");

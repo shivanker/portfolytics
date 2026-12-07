@@ -100,18 +100,20 @@ jobs:
     steps:
       # Started first, in the background, so the image is pulled while the dependencies
       # install. A throwaway database: memory-backed and without crash safety, which no test
-      # observes (locks, isolation levels, and serialization failures do not depend on them).
+      # here observes (locks, isolation levels, and serialization failures do not depend on
+      # them). The files that time database work run in the `alone` job instead.
       - name: Start Postgres
         run: |
           nohup docker run --rm --name postgres-test -p 127.0.0.1:5443:5432 \
             -e POSTGRES_DB=portfolytics_test -e POSTGRES_USER=portfolytics -e POSTGRES_PASSWORD=portfolytics \
-            postgres:16-alpine -c max_connections=300 \
+            --tmpfs /var/lib/postgresql/data \
+            postgres:16-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 \
             > "$RUNNER_TEMP/postgres.log" 2>&1 &
       - uses: actions/checkout@v4
       - uses: ./.github/actions/install
       - name: Wait for Postgres
         run: sh scripts/ci/wait-for-postgres.sh postgres-test "$RUNNER_TEMP/postgres.log"
-      # Every file but the ones that run alone (the `latency` job).
+      # Every file but the ones that run alone (the `alone` job).
       - run: npm run test:integration -- --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=default --reporter=json --outputFile.json=evidence/report.json
         env:
           INTEGRATION_ONLY: parallel
@@ -124,13 +126,13 @@ jobs:
           # As long as a failed job of this run can still be run again.
           retention-days: 30
 
-  latency:
-    name: Postgres latency test
+  alone:
+    name: Postgres integration tests (alone)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # The files that measure wall-clock time run here by themselves, on a Postgres with its
-      # default settings on the runner's disk, as the whole suite used to.
+      # The files that hold database work to a wall-clock bound run here one at a time, on a
+      # Postgres with its default settings on the runner's disk, as the whole suite used to.
       - name: Start Postgres
         run: |
           nohup docker run --rm --name postgres-test -p 127.0.0.1:5443:5432 \
@@ -157,7 +159,7 @@ jobs:
     name: CI passed
     # Always runs, so a failed or cancelled job makes this one fail instead of skipping it.
     if: always()
-    needs: [typecheck, lint, build, unit, integration, latency]
+    needs: [typecheck, lint, build, unit, integration, alone]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

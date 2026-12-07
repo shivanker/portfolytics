@@ -1,3 +1,4 @@
 [
-  "tests/integration/analytics-latency.test.ts"
+  "tests/integration/analytics-latency.test.ts",
+  "tests/integration/market-data-top-up.test.ts"
 ]
