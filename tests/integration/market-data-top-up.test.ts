@@ -885,6 +885,50 @@ describe.sequential("live quotes and rates in the top-up (WP31)", () => {
     expect(await prisma.liveFxRate.findUnique({ where: { quote: "USD" } })).toBeNull();
   });
 
+  it("stores the valid closes, quotes, and rates of an answer in which one close is too large for its column, and sends that listing to its full fetch", async () => {
+    const a = await storedListing("SYNA.L");
+    // Fourteen integer digits fit numeric(24,10); the next close, 1e14, does not, though it moves under the suspect ratio.
+    const large = Object.fromEntries(Object.keys(history(STORED_TO)).map((day) => [day, "90000000000000"]));
+    const b = await storedListing("SYNB.L", { closes: large });
+    exchange.set("SYNA.L", history());
+    exchange.set("SYNB.L", { ...large, [THURSDAY]: "100000000000000" });
+    exchange.pairs.set("EURGBP=X", "0.8512");
+    exchange.clock = at("2026-12-03T17:00:00Z");
+
+    const report = await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id, b.id], trigger: "open" });
+    expect(report).toMatchObject({ requests: 1, appended: 1, quotesStored: 1, ratesStored: 1 });
+    expect(report.fallbacks).toEqual([{ symbol: "SYNB.L", reason: "missing_close" }]);
+    expect(report.quoteDrops.BAD_PRICE).toBe(1);
+    expect((await closesOf(a.id)).get(THURSDAY)?.close).toBe(D(history()[THURSDAY]).toString());
+    expect(await prisma.marketQuote.findUnique({ where: { marketSymbolId: a.id } })).not.toBeNull();
+    expect((await prisma.liveFxRate.findUniqueOrThrow({ where: { quote: "GBP" } })).rate.toString()).toBe("0.8512");
+    // The full fetch stores nothing it cannot hold, and fails on nothing: B keeps its stored history.
+    expect(report.fallbackRun).toMatchObject({ listingsFetched: 1, failures: [] });
+    expect((await closesOf(b.id)).has(THURSDAY)).toBe(false);
+    expect(fromDbDate((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: b.id } })).historyTo!)).toBe(STORED_TO);
+  });
+
+  it("reaches a row-less pair past the first nineteen in a later refresh when only one listing can be claimed", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    // GBP and 20 other currencies, none of which the provider knows: no pair ever gets a row.
+    const others = Array.from({ length: 20 }, (_, i) => `Q${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`);
+    await prisma.fxCurrencyNeed.createMany({ data: others.map((currency) => ({ currency, neededFrom: toDbDate("2026-11-01") })) });
+    const needed = ["GBP", ...others].sort().map((currency) => `EUR${currency}=X`);
+    exchange.clock = OPEN_SESSION;
+
+    await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], trigger: "manual" });
+    // After the manual gap, the listing is claimed again; the spare places go to the pairs after the last ones.
+    exchange.clock = new Date(OPEN_SESSION.getTime() + 61_000);
+    await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], trigger: "manual" });
+    const first = sparkSymbols(0).filter((symbol) => symbol.endsWith("=X"));
+    const second = sparkSymbols(1).filter((symbol) => symbol.endsWith("=X"));
+    expect(first).toHaveLength(19);
+    expect(second).toHaveLength(19);
+    expect(new Set([...first, ...second])).toEqual(new Set(needed));
+    expect(await prisma.liveFxRate.count()).toBe(0);
+  });
+
   it("never asks for a pair the provider does not know on its own", async () => {
     const a = await storedListing("SYNA.L");
     exchange.set("SYNA.L", history());

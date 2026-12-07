@@ -29,6 +29,7 @@ import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings,
 import { loadBenchmarkCloses } from "@/lib/analytics/services/benchmark";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { resolveAnalyticsContext } from "@/lib/analytics/services/query";
+import { D } from "@/lib/decimal";
 import { prisma } from "@/lib/prisma";
 import { readSnapshotState, openSnapshot } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
@@ -231,6 +232,26 @@ describe("a WP31 build read by the services", () => {
       expect(calls).toEqual([{ live: { valuationDate: END, timeZone: "Europe/London", rates: LIVE_FX, builtAt: snapshot!.builtAt } }]);
     } finally {
       setAnalyticsDeps({ loadBaseCurrencySeries: async () => [] });
+    }
+  });
+
+  it("a benchmark's live mark names the currency its point was converted from, though the listing's stored currency changes after the conversion", async () => {
+    const listing = await prisma.marketSymbol.findFirstOrThrow({ where: { symbol: "LIVE" } });
+    await prisma.benchmark.upsert({ where: { id: "bench-live" }, create: { id: "bench-live", code: "LIVE_BENCH", name: "Live benchmark", marketSymbolId: listing.id }, update: {} });
+    setAnalyticsDeps({
+      // The series converts from USD at the build's live legs; a full fetch then restates the shared listing in EUR.
+      loadBaseCurrencySeries: async () => {
+        await prisma.marketSymbol.update({ where: { id: listing.id }, data: { quoteCurrency: "EUR", providerCurrencyRaw: "EUR" } });
+        return [{ date: END, close: D("75"), stale: false, live: { quote: null, rates: LIVE_FX, currency: "USD" } }];
+      }
+    });
+    try {
+      const ctx = await resolveAnalyticsContext(vault, { benchmark: "LIVE_BENCH" });
+      const closes = await loadBenchmarkCloses(ctx);
+      expect(closes?.live).toEqual({ date: END, mark: { quote: null, rates: [USD_MARK] } });
+    } finally {
+      setAnalyticsDeps({ loadBaseCurrencySeries: async () => [] });
+      await prisma.marketSymbol.update({ where: { id: listing.id }, data: { quoteCurrency: "USD", providerCurrencyRaw: "USD" } });
     }
   });
 
