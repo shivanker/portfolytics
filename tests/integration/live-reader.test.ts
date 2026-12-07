@@ -25,7 +25,7 @@ vi.mock("@/lib/prisma", async () => {
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { getDiversification, getHoldingDetail, getHoldings, getTrustSummary } from "@/lib/analytics/services";
+import { getAnalyticsFilters, getDiversification, getHoldingDetail, getHoldings, getTrustSummary } from "@/lib/analytics/services";
 import { loadBenchmarkCloses } from "@/lib/analytics/services/benchmark";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { resolveAnalyticsContext } from "@/lib/analytics/services/query";
@@ -243,6 +243,22 @@ describe("a WP31 build read by the services", () => {
       { date: "2026-12-04", price: 100, source: "MARKET", splitFactor: 1 },
       { date: END, price: 104, source: "MARKET_LIVE", splitFactor: 1 }
     ]);
+  });
+
+  it("the query names the zone its live times were formatted in: the build's, after the user's setting changed", async () => {
+    expect((await getHoldings(vault, {})).query.timeZone).toBe("Europe/London");
+    // The build was made in Europe/London; the user has since chosen another zone.
+    await prisma.userAnalyticsSettings.upsert({ where: { userId: vault.userId }, create: { userId: vault.userId, timeZone: "America/New_York" }, update: { timeZone: "America/New_York" } });
+    try {
+      expect((await getAnalyticsFilters(vault)).settings.timeZone).toBe("America/New_York");
+      const holdings = await getHoldings(vault, {});
+      expect(holdings.query.timeZone).toBe("Europe/London");
+      expect(holdings.query.live?.quote).toEqual(QUOTE_MARK);
+      const trust = await getTrustSummary(vault, undefined, { asOf: END });
+      expect(trust.coverage.live?.quote?.localTime).toBe("15:42");
+    } finally {
+      await prisma.userAnalyticsSettings.deleteMany({ where: { userId: vault.userId } });
+    }
   });
 
   it("allocation reads the build and does not flag the live-priced holding as estimated", async () => {
