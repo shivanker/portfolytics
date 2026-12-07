@@ -334,10 +334,30 @@ async function fxDue(prisma: PrismaClient, now: Date, gapMs: number): Promise<bo
   return !Number.isFinite(at) || at <= now.getTime() - gapMs || at > now.getTime();
 }
 
-function chunk<T>(items: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
-  return out;
+/**
+ * Lays out the multi-symbol requests (WP31). Each request is formed around slots that can be claimed
+ * (`claimable`: pairs with a stored row first, then listings), in order, each request as full as it
+ * can be while every later one keeps at least one (with no row-less pairs, plain chunks of `size`, as
+ * WP30 sent them), and its spare places are then filled with pairs that have no row yet
+ * (`unclaimed`): such a pair has nothing that records when it was asked, so it never makes a request
+ * of its own and only rides beside one that goes out anyway. With more of them than spare places,
+ * the requests grow in number, each still around at least one claimable slot (so at most one per
+ * claimable slot); what still does not fit waits for a later refresh. No claimable slot, no request.
+ * Pure; every group holds at most `size` slots.
+ */
+export function layoutRequests<T>(claimable: readonly T[], unclaimed: readonly T[], size: number): T[][] {
+  if (claimable.length === 0) return [];
+  const count = Math.min(claimable.length, Math.ceil((claimable.length + unclaimed.length) / size));
+  const groups: T[][] = [];
+  let next = 0;
+  for (let i = 0; i < count; i++) {
+    const take = Math.min(size, claimable.length - next - (count - 1 - i));
+    groups.push(claimable.slice(next, next + take));
+    next += take;
+  }
+  let spare = 0;
+  for (const group of groups) while (group.length < size && spare < unclaimed.length) group.push(unclaimed[spare++]);
+  return groups;
 }
 
 /**
@@ -422,10 +442,12 @@ export async function topUpListings(p: {
 
   // The euro pair of every needed currency, never only this user's (WP31).
   let pairs: Pair[] = [];
+  const pairRows = new Set<string>();
   if (p.trigger && providers.prices.fetchRecentSessions) {
     const currencies = await neededFxCurrencies(prisma);
     report.pairs = currencies.length;
     const asked = new Map((await prisma.liveFxRate.findMany({ where: { quote: { in: currencies } }, select: { quote: true, fetchedAt: true } })).map((row) => [row.quote, row.fetchedAt]));
+    for (const currency of asked.keys()) pairRows.add(currency);
     pairs = currencies.filter((currency) => !recentlyAsked(asked.get(currency) ?? null)).map((currency) => ({ currency, symbol: fxPairSymbol(currency) }));
   }
 
@@ -444,9 +466,14 @@ export async function topUpListings(p: {
   const batchable = providers.prices.fetchRecentSessions ? candidates.filter((listing) => isTickerSymbol(listing.symbol)) : [];
   const unbatchable = candidates.filter((listing) => !batchable.includes(listing));
   const size = Math.max(1, providers.prices.maxSymbolsPerRequest ?? 1);
-  // Pairs first, so they share the first request with listings.
-  const slots: Slot[] = [...pairs.map((pair) => ({ kind: "pair" as const, pair })), ...batchable.map((listing) => ({ kind: "listing" as const, listing }))];
-  for (const group of chunk(slots, size)) {
+  // Each request is formed around what can be claimed (pairs with a row, then listings); pairs with
+  // no row fill its spare places, so they always ride beside a request that goes out anyway.
+  const claimable: Slot[] = [
+    ...pairs.filter((pair) => pairRows.has(pair.currency)).map((pair) => ({ kind: "pair" as const, pair })),
+    ...batchable.map((listing) => ({ kind: "listing" as const, listing }))
+  ];
+  const rowless: Slot[] = pairs.filter((pair) => !pairRows.has(pair.currency)).map((pair) => ({ kind: "pair" as const, pair }));
+  for (const group of layoutRequests(claimable, rowless, size)) {
     if (!hasTimeFor(p.budget)) {
       report.budgetExhausted = true;
       break;
