@@ -9,9 +9,11 @@ import {
   type InstrumentFallback
 } from "@/lib/valuation/fallback";
 import { isMarketLink, type ValuationLink } from "@/lib/valuation/inputs";
+import { decideQuote, type QuoteSetAside, type ValuationQuote } from "@/lib/valuation/live-quote";
 
-/** A provider close at most this many calendar days old is `MARKET`; older is `MARKET_STALE`. */
-export const MARKET_FRESH_DAYS = 5;
+import { MARKET_FRESH_DAYS } from "@/lib/valuation/market-fresh";
+
+export { MARKET_FRESH_DAYS };
 
 export type ResolvedPrice = {
   price: Decimal | null; // raw, in `currency` units
@@ -24,6 +26,10 @@ export type ResolvedPrice = {
   marketAgeDays?: number;
   /** Present when a carried close crossed a split: the ratio it was divided by. */
   carriedSplitFactor?: Decimal;
+  /** Present for a live quote (`MARKET_LIVE`, WP31): when it traded, its session's end, and whether it was delayed. */
+  live?: { quotedAt: Date; sessionEnd: Date | null; delayed: boolean };
+  /** Present on the valuation date when the listing had a quote that was set aside, and why (for the engine's issues). */
+  quoteSetAside?: QuoteSetAside;
 };
 
 export interface PriceResolver {
@@ -31,13 +37,19 @@ export interface PriceResolver {
 }
 
 /** Everything `explain` shows about one price point. */
+/** What became of the listing's live quote on a day (WP31). */
+export type QuoteExplanation = { decision: "USED" | QuoteSetAside; price: Decimal | null; quotedAt: Date | null; sessionDate: LocalDate | null };
+
+/** The latest-close step of the market path. */
+export type CloseStep =
+  | { used: false; reason: "NO_LINK" | "NOT_A_MARKET_LINK" | "NO_QUOTE_CURRENCY" | "NO_CLOSES" | "BEFORE_FIRST_CLOSE"; firstCloseDate: LocalDate | null }
+  | { used: true; closeDate: LocalDate; close: Decimal; rawClose: Decimal; carriedSplitFactor: Decimal; ageDays: number; firstCloseDate: LocalDate };
+
 export type PriceExplanation = {
   instrumentId: string;
   date: LocalDate;
   link: ValuationLink | null;
-  market:
-    | { used: false; reason: "NO_LINK" | "NOT_A_MARKET_LINK" | "NO_QUOTE_CURRENCY" | "NO_CLOSES" | "BEFORE_FIRST_CLOSE"; firstCloseDate: LocalDate | null }
-    | { used: true; closeDate: LocalDate; close: Decimal; rawClose: Decimal; carriedSplitFactor: Decimal; ageDays: number; firstCloseDate: LocalDate };
+  market: CloseStep & { quote: QuoteExplanation };
   fallback: (FallbackEstimate & { anchorCurrency: string | null; anchorCount: number; splitFactorAfter: Decimal | null }) | null;
   result: ResolvedPrice;
 };
@@ -59,6 +71,10 @@ type Closes = { dates: LocalDate[]; closes: Decimal[] };
  * missing ex-date close (the provider publishes it late) would value a post-split quantity at
  * the pre-split price. Provider split events decide the factor; when the provider has none in
  * that window, the ledger's own SPLIT rows do (the provider may not list the split yet).
+ *
+ * Live quotes (WP31): on `valuationDate` only, a market-priced position asks `decideQuote` whether
+ * its listing's quote replaces the latest close (source `MARKET_LIVE`, price date the quote's
+ * session). The fallback chain never reads a quote.
  */
 export function createPriceResolver(params: {
   links: Map<string, ValuationLink>;
@@ -66,6 +82,9 @@ export function createPriceResolver(params: {
   fallback: Map<string, InstrumentFallback>;
   /** Provider split events by listing id (`ValuationInputs.providerSplits`). */
   providerSplits?: Map<string, Array<{ exDate: LocalDate; ratio: Decimal }>>;
+  /** Live quotes by listing id (`ValuationInputs.quotes`), used on `valuationDate` only. */
+  quotes?: Map<string, ValuationQuote>;
+  valuationDate?: LocalDate;
 }): PriceResolver & { explain(instrumentId: string, date: LocalDate): PriceExplanation } {
   const closesByListing = new Map<string, Closes>();
   for (const [listingId, rows] of params.prices) {
@@ -108,7 +127,8 @@ export function createPriceResolver(params: {
     return after.isZero() ? ONE : ledger.after(closeDate).div(after);
   }
 
-  function marketStep(instrumentId: string, date: LocalDate): PriceExplanation["market"] & { currency?: string } {
+  /** The latest close step (as before WP31). */
+  function closeStep(instrumentId: string, date: LocalDate): CloseStep & { currency?: string } {
     const link = params.links.get(instrumentId);
     if (!link) return { used: false, reason: "NO_LINK", firstCloseDate: null };
     if (!isMarketLink(link)) return { used: false, reason: "NOT_A_MARKET_LINK", firstCloseDate: null };
@@ -131,6 +151,33 @@ export function createPriceResolver(params: {
     };
   }
 
+  /** The listing's live quote on `date` (WP31): used, or why not; null price and times without a quote. */
+  function quoteStep(instrumentId: string, date: LocalDate, close: ReturnType<typeof closeStep>): QuoteExplanation & { sessionEnd: Date | null; delayed: boolean } {
+    const link = params.links.get(instrumentId);
+    const quote = isMarketLink(link) ? params.quotes?.get(link.marketSymbolId) ?? null : null;
+    const none = { price: null, quotedAt: quote?.quotedAt ?? null, sessionDate: quote?.sessionDate ?? null, sessionEnd: quote?.sessionEnd ?? null, delayed: quote?.delayed ?? false };
+    if (date !== params.valuationDate) return { decision: "NOT_VALUATION_DATE", ...none };
+    if (!quote || !isMarketLink(link) || !link.quoteCurrency) return { decision: "NO_QUOTE", ...none };
+    if (!close.used) return { decision: "NO_CLOSE", ...none };
+    const decision = decideQuote({
+      date,
+      valuationDate: params.valuationDate,
+      quote,
+      lastClose: { date: close.closeDate, close: close.rawClose },
+      listingCurrency: link.quoteCurrency,
+      providerCurrency: link.quoteCurrencyFromProvider === true,
+      splitFactor: (from, to) => splitFactorBetween(instrumentId, link.marketSymbolId, from, to)
+    });
+    if (!decision.use) return { decision: decision.reason, ...none };
+    return { decision: "USED", price: decision.price, quotedAt: quote.quotedAt, sessionDate: decision.sessionDate, sessionEnd: quote.sessionEnd, delayed: quote.delayed };
+  }
+
+  function marketStep(instrumentId: string, date: LocalDate): PriceExplanation["market"] & { currency?: string; live?: { sessionEnd: Date | null; delayed: boolean } } {
+    const close = closeStep(instrumentId, date);
+    const { sessionEnd, delayed, ...quote } = quoteStep(instrumentId, date, close);
+    return { ...close, quote, ...(quote.decision === "USED" ? { live: { sessionEnd, delayed } } : {}) };
+  }
+
   function fromFallback(estimate: FallbackEstimate): ResolvedPrice {
     return {
       price: estimate.price,
@@ -143,8 +190,22 @@ export function createPriceResolver(params: {
 
   function priceOn(instrumentId: string, date: LocalDate): ResolvedPrice {
     const market = marketStep(instrumentId, date);
+    if (market.used && market.quote.decision === "USED" && market.quote.price && market.quote.sessionDate && market.quote.quotedAt && market.live) {
+      const ageDays = daysBetween(market.quote.sessionDate, date);
+      return {
+        price: market.quote.price,
+        currency: market.currency ?? null,
+        priceDate: market.quote.sessionDate,
+        source: "MARKET_LIVE",
+        marketAgeDays: ageDays,
+        live: { quotedAt: market.quote.quotedAt, sessionEnd: market.live.sessionEnd, delayed: market.live.delayed }
+      };
+    }
+    // A quote looked at on the valuation date and set aside for a reason the engine reports.
+    const setAside = date === params.valuationDate && market.quote.decision !== "USED" && market.quote.decision !== "NO_QUOTE" && market.quote.decision !== "NOT_VALUATION_DATE" ? { quoteSetAside: market.quote.decision } : {};
     if (market.used) {
       return {
+        ...setAside,
         price: market.close,
         currency: market.currency ?? null,
         priceDate: market.closeDate,
@@ -160,8 +221,9 @@ export function createPriceResolver(params: {
     const market = marketStep(instrumentId, date);
     const fallback = params.fallback.get(instrumentId);
     const estimate = estimateFallbackPrice(fallback, date);
-    const { currency: _currency, ...marketOnly } = market;
+    const { currency: _currency, live: _live, ...marketOnly } = market;
     void _currency;
+    void _live;
     return {
       instrumentId,
       date,

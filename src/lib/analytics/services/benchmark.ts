@@ -45,7 +45,10 @@ export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkClo
   const userInception = ctx.accounts.map((a) => a.firstActivity).filter((d): d is LocalDate => d !== null).sort()[0] ?? ctx.valuationDate;
   const from = addDays(userInception, -10);
   return memo(ctx, ["benchmark", ctx.run?.id ?? "none", benchmark.code, ctx.baseCurrency, from, ctx.valuationDate].join("|"), async () => {
-    const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate);
+    // On the stored build's valuation date the benchmark takes its own live quote and the live rates,
+    // by the holdings' rules (WP31), so "ahead" or "behind" compares the two at the same time.
+    const live = ctx.run ? { live: { valuationDate: ctx.valuationDate, timeZone: ctx.timeZone } } : {};
+    const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate, live);
     const closes = raw
       .map((r) => ({ date: r.date, close: D(r.close.toString()) }))
       .filter((r) => r.close.gt(0))

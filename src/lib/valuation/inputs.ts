@@ -7,6 +7,9 @@ import { applicableLinks, cashRowsOf, reviewTransfers, type TransferReview } fro
 import { crossCheckTrades } from "@/lib/market-data/cross-check";
 import type { PricedTrade } from "@/lib/market-data/facts";
 import { createEcbLookup } from "@/lib/market-data/fx";
+import { listingCurrencyOrigin } from "@/lib/market-data/store";
+import type { ValuationLiveRate } from "@/lib/valuation/live-fx";
+import type { ValuationQuote } from "@/lib/valuation/live-quote";
 import type { LedgerTransactionInput } from "@/lib/ledger/stepper";
 import type { VaultContext } from "@/lib/vault/context";
 import { applyListingChoices, chosenListingKey, type ChosenListing } from "@/lib/valuation/listing-choices";
@@ -37,6 +40,11 @@ export type ValuationLink = {
   marketSymbolId: string | null;
   status: MarketLinkStatus;
   quoteCurrency: string | null;
+  /**
+   * The listing's quote currency was stated by the provider (`listingCurrencyOrigin` "provider"),
+   * not by an admin: a live quote that states no currency is accepted only then (WP31).
+   */
+  quoteCurrencyFromProvider?: boolean;
   /** The provider symbol of the linked listing (for issue text and `explain`). */
   symbol?: string | null;
   /**
@@ -72,6 +80,13 @@ export type ValuationInputs = {
   providerSplits: Map<string, Array<{ exDate: LocalDate; ratio: Decimal }>>;
   /** ECB rows: units of `quote` per 1 EUR. */
   fxRows: Array<{ date: LocalDate; quote: string; rate: Decimal }>;
+  /**
+   * Live quotes by listing id, for the same listings as `prices` (WP31): used on `valuationDate`
+   * only (`decideQuote`). Absent or empty: no live quote.
+   */
+  quotes?: Map<string, ValuationQuote>;
+  /** Live euro rates by currency (WP31): used on `valuationDate` only (`decideLiveRate`). Absent or empty: none. */
+  liveRates?: Map<string, ValuationLiveRate>;
   /** Broker position evidence used for price only: marketValue / quantity on the set's day. */
   snapshotAnchors: Array<{ instrumentId: string; date: LocalDate; price: Decimal; currency: string }>;
   /**
@@ -212,7 +227,7 @@ export async function loadValuationInputs(
   const linkRows = instrumentIds.length
     ? await prisma.instrumentMarketLink.findMany({
         where: { instrumentId: { in: instrumentIds } },
-        include: { marketSymbol: { select: { symbol: true, quoteCurrency: true, exchangeTimezone: true } } }
+        include: { marketSymbol: { select: { symbol: true, quoteCurrency: true, providerCurrencyRaw: true, currencyInferred: true, exchangeTimezone: true } } }
       })
     : [];
   const links = new Map<string, ValuationLink>();
@@ -222,6 +237,7 @@ export async function loadValuationInputs(
       marketSymbolId: link.marketSymbolId,
       status: link.status,
       quoteCurrency: link.marketSymbol?.quoteCurrency ?? null,
+      quoteCurrencyFromProvider: link.marketSymbol ? listingCurrencyOrigin(link.marketSymbol) === "provider" : false,
       symbol: link.marketSymbol?.symbol ?? null
     });
     if (link.marketSymbolId) exchangeTimeZones.set(link.marketSymbolId, link.marketSymbol?.exchangeTimezone ?? null);
@@ -238,7 +254,7 @@ export async function loadValuationInputs(
     )
   ];
 
-  const [priceRows, splitRows, fxRows, snapshotRows] = await Promise.all([
+  const [priceRows, splitRows, fxRows, snapshotRows, quoteRows, liveRateRows] = await Promise.all([
     listingIds.length
       ? prisma.marketPrice.findMany({
           where: { marketSymbolId: { in: listingIds }, date: { lte: priceCutoff } },
@@ -257,7 +273,10 @@ export async function loadValuationInputs(
       select: { source: true, quote: true, date: true, rate: true },
       orderBy: [{ date: "asc" }]
     }),
-    Promise.resolve(evidenceRows.filter((row) => instruments.has(row.instrumentId)))
+    Promise.resolve(evidenceRows.filter((row) => instruments.has(row.instrumentId))),
+    // Live quotes and rates (WP31): shared rows, one per listing and one per currency.
+    listingIds.length ? prisma.marketQuote.findMany({ where: { marketSymbolId: { in: listingIds } } }) : Promise.resolve([]),
+    prisma.liveFxRate.findMany()
   ]);
 
   const prices = new Map<string, Array<{ date: LocalDate; close: Decimal }>>();
@@ -293,6 +312,21 @@ export async function loadValuationInputs(
   }
 
   const fxRowList = [...fxByKey.values()].map(({ date, quote, rate }) => ({ date, quote, rate }));
+
+  const quotes = new Map<string, ValuationQuote>();
+  for (const row of quoteRows) {
+    quotes.set(row.marketSymbolId, {
+      marketSymbolId: row.marketSymbolId,
+      price: D(row.price),
+      currencyRaw: row.currencyRaw,
+      quotedAt: row.quotedAt,
+      sessionDate: fromDbDate(row.sessionDate),
+      sessionEnd: row.sessionEnd,
+      delayed: row.delayed
+    });
+  }
+  const liveRates = new Map<string, ValuationLiveRate>();
+  for (const row of liveRateRows) liveRates.set(row.quote, { quote: row.quote, rate: D(row.rate), quotedAt: row.quotedAt, sessionEnd: row.sessionEnd });
   applyUserPriceChecks({ links, prices, exchangeTimeZones, fxRows: fxRowList, transactions: rows });
 
   // Latest broker evidence per instrument and day.
@@ -323,6 +357,8 @@ export async function loadValuationInputs(
     prices,
     providerSplits,
     fxRows: fxRowList,
+    quotes,
+    liveRates,
     snapshotAnchors: [...anchorsByKey.values()]
       .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.instrumentId < b.instrumentId ? -1 : 1))
       .map(({ instrumentId, date, price, currency }) => ({ instrumentId, date, price, currency })),
@@ -342,9 +378,14 @@ async function loadChosenListings(
   if (wanted.size === 0) return new Map();
   const rows = await prisma.marketSymbol.findMany({
     where: { OR: [...wanted.values()].map(({ provider, symbol }) => ({ provider, symbol })) },
-    select: { id: true, provider: true, symbol: true, quoteCurrency: true, exchangeTimezone: true }
+    select: { id: true, provider: true, symbol: true, quoteCurrency: true, providerCurrencyRaw: true, currencyInferred: true, exchangeTimezone: true }
   });
-  return new Map(rows.map((row) => [chosenListingKey(row.provider, row.symbol), { marketSymbolId: row.id, symbol: row.symbol, quoteCurrency: row.quoteCurrency, exchangeTimezone: row.exchangeTimezone }]));
+  return new Map(
+    rows.map((row) => [
+      chosenListingKey(row.provider, row.symbol),
+      { marketSymbolId: row.id, symbol: row.symbol, quoteCurrency: row.quoteCurrency, exchangeTimezone: row.exchangeTimezone, quoteCurrencyFromProvider: listingCurrencyOrigin(row) === "provider" }
+    ])
+  );
 }
 
 /**

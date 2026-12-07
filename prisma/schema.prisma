@@ -484,6 +484,7 @@ model MarketSymbol {
   benchmarks          Benchmark[]
   fetches             MarketDataFetch[]
   listingNeed         ListingNeed?
+  quote               MarketQuote?
 
   @@unique([provider, symbol])
   @@index([status, nextAttemptAt])
@@ -530,6 +531,44 @@ model FxRate {
 
   @@id([source, base, quote, date])
   @@index([quote, date])
+}
+
+/// The newest regular-session trade the price provider reported for a listing
+/// (src/lib/market-data/quotes.ts). Shared reference data, never a close: the valuation uses it
+/// only on its valuation date and only while the listing has no stored close of its session.
+model MarketQuote {
+  marketSymbolId String           @id
+  /// The traded price in the listing's quote units (pence for a pence listing), cleaned as closes are.
+  price          Decimal          @db.Decimal(24, 10)
+  /// The answer's currency as reported ("GBp", "USD"); null when it stated none.
+  currencyRaw    String?
+  /// When the price traded (`regularMarketTime`).
+  quotedAt       DateTime
+  /// Exchange-local date of the session the quote belongs to.
+  sessionDate    DateTime         @db.Date
+  /// When that session's regular trading ends; null when the answer did not say.
+  sessionEnd     DateTime?
+  /// Fetched while the session was open and 10 minutes or more after the trade.
+  delayed        Boolean
+  fetchedAt      DateTime
+  fetchId        String?
+  marketSymbol   MarketSymbol     @relation(fields: [marketSymbolId], references: [id], onDelete: Cascade)
+  fetch          MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
+}
+
+/// The newest rate the price provider reported for one currency against the euro, from its pair
+/// `EUR<quote>=X` (src/lib/market-data/live-fx.ts). Units of `quote` per 1 EUR, as `FxRate`.
+/// Shared reference data, never a daily rate: the valuation uses it only on its valuation date.
+/// `fetchedAt` is when the pair was last asked for (the live gap), moved even by a dropped answer.
+model LiveFxRate {
+  quote      String           @id // major ISO code, never EUR
+  rate       Decimal          @db.Decimal(24, 10)
+  quotedAt   DateTime
+  /// The end of the pair's trading day the answer describes (the London day).
+  sessionEnd DateTime
+  fetchedAt  DateTime
+  fetchId    String?
+  fetch      MarketDataFetch? @relation(fields: [fetchId], references: [id], onDelete: SetNull)
 }
 
 enum MarketLinkStatus {
@@ -663,6 +702,8 @@ model MarketDataFetch {
   prices         MarketPrice[]
   splits         MarketSplit[]
   fxRates        FxRate[]
+  quotes         MarketQuote[]
+  liveFxRates    LiveFxRate[]
 
   @@index([provider, startedAt])
   @@index([marketSymbolId, startedAt])

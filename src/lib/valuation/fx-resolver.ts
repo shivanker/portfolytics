@@ -2,6 +2,7 @@ import type { LocalDate } from "@/lib/analytics/types";
 import { daysBetween } from "@/lib/analytics/dates";
 import { Decimal } from "@/lib/decimal";
 import { minorUnit, settlesInAccountCurrency } from "@/lib/ledger/settlement";
+import { decideLiveRate, type LiveRateDecision, type ValuationLiveRate } from "@/lib/valuation/live-fx";
 
 /** A rate whose ECB date is more than this many days before the valuation day is stale. */
 export const FX_STALE_AFTER_DAYS = 7;
@@ -10,9 +11,15 @@ export type FxRateResult = {
   rate: Decimal;
   rateDate: LocalDate;
   stale: boolean;
-  /** "ECB" for reference rates; "LEDGER" for the fallback implied by the broker's own rates. */
-  source?: "ECB" | "LEDGER";
+  /**
+   * "ECB" for reference rates; "LEDGER" for the fallback implied by the broker's own rates; "LIVE"
+   * on the valuation date when every leg that is not EUR passed `decideLiveRate` (WP31).
+   */
+  source?: "ECB" | "LEDGER" | "LIVE";
 };
+
+/** Live euro rates (WP31) and the one date and time zone they may apply on. */
+export type LiveFxOptions = { rates: ReadonlyMap<string, ValuationLiveRate>; valuationDate: LocalDate; timeZone: string };
 
 /** A conversion rate the ledger itself records: units of `to` per 1 major unit of `from`. */
 export type ImpliedFxObservation = { date: LocalDate; from: string; to: string; rate: Decimal };
@@ -22,6 +29,16 @@ export interface FxResolver {
   rate(from: string, to: string, date: LocalDate): FxRateResult | null;
   /** Converts an amount in `currency` (minor units allowed, e.g. GBX) into `to`. */
   convert(amount: Decimal, currency: string, to: string, date: LocalDate): { value: Decimal; stale: boolean } | null;
+}
+
+/** What a resolver with live rates says about them (WP31). */
+export interface LiveFxReport {
+  /** Each currency whose live leg a returned rate used, with that live rate; EUR never appears. */
+  liveUsed(): ReadonlyMap<string, ValuationLiveRate>;
+  /** Each currency whose live leg was looked at on the valuation date and set aside, with the reason. */
+  liveSetAside(): ReadonlyMap<string, Extract<LiveRateDecision, { use: false }>["reason"]>;
+  /** One currency's live leg on `date`: null for EUR, without live rates, or off the valuation date's currencies. */
+  liveDecision(currency: string, date: LocalDate): LiveRateDecision | null;
 }
 
 type Unit = { major: string; divisor: Decimal };
@@ -69,12 +86,17 @@ function lastIndexOnOrBefore(dates: LocalDate[], date: LocalDate): number {
  * - A currency with no stored rate at all falls back to `implied` observations for that exact
  *   pair (either direction), carried the same way and marked `source: "LEDGER"`; with none,
  *   the result is null.
+ * - With `live` (WP31), on its valuation date a cross uses live euro rates when every leg that is
+ *   not EUR passes `decideLiveRate` against its own newest daily rate (`source: "LIVE"`, dated that
+ *   day, never stale); otherwise both legs are daily, as on every other day. A live leg is never
+ *   mixed with a daily one.
  */
 export function createFxResolver(
   rows: Array<{ date: LocalDate; quote: string; rate: Decimal }>,
   base: "EUR",
-  implied: ImpliedFxObservation[] = []
-): FxResolver {
+  implied: ImpliedFxObservation[] = [],
+  live?: LiveFxOptions
+): FxResolver & LiveFxReport {
   const series = new Map<string, { dates: LocalDate[]; rates: Decimal[] }>();
   const sorted = [...rows].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   for (const row of sorted) {
@@ -141,6 +163,41 @@ export function createFxResolver(
   }
 
   const cache = new Map<string, FxRateResult | null>();
+  const liveLegs = new Map<string, LiveRateDecision>();
+  const used = new Map<string, ValuationLiveRate>();
+  const setAside = new Map<string, Extract<LiveRateDecision, { use: false }>["reason"]>();
+
+  /** One currency's live leg on the valuation date, decided once. */
+  function liveLeg(currency: string, date: LocalDate): LiveRateDecision | null {
+    if (!live || currency === base) return null;
+    if (date !== live.valuationDate) return { use: false, reason: "NOT_VALUATION_DATE" };
+    let decision = liveLegs.get(currency);
+    if (!decision) {
+      const entry = series.get(currency);
+      const index = entry ? lastIndexOnOrBefore(entry.dates, date) : -1;
+      decision = decideLiveRate({
+        date,
+        valuationDate: live.valuationDate,
+        timeZone: live.timeZone,
+        live: live.rates.get(currency) ?? null,
+        daily: entry && index >= 0 ? { date: entry.dates[index], rate: entry.rates[index] } : null
+      });
+      liveLegs.set(currency, decision);
+      if (!decision.use) setAside.set(currency, decision.reason);
+    }
+    return decision;
+  }
+
+  /** Units of major `b` per 1 major `a` from live legs, when every leg that is not EUR passes; else null. */
+  function liveCross(a: string, b: string, date: LocalDate): Decimal | null {
+    if (!live || date !== live.valuationDate) return null;
+    const legs = [a, b].filter((currency) => currency !== base);
+    const decisions = legs.map((currency) => liveLeg(currency, date));
+    if (decisions.some((decision) => !decision || !decision.use)) return null;
+    const perEuro = (currency: string) => (currency === base ? ONE : (liveLegs.get(currency) as { use: true; rate: Decimal }).rate);
+    for (const currency of legs) used.set(currency, live.rates.get(currency)!);
+    return perEuro(b).div(perEuro(a));
+  }
 
   function rate(from: string, to: string, date: LocalDate): FxRateResult | null {
     const cacheKey = `${from}|${to}|${date}`;
@@ -150,8 +207,11 @@ export function createFxResolver(
     const source = currencyUnit(from);
     const target = currencyUnit(to);
     let result: FxRateResult | null;
+    const liveRate = source.major === target.major ? null : liveCross(source.major, target.major, date);
     if (source.major === target.major) {
       result = { rate: target.divisor, rateDate: date, stale: false };
+    } else if (liveRate) {
+      result = { rate: liveRate.times(target.divisor), rateDate: date, stale: false, source: "LIVE" };
     } else {
       const a = perEuro(source.major, date);
       const b = perEuro(target.major, date);
@@ -178,7 +238,13 @@ export function createFxResolver(
     return { value: new Decimal(amount).div(unit.divisor).times(found.rate), stale: found.stale };
   }
 
-  return { rate, convert };
+  return {
+    rate,
+    convert,
+    liveUsed: () => used,
+    liveSetAside: () => setAside,
+    liveDecision: (currency: string, date: LocalDate) => liveLeg(currencyUnit(currency).major, date)
+  };
 }
 
 /**

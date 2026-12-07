@@ -101,7 +101,7 @@ export function checkDailyIdentity(result: Pick<ValuationResult, "portfolioDays"
     // closed it), so no previous value is left unaccounted for.
     expect("totalValue = holdingsValue + cashValue", day.holdingsValue.plus(day.cashValue), day.totalValue);
     expect("holdingsValue = Σ position values", holdings, day.holdingsValue);
-    expect("marketPricedValue = Σ MARKET position values", market, day.marketPricedValue);
+    expect("marketPricedValue = Σ market-priced position values", market, day.marketPricedValue);
     expect("realisedGain = Σ position realised gains", realised, day.realisedGain);
     expect("costBasis = Σ position cost pools", costBasis, day.costBasis);
     expect("externalFlow = deposits − withdrawals + Σ inKindFlow", day.deposits.minus(day.withdrawals).plus(inKind), day.externalFlow);

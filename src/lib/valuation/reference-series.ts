@@ -4,7 +4,10 @@ import { daysBetween, eachDay, fromDbDate, toDbDate } from "@/lib/analytics/date
 import { D, Decimal } from "@/lib/decimal";
 import { normalizeQuoteUnit, PRICE_DECIMALS, SplitFactors } from "@/lib/valuation/fallback";
 import { createFxResolver, majorCurrency, type FxResolver } from "@/lib/valuation/fx-resolver";
-import { MARKET_FRESH_DAYS } from "@/lib/valuation/price-resolver";
+import { listingCurrencyOrigin } from "@/lib/market-data/store";
+import { decideQuote, type ValuationQuote } from "@/lib/valuation/live-quote";
+import type { ValuationLiveRate } from "@/lib/valuation/live-fx";
+import { MARKET_FRESH_DAYS } from "@/lib/valuation/market-fresh";
 
 export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolean };
 
@@ -18,6 +21,10 @@ export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolea
  *   close up to `to`, so the whole series is in `to`'s units and a split inside the window does
  *   not read as a crash. With no split in the window this is the raw close.
  * - `stale` when the close is more than 5 days old or the FX rate is stale.
+ * - With `live` (WP31), on its valuation date the listing's live quote replaces the carried close
+ *   under the holdings' rule (`decideQuote`, with the listing's stored splits), so a benchmark is
+ *   compared at the same time as the portfolio; `fx` then carries the live rates (`createFxResolver`
+ *   with live options), converting by the holdings' rule too.
  */
 export function buildBaseCurrencySeries(params: {
   closes: Array<{ date: LocalDate; close: Decimal }>;
@@ -27,6 +34,7 @@ export function buildBaseCurrencySeries(params: {
   fx: FxResolver;
   from: LocalDate;
   to: LocalDate;
+  live?: { valuationDate: LocalDate; quote: ValuationQuote | null; providerCurrency: boolean };
 }): BaseCurrencyPoint[] {
   const closes = [...params.closes].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   const factors = new SplitFactors(params.splits.filter((s) => s.exDate <= params.to).map((s) => ({ date: s.exDate, ratio: s.ratio })));
@@ -37,28 +45,45 @@ export function buildBaseCurrencySeries(params: {
     while (index + 1 < closes.length && closes[index + 1].date <= date) index += 1;
     if (index < 0) continue;
     const { date: closeDate, close } = closes[index];
-    const adjusted = close.div(factors.after(closeDate));
+    const live = params.live && date === params.live.valuationDate
+      ? decideQuote({
+          date,
+          valuationDate: params.live.valuationDate,
+          quote: params.live.quote,
+          lastClose: { date: closeDate, close },
+          listingCurrency: quote,
+          providerCurrency: params.live.providerCurrency,
+          splitFactor: (a, b) => factors.after(a).div(factors.after(b))
+        })
+      : null;
+    // A live price is in `date`'s units; the series is in `to`'s, which are `date`'s on the valuation date.
+    const adjusted = live?.use ? live.price.div(factors.after(date)) : close.div(factors.after(closeDate));
     const converted = params.fx.convert(adjusted, quote, params.base, date);
     if (!converted) continue;
     points.push({
       date,
       close: converted.value.toDecimalPlaces(PRICE_DECIMALS),
-      stale: converted.stale || daysBetween(closeDate, date) > MARKET_FRESH_DAYS
+      stale: converted.stale || daysBetween(live?.use ? live.sessionDate : closeDate, date) > MARKET_FRESH_DAYS
     });
   }
   return points;
 }
 
-/** Daily, calendar-filled close of a listing converted to `base`; used for benchmarks by WP3. */
+/**
+ * Daily, calendar-filled close of a listing converted to `base`; used for benchmarks by WP3. With
+ * `live` and `to` its valuation date (WP31), the last day takes the listing's live quote and the
+ * live rates by the holdings' rules.
+ */
 export async function loadBaseCurrencySeries(
   prisma: PrismaClient,
   marketSymbolId: string,
   base: string,
   from: LocalDate,
-  to: LocalDate
+  to: LocalDate,
+  opts: { live?: { valuationDate: LocalDate; timeZone: string } } = {}
 ): Promise<BaseCurrencyPoint[]> {
   if (from > to) return [];
-  const listing = await prisma.marketSymbol.findUnique({ where: { id: marketSymbolId }, select: { quoteCurrency: true } });
+  const listing = await prisma.marketSymbol.findUnique({ where: { id: marketSymbolId }, select: { quoteCurrency: true, providerCurrencyRaw: true, currencyInferred: true } });
   if (!listing?.quoteCurrency) return [];
   const fromDb = toDbDate(from);
   const toDb = toDbDate(to);
@@ -85,6 +110,28 @@ export async function loadBaseCurrencySeries(
   ]);
 
   const closes = [...(opening ? [opening] : []), ...window].map((row) => ({ date: fromDbDate(row.date), close: D(row.close) }));
+  const fxRowList = fxRows.map((row) => ({ date: fromDbDate(row.date), quote: row.quote, rate: D(row.rate) }));
+  const live = opts.live && opts.live.valuationDate === to ? opts.live : null;
+  let quote: ValuationQuote | null = null;
+  const liveRates = new Map<string, ValuationLiveRate>();
+  if (live) {
+    const [quoteRow, rateRows] = await Promise.all([
+      prisma.marketQuote.findUnique({ where: { marketSymbolId } }),
+      currencies.length ? prisma.liveFxRate.findMany({ where: { quote: { in: currencies } } }) : Promise.resolve([])
+    ]);
+    if (quoteRow) {
+      quote = {
+        marketSymbolId,
+        price: D(quoteRow.price),
+        currencyRaw: quoteRow.currencyRaw,
+        quotedAt: quoteRow.quotedAt,
+        sessionDate: fromDbDate(quoteRow.sessionDate),
+        sessionEnd: quoteRow.sessionEnd,
+        delayed: quoteRow.delayed
+      };
+    }
+    for (const row of rateRows) liveRates.set(row.quote, { quote: row.quote, rate: D(row.rate), quotedAt: row.quotedAt, sessionEnd: row.sessionEnd });
+  }
   return buildBaseCurrencySeries({
     closes,
     splits: splits
@@ -92,8 +139,9 @@ export async function loadBaseCurrencySeries(
       .map((s) => ({ exDate: fromDbDate(s.exDate), ratio: D(s.numerator).div(D(s.denominator)) })),
     quoteCurrency: listing.quoteCurrency,
     base,
-    fx: createFxResolver(fxRows.map((row) => ({ date: fromDbDate(row.date), quote: row.quote, rate: D(row.rate) })), "EUR"),
+    fx: createFxResolver(fxRowList, "EUR", [], live ? { rates: liveRates, valuationDate: live.valuationDate, timeZone: live.timeZone } : undefined),
     from,
-    to
+    to,
+    ...(live ? { live: { valuationDate: live.valuationDate, quote, providerCurrency: listingCurrencyOrigin(listing) === "provider" } } : {})
   });
 }

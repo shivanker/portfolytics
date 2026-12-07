@@ -8,7 +8,8 @@
  *
  * `rebuild` runs one build (the same rebuild the import and Update-now routes run) and stores
  * it. `status` shows the stored build, whether it is current, coverage on its last day, and its
- * issues. `explain` prints the price source chain for one instrument on one day, plus the
+ * issues. `explain` prints the price source chain for one instrument on one day (on the valuation
+ * date with the live quote's decision, and each live exchange-rate leg's, WP31), plus the
  * stored position-days for it, and says when the user's own listing choice (WP28) replaces the
  * shared link. `verify` recomputes in memory (writes nothing) and checks the
  * daily identity, the last day against `getLedgerHoldings()`, and that the stored snapshot
@@ -85,6 +86,9 @@ async function printRun(vault: VaultContext) {
   console.log("Position-days by price source (open positions):", positionDaysBySource);
   console.log("Split check:", splitCheck);
   console.log("Latest day:", latestDay);
+  if (summary.liveQuotes.length || summary.liveFx.length) {
+    console.log(`Live on ${run.toDate}: ${summary.liveQuotes.length} instrument(s) priced from a live quote; live rates for ${summary.liveFx.map((r) => r.currency).join(", ") || "none"}`);
+  }
   if (latestDay?.holdingsValue && D(latestDay.holdingsValue).gt(0)) {
     console.log(`Share of securities value priced from market data: ${D(latestDay.marketPricedValue ?? 0).div(latestDay.holdingsValue).times(100).toDecimalPlaces(2).toFixed(2)}%`);
   }
@@ -156,6 +160,13 @@ async function explain(email: string | undefined) {
     const rate = fx.rate(explanation.result.currency, inputs.baseCurrency, date);
     console.log(`FX ${explanation.result.currency}→${inputs.baseCurrency} (per major unit):`, show(rate));
     if (!rate && majorCurrency(explanation.result.currency) !== inputs.baseCurrency) console.log("  no rate: the position counts as UNPRICED");
+    // WP31: on the valuation date each euro leg that is not EUR may be live; the cross is live only when all pass.
+    if (date === inputs.valuationDate && majorCurrency(explanation.result.currency) !== majorCurrency(inputs.baseCurrency)) {
+      for (const currency of [...new Set([majorCurrency(explanation.result.currency), majorCurrency(inputs.baseCurrency)])].filter((c) => c !== "EUR")) {
+        const decision = fx.liveDecision(currency, date);
+        console.log(`  live ${currency} leg:`, decision ? (decision.use ? `used (${decision.rate.toFixed()} per euro)` : `set aside (${decision.reason})`) : "none");
+      }
+    }
   }
 
   const { snapshot } = await getValuationState(prisma, user.vault);

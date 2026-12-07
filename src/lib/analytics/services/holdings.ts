@@ -9,6 +9,7 @@ import { addDays, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import { chartPrice, exactString, moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { lastDisposalDate } from "@/lib/analytics/math/holding-returns";
 import { loadCashRows } from "@/lib/analytics/services/allocation";
+import { loadLiveMarks, positionLive } from "@/lib/analytics/services/live";
 import { majorUnit } from "@/lib/analytics/services/fx";
 import { loadInstruments, type InstrumentInfo } from "@/lib/analytics/services/instruments";
 import { loadAccountCashAt, loadLedger, loadScopeSeries, loadSnapshots, seriesIndex } from "@/lib/analytics/services/load";
@@ -133,7 +134,7 @@ async function computeHoldings(ctx: AnalyticsContext, status: HoldingStatus): Pr
   const { start, end } = ctx.query.period;
   const data = emptyHoldings(ctx.query, status);
   prefetch(() => loadLedger(ctx), () => loadAccountCashAt(ctx, [end]));
-  const [series, holdingData] = await Promise.all([loadScopeSeries(ctx), loadHoldingPeriodData(ctx, start, end)]);
+  const [series, holdingData, liveMarks] = await Promise.all([loadScopeSeries(ctx), loadHoldingPeriodData(ctx, start, end), loadLiveMarks(ctx)]);
   const iEnd = seriesIndex(series, end);
   const total = iEnd >= 0 ? series.total[iEnd] : ZERO;
   const instruments = await loadInstruments(ctx, holdingData.tracks.map((t) => t.instrumentId));
@@ -182,6 +183,8 @@ async function computeHoldings(ctx: AnalyticsContext, status: HoldingStatus): Pr
       const income = pennies(f.incomeLifetime);
       const price = isOpen ? (closing!.price ? { price: closing!.price, priceCurrency: closing!.priceCurrency, priceDate: closing!.priceDate, priceSource: closing!.priceSource, fxRate: closing!.fxRate } : null) : f.lastPriced;
       const base = price ? priceInBase(price.price, price.priceCurrency, price.fxRate, ctx.baseCurrency) : null;
+      // An open row's closing snapshot on the valuation date may rest on a live quote or rate (WP31).
+      const live = isOpen && end === ctx.valuationDate ? positionLive(liveMarks, closing!, ctx.valuationDate) : {};
       return {
         key: track.key,
         accountId: track.accountId,
@@ -200,9 +203,8 @@ async function computeHoldings(ctx: AnalyticsContext, status: HoldingStatus): Pr
         priceCurrency: price?.priceCurrency ?? null,
         priceDate: price?.priceDate ?? null,
         priceSource: isOpen ? closing!.priceSource : f.priceSource,
-        // WP31 package 1 fills these from the stored build's live quotes and rates.
-        liveQuote: null,
-        liveRate: null,
+        liveQuote: live.liveQuote ?? null,
+        liveRate: live.liveRate ?? null,
         priceBase: base ? exactString(base, 6) : null,
         value: moneyString(value),
         weight: isOpen ? (total.gt(0) ? statRatio(value, total) : null) : 0,

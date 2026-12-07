@@ -15,6 +15,7 @@ import { majorUnit } from "@/lib/analytics/services/fx";
 import { loadInstruments } from "@/lib/analytics/services/instruments";
 import { loadInstrumentDays, loadLedger, type LedgerRow } from "@/lib/analytics/services/load";
 import { loadHoldingPeriodData, summarizeTracks } from "@/lib/analytics/services/positions";
+import { loadLiveMarks, loadScopeLive, pricedLive } from "@/lib/analytics/services/live";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { contributionStrings, pennies, section } from "@/lib/analytics/services/shared";
 import { valuationIssues } from "@/lib/analytics/services/trust";
@@ -80,11 +81,12 @@ function baseAmount(tx: LedgerRow, baseCurrency: string, day: { dayTotal: Decima
 async function computeDetail(ctx: AnalyticsContext, instrumentId: string, accountFilter: string | null, ledger: LedgerRow[]): Promise<HoldingDetail> {
   const errors: SectionError[] = [];
   const { start, end, openingDate } = ctx.query.period;
-  const [holdingData, instruments, rawDays, issues] = await Promise.all([
+  const [holdingData, instruments, rawDays, issues, liveMarks] = await Promise.all([
     loadHoldingPeriodData(ctx, start, end),
     loadInstruments(ctx, [instrumentId]),
     loadInstrumentDays(ctx, instrumentId, end),
-    valuationIssues(ctx, { instrumentId })
+    valuationIssues(ctx, { instrumentId }),
+    loadLiveMarks(ctx)
   ]);
   const info = instruments.get(instrumentId);
   const days: DayRow[] = rawDays.map((r) => ({
@@ -173,7 +175,14 @@ async function computeDetail(ctx: AnalyticsContext, instrumentId: string, accoun
       proceeds: moneyString(figures.proceeds),
       irr: figures.irr,
       lastPrice: figures.lastPriced && figures.lastPriced.priceDate
-        ? { price: exactString(figures.lastPriced.price, 10), currency: figures.lastPriced.priceCurrency ?? info?.market.quoteCurrency ?? info?.currency ?? "", date: figures.lastPriced.priceDate, source: figures.lastPriced.priceSource }
+        ? {
+            price: exactString(figures.lastPriced.price, 10),
+            currency: figures.lastPriced.priceCurrency ?? info?.market.quoteCurrency ?? info?.currency ?? "",
+            date: figures.lastPriced.priceDate,
+            source: figures.lastPriced.priceSource,
+            // On the valuation date, an open holding's live quote and the live rate its currency was converted at (WP31).
+            ...(figures.isOpen && end === ctx.valuationDate ? pricedLive(liveMarks, instrumentId, figures.lastPriced.priceSource, figures.lastPriced.priceCurrency) : {})
+          }
         : null,
       firstDate: figures.firstAcquired,
       lastDate: figures.isOpen ? null : tracks.map((t) => lastDisposalDate(t.activity, end)).filter((d): d is LocalDate => d !== null).sort().pop() ?? null
@@ -312,6 +321,11 @@ async function computeDetail(ctx: AnalyticsContext, instrumentId: string, accoun
     detail.priceSeries = points
       .filter((p) => keep.has(p.date))
       .map((p) => ({ date: p.date, price: chartPrice(p.price), source: p.source, splitFactor: toStatFloat(splitFactorAt(relevantSplits, p.date, end)) }));
+    // A listing's stored closes never hold a live quote (WP31): when the build priced the valuation
+    // date from one, the series ends with that point, in the valuation date's units.
+    const live = end === ctx.valuationDate && to >= end ? days.find((d) => d.date === end && d.priceSource === "MARKET_LIVE" && d.price !== null) : undefined;
+    const last = detail.priceSeries[detail.priceSeries.length - 1];
+    if (live && (!last || last.date < end)) detail.priceSeries.push({ date: end, price: chartPrice(live.price!), source: "MARKET_LIVE", splitFactor: 1 });
     return null;
   });
 
@@ -341,8 +355,9 @@ export async function buildHoldingDetail(ctx: AnalyticsContext, instrumentId: st
   const ledger = await loadLedger(dctx);
   if (!ledger.some((t) => t.instrumentId === instrumentId)) return null;
   if (!ctx.run || ctx.query.period.beforeInception) return emptyDetail(dctx, instrumentId, accountId ?? null, ledger);
-  const detail = await computeDetail(dctx, instrumentId, accountId ?? null, ledger);
-  return { ...detail, query: dctx.query };
+  const [detail, live] = await Promise.all([computeDetail(dctx, instrumentId, accountId ?? null, ledger), loadScopeLive(dctx, [instrumentId])]);
+  // The holding's own live mark: its figures rest only on its quote and its currency's rate.
+  return { ...detail, query: { ...dctx.query, live } };
 }
 
 /** Not-built state: identity and ledger transactions, no valuation figures. */

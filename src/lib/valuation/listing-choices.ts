@@ -8,7 +8,14 @@ import type { VaultListingChoice } from "@/lib/vault/repos/listing-choices";
 import type { ValuationLink } from "@/lib/valuation/inputs";
 
 /** A stored listing a choice names, as the valuation reads it. */
-export type ChosenListing = { marketSymbolId: string; symbol: string; quoteCurrency: string | null; exchangeTimezone: string | null };
+export type ChosenListing = {
+  marketSymbolId: string;
+  symbol: string;
+  quoteCurrency: string | null;
+  exchangeTimezone: string | null;
+  /** The provider stated the quote currency (`listingCurrencyOrigin` "provider"; WP31's quote rule). */
+  quoteCurrencyFromProvider?: boolean;
+};
 
 /** The key of a chosen listing in the `listings` map `applyListingChoices` takes. */
 export function chosenListingKey(provider: string, symbol: string): string {
@@ -47,7 +54,14 @@ export function applyListingChoices(
       links.set(instrumentId, { marketSymbolId: null, status: "UNRESOLVED", quoteCurrency: null, symbol: choice.symbol, origin: "USER_LISTING" });
       continue;
     }
-    links.set(instrumentId, { marketSymbolId: listing.marketSymbolId, status: "MANUAL", quoteCurrency: listing.quoteCurrency, symbol: listing.symbol, origin: "USER_LISTING" });
+    links.set(instrumentId, {
+      marketSymbolId: listing.marketSymbolId,
+      status: "MANUAL",
+      quoteCurrency: listing.quoteCurrency,
+      ...(listing.quoteCurrencyFromProvider !== undefined ? { quoteCurrencyFromProvider: listing.quoteCurrencyFromProvider } : {}),
+      symbol: listing.symbol,
+      origin: "USER_LISTING"
+    });
     exchangeTimeZones.set(listing.marketSymbolId, listing.exchangeTimezone);
   }
   return { exchangeTimeZones };

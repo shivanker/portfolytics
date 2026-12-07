@@ -90,6 +90,63 @@ export function toLocalDate(instant: Date, timeZone: string): LocalDate {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+const clockFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function clockFormatterFor(timeZone: string): Intl.DateTimeFormat {
+  let formatter = clockFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23"
+    });
+    clockFormatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
+/** The wall clock in `timeZone` at an instant: civil date and time fields. */
+function wallClock(instant: Date, timeZone: string): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  if (Number.isNaN(instant.getTime())) throw new RangeError("Invalid Date");
+  const values: Record<string, string> = {};
+  for (const part of clockFormatterFor(timeZone).formatToParts(instant)) values[part.type] = part.value;
+  return { year: Number(values.year), month: Number(values.month), day: Number(values.day), hour: Number(values.hour) % 24, minute: Number(values.minute), second: Number(values.second) };
+}
+
+/** The instant's wall-clock time in `timeZone`, as "15:42" (24-hour). */
+export function toLocalTime(instant: Date, timeZone: string): string {
+  const clock = wallClock(instant, timeZone);
+  return `${pad(clock.hour, 2)}:${pad(clock.minute, 2)}`;
+}
+
+/**
+ * The instant at which the wall clock in `timeZone` reads `hour:minute` on `date`. In an hour that
+ * a change of clocks repeats, the earlier instant; in one it skips, the instant an hour later.
+ */
+export function zonedInstant(date: LocalDate, hour: number, minute: number, timeZone: string): Date {
+  const { year, month, day } = parts(date);
+  const wanted = Date.UTC(year, month - 1, day, hour, minute);
+  const offsetAt = (ms: number) => {
+    const clock = wallClock(new Date(ms), timeZone);
+    return Date.UTC(clock.year, clock.month - 1, clock.day, clock.hour, clock.minute, clock.second) - Math.floor(ms / 1000) * 1000;
+  };
+  // The zone's offsets half a day either side cover any change of clocks near the wanted time:
+  // of the candidates they give, the earliest that reads right; in a skipped hour none does, and
+  // the latest (the offset before the change) is the instant an hour later.
+  const HALF_DAY_MS = 12 * 3_600_000;
+  const candidates = [...new Set([-HALF_DAY_MS, 0, HALF_DAY_MS].map((shift) => wanted - offsetAt(wanted + shift)))].sort((a, b) => a - b);
+  for (const candidate of candidates) {
+    const clock = wallClock(new Date(candidate), timeZone);
+    if (clock.hour === hour && clock.minute === minute && Date.UTC(clock.year, clock.month - 1, clock.day) === Date.UTC(year, month - 1, day)) return new Date(candidate);
+  }
+  return new Date(candidates[candidates.length - 1]);
+}
+
 /** Today in `timeZone`. */
 export function todayIn(timeZone: string, now: Date = new Date()): LocalDate {
   return toLocalDate(now, timeZone);

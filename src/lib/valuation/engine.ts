@@ -22,6 +22,7 @@ import { isMarketLink, type ValuationInputs, type ValuationTransaction } from "@
 import { countIssues, issueDate, issueMoney, issueRange, IssueSpells, type ValuationIssueRow } from "@/lib/valuation/issues";
 import { createPriceResolver, type ResolvedPrice } from "@/lib/valuation/price-resolver";
 import { checkSplits, type SplitCheckResult } from "@/lib/valuation/splits-check";
+import type { LiveFxUse, LiveQuoteUse } from "@/lib/valuation/snapshot";
 import { transferLegsDigest } from "@/lib/valuation/transfer-legs";
 
 /** Money columns are `Decimal(36, 12)`: every persisted money figure is rounded here first,
@@ -157,6 +158,16 @@ export type ValuationResult = {
   fromDate: LocalDate | null;
   toDate: LocalDate;
   latestPriceDate: LocalDate | null;
+  /**
+   * One per instrument held on the valuation date and priced from a live quote (`MARKET_LIVE`,
+   * WP31), once across accounts, ordered by instrument id. Empty when none.
+   */
+  liveQuotes: LiveQuoteUse[];
+  /**
+   * One per currency whose live euro rate a conversion on the valuation date used (a position, cash,
+   * or a flow), the base currency included when it was a leg; ordered by currency. Empty when none.
+   */
+  liveFx: LiveFxUse[];
   portfolioDays: PortfolioDayRow[];
   positionDays: PositionDayRow[];
   issues: ValuationIssueRow[];
@@ -256,16 +267,27 @@ function storedBySource<T>(record: Record<PriceSource, T>, isZero: (value: T) =>
 export function buildPricing(inputs: ValuationInputs) {
   const toDate = inputs.valuationDate;
   const dates = inputs.transactions.map((tx) => (tx.localDate > toDate ? toDate : tx.localDate));
-  const fx = createFxResolver(inputs.fxRows, "EUR", impliedFxObservations(inputs.transactions, dates));
+  const implied = impliedFxObservations(inputs.transactions, dates);
+  // The engine's conversions may use live rates on the valuation date (WP31); the fallback chain's
+  // anchors never do, so an estimate does not move with a live rate.
+  const fx = createFxResolver(inputs.fxRows, "EUR", implied, { rates: inputs.liveRates ?? new Map(), valuationDate: toDate, timeZone: inputs.timeZone });
+  const dailyFx = createFxResolver(inputs.fxRows, "EUR", implied);
   const ledgerSplits = collectLedgerSplits(inputs.transactions, dates);
   const fallback = buildFallbackAnchors({
     transactions: inputs.transactions,
     dates,
     snapshotAnchors: inputs.snapshotAnchors,
     splits: splitFactorsByInstrument(ledgerSplits),
-    fx
+    fx: dailyFx
   });
-  const resolver = createPriceResolver({ links: inputs.links, prices: inputs.prices, fallback, providerSplits: inputs.providerSplits });
+  const resolver = createPriceResolver({
+    links: inputs.links,
+    prices: inputs.prices,
+    fallback,
+    providerSplits: inputs.providerSplits,
+    quotes: inputs.quotes,
+    valuationDate: toDate
+  });
   return { dates, fx, ledgerSplits, fallback, resolver };
 }
 
@@ -321,6 +343,9 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
   const valueJumps = new Set<string>();
   let latestPriceDate: LocalDate | null = null;
   let latestDay: ValuationStats["latestDay"] = null;
+  // Live quotes used and set aside on the valuation date, by instrument (WP31).
+  const liveQuoteUses = new Map<string, LiveQuoteUse>();
+  const quotesOutOfBand = new Set<string>();
   let days = 0;
 
   // FX findings are recorded once per currency and day.
@@ -707,6 +732,15 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
           if (date === toDate && isMarketPriced(valued.source) && resolved.priceDate) {
             if (!latestPriceDate || resolved.priceDate > latestPriceDate) latestPriceDate = resolved.priceDate;
           }
+          if (date === toDate && valued.source === "MARKET_LIVE" && resolved.live && !liveQuoteUses.has(track.instrumentId)) {
+            liveQuoteUses.set(track.instrumentId, {
+              instrumentId: track.instrumentId,
+              quotedAt: resolved.live.quotedAt.toISOString(),
+              sessionEnd: resolved.live.sessionEnd?.toISOString() ?? null,
+              delayed: resolved.live.delayed
+            });
+          }
+          if (date === toDate && resolved.quoteSetAside === "OUT_OF_BAND") quotesOutOfBand.add(track.instrumentId);
         }
 
         if (!quantity.eq(track.prevQuantity)) track.timeline.push({ date, quantity });
@@ -971,6 +1005,40 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
     });
   }
 
+  // Live data set aside on the valuation date (WP31): a held instrument's quote, or a needed
+  // currency's live rate, too far from its last close or daily rate. Other reasons raise nothing.
+  // `quotesOutOfBand` holds only instruments open at the valuation date's close (it is filled in the
+  // open-position branch of the day loop).
+  for (const instrumentId of [...quotesOutOfBand].sort()) {
+    const label = instrumentLabel(instrumentId);
+    issues.push({
+      kind: "LIVE_DATA_SET_ASIDE",
+      severity: "info",
+      accountId: null,
+      instrumentId,
+      date: toDate,
+      detail: {
+        reason: "QUOTE_OUT_OF_BAND",
+        message: `${label}: the live quote on ${issueDate(toDate)} was more than 30% below or 43% above its last close (perhaps a split not shown yet), so the last close is used.`
+      }
+    });
+  }
+  for (const [currency, reason] of [...fx.liveSetAside()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (reason !== "OUT_OF_BAND") continue;
+    issues.push({
+      kind: "LIVE_DATA_SET_ASIDE",
+      severity: "info",
+      accountId: null,
+      instrumentId: null,
+      date: toDate,
+      detail: {
+        reason: "RATE_OUT_OF_BAND",
+        currency,
+        message: `The live ${currency} rate on ${issueDate(toDate)} was set aside: it is more than 10% from the latest daily rate, so today's figures use the daily rate.`
+      }
+    });
+  }
+
   for (const [accountId, entry] of unknownByAccount) {
     issues.push({
       kind: "UNKNOWN_TRANSACTION",
@@ -1062,10 +1130,16 @@ export function computeValuation(inputs: ValuationInputs): ValuationResult {
   transfers.sort((a, b) => (a.linkId < b.linkId ? -1 : a.linkId > b.linkId ? 1 : 0));
   const recordedLinks = inputs.transferLinksRecorded ?? inputs.transferLinks?.length ?? 0;
 
+  const liveFx: LiveFxUse[] = [...fx.liveUsed()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([currency, rate]) => ({ currency, perEuro: rate.rate.toFixed(), quotedAt: rate.quotedAt.toISOString(), sessionEnd: rate.sessionEnd.toISOString() }));
+
   return {
     fromDate,
     toDate,
     latestPriceDate,
+    liveQuotes: [...liveQuoteUses.values()].sort((a, b) => (a.instrumentId < b.instrumentId ? -1 : a.instrumentId > b.instrumentId ? 1 : 0)),
+    liveFx,
     portfolioDays,
     positionDays,
     issues,

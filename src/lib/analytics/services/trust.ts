@@ -6,6 +6,7 @@
  */
 import { moneyString, statRatio } from "@/lib/analytics/math/boundary";
 import { loadCashRows } from "@/lib/analytics/services/allocation";
+import { loadLiveMarks, loadScopeLive, positionLive } from "@/lib/analytics/services/live";
 import { majorUnit } from "@/lib/analytics/services/fx";
 import { loadScopeSeries, loadSnapshots, loadSnapshotView, seriesIndex } from "@/lib/analytics/services/load";
 import { memo } from "@/lib/analytics/services/memo";
@@ -95,7 +96,13 @@ function emptyCoverage(asOf: LocalDate | null): TrustSummary["coverage"] {
 
 async function coverage(ctx: AnalyticsContext, asOf: LocalDate | null, missingCashFx: string[]): Promise<TrustSummary["coverage"]> {
   if (!ctx.run || !asOf || ctx.query.accountIds.length === 0) return emptyCoverage(asOf);
-  const [snapshots, series] = await Promise.all([loadSnapshots(ctx, [asOf]), loadScopeSeries(ctx)]);
+  const onValuationDate = asOf === ctx.valuationDate;
+  const [snapshots, series, liveMarks, scopeLive] = await Promise.all([
+    loadSnapshots(ctx, [asOf]),
+    loadScopeSeries(ctx),
+    loadLiveMarks(ctx),
+    onValuationDate ? loadScopeLive(ctx) : Promise.resolve(null)
+  ]);
   const rows = [...(snapshots.get(asOf)?.values() ?? [])].filter((r) => !r.quantity.isZero());
   const bySource = Object.fromEntries(PRICE_SOURCES.map((s) => [s, ZERO])) as Record<PriceSource, Decimal>;
   for (const r of rows) bySource[r.priceSource] = bySource[r.priceSource].plus(r.value);
@@ -109,7 +116,8 @@ async function coverage(ctx: AnalyticsContext, asOf: LocalDate | null, missingCa
     symbol: names.get(r.instrumentId)?.symbol ?? null,
     priceSource: r.priceSource,
     priceDate: r.priceDate,
-    value: moneyString(r.value)
+    value: moneyString(r.value),
+    ...(onValuationDate ? positionLive(liveMarks, r, ctx.valuationDate) : {})
   });
   const base = majorUnit(ctx.baseCurrency).major;
   const missingFx = new Set(missingCashFx.map((c) => majorUnit(c).major));
@@ -137,8 +145,16 @@ async function coverage(ctx: AnalyticsContext, asOf: LocalDate | null, missingCa
     estimated: rows.filter((r) => (ESTIMATED_PRICE_SOURCES as readonly string[]).includes(r.priceSource)).map(toPosition).sort((a, b) => new Decimal(b.value).comparedTo(new Decimal(a.value))),
     missingFxCurrencies: [...missingFx].sort(),
     complete,
-    // WP31 package 1 fills this from the stored build's live quotes and rates.
-    live: null
+    // Only on the valuation date: the scope's live quotes and rates, and each position resting on one.
+    live: scopeLive
+      ? {
+          ...scopeLive,
+          positions: rows
+            .map(toPosition)
+            .filter((p) => p.liveQuote || p.liveRate)
+            .sort((a, b) => new Decimal(b.value).comparedTo(new Decimal(a.value)) || a.name.localeCompare(b.name))
+        }
+      : null
   };
 }
 

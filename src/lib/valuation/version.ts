@@ -20,4 +20,7 @@
 //    rows as they are now; older builds are rebuilt.
 // 11: a user's own listing choice replaces the shared link for that user (a chosen listing, or
 //    no market price), with its issue reasons; the fingerprint reads the choices (WP28).
-export const VALUATION_ENGINE_VERSION = 11;
+// 12: live prices (WP31): on the valuation date a listing's live quote can price a position
+//    (`MARKET_LIVE`) and live euro rates can convert, and the snapshot summary is format 4 with the
+//    live quotes and rates the build used; the fingerprint reads the quote and live-rate tables.
+export const VALUATION_ENGINE_VERSION = 12;

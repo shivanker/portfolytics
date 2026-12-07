@@ -6,7 +6,7 @@ import { loadLedgerAggregates, type LedgerAggregates } from "@/lib/ledger/loader
 import { valuationSettingsOf, type ValuationSettings } from "@/lib/valuation/inputs";
 import { VALUATION_ENGINE_VERSION } from "@/lib/valuation/version";
 
-type MarketDataVersionRow = { links: string; listings: string; fx: string };
+type MarketDataVersionRow = { links: string; listings: string; fx: string; quotes: string; live_fx: string };
 
 /**
  * A version of all shared market data, from cheap aggregates in one round trip. It changes
@@ -17,7 +17,11 @@ type MarketDataVersionRow = { links: string; listings: string; fx: string };
  * - listings: for each listing, its quote currency, `lastChangedAt`, newest stored close date,
  *   and split count (the last two are index probes that also catch rows written without a
  *   `lastChangedAt` bump);
- * - FX: newest `fetchedAt` and row count.
+ * - FX: newest `fetchedAt` and row count;
+ * - live quotes and live rates (WP31): a digest of every `MarketQuote` row (price, session, trade
+ *   time, session end, currency, delayed flag) and of every `LiveFxRate` row (rate, trade time,
+ *   session end). The fetch time is left out, so an answer that repeats the stored values changes
+ *   nothing. A refresh by any user that moves a quote or a rate makes every valuation stale.
  *
  * It reads no private table, so it needs no user key.
  */
@@ -35,9 +39,20 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
                 ',' ORDER BY s.id), ''))
          FROM "MarketSymbol" s) AS listings,
       (SELECT coalesce(extract(epoch FROM max("fetchedAt"))::text, '') || ':' || count(*)::text
-         FROM "FxRate") AS fx`);
+         FROM "FxRate") AS fx,
+      (SELECT count(*)::text || ':' || md5(coalesce(string_agg(
+                "marketSymbolId" || ':' || "price"::text || ':' || "sessionDate"::text || ':' ||
+                extract(epoch FROM "quotedAt")::text || ':' || coalesce(extract(epoch FROM "sessionEnd")::text, '') || ':' ||
+                coalesce("currencyRaw", '') || ':' || "delayed"::text,
+                ',' ORDER BY "marketSymbolId"), ''))
+         FROM "MarketQuote") AS quotes,
+      (SELECT count(*)::text || ':' || md5(coalesce(string_agg(
+                "quote" || ':' || "rate"::text || ':' || extract(epoch FROM "quotedAt")::text || ':' ||
+                extract(epoch FROM "sessionEnd")::text,
+                ',' ORDER BY "quote"), ''))
+         FROM "LiveFxRate") AS live_fx`);
   const row = rows[0];
-  return `${row.links}|${row.listings}|${row.fx}`;
+  return `${row.links}|${row.listings}|${row.fx}|${row.quotes}|${row.live_fx}`;
 }
 
 /**

@@ -46,12 +46,12 @@ export const PRICE_ROUNDING = PRICE_DECIMALS;
  * yet applied as shown); such builds are from engine version 9 or earlier, so their fingerprint
  * never matches and they are rebuilt.
  *
- * A reader also accepts 4 (WP31), whose summary may carry `liveQuotes` and `liveFx` (the live
- * quotes and rates the build used on its valuation date, each left out when empty) and whose
- * stats may count `MARKET_LIVE` position-days. This reader shipped before any writer of format 4,
- * so code rolled back past the writer still reads every build it stored.
+ * 4 (WP31): the summary may carry `liveQuotes` and `liveFx` (the live quotes and rates the build
+ * used on its valuation date, each left out when empty) and its stats may count `MARKET_LIVE`
+ * position-days. Its reader shipped one deploy before this writer (WP31's step 0), so code rolled
+ * back past the writer still reads every build it stored.
  */
-export const SNAPSHOT_FORMAT = 3;
+export const SNAPSHOT_FORMAT = 4;
 /**
  * Format version written into the account and position blobs. Their content has not changed
  * since format 2, so they stay at 2: code of an earlier release still reads them after an
@@ -453,7 +453,11 @@ function transferOf(t: ValuationTransferRow): z.infer<typeof zTransfer> {
 
 /** Encodes one build. The same result always encodes to the same bytes. */
 export function encodeValuationSnapshot(
-  result: Pick<ValuationResult, "fromDate" | "toDate" | "latestPriceDate" | "portfolioDays" | "positionDays" | "issues" | "stats"> & { transfers?: ValuationTransferRow[] },
+  result: Pick<ValuationResult, "fromDate" | "toDate" | "latestPriceDate" | "portfolioDays" | "positionDays" | "issues" | "stats"> & {
+    transfers?: ValuationTransferRow[];
+    liveQuotes?: LiveQuoteUse[];
+    liveFx?: LiveFxUse[];
+  },
   transferSummary: SnapshotTransferSummary | null = null
 ): EncodedSnapshot {
   const summary = summaryCodec.encode({
@@ -464,7 +468,10 @@ export function encodeValuationSnapshot(
     stats: toJsonValue(result.stats),
     issues: result.issues.map(issueOf),
     transfers: (result.transfers ?? []).map(transferOf),
-    transferSummary
+    transferSummary,
+    // Format 4 (WP31): each list only when the build used one.
+    ...(result.liveQuotes?.length ? { liveQuotes: result.liveQuotes } : {}),
+    ...(result.liveFx?.length ? { liveFx: result.liveFx } : {})
   });
 
   const accountDays = accountDaysCodec.encode({

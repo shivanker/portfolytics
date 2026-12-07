@@ -14,6 +14,7 @@ import { fromDbDate, todayIn } from "@/lib/analytics/dates";
 import { InvalidPeriodError, resolvePeriod } from "@/lib/analytics/math/periods";
 import { toStatFloat } from "@/lib/analytics/math/boundary";
 import { analyticsDeps, type AnalyticsDeps, type ValuationStateSnapshot } from "@/lib/analytics/services/deps";
+import { loadScopeLive } from "@/lib/analytics/services/live";
 import { requestMemo } from "@/lib/analytics/services/request";
 import { loadRawAccounts, resolveScope, toAccountInfos, type AccountInfo } from "@/lib/analytics/services/scope";
 import { DEFAULT_PERIOD, type AnalyticsQueryInput, type LocalDate, type ResolvedPeriod, type ResolvedQuery } from "@/lib/analytics/types";
@@ -161,11 +162,11 @@ export async function resolveAnalyticsContext(vault: VaultContext, input: Analyt
           latestPriceDate: run.latestPriceDate
         }
       : null,
-    // WP31 package 1 fills this from the stored build's live quotes and rates.
+    // Filled below from the stored build's live quotes and rates (WP31).
     live: null
   };
 
-  return {
+  const ctx: AnalyticsContext = {
     deps,
     prisma,
     vault,
@@ -185,6 +186,10 @@ export async function resolveAnalyticsContext(vault: VaultContext, input: Analyt
     query,
     memo: requestMemo(userId)
   };
+  // Live marks need the snapshot (and, when a live rate was used, the scope's cash currencies);
+  // a build that used nothing live answers from its summary alone.
+  query.live = await loadScopeLive(ctx);
+  return ctx;
 }
 
 /** True when the page has nothing to compute: no run, an empty scope, or a window before inception. */

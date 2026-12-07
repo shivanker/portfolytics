@@ -24,7 +24,9 @@ export type LoadBaseCurrencySeries = (
   marketSymbolId: string,
   base: string,
   from: LocalDate,
-  to: LocalDate
+  to: LocalDate,
+  /** With `live` and `to` its valuation date: the last day takes the listing's live quote and live rates (WP31). */
+  opts?: { live?: { valuationDate: LocalDate; timeZone: string } }
 ) => Promise<BaseCurrencyClose[]>;
 
 export type AnalyticsDeps = {

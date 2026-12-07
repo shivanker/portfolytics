@@ -10,7 +10,7 @@
  * `SEARCH_QUOTES_COUNT` entries.
  *
  * `fetchRecentSessions` (WP30) asks the spark endpoint for the last five sessions of up to
- * `SPARK_MAX_SYMBOLS` listings in one request. Each entry of its answer is a chart result without
+ * `SPARK_MAX_SYMBOLS` listings in one request (and, for WP31's live rates, euro currency pairs). Each entry of its answer is a chart result without
  * split events, read by exactly the chart's rules (`interpretChartResult`): the request carries
  * the symbols, a fixed range, and the same headers; at most `SPARK_MAX_BODY_BYTES` are read.
  *
@@ -387,6 +387,19 @@ export function parseProviderQuote(meta: Json, parsed: Pick<DailyBarsMeta, "curr
   };
 }
 
+/**
+ * A currency pair against the euro (`EUR<CCY>=X`, WP31's live rates). The spark request accepts it
+ * beside ticker-shaped symbols; `isTickerSymbol` refuses `=`, so a pair is checked against this shape
+ * instead. Its answer is keyed by the result-level symbol only: the provider's own `meta.symbol` for
+ * a pair can differ from the one asked for.
+ */
+export const FX_PAIR_SHAPE = /^EUR[A-Z]{3}=X$/;
+
+/** A symbol the spark request may carry: a ticker, or a euro currency pair. */
+export function isSparkSymbol(symbol: string): boolean {
+  return isTickerSymbol(symbol) || FX_PAIR_SHAPE.test(symbol);
+}
+
 /** Listings one spark request may name (the provider answers 400 above it; measured 2026-12-06). */
 export const SPARK_MAX_SYMBOLS = 20;
 /** Sessions a spark request asks for: enough to overlap the newest stored close of a listing fetched within the week. */
@@ -438,7 +451,8 @@ export function parseYahooSpark(body: string, requested: readonly string[], rang
     const meta = asObject(response?.meta);
     if (!response || !meta) continue;
     const reported = asString(meta.symbol)?.trim();
-    if (reported && reported.toUpperCase() !== symbol.toUpperCase()) continue;
+    // A pair is keyed by the result-level symbol alone (its `meta.symbol` can name it differently).
+    if (reported && !FX_PAIR_SHAPE.test(symbol) && reported.toUpperCase() !== symbol.toUpperCase()) continue;
     const interpreted = interpretChartResult(response, meta, symbol, range, now, raw);
     if (interpreted.result.kind !== "ok") continue;
     const ok = interpreted.result;
@@ -508,8 +522,8 @@ export function createYahooProvider(options: YahooProviderOptions): DailyPricePr
     id: "yahoo",
     maxSymbolsPerRequest: SPARK_MAX_SYMBOLS,
     async fetchRecentSessions(symbols): Promise<RecentSessionsResult> {
-      // Only ticker-shaped symbols are sent, at most the provider's limit; the caller chunks.
-      if (symbols.length === 0 || symbols.length > SPARK_MAX_SYMBOLS || !symbols.every((symbol) => isTickerSymbol(symbol))) {
+      // Only ticker-shaped symbols and euro currency pairs are sent, at most the provider's limit; the caller chunks.
+      if (symbols.length === 0 || symbols.length > SPARK_MAX_SYMBOLS || !symbols.every((symbol) => isSparkSymbol(symbol))) {
         return { kind: "error", retryable: false, rateLimited: false, message: "Symbols not sent: none, too many, or not ticker-shaped", raw: null };
       }
       const raw = await httpExchange(

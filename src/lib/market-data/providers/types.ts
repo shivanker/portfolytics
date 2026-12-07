@@ -60,8 +60,9 @@ export type DailyBarsResult =
 
 /**
  * The latest regular-market quote a provider reports for a listing, parsed from a recent-sessions
- * answer (WP30). It is returned only and never stored here; live prices (WP31) build on it. Not
- * adjusted for anything, in the listing's quote units (pence for "GBp").
+ * answer (WP30). Not adjusted for anything, in the listing's quote units (pence for "GBp"). The
+ * top-up stores it as the listing's `MarketQuote`, or a pair's as its `LiveFxRate` (WP31,
+ * `quotes.ts` and `live-fx.ts`), never as a close or a daily rate.
  */
 export type ProviderQuote = {
   /** The literal text of the provider's regular-market price. */
@@ -92,7 +93,7 @@ export type RecentSessions = {
   nullCloseDates: LocalDate[];
   /** The session the current trading period names while it has not ended and settled; null once it has. */
   openSession: LocalDate | null;
-  /** The latest quote (`ProviderQuote`), never stored. */
+  /** The latest quote (`ProviderQuote`); stored only as a quote or a live rate, never as a close. */
   quote: ProviderQuote | null;
 };
 
@@ -128,8 +129,10 @@ export interface DailyPriceProvider {
   searchIsin?(isin: string): Promise<IsinSearchResult>;
   /**
    * The last few sessions of several listings in one request (WP30's page-open top-up), at most
-   * `maxSymbolsPerRequest` ticker-shaped symbols. The request carries the symbols and fixed flags
-   * only. Optional: without it every listing is fetched by `fetchDaily`.
+   * `maxSymbolsPerRequest` ticker-shaped symbols, and since WP31 euro exchange-rate pairs
+   * (`EURUSD=X`, whose quote is the live rate). The request carries the symbols and fixed flags
+   * only. Each answer carries the symbol's live quote (`quote`). Optional: without it every listing
+   * is fetched by `fetchDaily` and nothing is live.
    */
   fetchRecentSessions?(symbols: string[]): Promise<RecentSessionsResult>;
   readonly maxSymbolsPerRequest?: number;

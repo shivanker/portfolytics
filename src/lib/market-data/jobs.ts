@@ -22,6 +22,7 @@ import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import type { MarketDataProviders } from "@/lib/market-data/providers/types";
 import type { InstrumentFacts } from "@/lib/market-data/facts";
 import { topUpListings, type TopUpReport } from "@/lib/market-data/top-up";
+import type { RefreshTrigger } from "@/lib/market-data/live-gaps";
 import { pruneMarketDataFetches } from "@/lib/market-data/prune";
 import { countListingsNeedingHistory, refreshMarketData, type MarketDataRefreshReport } from "@/lib/market-data/refresh";
 import { fxFillPending } from "@/lib/market-data/fx";
@@ -218,17 +219,23 @@ export type OpenRefreshResult =
   | { status: "COMPLETE" | "PARTIAL"; report: TopUpReport };
 
 /**
- * The page-open price refresh for one signed-in user (WP30): tops up the shared listings the user's
- * valuation prices from (`marketSymbolIds`, from `openRefreshScope` in the user's request) and fills
- * FX, within `budgetMs` and a request's transaction limits (`top-up.ts`). Only tickers, a fixed
- * range, and FX date ranges leave the host. Rebuilding the valuation is the caller's next step.
+ * The page-open price refresh for one signed-in user (WP30), and the refresh control's (WP31): tops
+ * up the shared listings the user's valuation prices from (`marketSymbolIds`, from `openRefreshScope`
+ * in the user's request), stores their quotes and the live rates of every needed currency, and fills
+ * FX, within `budgetMs` and a request's transaction limits (`top-up.ts`). `trigger` picks the gap
+ * (`live-gaps.ts`: 5 minutes on open, 1 minute on a press of refresh). Only tickers, currency pairs, a
+ * fixed range, and FX date ranges leave the host. Rebuilding the valuation is the caller's next step.
  */
-export async function refreshOnOpen(deps: MarketDataJobDeps, marketSymbolIds: readonly string[], options: { budgetMs?: number } = {}): Promise<OpenRefreshResult> {
+export async function refreshOnOpen(
+  deps: MarketDataJobDeps,
+  marketSymbolIds: readonly string[],
+  options: { budgetMs?: number; trigger?: RefreshTrigger } = {}
+): Promise<OpenRefreshResult> {
   const now = deps.now?.() ?? new Date();
   const providers = interactiveProviders(deps);
   if (!providers) return { status: "DISABLED" };
   const budget = timeBudget(options.budgetMs ?? OPEN_REFRESH_BUDGET_MS, { reserveMs: BUDGET_RESERVE_MS, now: deps.clock });
-  const report = await topUpListings({ prisma: deps.prisma, providers, now, marketSymbolIds, budget, ...IN_REQUEST });
+  const report = await topUpListings({ prisma: deps.prisma, providers, now, marketSymbolIds, budget, trigger: options.trigger ?? "open", ...IN_REQUEST });
   return { status: report.rateLimited || report.budgetExhausted ? "PARTIAL" : "COMPLETE", report };
 }
 

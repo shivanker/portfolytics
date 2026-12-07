@@ -348,6 +348,15 @@ export const VAULT_MANIFEST: Readonly<Record<string, ModelEntry>> = {
   MarketSplit: sharedModel("provider splits", {
     marketSymbolId: "system", exDate: null, numerator: null, denominator: null, firstSeenAt: null, fetchId: "system"
   }),
+  // WP31: live prices. The newest quote per listing and the newest rate per currency against the
+  // euro, both overwritten by a newer answer; never a close or a daily rate.
+  MarketQuote: sharedModel("the newest intraday quote per listing", {
+    marketSymbolId: "system", price: null, currencyRaw: "provider", quotedAt: null, sessionDate: null, sessionEnd: null,
+    delayed: null, fetchedAt: null, fetchId: "system"
+  }),
+  LiveFxRate: sharedModel("the newest intraday rate per currency against the euro", {
+    quote: "system", rate: null, quotedAt: null, sessionEnd: null, fetchedAt: null, fetchId: "system"
+  }),
   FxRate: sharedModel("ECB reference rates", { source: "system", base: "system", quote: "provider", date: null, rate: null, fetchId: "system", fetchedAt: null }),
   InstrumentMarketLink: sharedModel("how an instrument is priced: outcome only (no cross-check figures), needs rounded to 1 January, day-granular times", {
     instrumentId: "system", marketSymbolId: "system", status: null, method: "system",

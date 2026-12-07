@@ -30,6 +30,16 @@
  * prepare step) within `TOP_UP_MIN_GAP_MS` is not claimed, so a second tab or another user holding
  * it starts no request. A listing whose exchange cannot have finished a session since its newest
  * close (it already has today's, or the last weekday's at a weekend) is not claimed at all.
+ *
+ * Live prices (WP31): when a refresh trigger is given (`open` or `manual`, `live-gaps.ts`), the gap is
+ * the trigger's (5 minutes or 1 minute) instead of `TOP_UP_MIN_GAP_MS`, and the same requests also
+ * ask for the euro pair of every needed currency (`neededFxCurrencies`), claimed by
+ * `LiveFxRate.fetchedAt` the same way (a pair with no row yet rides only with a request that goes
+ * out anyway, so a pair the provider never answers is not asked on every call). Each answer's quotes (`storeQuotes`) and live rates
+ * (`storeLiveFx`) are stored in the transaction that records it and appends its closes. A listing
+ * the fast path cannot settle still falls back to its per-listing fetch at most once per
+ * `TOP_UP_MIN_GAP_MS` (WP30's rate), and FX is asked at most that often too: only the multi-listing
+ * request runs at the live pace.
  */
 import { MarketDataFetchOutcome, MarketLinkStatus, MarketSymbolStatus, Prisma, type PrismaClient } from "@prisma/client";
 import { fromDbDate, toDbDate, todayIn, toLocalDate } from "@/lib/analytics/dates";
@@ -40,6 +50,10 @@ import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { refreshFx, type FxRefreshReport } from "@/lib/market-data/fx";
 import type { MarketDataProviders, ProviderQuote, RecentSessions } from "@/lib/market-data/providers/types";
 import { fetchListingsNow, type ListingFetchRun } from "@/lib/market-data/refresh";
+import { liveGapMs, type RefreshTrigger } from "@/lib/market-data/live-gaps";
+import { fxPairSymbol, LIVE_FX_DROPS, storeLiveFx, type LiveFxDrop, type LiveFxWrite } from "@/lib/market-data/live-fx";
+import { neededFxCurrencies } from "@/lib/market-data/fx";
+import { QUOTE_DROPS, storeQuotes, type QuoteDrop, type QuoteWrite } from "@/lib/market-data/quotes";
 import { fetchOutcome, markListingChanged, recordFetch, REQUEST_TRANSACTION_OPTIONS, YAHOO, type TransactionLimits } from "@/lib/market-data/store";
 import { unadjustCloses } from "@/lib/market-data/unadjust";
 
@@ -188,18 +202,41 @@ export type TopUpReport = {
   rateLimited: boolean;
   budgetExhausted: boolean;
   changedMarketSymbolIds: string[];
-  /**
-   * Each answer's quotes by listing id, with the answer's fetch audit row and fetch time: returned,
-   * never stored here (live prices, WP31, build on them).
-   */
+  /** Each answer's quotes by listing id, with the answer's fetch audit row and fetch time. */
   quotes: QuoteBatch[];
+  /** Listings the fast path could not settle whose per-listing fetch waits: fetched in full within the pace (`TOP_UP_MIN_GAP_MS` with a trigger, else `gapMs`). */
+  fallbacksDeferred: number;
+  /** Live prices (WP31): quotes stored and how many moved a fingerprinted field, and those dropped by reason. */
+  quotesStored: number;
+  quotesChanged: number;
+  quoteDrops: Record<QuoteDrop, number>;
+  /** Euro pairs of needed currencies: in scope, claimed (asked for), stored, moved, and dropped by reason. */
+  pairs: number;
+  pairsClaimed: number;
+  ratesStored: number;
+  ratesChanged: number;
+  rateDrops: Record<LiveFxDrop, number>;
 };
 
-/** One multi-listing answer's quotes (`ProviderQuote`), never stored here. */
+/** One multi-listing answer's listing quotes (`ProviderQuote`) as it answered them; the run stores them as `MarketQuote` rows (WP31) in the answer's transaction. */
 export type QuoteBatch = { fetchId: string; fetchedAt: Date; quotes: Map<string, ProviderQuote> };
 
 /** A listing to top up, as read before its claim and request; `lastChangedAt` is its version (`ListingVersion`). */
-type Candidate = { id: string; symbol: string; historyTo: Date; providerCurrencyRaw: string | null; exchangeTimezone: string | null; lastChangedAt: Date };
+type Candidate = {
+  id: string;
+  symbol: string;
+  historyTo: Date;
+  providerCurrencyRaw: string | null;
+  exchangeTimezone: string | null;
+  lastChangedAt: Date;
+  lastFetchedAt: Date | null;
+};
+
+/** A currency pair to ask for (WP31): the major currency and its pair symbol. */
+type Pair = { currency: string; symbol: string };
+
+/** One request's symbols: listings and pairs, at most the provider's limit. */
+type Slot = { kind: "listing"; listing: Candidate } | { kind: "pair"; pair: Pair };
 
 /**
  * Claims the listings for a top-up: sets `lastTopUpAt` on each that neither a top-up nor a fetch
@@ -215,17 +252,53 @@ type Candidate = { id: string; symbol: string; historyTo: Date; providerCurrency
 async function claimListings(prisma: PrismaClient, ids: string[], now: Date, gapMs: number): Promise<Set<string>> {
   if (ids.length === 0) return new Set();
   const cutoff = new Date(now.getTime() - gapMs);
+  // A time more than a gap ahead is a clock that moved back, not a claim (`liveDue`'s rule).
+  const ahead = new Date(now.getTime() + gapMs);
   const rows = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
     UPDATE "MarketSymbol" SET "lastTopUpAt" = ${now}
     WHERE id IN (
       SELECT id FROM "MarketSymbol"
       WHERE id = ANY(${ids}::text[])
-        AND ("lastTopUpAt" IS NULL OR "lastTopUpAt" <= ${cutoff})
-        AND ("lastFetchedAt" IS NULL OR "lastFetchedAt" <= ${cutoff})
+        AND ("lastTopUpAt" IS NULL OR "lastTopUpAt" <= ${cutoff} OR "lastTopUpAt" > ${ahead})
+        AND ("lastFetchedAt" IS NULL OR "lastFetchedAt" <= ${cutoff} OR "lastFetchedAt" > ${ahead})
       FOR UPDATE SKIP LOCKED
     )
     RETURNING id`);
   return new Set(rows.map((row) => row.id));
+}
+
+/**
+ * Claims currency pairs (WP31) as listings are claimed: a pair whose `LiveFxRate` row was asked for
+ * within the gap is not claimed, and one whose row another writer holds is skipped. A currency with
+ * no row yet has nothing to claim and is returned as claimed; the caller sends it only beside a
+ * listing or a pair with a row. Returns the claimed currencies with the
+ * `fetchedAt` each row had, so an unused claim can be given back.
+ */
+async function claimPairs(prisma: PrismaClient, currencies: string[], now: Date, gapMs: number): Promise<{ claimed: Set<string>; previous: Map<string, Date> }> {
+  if (currencies.length === 0) return { claimed: new Set(), previous: new Map() };
+  const cutoff = new Date(now.getTime() - gapMs);
+  const ahead = new Date(now.getTime() + gapMs);
+  const existing = await prisma.liveFxRate.findMany({ where: { quote: { in: currencies } }, select: { quote: true } });
+  const known = new Set(existing.map((row) => row.quote));
+  const rows = known.size
+    ? await prisma.$queryRaw<Array<{ quote: string; previous: Date }>>(Prisma.sql`
+        WITH due AS (
+          SELECT "quote", "fetchedAt" FROM "LiveFxRate"
+          WHERE "quote" = ANY(${[...known]}::text[]) AND ("fetchedAt" <= ${cutoff} OR "fetchedAt" > ${ahead})
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE "LiveFxRate" AS r SET "fetchedAt" = ${now} FROM due WHERE r."quote" = due."quote"
+        RETURNING r."quote", due."fetchedAt" AS previous`)
+    : [];
+  const claimed = new Set([...currencies.filter((currency) => !known.has(currency)), ...rows.map((row) => row.quote)]);
+  return { claimed, previous: new Map(rows.map((row) => [row.quote, row.previous])) };
+}
+
+/** Gives back pair claims whose request did not start: each row's `fetchedAt` goes back to what it was, unless another writer moved it since. */
+async function releasePairs(prisma: PrismaClient, previous: Map<string, Date>, now: Date): Promise<void> {
+  for (const [quote, at] of previous) {
+    await prisma.liveFxRate.updateMany({ where: { quote, fetchedAt: now }, data: { fetchedAt: at } });
+  }
 }
 
 /**
@@ -265,6 +338,10 @@ function chunk<T>(items: T[], size: number): T[][] {
  * per-listing request), and a claimed listing whose request did not start is released.
  * A 429 stops the run: the listings of the refused request stay claimed for the gap (a back-off),
  * every other claim whose request did not start is released.
+ *
+ * With `trigger` (WP31), the listings' gap is the trigger's (`liveGapMs`), the euro pairs of every
+ * needed currency ride in the same requests, and each answer's quotes and live rates are stored.
+ * Without it the run is WP30's: the one-hour gap and no pairs (quotes are still stored).
  */
 export async function topUpListings(p: {
   prisma: PrismaClient;
@@ -275,9 +352,10 @@ export async function topUpListings(p: {
   transactions?: TransactionLimits;
   gapMs?: number;
   fx?: boolean;
+  trigger?: RefreshTrigger;
 }): Promise<TopUpReport> {
   const { prisma, providers, now } = p;
-  const gapMs = p.gapMs ?? TOP_UP_MIN_GAP_MS;
+  const gapMs = p.gapMs ?? (p.trigger ? liveGapMs(p.trigger) : TOP_UP_MIN_GAP_MS);
   const transactions = p.transactions ?? REQUEST_TRANSACTION_OPTIONS;
   const report: TopUpReport = {
     listings: p.marketSymbolIds.length,
@@ -293,10 +371,21 @@ export async function topUpListings(p: {
     rateLimited: false,
     budgetExhausted: false,
     changedMarketSymbolIds: [],
-    quotes: []
+    quotes: [],
+    fallbacksDeferred: 0,
+    quotesStored: 0,
+    quotesChanged: 0,
+    quoteDrops: Object.fromEntries(QUOTE_DROPS.map((kind) => [kind, 0])) as Record<QuoteDrop, number>,
+    pairs: 0,
+    pairsClaimed: 0,
+    ratesStored: 0,
+    ratesChanged: 0,
+    rateDrops: Object.fromEntries(LIVE_FX_DROPS.map((kind) => [kind, 0])) as Record<LiveFxDrop, number>
   };
   const changed = new Set<string>();
   const cutoff = now.getTime() - gapMs;
+  const ahead = now.getTime() + gapMs;
+  const recentlyAsked = (at: Date | null) => at !== null && at.getTime() > cutoff && at.getTime() <= ahead;
   const rows = p.marketSymbolIds.length
     ? await prisma.marketSymbol.findMany({
         where: { id: { in: [...p.marketSymbolIds] }, provider: YAHOO },
@@ -307,46 +396,83 @@ export async function topUpListings(p: {
   const candidates: Candidate[] = [];
   for (const row of rows) {
     const backingOff = (row.status === MarketSymbolStatus.NOT_FOUND || row.status === MarketSymbolStatus.FAILING) && row.nextAttemptAt !== null && row.nextAttemptAt > now;
-    const recent = (row.lastFetchedAt?.getTime() ?? 0) > cutoff || (row.lastTopUpAt?.getTime() ?? 0) > cutoff;
+    const recent = recentlyAsked(row.lastFetchedAt) || recentlyAsked(row.lastTopUpAt);
     // A listing without history is a backfill (the prepare step's), not a top-up.
     if (row.status === MarketSymbolStatus.DISABLED || backingOff || recent || row.historyTo === null || noSessionSince(row, now)) continue;
-    candidates.push({ id: row.id, symbol: row.symbol, historyTo: row.historyTo, providerCurrencyRaw: row.providerCurrencyRaw, exchangeTimezone: row.exchangeTimezone, lastChangedAt: row.lastChangedAt });
+    candidates.push({
+      id: row.id,
+      symbol: row.symbol,
+      historyTo: row.historyTo,
+      providerCurrencyRaw: row.providerCurrencyRaw,
+      exchangeTimezone: row.exchangeTimezone,
+      lastChangedAt: row.lastChangedAt,
+      lastFetchedAt: row.lastFetchedAt
+    });
   }
   report.skipped = p.marketSymbolIds.length - candidates.length;
 
+  // The euro pair of every needed currency, never only this user's (WP31).
+  let pairs: Pair[] = [];
+  if (p.trigger && providers.prices.fetchRecentSessions) {
+    const currencies = await neededFxCurrencies(prisma);
+    report.pairs = currencies.length;
+    const asked = new Map((await prisma.liveFxRate.findMany({ where: { quote: { in: currencies } }, select: { quote: true, fetchedAt: true } })).map((row) => [row.quote, row.fetchedAt]));
+    pairs = currencies.filter((currency) => !recentlyAsked(asked.get(currency) ?? null)).map((currency) => ({ currency, symbol: fxPairSymbol(currency) }));
+  }
+
+  // With a trigger, the per-listing fetch and FX keep WP30's pace (`TOP_UP_MIN_GAP_MS`) whatever the
+  // live gap; without one, they follow `gapMs` as in WP30.
+  const paceMs = p.trigger ? Math.max(gapMs, TOP_UP_MIN_GAP_MS) : gapMs;
   const fallbackIds: string[] = [];
   const fallback = (listing: Candidate, reason: FallbackReason) => {
-    fallbackIds.push(listing.id);
     report.fallbacks.push({ symbol: listing.symbol, reason });
+    if (listing.lastFetchedAt !== null && listing.lastFetchedAt.getTime() > now.getTime() - paceMs && listing.lastFetchedAt.getTime() <= now.getTime()) {
+      report.fallbacksDeferred += 1;
+      return;
+    }
+    fallbackIds.push(listing.id);
   };
   const batchable = providers.prices.fetchRecentSessions ? candidates.filter((listing) => isTickerSymbol(listing.symbol)) : [];
   const unbatchable = candidates.filter((listing) => !batchable.includes(listing));
   const size = Math.max(1, providers.prices.maxSymbolsPerRequest ?? 1);
-  const chunks = chunk(batchable, size);
-  for (const group of chunks) {
+  // Pairs first, so they share the first request with listings.
+  const slots: Slot[] = [...pairs.map((pair) => ({ kind: "pair" as const, pair })), ...batchable.map((listing) => ({ kind: "listing" as const, listing }))];
+  for (const group of chunk(slots, size)) {
     if (!hasTimeFor(p.budget)) {
       report.budgetExhausted = true;
       break;
     }
-    const claimed = await claimListings(prisma, group.map((listing) => listing.id), now, gapMs);
-    report.skipped += group.length - claimed.size;
-    const listings = group.filter((listing) => claimed.has(listing.id));
+    const groupListings = group.flatMap((slot) => (slot.kind === "listing" ? [slot.listing] : []));
+    const groupPairs = group.flatMap((slot) => (slot.kind === "pair" ? [slot.pair] : []));
+    const claimed = await claimListings(prisma, groupListings.map((listing) => listing.id), now, gapMs);
+    const pairClaims = await claimPairs(prisma, groupPairs.map((pair) => pair.currency), now, gapMs);
+    report.skipped += groupListings.length - claimed.size;
+    const listings = groupListings.filter((listing) => claimed.has(listing.id));
+    // A pair with no stored rate (never answered: the provider may not know it) has nothing that
+    // records when it was asked, so it rides only with a request that goes out anyway; alone it
+    // would be asked on every call.
+    const ridesAlong = listings.length > 0 || groupPairs.some((pair) => pairClaims.previous.has(pair.currency));
+    const askedPairs = groupPairs.filter((pair) => pairClaims.claimed.has(pair.currency) && (ridesAlong || pairClaims.previous.has(pair.currency)));
     report.claimed += listings.length;
-    if (listings.length === 0) continue;
+    report.pairsClaimed += askedPairs.length;
+    if (listings.length === 0 && askedPairs.length === 0) continue;
     // Checked again after the claim: no request starts once the budget is spent, however long the
     // claim took (a pool wait); the claims are given back.
     if (!hasTimeFor(p.budget)) {
       report.budgetExhausted = true;
+      report.pairsClaimed -= askedPairs.length;
       await releaseClaims(prisma, listings.map((listing) => listing.id), now);
+      await releasePairs(prisma, pairClaims.previous, now);
       break;
     }
-    const symbols = listings.map((listing) => listing.symbol);
+    const symbols = [...askedPairs.map((pair) => pair.symbol), ...listings.map((listing) => listing.symbol)];
     const result = await providers.prices.fetchRecentSessions!(symbols);
     report.requests += 1;
     const key = `spark ${symbols.join(",")}`;
     if (result.kind === "error") {
       const outcome = fetchOutcome(result, result.raw);
       await recordFetch(prisma, { provider: "yahoo", requestKey: key, raw: result.raw, outcome, errorMessage: result.message.slice(0, 500) });
+      // The pairs keep their claims for the gap either way (a back-off); a rate limit stops the run.
       if (result.rateLimited) {
         report.rateLimited = true;
         break;
@@ -354,7 +480,7 @@ export async function topUpListings(p: {
       for (const listing of listings) fallback(listing, "batch_failed");
       continue;
     }
-    await storeAnswer(prisma, { listings, entries: result.listings, raw: result.raw, key, now, transactions, report, changed, fallback });
+    await storeAnswer(prisma, { listings, pairs: askedPairs, entries: result.listings, raw: result.raw, key, now, transactions, report, changed, fallback });
   }
 
   if (!report.rateLimited && !report.budgetExhausted && unbatchable.length > 0) {
@@ -377,7 +503,8 @@ export async function topUpListings(p: {
     }
   }
 
-  if (p.fx !== false && !report.rateLimited && (await fxDue(prisma, now, gapMs))) {
+  // Daily rates keep WP30's pace whatever the trigger: the reference series changes once a day.
+  if (p.fx !== false && !report.rateLimited && (await fxDue(prisma, now, paceMs))) {
     if (!hasTimeFor(p.budget)) report.budgetExhausted = true;
     else {
       report.fx = await refreshFx(prisma, providers.fx, now, transactions, p.budget);
@@ -388,11 +515,12 @@ export async function topUpListings(p: {
   return report;
 }
 
-/** Records one answer and appends what each listing's decision accepts, in one transaction. */
+/** Records one answer and appends what each listing's decision accepts, with its quotes and live rates, in one transaction. */
 async function storeAnswer(
   prisma: PrismaClient,
   p: {
     listings: Candidate[];
+    pairs: Pair[];
     entries: Map<string, RecentSessions>;
     raw: Parameters<typeof recordFetch>[1]["raw"];
     key: string;
@@ -405,7 +533,7 @@ async function storeAnswer(
 ): Promise<void> {
   const { listings, entries, now, report } = p;
   // The stored closes on the answer's days, one query for the chunk.
-  const earliest = [...entries.values()].flatMap((entry) => entry.bars.map((bar) => bar.date)).sort()[0];
+  const earliest = listings.flatMap((listing) => entries.get(listing.symbol)?.bars.map((bar) => bar.date) ?? []).sort()[0];
   const storedRows = earliest
     ? await prisma.marketPrice.findMany({
         where: { marketSymbolId: { in: listings.map((listing) => listing.id) }, date: { gte: toDbDate(earliest) } },
@@ -425,6 +553,7 @@ async function storeAnswer(
     return { listing, decision: decideTopUp({ historyTo, providerCurrencyRaw: listing.providerCurrencyRaw, exchangeTimezone: listing.exchangeTimezone }, own, entry) };
   });
   const outcomes: Record<string, string> = {};
+  const fetchedAt = p.raw?.startedAt ?? now;
   await prisma.$transaction(async (tx) => {
     const fetch = await recordFetch(tx, { provider: "yahoo", requestKey: p.key, raw: p.raw, outcome: MarketDataFetchOutcome.OK });
     const quotes = new Map<string, ProviderQuote>();
@@ -432,7 +561,16 @@ async function storeAnswer(
       const quote = entries.get(listing.symbol)?.quote;
       if (quote) quotes.set(listing.id, quote);
     }
-    report.quotes.push({ fetchId: fetch.id, fetchedAt: p.raw?.startedAt ?? now, quotes });
+    report.quotes.push({ fetchId: fetch.id, fetchedAt, quotes });
+    // Quotes and live rates (WP31): shared rows apart from the closes, each kept only when newer.
+    // Stamped with the run's clock, the one the claims and gaps compare with.
+    const quoteWrites: QuoteWrite[] = [...quotes].map(([marketSymbolId, quote]) => ({ marketSymbolId, quote, fetchedAt: now, fetchId: fetch.id }));
+    const quoteResult = await storeQuotes(tx, quoteWrites, new Map(listings.map((listing) => [listing.id, listing.exchangeTimezone])));
+    const rateWrites: LiveFxWrite[] = p.pairs.flatMap((pair) => {
+      const answer = entries.get(pair.symbol)?.quote;
+      return answer ? [{ quote: pair.currency, answer, fetchedAt: now, fetchId: fetch.id }] : [];
+    });
+    const rateResult = await storeLiveFx(tx, rateWrites);
     const appending = decisions.filter((entry) => entry.decision.kind === "append").map((entry) => entry.listing.id);
     // Writers of a listing's closes wait for this one. A listing whose version moved since it was
     // read (before the claim and the request) had closes published by another writer meanwhile:
@@ -484,22 +622,68 @@ async function storeAnswer(
         report.current += 1;
       }
     }
+    // Counted only once the transaction holds them (a retry of the callback recounts from here).
     report.rowsWritten += rowsWritten;
+    report.quotesStored += quoteResult.stored;
+    report.quotesChanged += quoteResult.changed;
+    for (const kind of QUOTE_DROPS) report.quoteDrops[kind] += quoteResult.dropped[kind];
+    report.ratesStored += rateResult.stored;
+    report.ratesChanged += rateResult.changed;
+    for (const kind of LIVE_FX_DROPS) report.rateDrops[kind] += rateResult.dropped[kind];
     await tx.marketDataFetch.update({
       where: { id: fetch.id },
-      data: { rowsWritten, report: { purpose: "recent-sessions", symbols: listings.map((listing) => listing.symbol), outcomes, checkedAt: now.toISOString() } as Prisma.InputJsonValue }
+      data: {
+        rowsWritten,
+        report: {
+          purpose: "recent-sessions",
+          symbols: [...listings.map((listing) => listing.symbol), ...p.pairs.map((pair) => pair.symbol)],
+          outcomes,
+          quotes: { stored: quoteResult.stored, changed: quoteResult.changed, dropped: quoteResult.dropped },
+          ...(p.pairs.length ? { rates: { stored: rateResult.stored, changed: rateResult.changed, dropped: rateResult.dropped } } : {}),
+          checkedAt: now.toISOString()
+        } as Prisma.InputJsonValue
+      }
     });
   }, p.transactions);
   for (const { listing, decision } of decisions) if (decision.kind === "fallback") p.fallback(listing, decision.reason);
 }
 
-/** The answer of `POST /api/market-data/refresh`: counts and flags only. */
-export type OpenRefreshAnswer = {
-  status: "DISABLED" | "COMPLETE" | "PARTIAL";
+/**
+ * The answer of `POST /api/market-data/refresh` (WP30, WP31): counts and flags only.
+ *
+ * - `UPDATED`: closes, quotes, or live rates changed; `NOTHING_NEW`: nothing changed, including a
+ *   call that asked for nothing because every listing and pair was inside its gap;
+ *   `RATE_LIMITED`: the provider answered 429; `FAILED`: every request it made failed and nothing
+ *   changed; `DISABLED`: market data is off.
+ * - `instrumentsPending` drives the page's prepare steps (WP30); `listingsUpdated` is
+ *   `closesStored`'s former name, kept for the page-open flow.
+ */
+export type MarketRefreshAnswer = {
+  status: "UPDATED" | "NOTHING_NEW" | "RATE_LIMITED" | "FAILED" | "DISABLED";
   /** Listings whose stored closes changed (appended by the top-up or written by a fallback fetch). */
+  closesStored: number;
+  /** Quotes whose fingerprinted fields moved. */
+  quotesChanged: number;
+  /** Live rates whose fingerprinted fields moved. */
+  ratesChanged: number;
+  /** Same as `closesStored` (WP30's name). */
   listingsUpdated: number;
   /** The user's instruments still without a usable listing (or with a retry due). */
   instrumentsPending: number;
-  /** The user's stored valuation no longer matches its inputs. */
+  /** The user's stored valuation is not the current fingerprint after this refresh. */
   valuationStale: boolean;
 };
+/** WP30's name for the answer. */
+export type OpenRefreshAnswer = MarketRefreshAnswer;
+
+/** The answer's status from a run's report (null: market data is off). */
+export function refreshStatus(report: TopUpReport | null): MarketRefreshAnswer["status"] {
+  if (!report) return "DISABLED";
+  if (report.rateLimited) return "RATE_LIMITED";
+  if (report.changedMarketSymbolIds.length > 0 || report.quotesChanged > 0 || report.ratesChanged > 0 || (report.fx?.rowsWritten ?? 0) > 0) return "UPDATED";
+  // One quote batch is pushed per multi-listing answer received; a fallback fetch that did not fail answered too.
+  const fallbackAsked = report.fallbackRun?.listingsFetched ?? 0;
+  const fallbackAnswered = fallbackAsked - (report.fallbackRun?.failures.length ?? 0);
+  if (report.requests + fallbackAsked > 0 && report.quotes.length === 0 && fallbackAnswered <= 0) return "FAILED";
+  return "NOTHING_NEW";
+}
