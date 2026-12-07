@@ -261,9 +261,11 @@ branch, so a commit reaches production only when someone with write access asks:
 - push a tag named `deploy-<anything>` on the commit: `git tag deploy-<name> <commit>` and
   `git push origin deploy-<name>`.
 
-It refuses a commit that is not on `main`, and one on which the CI workflow's two jobs have not
-passed. CI runs for the newest commit of each push to `main`, so deploy a commit that was the
-tip of a push. Vercel then builds the commit as it builds any deployment: the migration step
+It refuses a commit that is not on `main`, and one that CI has not passed: it asks for a run of
+`ci.yml` for a push to `main` that succeeded on the commit, and for that run's last job,
+`CI passed`, which succeeds only when every other job did and every tracked test file ran
+(`docs/ARCHITECTURE.md` "Continuous Integration"). CI runs for the newest commit of each push
+to `main`, so deploy a commit that was the tip of a push. Vercel then builds the commit as it builds any deployment: the migration step
 above runs, and a failed build leaves the previous deployment serving. One deployment runs at a
 time.
 

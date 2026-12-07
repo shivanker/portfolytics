@@ -1003,6 +1003,52 @@ documentation, which locally, and which only the first deployment can confirm.
   buffered response is bounded (lists at most 500 rows, the preview at most 500 rows and 500
   held-out rows, the commit and rollback their outcome) and the export streams.
 
+## Continuous Integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request. Each check is a
+job of its own and all start at once: `typecheck`, `lint`, `build`, the unit suite as four
+shards, the Postgres suite as three shards, and the Postgres files that measure time
+(`latency`). The last job, `CI passed`, needs all of them.
+
+- **One type check.** `next build` runs the project's `tsc` over the whole tsconfig project,
+  which is the check `npm run typecheck` makes. CI makes it once, in `typecheck`, after
+  `next typegen` has written the route types the build would check against; the `build` job
+  sets `CI_TYPES_CHECKED_IN_OWN_JOB`, which `next.config.mjs` honours only inside GitHub
+  Actions and never on Vercel, so the build compiles, collects page data, and prerenders
+  without repeating it. A deployment's build always checks types.
+- **Shards.** `--shard=<index>/<count>` takes one shard of a suite. `tests/shards/partition.ts`
+  splits the files by measured running time (`tests/shards/weights.json`; a file with no weight
+  gets a default, so a stale weight costs balance only), the same way on every machine, and
+  `tests/shards/sequencer.ts` gives vitest that split in place of its own split by path hash.
+  The number of shards is written once per suite, as the job's matrix.
+- **Every test file runs exactly once.** Each shard records the files it ran
+  (`scripts/ci/shard-evidence.ts record`), and `CI passed` compares all the records with the
+  test files git tracks (`verify`): a file no shard ran, a file two shards ran, a shard that
+  never reported, or a file that did not pass fails the run. The expected list comes from git,
+  not from vitest's configuration or the splitting code.
+- **The Postgres suite.** Each run makes its own template database and migrates it from
+  nothing, so every run also applies the migrations to an empty database. Each test file then
+  runs in a fresh process on its own copy of that template (`tests/integration/setup/`), so a
+  file starts from the migrated schema and the rows the migrations seed, whichever files ran
+  before it; several files run at once. A run's databases carry its id, are created and never
+  replaced, and are dropped by that run only, so two runs against one Postgres do not meet.
+  Every file still refuses any database but its own (`isTestDatabase`,
+  `tests/integration/helpers/test-database.ts`). `TEST_DATABASE_URL` names `portfolytics_test`
+  as before; the run uses its address and credentials and never opens that database.
+- **Files that measure time run alone.** `analytics-latency.test.ts` holds each page to its
+  target and falls back to a looser bound on a busy host, so it runs by itself (`ALONE` in
+  `tests/integration/setup/workers.ts`): the script's second phase, and CI's `latency` job on a
+  Postgres with default settings on disk. The other Postgres jobs use a memory-backed server
+  with crash safety off; no test observes durability, and locks, isolation, and serialization
+  failures do not depend on it.
+- **The gate.** `CI passed` always runs and fails unless every job it needs succeeded and the
+  shard records are complete. `deploy.yml` deploys a commit only when a run of `ci.yml` for a
+  push to `main` succeeded on it and that run's `CI passed` job succeeded.
+  `src/lib/deploy/__tests__/ci-workflow.test.ts` holds these properties of the two workflow
+  files.
+
+What was measured and what was left alone is in `docs/DEPLOYMENT.md` "CI run times".
+
 ## Installable App
 
 A browser can install the app to a home screen or a dock, where it opens in its own window

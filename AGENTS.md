@@ -229,7 +229,7 @@ npm test
 npm run lint
 npm run build                                               # needs no secrets
 docker compose -p portfolytics up -d --wait postgres-test   # test database, 127.0.0.1:5443
-npm run test:integration                                    # migrates it, then runs the suite
+npm run test:integration                                    # migrates a fresh template, then runs the suite
 npx tsx scripts/synthetic-statement.ts --rows 20000 > f.csv # synthetic file at the row cap
 ```
 
@@ -243,6 +243,13 @@ goes live. A production server (`NODE_ENV=production`) refuses to start without 
 How to start the development database and the dev server is in `README.md`. Compose runs
 only `postgres` (127.0.0.1:5442) and `postgres-test` (127.0.0.1:5443); always pass
 `-p portfolytics`. Operations scripts run on the host: `npx tsx scripts/<name>.ts`.
+The integration suite gives every test file its own database, a copy of a template the run
+migrates from nothing (`tests/integration/setup/`), and runs several files at once
+(`INTEGRATION_WORKERS`); a run's databases carry its id and it drops only its own, so several
+runs can share the test Postgres. A test file refuses any database but its own with
+`isTestDatabase` (`tests/integration/helpers/test-database.ts`), starts from the migrated rows
+whatever ran before it, and must not depend on what another file leaves behind. A file that
+holds wall-clock time to a target goes in `ALONE` (`tests/integration/setup/workers.ts`).
 Market-data commands that need a user's ledger (`resolve`, `refresh --user`, `status --user`)
 name the user with `--user <email>`. Every script that reads or writes a user's ledger unlocks
 that user's vault through `unlockScriptVault()`: the password from `PORTFOLYTICS_PASSWORD` or a
@@ -683,11 +690,19 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `maxDuration` to the Hobby limits and the code's own budgets.
 - `vercel.json`: the build command, the function region, and the daily cron. Each heavy route
   sets `export const maxDuration` itself.
-- `.github/workflows/`: `ci.yml` (typecheck, lint, unit tests, build, and the Postgres suite on
-  every push to `main` and every pull request) and `deploy.yml` (production deployment of a
-  commit of `main` that passed CI, started by hand or by a `deploy-*` tag only;
-  `docs/DEPLOYMENT.md` "Deploying from GitHub Actions"). `deploy.yml` names CI's two jobs, so
-  rename them in both files.
+- `.github/workflows/`: `ci.yml` (typecheck, lint, build, the unit suite in shards, and the
+  Postgres suite in shards plus its timing files alone, each a job of its own, on every push
+  to `main` and every pull request; the last job, `CI passed`, needs them all) and `deploy.yml`
+  (production deployment of a commit of `main` that passed CI, started by hand or by a
+  `deploy-*` tag only; `docs/DEPLOYMENT.md` "Deploying from GitHub Actions"). `deploy.yml` asks
+  for a successful `ci.yml` run and its `CI passed` job by name.
+  `docs/ARCHITECTURE.md` "Continuous Integration" has the design:
+  `tests/shards/` splits a suite into balanced shards (`partition.ts`, `sequencer.ts`,
+  `weights.json`), `scripts/ci/shard-evidence.ts` records what each shard ran and verifies that
+  every tracked test file ran exactly once, `scripts/ci/wait-for-postgres.sh` waits for CI's
+  Postgres, `.github/actions/install` is the shared install step, and
+  `src/lib/deploy/__tests__/ci-workflow.test.ts` holds the two workflows together. A new CI job
+  goes in `CI passed`'s `needs` (the test fails until it does).
 - `src/app/manifest.ts`: the web app manifest that makes the app installable (its own window
   and icon; no service worker and nothing kept on the device, which a test in
   `src/components/__tests__/app-icon.test.ts` holds). `src/lib/ui/app-icons.ts` lists the PNG

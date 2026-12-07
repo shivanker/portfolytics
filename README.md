@@ -183,17 +183,20 @@ npm run lint
 npm run build      # needs no secrets; a production server (next start) refuses to start without them
 ```
 
-The Postgres integration suite runs from the host against a throwaway database on tmpfs:
+The Postgres integration suite runs from the host against a throwaway Postgres on tmpfs:
 
 ```bash
 docker compose -p portfolytics up -d --wait postgres-test   # port 5443
-npm run test:integration                                    # applies migrations, then runs vitest
+npm run test:integration                                    # migrates a fresh template, then runs vitest
 docker compose -p portfolytics rm -sf postgres-test         # discard it (it starts empty next time)
 ```
 
 `npm run test:integration` targets `127.0.0.1:5443/portfolytics_test` unless
-`TEST_DATABASE_URL` says otherwise, refuses any database not named `portfolytics_test`, keeps
-market data disabled, and passes extra arguments to vitest (for example one test file).
+`TEST_DATABASE_URL` says otherwise, refuses any address not naming `portfolytics_test`, keeps
+market data disabled, and passes extra arguments to vitest (for example one test file). Each run
+makes its own databases beside `portfolytics_test` (a migrated template and one copy per test
+file), runs several files at once (`INTEGRATION_WORKERS`, 4 by default), and drops them when it
+ends, so two runs against the same Postgres do not disturb each other.
 
 ## Contributing and security
 
