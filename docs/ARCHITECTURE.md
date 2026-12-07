@@ -1440,7 +1440,12 @@ waiting for the next cron, cheaply enough to do on every open.
   listings' gap is the trigger's (`live-gaps.ts`: `LIVE_OPEN_GAP_MS` 5 minutes on page open,
   `LIVE_MANUAL_GAP_MS` 1 minute on a press of Refresh) instead of the hour; a call inside it
   makes no provider request and answers `NOTHING_NEW`. The same requests ask for the euro pair
-  of every needed currency (below). The per-listing fallback keeps WP30's pace (a listing fetched
+  of every needed currency (below). Requests are laid out by `layoutRequests`: each is formed
+  around what can be claimed (pairs with a stored row, then listings), in order and as full as it
+  can be while every later request keeps one (WP30's chunks of twenty when nothing else rides),
+  and its spare places take the pairs with no row yet, adding requests up to one per claimable
+  slot; a request of row-less pairs alone is never formed, and what still does not fit waits for a
+  later refresh. The per-listing fallback keeps WP30's pace (a listing fetched
   in full within the hour waits, `fallbacksDeferred`), and FX keeps its hour. The answer
   (`MarketRefreshAnswer`) is `{ status, closesStored, quotesChanged, ratesChanged,
   listingsUpdated, instrumentsPending, valuationStale }` with `status` one of `UPDATED`,
@@ -1460,8 +1465,9 @@ listing review) reads them, and every earlier day is valued exactly as without t
   trade (`storeQuotes` locks the stored rows, upserts, and never replaces a newer trade; it
   counts as changed only a row whose price, currency text, trade time, session date or end, or
   delayed flag moved, never a refetch). A provider quote becomes a row by `quoteRow`, in order:
-  a positive, finite price cleaned as closes are (`BAD_PRICE`); a time zone, the answer's or the
-  listing's (`NO_TIME_ZONE`); a named session end (`NO_SESSION`); a trade in that session, at or
+  a positive, finite price cleaned as closes are (`BAD_PRICE`); a trade time that is a usable
+  instant (`BAD_TIME`); a time zone, the answer's or the
+  listing's (`NO_TIME_ZONE`); a named session end that is a usable instant (`NO_SESSION`); a trade in that session, at or
   after the period's start and less than a day and the settle time after it (`OTHER_SESSION`:
   before today's open the period is today's while the price is the previous session's); a trade
   no more than 5 minutes after the fetch (`FUTURE_TIME`). The period's start is the one the chart
@@ -1470,16 +1476,28 @@ listing review) reads them, and every earlier day is valued exactly as without t
   by that start's exchange-local date, as the parser names `openSession`: a session that ends on
   the next local date keeps its own date, so its stored close later wins over its quote. It is
   `delayed` when fetched before its session's end and 10 minutes or more after its trade.
+- **Provider times.** Every time the price provider states (a quote's trade time, the trading
+  period's start and end, a bar's or a split's stamp) is read through `providerInstant`
+  (`providers/yahoo.ts`): a finite number is not enough, since one past JavaScript's date range
+  makes an invalid Date that passes every comparison and throws when stored, and one past year
+  9999 formats as an extended year the database does not read. Years 1 to 9999 only. The parser
+  gives no quote for an unusable trade time and no period for an unusable end (a start that is
+  not usable counts as none), and `quoteRow` and `liveFxRow` check again (`BAD_TIME`,
+  `NO_SESSION`), so one malformed entry is dropped by itself and the answer's other quotes,
+  rates, and closes are stored.
 - **Live rates** (`LiveFxRate`, `src/lib/market-data/live-fx.ts`): one row per currency, units
   of it per euro, from the pair `EUR<CCY>=X` (`fxPairSymbol`; never EUR or pence), asked beside
   the listings in the same multi-listing requests (`fetchRecentSessions` accepts pair symbols;
   each answer is keyed by the result's own symbol, never `meta.symbol`). Every refresh asks for
   every needed currency (`neededFxCurrencies`), never only the user's. `liveFxRow` drops an
   answer in another currency than the pair's (`WRONG_CURRENCY`; the pence pair states none), a
-  bad price, no day's end, a trade off that London day, or a future trade; a dropped answer
+  bad price, an unusable trade time (`BAD_TIME`), no day's end, a trade off that London day, or a
+  future trade; a dropped answer
   still moves the row's `fetchedAt`, which is the pair's claim (as `lastTopUpAt` is a
   listing's). A pair with no row yet is sent only beside a request that goes out anyway, so a
-  pair the provider never answers is not asked on every call.
+  pair the provider never answers is not asked on every call; the requests are formed around what
+  can be claimed and such pairs fill their spare places (`layoutRequests`, "Price Top-Up on
+  Open"), so with twenty or more needed currencies and no rows every pair still goes out.
 - Both are stored in the transaction that records the answer, after its lock on the appended
   listings (`FOR NO KEY UPDATE`; a quote's row references its listing, and no insert that
   references a row is followed by a stronger lock on it), stamped with the run's clock. Unused
@@ -1489,14 +1507,18 @@ listing review) reads them, and every earlier day is valued exactly as without t
   on or before D, the quote's session is after that close and on or before D, D minus the
   session is at most 5 days, its currency is the listing's (a quote without one only for a
   currency the provider stated), and, divided by any split after its session, it lies strictly
-  within 0.7 to 1/0.7 of the last close carried to its session. Otherwise the close is used; a
+  within 0.7 to 1/0.7 of the last close carried to its session. Every fact it reads is in the
+  fingerprint: the quote row, the listing's currency and its origin (a full fetch that only
+  restates an admin's currency makes the provider's statement, which a currency-less quote
+  needs, without moving `lastChangedAt`), the last close, and the splits. Otherwise the close is used; a
   quote set aside as out of the band raises `LIVE_DATA_SET_ASIDE` (info) for a held instrument.
 - **The rate rule** (`decideLiveRate`, `src/lib/valuation/live-fx.ts`): a currency's live rate
   replaces its daily rate on day D only when D is the valuation date, it traded on D in the
   user's valuation time zone, a daily rate exists, it traded after that daily rate was fixed
   (14:15 Frankfurt time on its date, `ecbFixingInstant`), and it lies strictly within 0.9 to
   1/0.9 of the daily rate. A cross is live only when every leg that is not EUR passes; otherwise
-  both legs are daily (`createFxResolver` with live options). A rate set aside as out of the
+  both legs are daily (`createFxResolver` with live options). Its inputs (the live-rate row, the
+  daily rates, the time zone, the valuation date) are all in the fingerprint. A rate set aside as out of the
   band raises `LIVE_DATA_SET_ASIDE` for a currency a conversion needed. The fallback chain's
   anchors always use daily rates.
 - **What the build records.** A position-day priced from a quote is `MARKET_LIVE`
@@ -1519,7 +1541,21 @@ listing review) reads them, and every earlier day is valued exactly as without t
   `LiveFxRate` row), so the benchmark and the portfolio convert at the same rates, and takes the
   listing's stored quote under the quote rule only when that quote traded no later than the build
   was stored (`builtAt`); otherwise its last close. The build stores no benchmark quote (the
-  benchmark is chosen per request), so the quote is read at request time.
+  benchmark is chosen per request), so the quote is read at request time. The build's rates are
+  already decided: they are applied on the valuation date as an overlay (`createFxResolver` with
+  `sealed`; a cross is live when every leg that is not EUR is among them, as `SimpleFx` decides),
+  never decided again against a daily rate stored after the build, which would set a morning
+  build's rates aside for the benchmark alone. The point reports what it used
+  (`BaseCurrencyPoint.live`: its quote and each live leg), and the benchmark service turns that
+  into the benchmark's own mark by the same builders (`benchmarkLiveMark`, valuation time zone,
+  `sessionOpen` by the request clock): `BenchmarkCoverage.live`, null when the point used nothing
+  live, when the window does not end on the valuation date, or when the comparison is
+  unavailable. A benchmark point can be live while the portfolio's figures are not (closes and
+  cash in the base currency), so charts mark each series by its own inputs: `TimeSeriesChart`
+  takes several provisional entries, each ringing its own series and adding its readout line only
+  while one of them is drawn; the shadow chart and the growth chart's return mode ring the
+  portfolio's lines by `query.live` and the benchmark's line by `BenchmarkCoverage.live`
+  (`benchmarkLiveOfView`, `benchmarkProvisionalLabel` in `shared/live.ts`).
 
 ### Listing Choices
 
@@ -1724,7 +1760,8 @@ currency and time zone, count and newest `updatedAt` of the user's transactions 
 count and newest `createdAt` of the user's broker snapshot sets (from the ledger loader), and a
 global market-data version (count and a digest of every market link's instrument, status, and
 listing; for every listing its
-quote currency, `lastChangedAt`, newest close date, and split count; newest `fetchedAt` and
+quote currency and that currency's origin as `listingCurrencyOrigin` reads it (provider, admin, or
+trade-inferred), `lastChangedAt`, newest close date, and split count; newest `fetchedAt` and
 count of FX rows; and, since WP31, a count and digest of every quote's listing, price, currency
 text, trade time, session, and delayed flag and of every live rate's currency, rate, trade time,
 and day's end, never their fetch times). The stored build keeps it only as a keyed hash (above), so comparing needs
