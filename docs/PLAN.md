@@ -3872,9 +3872,16 @@ listings, one in euros). London and Europe were open and the US was not.
   transactions table, a client component, imported a link helper from `transaction-filter.ts` and
   with it the vault repositories. The link builders are now in `transaction-links.ts`, and a test
   holds every client component to the rule.
-- **Not seen:** US market hours; the holding page's own charts (the page failed before the fix and
-  was not opened again); a quote giving way to its close the next day; the rate-limited and failed
-  states of Refresh; anything on the deployment.
+- **Checked again after the fix (about 12:50 UTC):** the holding pages of the pence, dollar, and
+  euro listings load and stay loaded; the live listings' price and value charts end in a hollow
+  ring with the readout, the US holding's price chart ends at its last close with no ring while its
+  value chart is ringed for the live exchange rate; a transaction's link opens the Transactions
+  page at that event; Refresh on a holding's page updates its figures. One fault: a long source
+  text ran over its "Source" label in the price chart's readout. The readout's values now wrap
+  inside its width; that change was not looked at in a browser.
+- **Not seen:** US market hours; a quote giving way to its close the next day; the rate-limited and
+  failed states of Refresh; keyboard readouts on the holding page's charts; anything on the
+  deployment.
 
 ### Known limits
 
