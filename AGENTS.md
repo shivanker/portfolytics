@@ -338,7 +338,10 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   parameter names an instrument in (the user's instrument blind index, never the catalogue id),
   and `resolveInstrumentToken`.
 - `src/lib/ledger/transaction-filter.ts`: the Transactions register (paged in the database on
-  metadata and the instrument blind index, decrypted per listed row).
+  metadata and the instrument blind index, decrypted per listed row). The links to it are built
+  in `transaction-links.ts`, which imports nothing, because client components use them: no
+  client component may reach `src/lib/vault/` or `src/lib/prisma.ts` through its value imports
+  (`src/components/__tests__/client-imports.test.ts`).
 - `src/lib/ledger/settlement.ts`: the cash a transaction moved and in which currency.
 - `src/lib/ledger/reconciliation.ts`, `snapshots.ts`, `manual-snapshots.ts`: broker evidence
   and its comparison with the ledger. `snapshots.ts` also has `storeStatementEvidence`, the one

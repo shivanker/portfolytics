@@ -99,7 +99,7 @@ an unlocked script, never by an operator alone.
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
-| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built and merged 2026-12-07, reviewed twice with the findings fixed; not checked in a browser; not deployed |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built and merged 2026-12-07, reviewed twice with the findings fixed, checked in a browser in London hours (not US hours); not deployed |
 | WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 built 2026-12-07, not deployed; phase 2 waits for a measurement |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
@@ -3855,8 +3855,35 @@ next page that runs the flow. A close of 1e14 or more that a later reverse split
 range is dropped. A session end far in the future but still a valid date is accepted. The tests of
 two tabs mock the server's answers; none holds the lease ordering against Postgres.
 
+### Checked in a browser (2026-12-07, about 12:30 UTC)
+
+A separate model ran a development server against the live provider with a new synthetic user and
+six real listings imported through the Imports page (London in pounds, pence, and dollars, two US
+listings, one in euros). London and Europe were open and the US was not.
+
+- **As documented:** all six listings matched; live quotes and their times agreed with public
+  pages, the pence listing included; live rates had the right direction (base currency per unit)
+  and agreed with public rates; US holdings showed their last close with its date; the strip's
+  texts, the holdings' live labels, the hollow ring and readout on Overview and Performance (the
+  benchmark by its own mark), Refresh's working words, "Prices are up to date" inside the minute,
+  a refresh left by navigating (one build), and the strip at 390 px. The provider answered every
+  currency pair as the code assumes; nothing was dropped but US quotes of the earlier session.
+- **Fault found and fixed:** the holding page failed as it hydrated on the development server. Its
+  transactions table, a client component, imported a link helper from `transaction-filter.ts` and
+  with it the vault repositories. The link builders are now in `transaction-links.ts`, and a test
+  holds every client component to the rule.
+- **Not seen:** US market hours; the holding page's own charts (the page failed before the fix and
+  was not opened again); a quote giving way to its close the next day; the rate-limited and failed
+  states of Refresh; anything on the deployment.
+
 ### Known limits
 
+- A tab shows the build stored when it was rendered: after a refresh in one tab, another tab keeps
+  its figures until it is reloaded, opened again, or refreshed.
+- Just after an import, a newly matched listing has its closes but no live quote: its full fetch
+  counts as its last request, so a page opened within five minutes (or a Refresh within one) asks
+  nothing for it, and that page open then holds the tab's ten-minute refresh throttle. The view
+  shows the last closes, labelled with their date, at live exchange rates until the next refresh.
 - Quotes from London, Frankfurt, Amsterdam, and Hong Kong came 15 minutes late in the probes, and
   other exchanges may delay by 15 to 20; the answer has no delay field, so "delayed" is inferred from
   the gap between trade and fetch and also marks a security that has not traded for 10 minutes.
