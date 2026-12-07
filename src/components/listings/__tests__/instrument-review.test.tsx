@@ -16,7 +16,7 @@ import {
   passedEvidence
 } from "@/lib/listings/fixtures";
 import { SEARCH_STORAGE_KEY } from "@/components/listings/review-model";
-import { PRICE_REFRESH_STORAGE_KEY } from "@/components/analytics/shared/UpdateNow";
+import { AutoValuationUpdates, PRICE_REFRESH_STORAGE_KEY, forgetPriceOperation } from "@/components/analytics/shared/UpdateNow";
 import { actionsOf, json, listedNames, rowOf, routeFetch } from "./harness";
 
 const nav = vi.hoisted(() => ({ search: "", listeners: new Set<() => void>(), refresh: vi.fn() }));
@@ -53,6 +53,8 @@ beforeEach(() => {
   vi.stubGlobal("fetch", routeFetch({}));
 });
 afterEach(() => {
+  // The tab's price refresh lives in page memory; each test is a fresh page load.
+  forgetPriceOperation();
   cleanup();
   replaceState.mockRestore();
   vi.unstubAllGlobals();
@@ -256,6 +258,41 @@ describe("matching on open (WP32 phase 1)", () => {
     await waitFor(() => expect(nav.refresh).toHaveBeenCalledTimes(1));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(nav.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads its rows when a prepare step failed, since the step's writes may have landed (third reading)", async () => {
+    let release: (() => void) | null = null;
+    const answered = new Promise<void>((resolve) => (release = resolve));
+    const fetchMock = routeFetch({
+      "POST /api/market-data/refresh": async () => {
+        await answered;
+        return json({ status: "COMPLETE", listingsUpdated: 0, instrumentsPending: 1, valuationStale: false });
+      },
+      "POST /api/market-data/prepare": () => json({ error: "x" }, 504)
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    show(demoInstrumentReview);
+    release!();
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalledTimes(1));
+    expect(paths(fetchMock)).toEqual(["POST /api/market-data/refresh", "POST /api/market-data/prepare"]);
+  });
+
+  it("opened while an analytics page's refresh still runs, follows it instead of starting another, and reloads when it is done (third reading)", async () => {
+    const { fetchMock, release } = serveOpenFlow({ status: "DONE", instrumentsPending: 0, listingsPending: 0, valuation: { status: "SKIPPED_UNCHANGED" } });
+    const analytics = render(
+      <AutoValuationUpdates enabled>
+        <p>Overview</p>
+      </AutoValuationUpdates>
+    );
+    await waitFor(() => expect(paths(fetchMock)).toEqual(["POST /api/market-data/refresh"]));
+    analytics.unmount();
+    // Even with the tab's throttle record gone, the page follows the refresh already running.
+    window.sessionStorage.removeItem(PRICE_REFRESH_STORAGE_KEY);
+    show(demoInstrumentReview);
+    expect(await screen.findByText(/Matching them now; this list updates when it is done\./)).toBeInTheDocument();
+    release();
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalledTimes(1));
+    expect(paths(fetchMock)).toEqual(["POST /api/market-data/refresh", "POST /api/market-data/prepare"]);
   });
 
   it.each([

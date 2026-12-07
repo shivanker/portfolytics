@@ -10,7 +10,8 @@ import {
   claimAutoUpdate,
   PRICE_REFRESH_STORAGE_KEY,
   shouldAutoUpdate,
-  UPDATE_POLL_MS
+  UPDATE_POLL_MS,
+  forgetPriceOperation
 } from "@/components/analytics/shared/UpdateNow";
 import { NotBuiltState, UpdatingNotice } from "@/components/analytics/shared/ValuationStates";
 import type { TrustSummary } from "@/lib/analytics/types";
@@ -46,6 +47,8 @@ beforeEach(() => {
   window.sessionStorage.setItem(PRICE_REFRESH_STORAGE_KEY, String(Date.now()));
 });
 afterEach(() => {
+  // The tab's price refresh lives in page memory; each test is a fresh page load.
+  forgetPriceOperation();
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
