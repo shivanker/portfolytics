@@ -193,13 +193,16 @@ async function requestPriceRefresh(): Promise<PriceRefreshAnswer | null> {
 /**
  * Drives the prepare steps for instruments still without a listing: at most
  * `PREPARE_ON_OPEN_MAX_STEPS`, none started once `over()` (the page's deadline); the step in
- * flight then is still followed to its answer. Answers whether a step ran and whether the last one
- * built the valuation (prepare rebuilds once nothing is left).
+ * flight then is still followed to its answer. Answers whether a step was sent and whether the
+ * last one built the valuation (prepare rebuilds once nothing is left). A step counts once it is
+ * sent: one that answers an error or fails in transit may still have stored listings or closes,
+ * so its outcome is uncertain and the flow owes the unforced rebuild (a no-op when nothing changed).
  */
-async function preparePending(alive: () => boolean, over: () => boolean): Promise<{ stepped: boolean; built: boolean }> {
+async function preparePending(over: () => boolean): Promise<{ stepped: boolean; built: boolean }> {
   let stepped = false;
-  for (let step = 0; step < PREPARE_ON_OPEN_MAX_STEPS && !over() && alive(); step += 1) {
+  for (let step = 0; step < PREPARE_ON_OPEN_MAX_STEPS && !over(); step += 1) {
     let answer: PrepareAnswer | null;
+    stepped = true;
     try {
       const response = await fetch("/api/market-data/prepare", { method: "POST", cache: "no-store" });
       if (!response.ok) return { stepped, built: false };
@@ -207,10 +210,95 @@ async function preparePending(alive: () => boolean, over: () => boolean): Promis
     } catch {
       return { stepped, built: false };
     }
-    stepped = true;
     if (answer?.status !== "WORKING") return { stepped, built: answer?.valuation?.status === "BUILT" };
   }
   return { stepped, built: false };
+}
+
+/** What a finished price refresh leaves the page owing (`PageOpenFlow.afterPrices`). */
+type PriceOutcome = Exclude<PageOpenFlow["afterPrices"], "pending">;
+
+/**
+ * The tab's price refresh in flight: the page-open refresh and its prepare steps. It lives in the page's memory (this module),
+ * not in a page's component, so it survives client navigation between pages that run the flow: the
+ * page navigated to follows it (`AutoValuationUpdates`) instead of starting another, and applies
+ * its answer exactly once. It holds no figures, only whether pages show it as running and what it
+ * left them owing; nothing of it outlives the tab, and a sign-out is a full page load.
+ */
+type PriceOperation = {
+  startedAt: number;
+  /** Pages show it as running: until its answer, or its display deadline. */
+  showing: boolean;
+  /** What it left the page owing, once its requests have finished. */
+  outcome: PriceOutcome | null;
+  listeners: Set<(operation: PriceOperation) => void>;
+};
+let operation: PriceOperation | null = null;
+
+function publish(op: PriceOperation): void {
+  for (const listener of [...op.listeners]) listener(op);
+}
+
+function beginOperation(): PriceOperation {
+  const op: PriceOperation = { startedAt: Date.now(), showing: true, outcome: null, listeners: new Set() };
+  operation = op;
+  return op;
+}
+
+function stopShowing(op: PriceOperation): void {
+  if (!op.showing) return;
+  op.showing = false;
+  publish(op);
+}
+
+function finishOperation(op: PriceOperation, outcome: PriceOutcome): void {
+  op.outcome = outcome;
+  op.showing = false;
+  publish(op);
+  // An answer that owes nothing needs no page to apply it: a page opened later refreshes by itself.
+  if (outcome === "none" && operation === op) operation = null;
+}
+
+/**
+ * The operation a page that opens now follows: one in flight, or one that finished with no page
+ * to apply its answer, while that answer is younger than the tab's refresh throttle (after that the
+ * page refreshes by itself again, and its own answer says what is owed).
+ */
+function operationToFollow(now: number): PriceOperation | null {
+  if (operation && operation.outcome !== null && now - operation.startedAt >= PRICE_REFRESH_THROTTLE_MS) operation = null;
+  return operation;
+}
+
+/** Forgets the page's operation, as a page load does (for tests, which share one module). */
+export function forgetPriceOperation(): void {
+  operation = null;
+}
+
+/**
+ * Starts the page-open refresh as the page's operation. The page shows it as running for at most
+ * `PRICE_REFRESH_WAIT_MS`, then the prepare steps for at most `PREPARE_ON_OPEN_MAX_MS`; a deadline
+ * only ends that. The requests are followed to their answers, which decide what follows when they
+ * come, whichever page is open then.
+ */
+function startPageOpenOperation(): PriceOperation {
+  const op = beginOperation();
+  const refreshShown = setTimeout(() => stopShowing(op), PRICE_REFRESH_WAIT_MS);
+  void (async () => {
+    const answer = await requestPriceRefresh();
+    clearTimeout(refreshShown);
+    let prepared = { stepped: false, built: false };
+    if ((answer?.instrumentsPending ?? 0) > 0) {
+      let over = false;
+      const prepareShown = setTimeout(() => {
+        over = true;
+        stopShowing(op);
+      }, PREPARE_ON_OPEN_MAX_MS);
+      prepared = await preparePending(() => over);
+      clearTimeout(prepareShown);
+    }
+    finishOperation(op, prepared.built ? "built" : answer?.valuationStale === true || prepared.stepped ? "rebuild" : "none");
+  })();
+  return op;
 }
 
 /**
@@ -219,67 +307,60 @@ async function preparePending(alive: () => boolean, over: () => boolean): Promis
  * most once per `PRICE_REFRESH_THROTTLE_MS` per tab) and, when instruments still have no listing,
  * drives a few prepare steps; only then may an automatic rebuild start (`useValuationUpdate`), so
  * the refresh and the rebuild never race and the rebuild sees the new closes. A failed refresh
- * changes nothing on the page.
+ * changes nothing on the page. A page opened while the tab's refresh is still running (the user
+ * moved on from the page that started it) follows that refresh and applies its answer.
  */
 export function AutoValuationUpdates({ enabled, children }: { enabled: boolean; children: ReactNode }) {
   const router = useRouter();
   const [prices, setPrices] = useState<PageOpenFlow["prices"]>(enabled ? "pending" : "settled");
   const [afterPrices, setAfterPrices] = useState<PageOpenFlow["afterPrices"]>("none");
   const [rebuilders, setRebuilders] = useState<ReadonlySet<symbol>>(() => new Set());
-  const alive = useRef(true);
   const started = useRef(false);
+  const followed = useRef<PriceOperation | null>(null);
+  const applied = useRef(false);
   const rebuildOwed = useRef(true);
 
+  // Once per mount: follow the tab's refresh already running (or one whose answer no page has
+  // applied yet), else start one if the tab's throttle allows. The operation outlives this page;
+  // only the following ends when it unmounts. The page takes the operation's state as it changes
+  // (and once at the start, a microtask later, like any later change).
   useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-
-  // Runs once per mount: the throttle decides whether this page load refreshes prices at all.
-  const start = useCallback(() => {
-    if (!claimPriceRefresh()) {
-      setPrices("settled");
-      return;
-    }
-    setPrices("running");
-    setAfterPrices("pending");
-    // The page shows the refresh as running for at most `PRICE_REFRESH_WAIT_MS`, then the prepare
-    // steps for at most `PREPARE_ON_OPEN_MAX_MS`; a deadline only ends that. The requests are
-    // followed to their answers, which decide what follows (`afterPrices`) when they come.
-    let showing = true;
-    const stopShowing = () => {
-      if (!showing || !alive.current) return;
-      showing = false;
-      setPrices("settled");
-    };
-    const refreshShown = setTimeout(stopShowing, PRICE_REFRESH_WAIT_MS);
-    void (async () => {
-      const answer = await requestPriceRefresh();
-      clearTimeout(refreshShown);
-      let prepared = { stepped: false, built: false };
-      if (alive.current && (answer?.instrumentsPending ?? 0) > 0) {
-        let over = false;
-        const prepareShown = setTimeout(() => {
-          over = true;
-          stopShowing();
-        }, PREPARE_ON_OPEN_MAX_MS);
-        prepared = await preparePending(() => alive.current, () => over);
-        clearTimeout(prepareShown);
+    if (!enabled) return;
+    let following = true;
+    let op = followed.current;
+    if (op === null) {
+      if (started.current) return;
+      started.current = true;
+      op = operationToFollow(Date.now()) ?? (claimPriceRefresh() ? startPageOpenOperation() : null);
+      if (op === null) {
+        // Not guarded by `following`: a remount (strict mode) runs no second claim and must see it.
+        queueMicrotask(() => setPrices("settled"));
+        return;
       }
-      if (!alive.current) return;
-      if (prepared.built) router.refresh();
-      setAfterPrices(prepared.built ? "built" : answer?.valuationStale === true || prepared.stepped ? "rebuild" : "none");
-      stopShowing();
-    })();
-  }, [router]);
-
-  useEffect(() => {
-    if (!enabled || started.current) return;
-    started.current = true;
-    start();
-  }, [enabled, start]);
+      followed.current = op;
+    }
+    const apply = (o: PriceOperation) => {
+      setPrices(o.showing ? "running" : "settled");
+      if (o.outcome === null) {
+        setAfterPrices("pending");
+        return;
+      }
+      if (applied.current) return;
+      applied.current = true;
+      if (operation === o) operation = null;
+      if (o.outcome === "built") router.refresh();
+      setAfterPrices(o.outcome);
+    };
+    const followedOp = op;
+    followedOp.listeners.add(apply);
+    queueMicrotask(() => {
+      if (following) apply(followedOp);
+    });
+    return () => {
+      following = false;
+      followedOp.listeners.delete(apply);
+    };
+  }, [enabled, router]);
 
   const report = useCallback((who: symbol, running: boolean) => {
     setRebuilders((current) => {
