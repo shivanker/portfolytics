@@ -204,8 +204,10 @@ account and instrument resolutions. NEW rows are inserted 1,000 per statement, f
 when a row repeats an identity still pending so that row is classified against the one just
 inserted; import rows are updated 500 per statement. The decisions are the same as row by row.
 On the development host a 20,000-row file (the upload cap) previews in about 7 s and commits in
-about 15 s, inside the commit's 30-second serializable transaction; the commit route then also
-backfills market data and rebuilds the valuation.
+about 15 s, inside the commit's 30-second serializable transaction; the commit route then counts
+the user's instruments still without a market listing (no provider request) and rebuilds the
+valuation. Since WP32 phase 1 the commit makes no market-data request: the import form's prepare
+loop matches new instruments while the user stays, and the next page the user opens does if not.
 
 ## Statement Formats
 
@@ -848,8 +850,10 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   link, or a link that is due (`linkIsDue` in `resolution.ts`: an unresolved, failed, or
   unverified link whose retry day has come, or a resolved one carrying a retry day), it resolves
   those links against the user's trades and backfills listings that still need their history; otherwise it makes no
-  request. Both run under a time budget (`src/lib/market-data/budget.ts`, 210 s and 10 s, each
-  with a 4 s reserve; the cron's 210 s lets one daily run refresh at least 135 listings, one at a
+  request. Since WP32 phase 1 only the command-line import (`scripts/import-statement.ts`
+  without `--no-backfill`, through `importStatementFiles`) calls it; the import commit route
+  counts instead (see "Valuation" below). Both run under a time budget
+  (`src/lib/market-data/budget.ts`, 210 s and 10 s, each with a 4 s reserve; the cron's 210 s lets one daily run refresh at least 135 listings, one at a
   time at least `MARKET_DATA_MIN_INTERVAL_MS` (250 ms by default) apart and allowing about 1.25 s
   for each request and its transaction, inside the route's 300 s platform limit) and the interactive HTTP policy (no minute-long 429 back-off). A budgeted
   run checks before each instrument resolution, each of its candidate fetches, the FX pass, and
@@ -885,7 +889,10 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   full-range fill (`fxFillPending`). It answers `{ status: "WORKING" | "DONE" | "DISABLED",
   instrumentsPending, listingsPending, fxPending, run, valuation }` and is not DONE while only FX
   is outstanding; once nothing is left it rebuilds the valuation if its inputs changed. The import
-  form calls it after a commit, showing progress, until it is done. A listing that keeps failing
+  form calls it after a commit, showing progress, until it is done or for at most five minutes
+  (`PREPARE_MAX_MS` in `ImportForm.tsx`, WP32 phase 1; at the bound it stops waiting for the call
+  in flight, which still finishes on the server). The Instrument prices page and the analytics
+  pages call it on open when instruments are pending (below). A listing that keeps failing
   backs off and stops counting, so the loop ends; a rate limit, or an FX fill this call made that
   failed or came back incomplete, answers DONE for now.
 - **Page-open price refresh (WP30).** `POST /api/market-data/refresh` (signed in) reads the
@@ -899,8 +906,17 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   links says some may be due) tells it to drive `prepare`. A rate limit or a spent budget answers
   `PARTIAL` with 200; an error answers 500 without details and the page shows nothing.
 - **Valuation** (`src/lib/valuation/jobs.ts`). `rebuildAfterLedgerChange` runs after an import
-  commit (backfill first, with the user's facts, so the build can use new closes, then the
-  rebuild) and after a rollback (rebuild only). It never throws: the ledger change already
+  commit and after a rollback (rebuild only). The commit route (WP32 phase 1) asks for
+  `{ backfill: false, countPending: true }`: no market-data request, only the count of the user's
+  pending instruments by the page-open refresh's rule (the cheap look at the ledger's instrument
+  ids, then `pendingInstruments`, the resolver's own rule, over the user's facts only when one
+  may be pending), then the rebuild. `afterCommit.marketData` is `{ status: "ON_NEXT_VISIT" |
+  "NOTHING_TO_DO" | "DISABLED", instrumentsPending }` or `{ status: "FAILED" }` (DISABLED with
+  market data off or demo data on, where no page prepares anything). With instruments pending the
+  import form says the user can leave: its prepare loop matches them while the user stays, and the
+  next page opened prepares them otherwise. The command-line import keeps its in-request backfill
+  (`{ backfill: true }`: backfill first, with the user's facts, so the build can use new closes,
+  then the rebuild). It never throws: the ledger change already
   stands, and the route answers the follow-up's statuses as `afterCommit` / `afterRollback`. The
   ledger-changing scripts (corrections, Snowball import, Aviva statements, rollback,
   empty-account deletion)
@@ -920,7 +936,9 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
 
   The cron cannot rebuild anyone's valuation (it holds no user's key), so the browser starts
   the rebuild. Since WP30 a page first refreshes prices: `AutoValuationUpdates` (in the
-  analytics shell) posts `POST /api/market-data/refresh` once per page load and at most once per
+  analytics shell, and since WP32 phase 1 around the Instrument prices page when it opens with
+  instruments the user holds still being matched; that page then reads its rows again once the
+  flow settles, through `usePageOpenPrices`, and starts no rebuild of its own) posts `POST /api/market-data/refresh` once per page load and at most once per
   tab every 10 minutes (`PRICE_REFRESH_THROTTLE_MS`, `sessionStorage`), drives up to four
   `prepare` steps when instruments are pending (a step that builds refreshes the page), and
   only then lets the rebuild start; while either runs, the evidence strip reads
@@ -969,7 +987,8 @@ documentation, which locally, and which only the first deployment can confirm.
   its own database, never production; it refuses what it cannot tell, and Prisma's output is
   redacted. A failed migration fails the build, so no deployment is created. Migrations must be
   backward compatible with the code they replace (expand, then contract).
-- **Durations.** Each heavy route exports `maxDuration` (cron, commit, rollback, export 300 s;
+- **Durations.** Each heavy route exports `maxDuration` (cron, commit, rollback, export 300 s,
+  the commit's worst case before its answer being 220 s since it no longer backfills;
   prepare 245 s; discard 180 s; preview, recompute 120 s), derived from `LEDGER_TRANSACTION_LIMITS`,
   the market-data budgets, and measured times; `src/lib/deploy/__tests__/platform-config.test.ts`
   checks each against its worst case and the Hobby maximum.
@@ -1154,8 +1173,8 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   `MarketDataFetch` (provider `anthropic`), written after the call. The app sets no limit on
   requests per day: the cache bounds them to one per instrument and set of facts while its answer
   is fresh, and the spend limit belongs on the API key. A
-  model request starts only with 25 s of budget left, so the prepare step and the post-import
-  backfill never make one. With `ANTHROPIC_API_KEY` unset nothing is sent
+  model request starts only with 25 s of budget left, so the prepare step and the command-line
+  import's backfill never make one. With `ANTHROPIC_API_KEY` unset nothing is sent
   (`listingSuggestionsEnabled` in `src/lib/listings/flags.ts`).
 - **Retry days** (`nextAttemptAt`). An incomplete comparison is retried the next day, even when a
   listing was taken: OpenFIGI or the search failed, a candidate's fetch failed transiently, or a
@@ -1344,9 +1363,10 @@ Daily closes, split events, and FX rates are shared reference data with no user 
 - Every provider response is retained gzipped in `MarketDataFetch`: 90 days of all
   responses plus the newest full history per listing indefinitely, so prices can be
   re-derived and history survives a delisting.
-- The cron route refreshes and prunes on whatever schedule the platform gives it, and an
-  import commit backfills newly seen instruments in-request (see "Inline Jobs And The Cron
-  Route"). Requests are serial with a minimum gap, bounded retries, and back-off on HTTP 429
+- The cron route refreshes and prunes on whatever schedule the platform gives it; newly seen
+  instruments are resolved in the user's own requests: the import form's prepare loop, and the
+  page-open preparation of the next page the user opens (the command-line import still backfills
+  in-request; see "Inline Jobs And The Cron Route"). Requests are serial with a minimum gap, bounded retries, and back-off on HTTP 429
   (short for request-scoped callers, long for the CLI).
 - `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run | --suggest]`
   (`--suggest` with `--dry-run` is refused: a model request writes its audit row and the shared

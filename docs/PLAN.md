@@ -100,7 +100,7 @@ an unlocked script, never by an operator alone.
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
 | WP31 | Live prices and live exchange rates for today's value, with a refresh control | planned 2026-12-07; step 0 (the reader) built 2026-12-07, not deployed |
-| WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 to build, phase 2 waits for a measurement |
+| WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 built 2026-12-07, not deployed; phase 2 waits for a measurement |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -3874,6 +3874,69 @@ Small, independent of phase 2, and built first.
   the summary's added sentence, the Instrument prices page starting preparation only with pending
   rows. `platform-config.test.ts` takes the new commit sum. The log canary is unchanged (same
   routes).
+
+### Phase 1 as built (2026-12-07, not deployed)
+
+Built as specified above, with no schema change and no migration; nothing of phase 2 exists.
+
+- **Commit.** The route calls `rebuildAfterLedgerChange(prisma, vault, { backfill: false,
+  countPending: true })`. `countPending` counts by the page-open refresh route's own two-step rule
+  rather than `pendingInstruments` alone: `loadLedgerInstrumentIds`, then
+  `mayHavePendingInstruments` (links only), and `loadUserInstrumentFacts` with
+  `pendingInstruments` only when something may be pending. The plan's wording reads the facts
+  every time. The two-step rule was chosen so that instruments a commit calls pending are the
+  ones the next page's refresh counts and then prepares; the cheap look leaves out
+  `dueForResolution`'s one alias re-check, which the form's prepare loop still makes. It also
+  skips decrypting the ledger when every instrument is linked. The answer's type is
+  `PendingInstrumentsOutcome` (`{ status: "ON_NEXT_VISIT" | "NOTHING_TO_DO" | "DISABLED";
+  instrumentsPending }`), and `FAILED` when the count throws. `SCHEDULED` is not in the type:
+  phase 2 adds it with the code that produces it. `DISABLED` covers demo data as well as market
+  data off, because the refresh route answers DISABLED under demo data and so no page would
+  prepare anything. With both `backfill` and `countPending` set, the backfill runs and nothing
+  else is counted. `statement-cli.ts` is unchanged and still backfills.
+- **Form.** `leaveSentence` gives the plan's text ("market prices for 1 new instrument are
+  found…" in the singular). It shows under the commit message while the prepare loop runs, and
+  only when `afterCommit.marketData` is `ON_NEXT_VISIT` with a positive count. It goes once the
+  loop ends and the summary replaces it, so a user who stayed is not told afterwards that they may
+  leave. The loop is bounded by `PREPARE_MAX_MS` (five minutes): no call starts after it, and an
+  `AbortController` stops the wait for the call in flight (the call still finishes on the
+  server). `retryAfterMs` is not read, since phase 1's prepare answer has no such field.
+- **Summary.** The loop reports whether instruments were still pending when it ended, from the
+  last answer it read (or the commit's count if it read none). `PostImportListings` takes this as
+  `leftPending`, and `summarySentence` then adds "They are matched the next time you open
+  Portfolytics." (`MATCHED_NEXT_VISIT`) to the pending sentence, only when the summary has
+  pending instruments.
+- **Instrument prices page.** `InstrumentReview` wraps its body in WP30's
+  `AutoValuationUpdates`. It is enabled once per visit, when the page opens with
+  `counts.pending > 0` and market data on, so it shares the per-tab `claimPriceRefresh` throttle
+  and runs the same refresh and up to four prepare steps in 90 s. `UpdateNow.tsx` gains only
+  `usePageOpenPrices()`, a read of the flow's `prices` and `afterPrices`; nothing on the analytics
+  pages changes. When the flow settles with `afterPrices: "rebuild"` (a step ran, or the
+  valuation is stale), the page calls `router.refresh()` once to read its rows again. With
+  `"built"`, the flow has already refreshed the page. The page starts no rebuild of its own: the
+  next analytics page opens on a stale valuation and rebuilds it. While the flow runs, the
+  pending line reads "Matching them now; this list updates when it is done." in place of
+  "Matching runs after each import; refresh in a minute to see the result."
+- **Durations.** The commit's worst case before its answer is `LEDGER_WORST_MS +
+  FACTS_READ_ALLOWANCE_MS + REBUILD_ALLOWANCE_MS`. That is 4 × (5 + 30) s from
+  `LEDGER_TRANSACTION_LIMITS`, plus a new 20 s allowance like the refresh route's count, plus the
+  60 s rebuild allowance: 220 s of 300. `platform-config.test.ts` pins this sum and checks that
+  the route imports nothing from `src/lib/market-data/`. The read of the transfer count after the
+  rebuild was not counted before and is not counted now (one snapshot read, within the 80 s left).
+- **Tests.** Unit tests cover `rebuildAfterLedgerChange` with `countPending` (each status, no
+  backfill, no read when disabled, FAILED without the error's text, the log field) and the commit
+  route (the call and each answer passed through). Component tests cover the leave sentence
+  (shown, singular, hidden for NOTHING_TO_DO, DISABLED, FAILED, and no count), the five-minute
+  loop (by calls and by the abort at the bound), the summary's added sentence (pure, component,
+  and through the form), and the Instrument prices page (it prepares and reloads with pending
+  rows, refreshes once after a build, starts nothing with none pending or market data off, and
+  respects the throttle). A Postgres test (`valuation.test.ts`) counts with real links and spies
+  on `fetch` to show that no request leaves the host. The demo-page component tests now start
+  with this tab's price refresh marked as just run, so the page-open flow stays out of tests
+  that are not about it.
+- **Unverified.** The commit was not timed again without the backfill, and nothing ran in a
+  browser against a dev server. As the plan's known limits say, "found the next time you open
+  Portfolytics" depends on WP30's on-open preparation, which is built but not deployed.
 
 ### Phase 2 schema (one migration, `20261208010000_candidate_sets`)
 

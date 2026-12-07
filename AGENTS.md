@@ -533,7 +533,7 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   user's rows: resolution takes one user's facts (`facts.ts`) as an argument, and planning uses
   the shared needs (`needs.ts`: `InstrumentMarketLink.neededFrom`, `FxCurrencyNeed`). `jobs.ts`
   holds the entry points (the scheduled refresh behind the cron route, which resolves nothing;
-  the post-import backfill; `prepareMarketData` behind `POST /api/market-data/prepare`), and
+  the command-line import's backfill; `prepareMarketData` behind `POST /api/market-data/prepare`), and
   `budget.ts` the time budgets they run under. A request-scoped caller of resolution or the
   refresh passes `transactions: REQUEST_TRANSACTION_OPTIONS` (`store.ts`), so the transactions
   after its last provider request fit the route's `maxDuration`
@@ -598,9 +598,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `scripts/market-data.ts resolve --suggest` for a user's (refused with `--dry-run`). Off unless
   `ANTHROPIC_API_KEY` is set.
 - `src/app/instruments/page.tsx` and `src/components/listings/`: the Instrument prices page.
-  `InstrumentReview` (page body, filters, counts, automatic suggestions), `ReviewTable`,
+  `InstrumentReview` (page body, filters, counts, automatic suggestions; with instruments still
+  being matched it runs WP30's page-open flow, `AutoValuationUpdates`, and reloads its rows
+  through `usePageOpenPrices` when that settles), `ReviewTable`,
   `ChangePanel` (alternatives, check, lookup, suggest, acknowledgement, 409 reload, undo),
-  `EvidenceLine`, `PostImportListings` (the import form's summary after the prepare loop),
+  `EvidenceLine`, `PostImportListings` (the import form's summary after the prepare loop;
+  `leftPending` adds that what is still pending is matched on the next visit),
   `api.ts`, and `review-model.ts`; fixtures are in `src/lib/listings/fixtures.ts`.
 - `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
@@ -609,7 +612,9 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   readers; `snapshot-store.ts` the request's lazily opened view of the snapshot (the row itself
   is `src/lib/vault/repos/valuation-snapshots.ts`). `jobs.ts` has
   `rebuildAfterLedgerChange`, which the import commit and rollback routes and the
-  ledger-changing scripts call.
+  ledger-changing scripts call; the commit route passes `countPending` (no provider request:
+  it answers `afterCommit.marketData` as ON_NEXT_VISIT, NOTHING_TO_DO, or DISABLED with
+  `instrumentsPending`, WP32 phase 1), and only the command-line import backfills.
 - `src/lib/vault/crypto.ts`: the key hierarchy and ciphertext formats (scrypt, HKDF,
   AES-256-GCM envelopes bound by `payloadAad`, blind indexes, X25519 sealed boxes). Formats
   are pinned by regression vectors; changing one breaks stored data.
@@ -676,8 +681,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)
   and API routes. `api/cron/market-data` is the bearer-authorised market-data cron;
   `src/lib/api/cron-auth.ts` checks its secret. `api/market-data/prepare` is the signed-in,
-  budgeted resolution and backfill step the import form drives (and an analytics page, when the
-  page-open refresh counts pending instruments). `api/market-data/refresh` is the page-open
+  budgeted resolution and backfill step the import form drives (and an analytics page or the
+  Instrument prices page, when the page-open refresh counts pending instruments). `api/market-data/refresh` is the page-open
   price refresh. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
 - `src/lib/security/`: sign-up, sign-in, and sessions. `ceremony.ts` is the key ceremony,
@@ -705,7 +710,8 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   `npm run test:integration`; `deploy-migrations.ts` is the Vercel build's migration gate;
   `synthetic-statement.ts` writes a synthetic cash-only CSV for checking a deployment.
 - `src/components/ImportForm.tsx` (gzips the file, previews, commits with the self-check
-  confirmation), `BrokerGuides.tsx` (which export to download per broker),
+  confirmation, says the user can leave while instruments are pending, and drives the prepare loop
+  for at most `PREPARE_MAX_MS`), `BrokerGuides.tsx` (which export to download per broker),
   `RollbackImportButton.tsx` (committed imports), and `DiscardImportButton.tsx` (staged
   imports, `POST /api/imports/[id]/discard`; and uploads nothing uses,
   `POST /api/uploads/[id]/delete`): the Imports page.

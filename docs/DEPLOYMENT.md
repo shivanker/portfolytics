@@ -308,7 +308,7 @@ and the FX store (100 s); "resolution's tail" is the check and the two publicati
 | Route | Seconds | Worst case it covers | Measured locally (20,000-row file) |
 |---|---|---|---|
 | `GET /api/cron/market-data` | 300 | the 210 s refresh budget plus one provider request still running (15 s timeout, a retry after 2 s, 15 s) | the four seeded listings take seconds |
-| `POST /api/imports/[id]/commit` | 300 | four serializable attempts of at most 5 s wait + 30 s each (140 s), the 10 s backfill plus one provider request, and the rebuild (242.5 s); or one attempt (35 s), the backfill's last start at 6 s, resolution's tail, and the rebuild (271 s). Every attempt failing and the backfill's whole tail together (376 s) do not fit: the commit stands before the backfill starts, and a page that opens on a stale valuation rebuilds it | commit 15.7 s; with backfill and rebuild through `next start` 16.4 s |
+| `POST /api/imports/[id]/commit` | 300 | four serializable attempts of at most 5 s wait + 30 s each (140 s), the pending-instrument count with no provider request (the ledger's instrument ids and, when one may be pending, its instrument facts, which decrypt the ledger: a 20 s allowance), and the rebuild (60 s): 220 s. Since WP32 phase 1 the commit makes no market-data request; the import form's prepare loop or the next page the user opens matches new instruments. The read of the transfer count from the build just stored is not counted (it is one snapshot read, inside the 80 s left) | commit 15.7 s; with the old backfill and rebuild through `next start` 16.4 s (not measured again without the backfill) |
 | `POST /api/imports/[id]/rollback` | 300 | four serializable attempts (140 s) and the rebuild | not measured; the same kind of transaction |
 | `POST /api/imports/[id]/discard` | 180 | four serializable attempts (140 s) | not measured |
 | `POST /api/imports/preview` | 120 | the staging transaction (35 s) plus parsing and sealing | 7.2 s; 6.4 s through `next start` |
@@ -370,7 +370,11 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   fetch of every listing each day: the top-up only appends and never replaces it
   (docs/ARCHITECTURE.md "Price Top-Up on Open").
   Instruments new to a user are not left to the cron: their listings and history are found in
-  that user's request after an import (`POST /api/market-data/prepare`).
+  that user's requests after an import (`POST /api/market-data/prepare`): the import form's
+  prepare loop while the user stays (at most five minutes), else the next page the user opens
+  (an analytics page, or the Instrument prices page while it lists instruments still being
+  matched), within the page-open throttle (WP32 phase 1). The import commit itself makes no
+  market-data request.
 - **What a missed run costs.** That day's closes and FX rates arrive with the next run, which
   fetches from where each listing stopped, so nothing is lost permanently. Meanwhile valuation
   carries the last close forward; a close more than 5 days old is labelled `MARKET_STALE`.
