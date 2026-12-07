@@ -96,11 +96,11 @@ an unlocked script, never by an operator alone.
 | WP25 | Installable app: manifest and icons, no service worker | deployed 2026-12-04; the install itself on each device is still to check |
 | WP26 | An instrument is a trading line (ISIN and currency, contract id within a broker); a shared ticker follows the user's own ledger | done 2026-12-04 |
 | WP27 | The valuation updates by itself when an analytics page opens on an out-of-date build | done 2026-12-04 |
-| WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
-| WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
-| WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
-| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built and merged 2026-12-07, reviewed twice with the findings fixed, checked in a browser in London hours (not US hours); not deployed |
-| WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 built 2026-12-07, not deployed; phase 2 waits for a measurement |
+| WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; deployed 2026-12-07 |
+| WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04; deployed 2026-12-07, off until the model key is set |
+| WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; deployed 2026-12-07 |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built 2026-12-07, reviewed twice with the findings fixed, checked in a browser in London hours (not US hours); deployed 2026-12-07 |
+| WP32 | An import that carries on without the page | phase 1 built and deployed 2026-12-07; phase 2 waits for a measurement on the deployment |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -3854,6 +3854,16 @@ covers it). An owed rebuild handed back by a component that goes while its page 
 next page that runs the flow. A close of 1e14 or more that a later reverse split would bring into
 range is dropped. A session end far in the future but still a valid date is accepted. The tests of
 two tabs mock the server's answers; none holds the lease ordering against Postgres.
+
+### Deployed (2026-12-07)
+
+At the owner's word, in two deployments by tag, each a commit that had passed CI:
+`deploy-wp30-refresh-on-open` (WP28, WP29, WP30, WP32 phase 1, and WP31's step 0, the format-4
+reader) and then `deploy-wp31-live-prices` (packages 1 and 2 with the review fixes). The order
+keeps a single rollback from the second on a release that reads format 4. Both workflow runs
+succeeded. Not yet looked at on the deployment: the pages themselves, the migrations' effect, the
+first rebuild every stored valuation needs (the fingerprint changed), and the provider's answers
+from the platform's addresses. Model suggestions stay off until the owner sets the key.
 
 ### Checked in a browser (2026-12-07, about 12:30 UTC)
 
