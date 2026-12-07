@@ -124,7 +124,7 @@ type PriceRefreshAnswer = {
   ratesChanged?: number;
   valuationStale?: boolean;
 };
-/** How the refresh request ended: an answer, an HTTP refusal, or no answer at all (network, deadline). */
+/** How the refresh request ended: an answer, an HTTP refusal, or no answer at all (network, unreadable answer). */
 type PriceRefreshResponse = { kind: "answer"; answer: PriceRefreshAnswer } | { kind: "refused"; status: number } | { kind: "failed" };
 /** One prepare step's answer (`POST /api/market-data/prepare`). */
 type PrepareAnswer = { status?: "WORKING" | "DONE" | "DISABLED"; valuation?: { status?: string } | null };
@@ -425,6 +425,18 @@ export function usePageOpenPrices(): Pick<PageOpenFlow, "prices" | "afterPrices"
 /** Whether automatic updates (and so price refreshes) run on this page: on inside the analytics shell, off on demo data. */
 export function useAutomaticUpdatesEnabled(): boolean {
   return useContext(AutoUpdateContext).enabled;
+}
+
+/**
+ * What the evidence strip's Refresh (WP31) needs from the page-open flow. `blocked` while the
+ * page's own refresh has not answered (past its display deadline too: its answer still decides
+ * whether a rebuild is owed) or its automatic rebuild runs, so a press never races either.
+ * `takeRebuild` is the page load's ticket: a press that leads to a rebuild takes it, so no
+ * automatic rebuild starts beside or after it; the press does not need it to rebuild.
+ */
+export function useRefreshGate(): { blocked: boolean; takeRebuild: () => boolean } {
+  const flow = useContext(AutoUpdateContext);
+  return { blocked: flow.enabled && (flow.prices !== "settled" || flow.afterPrices === "pending" || flow.rebuilding), takeRebuild: flow.takeRebuild };
 }
 
 /** Whether the page is refreshing its prices or rebuilding its valuation by itself (the evidence strip's "updating"). */
@@ -748,18 +760,28 @@ function refreshChangedPrices(answer: PriceRefreshAnswer): boolean {
  * unforced rebuild, following a build already running; then a page refresh when anything new was
  * stored. `onStep` says which phase is running ("prices", then "figures" during the rebuild).
  * Nothing here polls on a timer except while following a build another request runs.
+ *
+ * The press is the user's own request, so neither the tab's throttles nor the page load's rebuild
+ * ticket hold it back, and it reads no browser storage. Its rebuild takes the ticket when it is
+ * still there (`takeRebuild`), so the page's automatic rebuild does not start beside or after it;
+ * a build already running answers BUSY and is followed, never doubled. The request has no
+ * deadline: like the page-open refresh it is followed to its answer (the route's `maxDuration`
+ * bounds it), and the control says what is running until then.
  */
 export async function refreshPricesNow({
   valuation,
   alive,
   refreshPage,
-  onStep
+  onStep,
+  takeRebuild
 }: {
   valuation: Valuation | null;
   /** False once the control is gone: nothing more is requested and the page is not refreshed. */
   alive: () => boolean;
   refreshPage: () => void;
   onStep?: (step: "prices" | "figures") => void;
+  /** The page load's rebuild ticket (`useRefreshGate`), taken before the rebuild; its answer does not matter. */
+  takeRebuild?: () => boolean;
 }): Promise<ManualRefreshOutcome> {
   onStep?.("prices");
   const response = await postPriceRefresh("manual");
@@ -771,6 +793,7 @@ export async function refreshPricesNow({
   if (answer.status === "FAILED" || answer.status === "DISABLED") return "FAILED";
   if (answer.valuationStale === true) {
     onStep?.("figures");
+    takeRebuild?.();
     const rebuilt = await rebuildIfStale(valuation, alive);
     if (rebuilt === "gone" || !alive()) return "GONE";
     refreshPage();

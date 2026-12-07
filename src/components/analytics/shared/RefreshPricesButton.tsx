@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { TrustSummary } from "@/lib/analytics/types";
-import { refreshPricesNow, usePageUpdating, type ManualRefreshOutcome } from "@/components/analytics/shared/UpdateNow";
+import { refreshPricesNow, useRefreshGate, type ManualRefreshOutcome } from "@/components/analytics/shared/UpdateNow";
 
 type Valuation = Pick<TrustSummary["valuation"], "state" | "runId" | "builtAt">;
 
@@ -35,13 +35,15 @@ export const REFRESHED_ANNOUNCEMENT = "Prices refreshed";
  * prices…" then "Updating figures…" (disabled, `aria-busy`), "Prices are up to date" for
  * `REFRESH_UP_TO_DATE_MS`, "Couldn't refresh prices. Try again." in loss ink, or the provider's
  * busy text (disabled for `REFRESH_RATE_LIMITED_MS`). A refresh that brought new prices announces
- * "Prices refreshed" and the strip's time moves with the refreshed page. Disabled while the page's
- * own refresh or automatic rebuild runs. The caller decides whether it shows (market data on, not
- * demo data).
+ * "Prices refreshed" and the strip's time moves with the refreshed page. Disabled until the page's
+ * own refresh has answered (also after the strip stops saying "updating" at its display deadline)
+ * and while its automatic rebuild runs (`useRefreshGate`). A press's request is followed to its
+ * answer, with no deadline of its own, so the words stay true while it runs. The caller decides
+ * whether it shows (market data on, not demo data).
  */
 export function RefreshPricesButton({ valuation, className = "" }: { valuation: Valuation | null; className?: string }) {
   const router = useRouter();
-  const pageUpdating = usePageUpdating();
+  const gate = useRefreshGate();
   const [state, setState] = useState<RefreshState>("idle");
   const [announcement, setAnnouncement] = useState("");
   const alive = useRef(true);
@@ -72,7 +74,7 @@ export function RefreshPricesButton({ valuation, className = "" }: { valuation: 
   }
 
   const working = state === "prices" || state === "figures";
-  const disabled = working || state === "rateLimited" || pageUpdating;
+  const disabled = working || state === "rateLimited" || gate.blocked;
 
   async function press() {
     if (disabled) return;
@@ -80,6 +82,7 @@ export function RefreshPricesButton({ valuation, className = "" }: { valuation: 
       valuation,
       alive: () => alive.current,
       refreshPage: () => router.refresh(),
+      takeRebuild: gate.takeRebuild,
       onStep: (step) => {
         if (alive.current) show(step);
       }
