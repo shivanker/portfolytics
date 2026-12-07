@@ -295,6 +295,16 @@ export function AutoValuationUpdates({ enabled, children }: { enabled: boolean; 
   return <AutoUpdateContext.Provider value={value}>{children}</AutoUpdateContext.Provider>;
 }
 
+/**
+ * The page-open flow's price refresh as a page outside the analytics shell sees it (WP32 phase 1:
+ * the Instrument prices page shows that matching runs, and reloads its rows once it settled with
+ * `afterPrices: "rebuild"`; with `"built"` the flow has refreshed the page itself). Read only.
+ */
+export function usePageOpenPrices(): Pick<PageOpenFlow, "prices" | "afterPrices"> {
+  const flow = useContext(AutoUpdateContext);
+  return { prices: flow.prices, afterPrices: flow.afterPrices };
+}
+
 /** Whether the page is refreshing its prices or rebuilding its valuation by itself (the evidence strip's "updating"). */
 export function usePageUpdating(): boolean {
   const flow = useContext(AutoUpdateContext);

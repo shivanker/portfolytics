@@ -177,13 +177,18 @@ export function isListingSummary(value: unknown): value is ListingSummary {
   );
 }
 
+/** Added to the pending sentence when the import form's prepare loop ended with instruments still pending (WP32 phase 1). */
+export const MATCHED_NEXT_VISIT = "They are matched the next time you open Portfolytics.";
+
 /**
  * The post-import sentence (docs/PLAN.md WP28 "The page", post-import step), or null when the
- * import named no instrument.
+ * import named no instrument. `leftPending`: the import form's prepare loop ended with instruments
+ * still pending (its time bound, a rate limit, a failed call), so the pending sentence says when
+ * they are matched (`MATCHED_NEXT_VISIT`).
  */
-export function summarySentence(summary: ListingSummary): { text: string; link: string; wantsLook: boolean } | null {
+export function summarySentence(summary: ListingSummary, { leftPending = false }: { leftPending?: boolean } = {}): { text: string; link: string; wantsLook: boolean } | null {
   if (summary.total === 0) return null;
-  const pendingText = summary.pending > 0 ? ` ${summary.pending} ${summary.pending === 1 ? "is" : "are"} still being matched.` : "";
+  const pendingText = summary.pending > 0 ? ` ${summary.pending} ${summary.pending === 1 ? "is" : "are"} still being matched.${leftPending ? ` ${MATCHED_NEXT_VISIT}` : ""}` : "";
   if (summary.attention === 0 && summary.pending === 0) {
     return {
       text: summary.total === 1 ? "Its instrument is priced from a market listing." : `All ${summary.total} instruments are priced from market listings.`,

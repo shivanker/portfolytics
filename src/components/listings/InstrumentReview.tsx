@@ -8,7 +8,7 @@ import { MetricStrip } from "@/components/analytics/shared/MetricStrip";
 import { PanelHeader } from "@/components/analytics/shared/Panel";
 import { SegmentedControl, useLocalParam } from "@/components/analytics/shared/SegmentedControl";
 import { EmptyState } from "@/components/analytics/shared/states";
-import { UpdateNowButton } from "@/components/analytics/shared/UpdateNow";
+import { AutoValuationUpdates, UpdateNowButton, usePageOpenPrices } from "@/components/analytics/shared/UpdateNow";
 import { ChangePanel, conflictText, type PanelMessage } from "@/components/listings/ChangePanel";
 import { CONFIRMING, ReviewTable } from "@/components/listings/ReviewTable";
 import { isConflict, listingRequest } from "@/components/listings/api";
@@ -55,8 +55,23 @@ type Open = { token: string; message: PanelMessage | null } | null;
  * The instrument prices page body (docs/PLAN.md WP28 "The page"): what wants a look first,
  * everything else visible but quiet. Each change goes through the listing routes and replaces
  * its row with the route's answer; a stale save reloads the page's rows from the server.
+ *
+ * A visit that opens with instruments the user holds still being matched (`counts.pending`, with
+ * market data on) starts WP30's on-open preparation (WP32 phase 1): the page-open price refresh,
+ * then a few prepare steps when it counts instruments without a listing, under the same per-tab
+ * throttle as the analytics pages (`AutoValuationUpdates`). The rows reload when it is done.
  */
 export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
+  // Decided once per visit: the rows the page opened with, not those a reload brings.
+  const [prepareOnOpen] = useState(() => page.marketDataEnabled && page.counts.pending > 0);
+  return (
+    <AutoValuationUpdates enabled={prepareOnOpen}>
+      <InstrumentReviewBody page={page} />
+    </AutoValuationUpdates>
+  );
+}
+
+function InstrumentReviewBody({ page }: { page: InstrumentReviewPage }) {
   const router = useRouter();
   const idPrefix = useId();
   const [source, setSource] = useState(page);
@@ -130,6 +145,18 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
       return next;
     });
   }, []);
+
+  // WP32: once the on-open preparation is done and has changed what the page shows (a prepare step
+  // ran, or the stored valuation no longer matches its inputs), the rows are read again. A step that
+  // built the valuation has already refreshed the page (`afterPrices: "built"`).
+  const openFlow = usePageOpenPrices();
+  const matching = openFlow.prices === "running";
+  const reloaded = useRef(false);
+  useEffect(() => {
+    if (openFlow.prices !== "settled" || openFlow.afterPrices !== "rebuild" || reloaded.current) return;
+    reloaded.current = true;
+    router.refresh();
+  }, [openFlow.prices, openFlow.afterPrices, router]);
 
   // WP29: ask for suggestions by itself for a few rows that want them, one request at a time.
   const asked = useRef(false);
@@ -320,7 +347,8 @@ export function InstrumentReview({ page }: { page: InstrumentReviewPage }) {
         ) : null}
         {counts.pending > 0 ? (
           <p className="m-0 text-muted">
-            {plural(counts.pending, "instrument is", "instruments are")} still being matched. Matching runs after each import; refresh in a minute to see the result.
+            {plural(counts.pending, "instrument is", "instruments are")} still being matched.{" "}
+            {matching ? "Matching them now; this list updates when it is done." : "Matching runs after each import; refresh in a minute to see the result."}
           </p>
         ) : null}
         {autoSuggesting > 0 ? (

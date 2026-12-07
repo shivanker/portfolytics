@@ -6,6 +6,7 @@ import { TransferNotice } from "@/components/analytics/shared/TransferNotice";
 import { PostImportListings } from "@/components/listings/PostImportListings";
 import type { StatementPreview } from "@/lib/import/statements";
 import { MAX_COMPRESSED_BYTES, MAX_INFLATED_BYTES } from "@/lib/import/limits";
+import { plural } from "@/lib/ui/format";
 
 type PrepareResponse = {
   status: "WORKING" | "DONE" | "DISABLED";
@@ -13,8 +14,13 @@ type PrepareResponse = {
   listingsPending: number;
 };
 
-/** Calls made at most while preparing market data after a commit (each is a few seconds). */
-const MAX_PREPARE_CALLS = 30;
+/**
+ * How long the form keeps preparing market data after a commit (WP32 phase 1): no prepare call
+ * starts after it, and the form stops waiting for the call in flight at it (that call still
+ * finishes on the server and its work stays stored). A call is normally a few seconds. Whatever is
+ * left is prepared the next time the user opens a page (WP30's on-open preparation).
+ */
+export const PREPARE_MAX_MS = 5 * 60_000;
 const MB = 1024 * 1024;
 
 export type ImportAccountOption = { id: string; name: string; institutionSlug: string; institution: string; currency: string | null };
@@ -61,7 +67,27 @@ async function compress(file: File): Promise<Blob> {
   return new Response(stream).blob();
 }
 
-type CommitResult = { insertedCount: number; duplicateCount: number; conflictCount: number; evidence: { stored: number; duplicate: number; conflict: number }; transfersToReview: number };
+type CommitResult = {
+  insertedCount: number;
+  duplicateCount: number;
+  conflictCount: number;
+  evidence: { stored: number; duplicate: number; conflict: number };
+  transfersToReview: number;
+  /** The user's instruments still without a market listing at commit (`afterCommit.marketData`); 0 when market data is off or the count failed. */
+  instrumentsPending: number;
+};
+
+/** `afterCommit.marketData.instrumentsPending` of the commit's answer, when it is a count. */
+function pendingAtCommit(json: unknown): number {
+  const marketData = (json as { afterCommit?: { marketData?: { status?: unknown; instrumentsPending?: unknown } | null } } | null)?.afterCommit?.marketData;
+  const count = marketData?.instrumentsPending;
+  return marketData?.status === "ON_NEXT_VISIT" && typeof count === "number" && Number.isInteger(count) && count > 0 ? count : 0;
+}
+
+/** The sentence under the commit message while instruments are pending (docs/PLAN.md WP32 phase 1 "Form"). */
+export function leaveSentence(instrumentsPending: number): string {
+  return `Your rows are saved. You can leave this page: market prices for ${plural(instrumentsPending, "new instrument")} are found the next time you open Portfolytics, or now if you stay.`;
+}
 
 export function ImportForm({ accounts, institutions, baseCurrency }: { accounts: ImportAccountOption[]; institutions: ImportInstitutionOption[]; baseCurrency: string }) {
   const router = useRouter();
@@ -74,6 +100,8 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
   const [committed, setCommitted] = useState<CommitResult | null>(null);
   /** The committed batch whose instruments the post-import step summarises, once market data is prepared. */
   const [listingsBatch, setListingsBatch] = useState<string | null>(null);
+  /** The prepare loop ended with instruments still pending (its time bound, a rate limit, a failed call). */
+  const [leftPending, setLeftPending] = useState(false);
   const [file, setFile] = useState<File | null>(null);
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
@@ -140,9 +168,10 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
       }
       const evidence = { stored: json.evidence?.stored ?? 0, duplicate: json.evidence?.duplicate ?? 0, conflict: json.evidence?.conflict ?? 0 };
       const transfersToReview = typeof json.transfersToReview === "number" ? json.transfersToReview : 0;
-      setCommitted({ insertedCount: json.insertedCount, duplicateCount: json.duplicateCount, conflictCount: json.conflictCount, evidence, transfersToReview });
+      const instrumentsPending = pendingAtCommit(json);
+      setCommitted({ insertedCount: json.insertedCount, duplicateCount: json.duplicateCount, conflictCount: json.conflictCount, evidence, transfersToReview, instrumentsPending });
       setPreview(null);
-      await prepareMarketData();
+      setLeftPending(await prepareMarketData(instrumentsPending));
       setListingsBatch(batchId);
       router.refresh();
     } finally {
@@ -152,24 +181,33 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
 
   /**
    * Finds market listings and price history for the newly imported instruments in short calls,
-   * then rebuilds the valuation. The import already stands; valuation uses trade-price
-   * estimates for anything still without closes, so a failure here is not an error.
+   * then rebuilds the valuation, for at most `PREPARE_MAX_MS`. The import already stands;
+   * valuation uses trade-price estimates for anything still without closes, so a failure here is
+   * not an error: the next page the user opens prepares what is left. Answers whether instruments
+   * were still pending when it ended, by the last answer it read (else the commit's count).
    */
-  async function prepareMarketData() {
+  async function prepareMarketData(pendingBefore: number): Promise<boolean> {
     setPreparing("Preparing market data...");
+    const started = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PREPARE_MAX_MS);
+    let pending = pendingBefore;
     try {
-      for (let call = 0; call < MAX_PREPARE_CALLS; call++) {
-        const response = await fetch("/api/market-data/prepare", { method: "POST" });
+      while (Date.now() - started < PREPARE_MAX_MS) {
+        const response = await fetch("/api/market-data/prepare", { method: "POST", signal: controller.signal });
         if (!response.ok) break;
         const body = (await response.json()) as PrepareResponse;
+        pending = body.status === "DISABLED" ? 0 : body.instrumentsPending;
         if (body.status !== "WORKING") break;
         setPreparing(`Preparing market data: ${body.instrumentsPending} instruments to look up, ${body.listingsPending} price histories to fetch...`);
       }
     } catch {
-      // Leave it to the next import or Update now.
+      // A failed call, or the time bound reached during one: the next page the user opens goes on.
     } finally {
+      clearTimeout(timer);
       setPreparing(null);
     }
+    return pending > 0;
   }
 
   const selfCheckFailed = preview?.selfCheck?.passed === false;
@@ -317,8 +355,13 @@ export function ImportForm({ accounts, institutions, baseCurrency }: { accounts:
             : ""}
         </p>
       ) : null}
+      {committed && committed.instrumentsPending > 0 && !listingsBatch ? (
+        <p className="mt-2 text-sm text-ink" role="status" data-testid="import-leave-note">
+          {leaveSentence(committed.instrumentsPending)}
+        </p>
+      ) : null}
       {committed ? <TransferNotice count={committed.transfersToReview} className="mt-2" /> : null}
-      {committed && listingsBatch ? <PostImportListings key={listingsBatch} batchId={listingsBatch} className="mt-2" /> : null}
+      {committed && listingsBatch ? <PostImportListings key={listingsBatch} batchId={listingsBatch} leftPending={leftPending} className="mt-2" /> : null}
 
       {preview ? <PreviewPanel preview={preview} /> : null}
       {preview ? (
