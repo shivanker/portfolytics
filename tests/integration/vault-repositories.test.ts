@@ -8,6 +8,7 @@
  */
 import { AccountType, ImportRowDisposition, PrismaClient, RawPayloadKind, ReconciliationItemKind, ReconciliationStatus, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { Decimal } from "@/lib/decimal";
 import { parseTransactionsCsv } from "@/lib/import/csv";
 import { commitImportBatch, createImportPreview } from "@/lib/ledger/ingestion";
@@ -29,7 +30,7 @@ import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
-if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
+if (!isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) throw new Error("Refusing to run against a non-test database");
 
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 const EMAIL = "vault-round-trip@example.test";

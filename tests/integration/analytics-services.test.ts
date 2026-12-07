@@ -20,12 +20,13 @@
  */
 import { AccountType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { createRun, dayList, insertIssues, insertPortfolioDays, insertPositionDays, insertTransactions, type PositionValues } from "./helpers/analytics-seed";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
 const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
-if (databaseName !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
+if (!isTestDatabase(databaseName)) throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
 
 const session = vi.hoisted(() => ({ userId: "", vaults: new Map<string, unknown>() }));
 vi.mock("@/lib/security/auth", () => ({

@@ -18,11 +18,12 @@
  */
 import { cpus, loadavg } from "node:os";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { dayList, seedLatencyPortfolio } from "./helpers/analytics-seed";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
-if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
+if (!isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) throw new Error("Refusing to run against a non-test database");
 
 /** The emulated request scope: React's `cache` keeps a value per request. */
 const request = vi.hoisted(() => ({ scope: new Map<unknown, Map<string, unknown>>() }));

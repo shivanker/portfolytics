@@ -12,6 +12,7 @@
 import { gunzipSync } from "node:zlib";
 import { MarketLinkStatus, PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { eachDay } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { env } from "@/lib/env";
@@ -38,7 +39,7 @@ vi.mock("@/lib/security/auth", async (importOriginal) => ({
 }));
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+if (!testDatabaseUrl || !isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) {
   throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
 }
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });

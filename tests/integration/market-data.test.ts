@@ -1,6 +1,7 @@
 import { gunzipSync } from "node:zlib";
 import { MarketDataFetchOutcome, MarketLinkStatus, MarketSymbolStatus, PrismaClient, TransactionSource, TransactionType, UserRole } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { addDays, eachDay, fromDbDate, toDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D } from "@/lib/decimal";
@@ -39,7 +40,7 @@ if (!testDatabaseUrl) {
   throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
 }
 const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
-if (databaseName !== "portfolytics_test") {
+if (!isTestDatabase(databaseName)) {
   throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
 }
 

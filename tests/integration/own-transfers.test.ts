@@ -12,11 +12,12 @@
  */
 import { AccountType, PrismaClient, RawPayloadKind, TransactionSource, TransactionType, TransferDecisionKind } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
 const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
-if (databaseName !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
+if (!isTestDatabase(databaseName)) throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
 
 vi.mock("@/lib/prisma", async () => {
   const { PrismaClient: Client } = await import("@prisma/client");
@@ -111,7 +112,7 @@ const flows = (o: Awaited<ReturnType<typeof getOverview>>) => o.growth.flows.map
 beforeAll(async () => {
   await prisma.$connect();
   const [database] = await prisma.$queryRaw<Array<{ name: string }>>`SELECT current_database() AS name`;
-  if (database?.name !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
+  if (!isTestDatabase(database?.name)) throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
   setAnalyticsDeps({
     prisma,
     now: () => NOW,

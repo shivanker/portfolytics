@@ -9,6 +9,7 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { ImportBatchStatus, PrismaClient, RawPayloadKind, ReplayStatus, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { Decimal } from "@/lib/decimal";
 import { getFormat } from "@/lib/import/formats";
 import { readStatementSummary, STATEMENT_SUMMARY_VERSION, type StatementSummary } from "@/lib/import/statement-summary";
@@ -31,7 +32,7 @@ import { countTransactions, listLedger } from "@/lib/vault/repos/transactions";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+if (!testDatabaseUrl || !isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) {
   throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
 }
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
@@ -65,7 +66,14 @@ async function summaryOf(batchId: string): Promise<StatementSummary> {
   return readStatementSummary((await getImportBatch(prisma, vault, batchId))!.statement)!;
 }
 
-beforeAll(cleanUp);
+beforeAll(async () => {
+  await cleanUp();
+  // Two previews below expect an institution's slug, which is what an upload shows when the
+  // catalogue has no row for it. The migrations seed the catalogue and every file now starts
+  // from the migrated database, so this file empties the catalogue itself: the state it ran in
+  // when it shared a database with the suites that clear it.
+  await prisma.institution.deleteMany();
+});
 beforeEach(async () => {
   vault = await freshUser();
 });

@@ -15,6 +15,7 @@
  */
 import { PrismaClient, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { eachDay } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
 import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
@@ -33,7 +34,7 @@ import { createVaultUser } from "./helpers/vault-user";
 import { VAULT_MANIFEST } from "@/lib/vault/manifest";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+if (!testDatabaseUrl || !isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) {
   throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
 }
 

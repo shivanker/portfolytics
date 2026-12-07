@@ -5,6 +5,7 @@
  * production code path. Synthetic credentials only.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { NextResponse as NextResponseClass, type NextResponse } from "next/server";
 import { POST as debugRoute } from "@/app/api/auth/debug/route";
 import { POST as loginRoute } from "@/app/api/auth/login/route";
@@ -39,7 +40,7 @@ vi.mock("next/headers", () => ({
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
-if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
+if (!isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) throw new Error("Refusing to run against a non-test database");
 
 const DOMAIN = "@auth.example.test";
 const ORIGIN = "http://localhost";

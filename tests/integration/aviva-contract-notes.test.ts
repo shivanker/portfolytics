@@ -9,6 +9,7 @@
  */
 import { PrismaClient, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { avivaContractNoteProfileSchema, checkAvivaContractNotes, checkAvivaTransactionHistory, type AvivaTradeFile } from "@/lib/import/aviva-contract-note";
 import { AvivaTradesImportRefused, checkAvivaTradesAgainstLedger, commitAvivaTrades } from "@/lib/import/aviva-contract-note-load";
 import { avivaProfileSchema, checkAvivaStatements } from "@/lib/import/aviva-statement";
@@ -26,7 +27,7 @@ import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
-if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+if (!isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) {
   throw new Error("Refusing to run integration tests against a database not named portfolytics_test");
 }
 
@@ -114,7 +115,7 @@ async function resetDatabase() {
 beforeAll(async () => {
   await prisma.$connect();
   const [database] = await prisma.$queryRaw<Array<{ name: string }>>`SELECT current_database() AS name`;
-  if (database?.name !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
+  if (!isTestDatabase(database?.name)) throw new Error(`Refusing to run integration tests against database '${database?.name}'`);
 });
 
 beforeEach(resetDatabase);

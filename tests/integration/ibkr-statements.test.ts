@@ -6,6 +6,7 @@
  */
 import { PrismaClient, RawPayloadKind, TransactionSource } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { readStatementSummary } from "@/lib/import/statement-summary";
 import { previewStatementUpload } from "@/lib/import/statements";
 import { commitImportBatch, createImportPreview, rollbackImportBatch } from "@/lib/ledger/ingestion";
@@ -20,7 +21,7 @@ import { listLedger } from "@/lib/vault/repos/transactions";
 import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+if (!testDatabaseUrl || !isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) {
   throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
 }
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
