@@ -35,6 +35,14 @@ jobs:
       - run: npx next typegen
       - name: Refuse generated changes to tracked files
         run: git diff --exit-code
+      # tsc's own incremental state (`incremental` in tsconfig.json): it re-reads and hashes
+      # every file and checks again whatever a change can reach. Kept per commit, and started
+      # from the newest one for the same dependencies and compiler options.
+      - uses: actions/cache@v4
+        with:
+          path: tsconfig.tsbuildinfo
+          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-${{ github.sha }}
+          restore-keys: tsbuildinfo-${{ runner.os }}-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-
       - run: npm run typecheck
 
   lint:
@@ -97,8 +105,7 @@ jobs:
         run: |
           nohup docker run --rm --name postgres-test -p 127.0.0.1:5443:5432 \
             -e POSTGRES_DB=portfolytics_test -e POSTGRES_USER=portfolytics -e POSTGRES_PASSWORD=portfolytics \
-            --tmpfs /var/lib/postgresql/data \
-            postgres:16-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 \
+            postgres:16-alpine -c max_connections=300 \
             > "$RUNNER_TEMP/postgres.log" 2>&1 &
       - uses: actions/checkout@v4
       - uses: ./.github/actions/install
@@ -164,13 +171,11 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           pattern: evidence-*
           path: evidence
           merge-multiple: true
+      # The runner's own Node runs the script (it strips the types); no install is needed.
       - name: Every tracked test file ran exactly once
-        run: node scripts/ci/shard-evidence.ts verify evidence
+        run: node --version && node scripts/ci/shard-evidence.ts verify evidence

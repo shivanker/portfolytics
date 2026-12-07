@@ -4,7 +4,7 @@
  * give the same shards on every machine, which is what lets separate jobs each take one and
  * together run every file exactly once.
  *
- * The weights (`weights.json`, milliseconds of test time per file from a reference run) only
+ * The weights (`weights.json`, milliseconds per file, hooks included, from a CI run's log) only
  * balance the shards. A file with no weight gets `DEFAULT_WEIGHT_MS`; a stale weight costs
  * balance and nothing else.
  */
