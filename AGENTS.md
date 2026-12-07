@@ -115,9 +115,27 @@ Ledger:
   when the stored transfer's `legs` digest (`transferLegsDigest`: each leg's account, own
   ledger day, and exact settled cash) equals the rows' digest now; the snapshot's rounded money
   and applied days are never compared with the ledger.
-- Reconciliation compares each evidence set with the ledger replayed through the end of its own
-  UTC day, per domain; evidence without a usable date is compared with the present ledger, and
-  each item says which (`ledgerThrough`).
+- The ledger replays in one order: the row's instant, then its type's rank within a day (cash
+  in, purchases, sales, income and charges, cash out: `rankOf`), then its import identity in byte
+  order (`compareLedgerOrder`, `src/lib/ledger/day-order.ts`). `loadTransactions` returns rows in
+  it, so a date-only file listed newest first never replays a sale before the purchase it sells.
+  Changing the order changes figures: it needs a new `VALUATION_ENGINE_VERSION`.
+- Reconciliation compares each evidence set with the ledger by its kind, per domain
+  (`evidenceCutoff`, `src/lib/ledger/evidence-cutoff.ts`): a statement's own evidence is precise
+  and counts the rows at or before its as-of instant; a manual set or snapshot file is dated and
+  counts the rows through the end of its stated day, inclusive, in the zone of the offset it was
+  typed with (UTC when none was kept). The offset lives in the sealed
+  `BrokerSnapshotSet.statedOffset` column, never in the set's payload, so an older release still
+  reads every set. Evidence without a usable date, or dated after today in its own zone, is
+  compared with the present ledger, and each item says which (`ledgerThrough`).
+- Every writer of a user's private rows takes the user's row lock first (`lockUserForWrite` or
+  `withUserWriteLock`, `src/lib/security/move-lock.ts`) and is refused (409 `USER_MOVED`) once
+  `User.docMigratedAt` is set: a repository write runs under the lock, a writer's transaction
+  takes it as its first statement (`recordTransferDecisions`, READ COMMITTED, before its first
+  lock and write), and `withSerializableRetry` takes it in every attempt. A new write call or raw
+  query anywhere under `src/` or `scripts/` fails `src/lib/security/__tests__/write-sites.test.ts`
+  until it is classed there; a write of a private model must be guarded. A moved user may still
+  sign in and out, change keys (password, recovery, recovery code), and export.
 - A valuation build computes under the settings its fingerprint read
   (`readValuationFingerprint`) and stores those as its metadata. A build and a reconciliation
   run read everything they compare or fingerprint inside one `readLedgerSnapshot` call (a
@@ -274,6 +292,11 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   classifies a whole batch with one identity lookup per account and chunked inserts (see
   `docs/ARCHITECTURE.md` "Ingestion Flow").
 - `src/lib/ledger/stepper.ts`: the one ledger stepper; holdings and valuation both run on it.
+- `src/lib/ledger/day-order.ts`: the ledger's replay order (`rankOf`, `compareLedgerOrder`);
+  `evidence-cutoff.ts`: which ledger rows a piece of broker evidence is compared with
+  (`evidenceKind`, `evidenceCutoff`, `statedOffsetMinutes`). The mixed-day fixture
+  (`tests/golden/inputs/mixed-day/`, replayed by `tests/integration/mixed-day.test.ts`) pins both
+  the order and its tie of a split and an adjustment.
 - `src/lib/ledger/holdings.ts`: ledger-derived holdings and cash (`loadLedgerInputs` joins the
   decrypted ledger with account and instrument names).
 - `src/lib/ledger/accounts.ts`: the ledger account key, `resolveAccount` for imports, and
@@ -598,7 +621,7 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   request; `review-state.ts` (`reviewStateOf`: the first rule that holds; `TO_REVIEW` asks for
   attention only while held) and `evidence.ts` (`evidenceOf`: the check's sentence) are pure;
   `choose.ts` has `checkListing`, `chooseListing`, and `clearListingChoice` (one transaction under
-  `LISTING_CHOICE_TRANSACTION_LIMITS` that locks only the listing row, refuses a changed currency,
+  `LISTING_CHOICE_TRANSACTION_LIMITS` that takes the user's row lock, then locks only the listing row, refuses a changed currency,
   stores fetched closes, lowers the listing's `ListingNeed` with `lowerListingNeed`
   (`src/lib/market-data/listing-needs.ts`), and writes the choice against its revision); its
   `evaluateForUser` is the user's currency rule for check, choose, and lookup: a chart that states
@@ -725,6 +748,12 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   Instrument prices page, when the page-open refresh counts pending instruments). `api/market-data/refresh` is the page-open
   price refresh. `src/components/analytics/` holds the shell, shared primitives, and
   per-page components.
+- `src/lib/security/move-lock.ts`: the write freeze of a user who has moved to the new version
+  (`lockUserForWrite`, `withUserWriteLock`, `UserMoved`, `refuseMovedWrite`; docs/ARCHITECTURE.md
+  "The Move Marker And The Write Freeze"). Every route that writes calls `refuseMovedWrite` on its
+  context or identity right after the session check (sign-in, the sign-outs, the key changes, and
+  sign-up excepted); the root layout shows a moved user `src/components/MovedPage.tsx` in place of
+  every page (`currentMove()` in `auth.ts`); the export labels their records (`movedAt`, `note`).
 - `src/lib/security/`: sign-up, sign-in, and sessions. `ceremony.ts` is the key ceremony,
   `accounts.ts` the account operations (including the recovery-code reissue),
   `session-store.ts` the `Session` rows (the data key wrapped under the cookie's session key,
