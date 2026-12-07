@@ -99,7 +99,7 @@ an unlocked script, never by an operator alone.
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
-| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built 2026-12-07 (reader, data and valuation, interface), merged; a review's eight findings are being fixed; not deployed |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built and merged 2026-12-07, reviewed twice with the findings fixed; not checked in a browser; not deployed |
 | WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 built 2026-12-07, not deployed; phase 2 waits for a measurement |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
@@ -3804,6 +3804,56 @@ hours (a separate model with the preview tools): the strip's live, delayed, afte
 live-rates-only texts, a refresh that rebuilds, a refresh inside the minute ("Prices are up to
 date"), and the close and daily rate replacing the live values the next day. A separate model
 reviews the merged result before deploy.
+
+### After review (2026-12-07)
+
+Packages 1 and 2 were merged and a separate model read them together, twice. Both readings were of
+the code only; nothing was run against the live provider or in a browser.
+
+**The lead's rulings on the contract between the packages.** The refresh answer keeps
+`instrumentsPending`. A live rate mark's `rate` is the base currency per 1 unit of the currency
+(about 0.79 for USD with a GBP base), as the valuation uses it. Marks carry no time zone: the query
+DTO's `timeZone` names the zone the displayed build's marks were formatted in, and the strip names
+that zone, not the user's current setting.
+
+**First reading: eight findings, all fixed.**
+
+- The fingerprint's listings digest names where each listing's currency came from, so a fetch that
+  only restates an admin's currency (which makes a set-aside quote usable) makes the build stale.
+  Every build stored before this reads as stale once.
+- A benchmark applies the live rates its build sealed as they are (`createFxResolver`'s `sealed`);
+  it no longer decides them again against daily rates stored since.
+- A followed build that ends stale is not the refresh's rebuild (`updateStep`'s `stale`): one
+  unforced request follows, a second `BUSY` is followed once, and that build is final.
+- A refresh answer's `valuationStale` and changed counts decide the rebuild and the page refresh
+  whatever its status, so a refresh the provider refused part-way rebuilds what it stored.
+- Requests are laid out around what can be claimed (`layoutRequests`); pairs with no row fill the
+  spare places and never make a request of their own.
+- A provider time that is not a usable instant drops its own entry (`providerInstant`, `BAD_TIME`).
+- `BenchmarkCoverage.live` is the benchmark's own mark, from what its valuation-date point used;
+  charts ring and label each series by its own mark.
+- The strip names the build's zone (above).
+
+**Second reading: five narrower findings, all fixed.**
+
+- An owed rebuild stays in page memory until it has finished and is handed back when its page or
+  control goes first (`holdOwedRebuild`, `handBackOwedRebuild`), so the page navigated to runs it in
+  spite of the update throttle.
+- A refresh that ends with no answer after it may have reached the server's work (a 5xx, an
+  unreadable body, a failure in transit) owes an unforced rebuild; the page is refreshed only when
+  that rebuild changed what it shows. A status below 500 owes nothing.
+- A provider number its `numeric(24,10)` column cannot hold is its own entry's malformed value
+  (`src/lib/market-data/numeric.ts`), for closes, split parts, and daily rates as well as quotes.
+- Row-less pairs that do not all fit take the spare places in turn from one refresh to the next.
+- The benchmark's mark names the currency its point was converted from, carried in the series
+  result, with no second read of the listing.
+
+**Left as they are.** The fixes to the second reading were read by the lead, not by the separate
+model. The route's error answer does not say whether the valuation is stale (the client's rule
+covers it). An owed rebuild handed back by a component that goes while its page stays waits for the
+next page that runs the flow. A close of 1e14 or more that a later reverse split would bring into
+range is dropped. A session end far in the future but still a valid date is accepted. The tests of
+two tabs mock the server's answers; none holds the lease ordering against Postgres.
 
 ### Known limits
 
