@@ -1,7 +1,7 @@
 /**
- * WP31 step 0: the reader of everything a WP31 build can store (summary format 4 with its live
- * quotes and rates, `MARKET_LIVE` position-days), shipped before any writer, and the proof that
- * the writer still writes format 3.
+ * WP31: the reader of everything a WP31 build stores (summary format 4 with its live quotes and
+ * rates, `MARKET_LIVE` position-days), shipped in step 0 before the writer, and the writer itself:
+ * format 4, with each live list only when it has entries.
  */
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
@@ -58,7 +58,7 @@ const rates: LiveFxUse[] = [
 
 type SummaryJson = Record<string, unknown> & { format: number; stats: Record<string, unknown> };
 
-/** The summary as a WP31 writer would store it, made by editing what today's writer stores. */
+/** A stored summary, made by editing what the writer stores for `result()` (no live lists). */
 function rewrite(edit: (value: SummaryJson) => void): Buffer {
   const value = JSON.parse(inflateRawSync(encodeValuationSnapshot(result()).summary).toString("utf8")) as SummaryJson;
   edit(value);
@@ -73,16 +73,28 @@ function format4(value: SummaryJson) {
 }
 
 describe("snapshot summary format 4 (WP31 reader)", () => {
-  it("still writes format 3, with no live lists", () => {
-    expect(SNAPSHOT_FORMAT).toBe(3);
+  it("writes format 4, leaving out a live list with no entries", () => {
+    expect(SNAPSHOT_FORMAT).toBe(4);
     const stored = JSON.parse(inflateRawSync(encodeValuationSnapshot(result()).summary).toString("utf8")) as Record<string, unknown>;
-    expect(stored.format).toBe(3);
+    expect(stored.format).toBe(4);
     expect(stored).not.toHaveProperty("liveQuotes");
     expect(stored).not.toHaveProperty("liveFx");
-    // A build today has no live data to read.
     const decoded = decodeSummary(encodeValuationSnapshot(result()).summary);
     expect(decoded.liveQuotes).toEqual([]);
     expect(decoded.liveFx).toEqual([]);
+    const empty = JSON.parse(inflateRawSync(encodeValuationSnapshot({ ...result(), liveQuotes: [], liveFx: [] }).summary).toString("utf8")) as Record<string, unknown>;
+    expect(empty).not.toHaveProperty("liveQuotes");
+    expect(empty).not.toHaveProperty("liveFx");
+  });
+
+  it("writes a build's live quotes and rates, and reads them back", () => {
+    const encoded = encodeValuationSnapshot({ ...result(), liveQuotes: quotes, liveFx: rates });
+    const stored = JSON.parse(inflateRawSync(encoded.summary).toString("utf8")) as Record<string, unknown>;
+    expect(stored.liveQuotes).toEqual(quotes);
+    expect(stored.liveFx).toEqual(rates);
+    const decoded = decodeSummary(encoded.summary);
+    expect(decoded.liveQuotes).toEqual(quotes);
+    expect(decoded.liveFx).toEqual(rates);
   });
 
   it("reads a format 4 summary's live quotes, live rates, and MARKET_LIVE count", () => {
@@ -101,8 +113,10 @@ describe("snapshot summary format 4 (WP31 reader)", () => {
   });
 
   it("refuses live lists in an earlier format and malformed entries", () => {
-    expect(() => decodeSummary(rewrite((value) => void (value.liveQuotes = quotes)))).toThrow(SnapshotFormatError);
-    expect(() => decodeSummary(rewrite((value) => void (value.liveFx = rates)))).toThrow(SnapshotFormatError);
+    expect(() => decodeSummary(rewrite((value) => void ((value.format = 3), (value.liveQuotes = quotes))))).toThrow(SnapshotFormatError);
+    expect(() => decodeSummary(rewrite((value) => void ((value.format = 3), (value.liveFx = rates))))).toThrow(SnapshotFormatError);
+    // A format 3 summary without them, as every earlier build stored, still reads.
+    expect(decodeSummary(rewrite((value) => void (value.format = 3))).liveQuotes).toEqual([]);
     const bad: Array<(value: SummaryJson) => void> = [
       (value) => void (value.liveFx = [{ ...rates[0], currency: "GBp" }]),
       (value) => void (value.liveFx = [{ ...rates[0], perEuro: "1e3" }]),

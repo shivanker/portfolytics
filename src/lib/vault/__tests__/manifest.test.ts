@@ -151,8 +151,10 @@ describe("vault manifest", () => {
       "InstrumentMarketNeed",
       "ListingNeed",
       "ListingSuggestion",
+      "LiveFxRate",
       "MarketDataFetch",
       "MarketPrice",
+      "MarketQuote",
       "MarketSplit",
       "MarketSymbol"
     ]);

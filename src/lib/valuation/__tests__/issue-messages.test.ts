@@ -82,6 +82,24 @@ function scenarios(): ValuationIssueRow[] {
       valuationDate: "2024-04-02",
       links: new Map([[LDN.id, link("mkt-LDN", "GBX", "PRICE_CHECK_FAILED")]])
     }),
+    // Live data on the valuation date too far from the last close and daily rate (LIVE_DATA_SET_ASIDE, twice).
+    buildInputs({
+      transactions: [
+        tx({ date: "2024-04-01", type: "DEPOSIT", amount: "1000" }),
+        tx({ date: "2024-04-01", type: "BUY", instrument: XYZ, currency: "USD", quantity: "1", price: "100", amount: "-100", fxRate: "1.25" })
+      ],
+      valuationDate: "2024-04-02",
+      ...usd,
+      prices: new Map([["mkt-XYZ", closes({ "2024-04-01": "100" })]]),
+      fxRows: fxRows({ "2024-04-01": { GBP: "1", USD: "1.25" } }),
+      quotes: new Map([
+        [
+          "mkt-XYZ",
+          { marketSymbolId: "mkt-XYZ", price: D("200"), currencyRaw: "USD", quotedAt: new Date("2024-04-02T15:00:00Z"), sessionDate: "2024-04-02", sessionEnd: new Date("2024-04-02T20:00:00Z"), delayed: false }
+        ]
+      ]),
+      liveRates: new Map([["USD", { quote: "USD", rate: D("1.5"), quotedAt: new Date("2024-04-02T15:00:00Z"), sessionEnd: new Date("2024-04-02T23:00:00Z") }]])
+    }),
     // A listing this user's trades could not check (PRICE_NOT_CHECKED).
     buildInputs({
       transactions: [
@@ -100,11 +118,18 @@ function scenarios(): ValuationIssueRow[] {
 describe("valuation issue messages", () => {
   const issues = scenarios();
 
+  it("raises a set-aside live quote and a set-aside live rate, each once", () => {
+    const live = issues.filter((i) => i.kind === "LIVE_DATA_SET_ASIDE");
+    expect(live.map((i) => [i.instrumentId, i.detail.reason, i.detail.currency ?? null, i.severity])).toEqual([
+      [XYZ.id, "QUOTE_OUT_OF_BAND", null, "info"],
+      [null, "RATE_OUT_OF_BAND", "USD", "info"]
+    ]);
+  });
+
   it("covers every issue kind the engine raises", () => {
     const raised = new Set(issues.map((i) => i.kind));
     // SHADOW_CLAMPED belongs to the analytics benchmark comparison, not the engine.
-    // LIVE_DATA_SET_ASIDE is read since WP31's step 0; the engine raises it once WP31 writes live quotes.
-    const engineKinds = VALUATION_ISSUE_KINDS.filter((k: ValuationIssueKind) => k !== "SHADOW_CLAMPED" && k !== "LIVE_DATA_SET_ASIDE");
+    const engineKinds = VALUATION_ISSUE_KINDS.filter((k: ValuationIssueKind) => k !== "SHADOW_CLAMPED");
     expect([...raised].sort()).toEqual([...engineKinds].sort());
   });
 

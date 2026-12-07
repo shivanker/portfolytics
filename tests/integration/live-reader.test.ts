@@ -1,7 +1,9 @@
 /**
- * WP31 step 0 against Postgres: a build stored the way a WP31 build stores it (summary format 4
- * with live quotes and live rates, a position series ending in a `MARKET_LIVE` day) is read by
- * the services that ship before any writer: the trust strip, holdings, and allocation.
+ * WP31 against Postgres: a build stored the way a WP31 build stores it (summary format 4 with live
+ * quotes and live rates, a position series ending in a `MARKET_LIVE` day) is read by the services
+ * (step 0's readers), which name the live inputs behind the valuation date's figures (package 1):
+ * the trust strip, holdings, the holding's page, and allocation. The request clock is 16:00 UTC
+ * on 2026-12-07, before the quote's session ends at 21:00.
  *
  * One user, valuation date 2026-12-07, base GBP. Account "Live ISA" holds 1000 GBP, 100 USD, and
  * 5 LIVE (a USD share). Daily rates on 2026-12-04: 0.84 GBP and 1.05 USD per euro (USD→GBP 0.8).
@@ -23,7 +25,7 @@ vi.mock("@/lib/prisma", async () => {
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { getDiversification, getHoldings, getTrustSummary } from "@/lib/analytics/services";
+import { getDiversification, getHoldingDetail, getHoldings, getTrustSummary } from "@/lib/analytics/services";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { prisma } from "@/lib/prisma";
 import { readSnapshotState, openSnapshot } from "@/lib/valuation/snapshot-store";
@@ -39,11 +41,18 @@ const LIVE_FX = [
   { currency: "USD", perEuro: "1.1", quotedAt: "2026-12-07T15:41:59.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" }
 ];
 
+const REQUEST_TIME = new Date("2026-12-07T16:00:00Z");
+/** The quote as pages show it, and USD→GBP at the build's live legs: 0.825 / 1.1, at the older leg's time. */
+const QUOTE_MARK = { quotedAt: QUOTE.quotedAt, localDate: END, localTime: "15:42", sessionOpen: true, delayed: false };
+const USD_MARK = { currency: "USD", rate: "0.75", quotedAt: "2026-12-07T15:41:58.000Z", localTime: "15:41" };
+
 let vault: VaultContext;
 let ids: { account: string; live: string; run: string };
 
 async function resetDatabase() {
   await prisma.user.deleteMany();
+  await prisma.instrumentMarketLink.deleteMany();
+  await prisma.marketSymbol.deleteMany({ where: { symbol: "LIVE" } });
   await prisma.instrument.deleteMany();
   await prisma.institution.deleteMany();
   await prisma.fxRate.deleteMany();
@@ -55,6 +64,12 @@ async function seed() {
   const broker = await prisma.institution.create({ data: { slug: "live-broker", name: "Live Broker" } });
   const account = await seedAccount(prisma, vault, { institutionSlug: broker.slug, name: "Live ISA", accountType: AccountType.ISA, currency: "GBP", durableKey: `${vault.userId}:live` });
   const live = await prisma.instrument.create({ data: { name: "Livewire Corp", symbol: "LIVE", currency: "USD" } });
+  // Its shared listing, with closes to Friday 4 Dec (the holding page's price chart reads them).
+  const listing = await prisma.marketSymbol.create({ data: { provider: "yahoo", symbol: "LIVE", quoteCurrency: "USD", providerCurrencyRaw: "USD", exchangeTimezone: "America/New_York" } });
+  await prisma.marketPrice.createMany({
+    data: ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"].map((d) => ({ marketSymbolId: listing.id, date: new Date(`${d}T00:00:00Z`), close: "100", fetchedAt: new Date() }))
+  });
+  await prisma.instrumentMarketLink.create({ data: { instrumentId: live.id, marketSymbolId: listing.id, status: "RESOLVED", method: "manual", candidates: [], checkedAt: new Date() } });
   await prisma.fxRate.createMany({
     data: [
       { source: "frankfurter-ecb", base: "EUR", quote: "GBP", date: new Date("2026-12-04T00:00:00Z"), rate: "0.84", fetchedAt: new Date() },
@@ -126,7 +141,8 @@ beforeAll(async () => {
       const { snapshot } = await readSnapshotState(db, v);
       return { snapshot, currentHash: snapshot?.inputsHash ?? "", isCurrent: snapshot !== null, running: false, lastFailedAt: null };
     },
-    loadBaseCurrencySeries: async () => []
+    loadBaseCurrencySeries: async () => [],
+    now: () => REQUEST_TIME
   });
 });
 
@@ -136,7 +152,7 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-describe("a WP31 build read by the step-0 code", () => {
+describe("a WP31 build read by the services", () => {
   it("the stored summary is format 4 and its live lists read back", async () => {
     const view = await openSnapshot(prisma, vault, ids.run);
     expect(view.liveQuotes()).toEqual([{ instrumentId: ids.live, ...QUOTE }]);
@@ -144,7 +160,7 @@ describe("a WP31 build read by the step-0 code", () => {
     expect(view.summary().stats.positionDaysBySource.MARKET_LIVE).toBe(1);
   });
 
-  it("the trust strip counts the live-priced position as market-priced", async () => {
+  it("the trust strip counts the live-priced position as market-priced and names its live quote and rate", async () => {
     const trust = await getTrustSummary(vault, undefined, { asOf: END });
     expect(trust.valuation).toMatchObject({ state: "CURRENT", valuationDate: END });
     expect(trust.coverage).toMatchObject({
@@ -154,26 +170,56 @@ describe("a WP31 build read by the step-0 code", () => {
       estimatedValue: "0.00",
       marketShare: 1,
       estimated: [],
-      complete: true,
-      live: null
+      complete: true
     });
     expect(trust.coverage.bySource).toMatchObject({ MARKET: "0.00", MARKET_LIVE: "390.00" });
+    expect(trust.coverage.live).toEqual({
+      quote: QUOTE_MARK,
+      rates: [USD_MARK],
+      positions: [{ instrumentId: ids.live, accountId: ids.account, name: "Livewire Corp", symbol: "LIVE", priceSource: "MARKET_LIVE", priceDate: END, value: "390.00", liveQuote: QUOTE_MARK, liveRate: USD_MARK }]
+    });
+    // Another date's coverage names nothing live.
+    expect((await getTrustSummary(vault, undefined, { asOf: "2026-12-04" })).coverage.live).toBeNull();
+  });
+
+  it("after the session's end the quote reads as closed", async () => {
+    setAnalyticsDeps({ now: () => new Date("2026-12-07T21:00:00Z") });
+    try {
+      const trust = await getTrustSummary(vault, undefined, { asOf: END });
+      expect(trust.coverage.live?.quote).toEqual({ ...QUOTE_MARK, sessionOpen: false });
+    } finally {
+      setAnalyticsDeps({ now: () => REQUEST_TIME });
+    }
   });
 
   it("holdings read the MARKET_LIVE day, and cash converts at the build's live rate on the valuation date", async () => {
     const holdings = await getHoldings(vault, {});
     expect(holdings.errors).toEqual([]);
-    expect(holdings.query.live).toBeNull();
+    // The scope's live mark: the quote, and the live rate its USD share and USD cash were converted at.
+    expect(holdings.query.live).toEqual({ quote: QUOTE_MARK, rates: [USD_MARK] });
     expect(holdings.rows).toHaveLength(1);
-    expect(holdings.rows[0]).toMatchObject({ instrumentId: ids.live, priceSource: "MARKET_LIVE", price: "104", priceDate: END, value: "390.00", liveQuote: null, liveRate: null });
+    expect(holdings.rows[0]).toMatchObject({ instrumentId: ids.live, priceSource: "MARKET_LIVE", price: "104", priceDate: END, value: "390.00", liveQuote: QUOTE_MARK, liveRate: USD_MARK });
     expect(holdings.rows[0].irr.estimated).toBe(false);
     expect(holdings.summary.cash.find((c) => c.currency === "USD")).toMatchObject({ balance: "100.00", value: "75.00", fxMissing: false });
 
     // A day before the valuation date converts at the daily rate.
     const earlier = await getHoldings(vault, { period: "CUSTOM", from: FROM, to: "2026-12-04" });
     expect(earlier.errors).toEqual([]);
-    expect(earlier.rows[0]).toMatchObject({ priceSource: "MARKET", value: "400.00" });
+    expect(earlier.rows[0]).toMatchObject({ priceSource: "MARKET", value: "400.00", liveQuote: null, liveRate: null });
+    // The query's mark is the valuation date's, whatever period the page shows.
+    expect(earlier.query.live).toEqual({ quote: QUOTE_MARK, rates: [USD_MARK] });
     expect(earlier.summary.cash.find((c) => c.currency === "USD")).toMatchObject({ value: "80.00" });
+  });
+
+  it("the holding's page names its own live quote and rate", async () => {
+    const detail = await getHoldingDetail(vault, { instrumentId: ids.live });
+    expect(detail?.summary.lastPrice).toEqual({ price: "104", currency: "USD", date: END, source: "MARKET_LIVE", liveQuote: QUOTE_MARK, liveRate: USD_MARK });
+    expect(detail?.query.live).toEqual({ quote: QUOTE_MARK, rates: [USD_MARK] });
+    // The price chart: the listing's closes, then the live point on the valuation date.
+    expect(detail?.priceSeries.slice(-2)).toEqual([
+      { date: "2026-12-04", price: 100, source: "MARKET", splitFactor: 1 },
+      { date: END, price: 104, source: "MARKET_LIVE", splitFactor: 1 }
+    ]);
   });
 
   it("allocation reads the build and does not flag the live-priced holding as estimated", async () => {

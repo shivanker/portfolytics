@@ -40,7 +40,7 @@ if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !==
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 
 /** Shared reference data: the only models the cron may touch. */
-const SHARED_MODELS = new Set(["Institution", "Instrument", "InstrumentAlias", "MarketSymbol", "MarketPrice", "MarketSplit", "FxRate", "FxCurrencyNeed", "InstrumentMarketLink", "InstrumentMarketNeed", "Benchmark", "MarketDataFetch"]);
+const SHARED_MODELS = new Set(["Institution", "Instrument", "InstrumentAlias", "MarketSymbol", "MarketPrice", "MarketSplit", "FxRate", "FxCurrencyNeed", "InstrumentMarketLink", "InstrumentMarketNeed", "Benchmark", "MarketDataFetch", "MarketQuote", "LiveFxRate"]);
 /** Every other table, from the vault manifest: a user's rows or a user's preferences. */
 const PRIVATE_TABLES = Object.keys(VAULT_MANIFEST).filter((model) => !SHARED_MODELS.has(model));
 
@@ -281,8 +281,9 @@ describe("the page-open top-up", () => {
       );
     }) as typeof fetch;
     const now = new Date("2024-03-07T12:00:00Z");
-    // The benchmarks (backfilled by the cron test above) were fetched by the cron this morning: inside the gap.
-    await prisma.marketSymbol.updateMany({ where: { id: { not: listing.id } }, data: { lastFetchedAt: new Date("2024-03-07T11:30:00Z") } });
+    // The benchmarks (backfilled by the cron test above) were fetched two minutes ago: inside the
+    // page-open trigger's five-minute gap (WP31).
+    await prisma.marketSymbol.updateMany({ where: { id: { not: listing.id } }, data: { lastFetchedAt: new Date("2024-03-07T11:58:00Z") } });
     const yahoo = createYahooProvider({ baseUrl: BASE, userAgent: "synthetic-agent/1.0", fetchImpl, limiter: new RateLimiter(0), policy: { timeoutMs: 1_000, retryDelaysMs: [], rateLimitDelaysMs: [], jitterMs: 0 }, now: () => now });
     const providers: MarketDataProviders = { ...fakeProviders(), prices: yahoo };
 
@@ -301,13 +302,14 @@ describe("the page-open top-up", () => {
       for (const table of PRIVATE_TABLES) expect(statement.includes(`"${table}"`), `${table} in ${statement.slice(0, 80)}`).toBe(false);
     }
 
-    // The outbound request: the listings' tickers and fixed flags, fixed headers, no body.
+    // The outbound request: the listings' tickers, the euro pairs of the currencies every user's
+    // ledger needs (shared, never only this user's; WP31), fixed flags, fixed headers, no body.
     expect(sent).toHaveLength(1);
     const url = new URL(sent[0].url);
     expect(`${url.origin}${url.pathname}`).toBe(`${BASE}/v7/finance/spark`);
     const benchmarks = SEEDED_BENCHMARKS.map((b) => b.symbol);
     const symbols = url.searchParams.get("symbols")!.split(",");
-    expect(symbols).toEqual(["SYNP"]);
+    expect(symbols).toEqual(["EURGBP=X", "EURUSD=X", "SYNP"]);
     expect(run.report.skipped).toBe(benchmarks.length);
     expect([...url.searchParams.keys()]).toEqual(["symbols", "range", "interval"]);
     expect([url.searchParams.get("range"), url.searchParams.get("interval")]).toEqual(["5d", "1d"]);

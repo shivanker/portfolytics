@@ -7,7 +7,9 @@ import { describe, expect, it } from "vitest";
 import type { LocalDate } from "@/lib/analytics/types";
 import { D, type Decimal } from "@/lib/decimal";
 import type { RecentSessions } from "@/lib/market-data/providers/types";
-import { decideTopUp, noSessionSince, SUSPECT_MOVE_RATIO, type TopUpListing } from "@/lib/market-data/top-up";
+import { LIVE_FX_DROPS } from "@/lib/market-data/live-fx";
+import { QUOTE_DROPS } from "@/lib/market-data/quotes";
+import { decideTopUp, noSessionSince, refreshStatus, SUSPECT_MOVE_RATIO, type TopUpListing, type TopUpReport } from "@/lib/market-data/top-up";
 
 const LISTING: TopUpListing = { historyTo: "2026-12-02", providerCurrencyRaw: "USD", exchangeTimezone: "America/New_York" };
 const STORED: ReadonlyMap<LocalDate, Decimal> = new Map([
@@ -163,5 +165,56 @@ describe("noSessionSince", () => {
     expect(noSessionSince(crypto("2026-12-04"), new Date("2026-12-05T12:00:00Z"))).toBe(false);
     expect(noSessionSince(crypto("2026-12-05"), new Date("2026-12-05T12:00:00Z"))).toBe(true);
     expect(noSessionSince({ ...crypto("2026-12-04"), instrumentType: "EQUITY" }, new Date("2026-12-05T12:00:00Z"))).toBe(true);
+  });
+});
+
+describe("refreshStatus (WP31)", () => {
+  const zeros = <K extends string>(kinds: readonly K[]) => Object.fromEntries(kinds.map((k) => [k, 0])) as Record<K, number>;
+  const report = (over: Partial<TopUpReport> = {}): TopUpReport => ({
+    listings: 2,
+    skipped: 0,
+    claimed: 2,
+    requests: 1,
+    appended: 0,
+    rowsWritten: 0,
+    current: 2,
+    fallbacks: [],
+    fallbackRun: null,
+    fx: null,
+    rateLimited: false,
+    budgetExhausted: false,
+    changedMarketSymbolIds: [],
+    quotes: [{ fetchId: "fetch-1", fetchedAt: new Date("2026-12-07T15:42:30Z"), quotes: new Map() }],
+    fallbacksDeferred: 0,
+    quotesStored: 2,
+    quotesChanged: 0,
+    quoteDrops: zeros(QUOTE_DROPS),
+    pairs: 1,
+    pairsClaimed: 1,
+    ratesStored: 1,
+    ratesChanged: 0,
+    rateDrops: zeros(LIVE_FX_DROPS),
+    ...over
+  });
+
+  it("is DISABLED without market data, and RATE_LIMITED on the provider's refusal whatever else happened", () => {
+    expect(refreshStatus(null)).toBe("DISABLED");
+    expect(refreshStatus(report({ rateLimited: true, quotesChanged: 3 }))).toBe("RATE_LIMITED");
+  });
+
+  it("is UPDATED when a close, a quote, a live rate, or a daily rate moved", () => {
+    expect(refreshStatus(report({ changedMarketSymbolIds: ["mkt-1"] }))).toBe("UPDATED");
+    expect(refreshStatus(report({ quotesChanged: 1 }))).toBe("UPDATED");
+    expect(refreshStatus(report({ ratesChanged: 1 }))).toBe("UPDATED");
+    expect(refreshStatus(report({ fx: { rowsWritten: 3 } as TopUpReport["fx"] }))).toBe("UPDATED");
+  });
+
+  it("is NOTHING_NEW when answers came and nothing moved, or nothing was due (a press inside the gap)", () => {
+    expect(refreshStatus(report())).toBe("NOTHING_NEW");
+    expect(refreshStatus(report({ claimed: 0, requests: 0, quotes: [], pairsClaimed: 0, skipped: 2 }))).toBe("NOTHING_NEW");
+  });
+
+  it("is FAILED when requests were made and nothing answered", () => {
+    expect(refreshStatus(report({ quotes: [], quotesStored: 0, ratesStored: 0 }))).toBe("FAILED");
   });
 });

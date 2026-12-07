@@ -181,3 +181,52 @@ describe("the recent-sessions request", () => {
     expect(await yahoo.fetchRecentSessions!(["SYNA"])).toMatchObject({ kind: "error", retryable: true, rateLimited: false });
   });
 });
+
+describe("euro pairs in the recent-sessions request (WP31)", () => {
+  /** A pair's trading day in London, as the provider described it on 2026-12-06. */
+  const DAY = { start: "2026-12-07T00:00:00Z", end: "2026-12-07T23:59:00Z" };
+  const pair = (symbol: string, currency: string | null, price: number): Record<string, unknown> => {
+    const entry = sparkEntry({ symbol, currency, timeZone: "Europe/London", days: ["2026-12-04", "2026-12-07"], closes: [price, price], session: DAY, price, priceTime: "2026-12-07T15:41:59Z", priceHint: 4, openUtc: "00:00:00" });
+    // The provider's own meta symbol for a pair can differ from the requested one.
+    const meta = (entry.response as Array<{ meta: Record<string, unknown> }>)[0].meta;
+    meta.symbol = symbol.replace(/^EUR/, "");
+    meta.instrumentType = "CURRENCY";
+    return entry;
+  };
+
+  it("asks for pairs beside tickers, encoded, and sends nothing for a pair-like symbol of another shape", async () => {
+    const { yahoo, calls } = provider([{ status: 200, body: JSON.stringify({ spark: { result: [sparkEntry(SYNA), pair("EURUSD=X", "USD", 1.0563)], error: null } }) }]);
+    await yahoo.fetchRecentSessions!(["SYNA", "EURUSD=X"]);
+    expect(calls[0].url).toBe("https://prices.example.invalid/v7/finance/spark?symbols=SYNA,EURUSD%3DX&range=5d&interval=1d");
+    for (const bad of [["USD=X"], ["EURUSDX=X"], ["EURusd=X"], ["GBPUSD=X"]]) {
+      expect(await yahoo.fetchRecentSessions!(bad)).toMatchObject({ kind: "error", retryable: false });
+    }
+    expect(calls).toHaveLength(1);
+  });
+
+  it("keys each pair by the result's own symbol, not its meta symbol, with the live rate as its quote", async () => {
+    const { yahoo } = provider([{ status: 200, body: JSON.stringify({ spark: { result: [pair("EURUSD=X", "USD", 1.0563), pair("EURGBX=X", null, 84.12)], error: null } }) }], new Date("2026-12-07T15:42:30Z"));
+    const result = await yahoo.fetchRecentSessions!(["EURUSD=X", "EURGBX=X", "EURCHF=X"]);
+    if (result.kind !== "ok") throw new Error("expected an answer");
+    // An unknown symbol is left out of the answer silently.
+    expect(result.missing).toEqual(["EURCHF=X"]);
+    expect(result.listings.get("EURUSD=X")?.quote).toEqual({
+      price: "1.0563",
+      priceHint: 4,
+      currencyRaw: "USD",
+      quotedAt: new Date("2026-12-07T15:41:59Z"),
+      sessionEnd: new Date(DAY.end),
+      exchangeTimezone: "Europe/London"
+    });
+    // A pence pair states no currency; the live-rate rules drop it (`WRONG_CURRENCY`).
+    expect(result.listings.get("EURGBX=X")?.quote?.currencyRaw).toBeNull();
+  });
+
+  it("still refuses a ticker's entry whose meta symbol names another listing", async () => {
+    const other = sparkEntry({ ...SYNA, symbol: "SYNA" });
+    (other.response as Array<{ meta: Record<string, unknown> }>)[0].meta.symbol = "SYNZ";
+    const { yahoo } = provider([{ status: 200, body: JSON.stringify({ spark: { result: [other], error: null } }) }]);
+    const result = await yahoo.fetchRecentSessions!(["SYNA"]);
+    expect(result).toMatchObject({ kind: "ok", missing: ["SYNA"] });
+  });
+});

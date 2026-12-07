@@ -320,8 +320,32 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
   const host = new URL(url).hostname;
   if (host.startsWith("yahoo")) {
     const parsed = new URL(url);
-    // The recent-sessions request (WP30): the provider's answer when it knows none of the symbols.
-    if (parsed.pathname === "/v7/finance/spark") return new Response(JSON.stringify({ spark: { result: null, error: { code: "Not Found", description: "No data found for spark symbols" } } }), { status: 404 });
+    // The recent-sessions request (WP30): the provider's answer when it knows none of the symbols;
+    // with euro pairs in it (WP31), malformed pairs the live-rate rules drop (another currency, no day's end).
+    if (parsed.pathname === "/v7/finance/spark") {
+      const pairs = (parsed.searchParams.get("symbols") ?? "").split(",").filter((symbol) => /^EUR[A-Z]{3}=X$/.test(symbol));
+      if (pairs.length === 0) return new Response(JSON.stringify({ spark: { result: null, error: { code: "Not Found", description: "No data found for spark symbols" } } }), { status: 404 });
+      const now = Math.floor(Date.now() / 1_000);
+      const result = pairs.map((symbol, i) => ({
+        symbol,
+        response: [
+          {
+            meta: {
+              currency: i % 2 === 0 ? "EUR" : symbol.slice(3, 6),
+              symbol: symbol.slice(3),
+              exchangeTimezoneName: "Europe/London",
+              instrumentType: "CURRENCY",
+              priceHint: 4,
+              regularMarketPrice: 1.2345,
+              regularMarketTime: now
+            },
+            timestamp: [now - 3_600],
+            indicators: { quote: [{ close: [1.2345] }] }
+          }
+        ]
+      }));
+      return new Response(JSON.stringify({ spark: { result, error: null } }), { status: 200 });
+    }
     if (decodeURIComponent(parsed.pathname.split("/").pop() ?? "") === SUGGESTED_SYMBOL) return suggestedChart(parsed);
     return new Response(JSON.stringify({ chart: { result: null, error: { code: "Not Found", description: "No data found, symbol may be delisted" } } }), { status: 404 });
   }
@@ -603,6 +627,12 @@ async function run() {
   expect((await route("api/imports/[id]/commit/route.ts", "POST", { params: { id: batchId } })).status).toBe(200);
   expect((await route("api/market-data/prepare/route.ts", "POST")).status).toBe(200);
   expect((await route("api/market-data/refresh/route.ts", "POST")).status).toBe(200);
+  // WP31: both triggers, and bodies the route refuses.
+  expect((await route("api/market-data/refresh/route.ts", "POST", { json: { trigger: "manual" } })).status).toBe(200);
+  expect((await route("api/market-data/refresh/route.ts", "POST", { json: { trigger: "open" } })).status).toBe(200);
+  outcomes["refresh with a malformed body"] = (await route("api/market-data/refresh/route.ts", "POST", { text: `{"trigger": "${CANARY.malformed}"` })).status;
+  outcomes["refresh with an unknown trigger"] = (await route("api/market-data/refresh/route.ts", "POST", { json: { trigger: CANARY.malformed } })).status;
+  expect(outcomes).toMatchObject({ "refresh with a malformed body": 400, "refresh with an unknown trigger": 400 });
 
   const instrument = await db.instrument.findFirstOrThrow({ where: { isin: ISIN } });
   const account = await db.account.findFirstOrThrow({ where: { userId }, select: { id: true } });
