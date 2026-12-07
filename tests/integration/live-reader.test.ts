@@ -26,7 +26,9 @@ vi.mock("@/lib/prisma", async () => {
 });
 
 import { getDiversification, getHoldingDetail, getHoldings, getTrustSummary } from "@/lib/analytics/services";
+import { loadBenchmarkCloses } from "@/lib/analytics/services/benchmark";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
+import { resolveAnalyticsContext } from "@/lib/analytics/services/query";
 import { prisma } from "@/lib/prisma";
 import { readSnapshotState, openSnapshot } from "@/lib/valuation/snapshot-store";
 import type { VaultContext } from "@/lib/vault/context";
@@ -52,6 +54,7 @@ let ids: { account: string; live: string; run: string };
 async function resetDatabase() {
   await prisma.user.deleteMany();
   await prisma.instrumentMarketLink.deleteMany();
+  await prisma.benchmark.deleteMany({ where: { code: "LIVE_BENCH" } });
   await prisma.marketSymbol.deleteMany({ where: { symbol: "LIVE" } });
   await prisma.instrument.deleteMany();
   await prisma.institution.deleteMany();
@@ -209,6 +212,26 @@ describe("a WP31 build read by the services", () => {
     // The query's mark is the valuation date's, whatever period the page shows.
     expect(earlier.query.live).toEqual({ quote: QUOTE_MARK, rates: [USD_MARK] });
     expect(earlier.summary.cash.find((c) => c.currency === "USD")).toMatchObject({ value: "80.00" });
+  });
+
+  it("a benchmark converts at the build's live rates, and takes no quote traded after the build was stored", async () => {
+    const listing = await prisma.marketSymbol.findFirstOrThrow({ where: { symbol: "LIVE" } });
+    await prisma.benchmark.create({ data: { id: "bench-live", code: "LIVE_BENCH", name: "Live benchmark", marketSymbolId: listing.id } });
+    const calls: unknown[] = [];
+    setAnalyticsDeps({
+      loadBaseCurrencySeries: async (_db, _id, _base, _from, _to, opts) => {
+        calls.push(opts);
+        return [];
+      }
+    });
+    try {
+      const ctx = await resolveAnalyticsContext(vault, { benchmark: "LIVE_BENCH" });
+      await loadBenchmarkCloses(ctx);
+      const { snapshot } = await readSnapshotState(prisma, vault);
+      expect(calls).toEqual([{ live: { valuationDate: END, timeZone: "Europe/London", rates: LIVE_FX, builtAt: snapshot!.builtAt } }]);
+    } finally {
+      setAnalyticsDeps({ loadBaseCurrencySeries: async () => [] });
+    }
   });
 
   it("the holding's page names its own live quote and rate", async () => {

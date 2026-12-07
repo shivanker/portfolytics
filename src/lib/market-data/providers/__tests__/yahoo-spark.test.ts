@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { RateLimiter, type HttpPolicy } from "@/lib/market-data/http";
 import { createYahooProvider, parseYahooSpark, SPARK_MAX_BODY_BYTES, SPARK_MAX_SYMBOLS, yahooSparkUrl } from "@/lib/market-data/providers/yahoo";
+import { quoteRow } from "@/lib/market-data/quotes";
 import { decideTopUp } from "@/lib/market-data/top-up";
 import { D } from "@/lib/decimal";
 import { fakeFetch, rawExchange, sparkBody, sparkEntry, virtualClock, type SparkListing } from "../../__tests__/fixture-helpers";
@@ -63,6 +64,7 @@ describe("the recent-sessions request", () => {
       priceHint: 2,
       currencyRaw: "USD",
       quotedAt: new Date("2026-12-04T21:00:01Z"),
+      sessionStart: new Date(SESSION.start),
       sessionEnd: new Date(SESSION.end),
       exchangeTimezone: "America/New_York"
     });
@@ -72,7 +74,7 @@ describe("the recent-sessions request", () => {
     // A session from 23:00 on 3 December to 01:00 on 4 December (London, UTC in December): its
     // bar is dated 3 December, the day before its end's date.
     const days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"];
-    const night: SparkListing = { symbol: "SYNN.L", timeZone: "Europe/London", days, closes: [20, 20.5, 21, 21.5], openUtc: "23:00:00", session: { start: "2026-12-03T23:00:00Z", end: "2026-12-04T01:00:00Z" } };
+    const night: SparkListing = { symbol: "SYNN.L", timeZone: "Europe/London", days, closes: [20, 20.5, 21, 21.5], openUtc: "23:00:00", session: { start: "2026-12-03T23:00:00Z", end: "2026-12-04T01:00:00Z" }, price: 21.5, priceTime: "2026-12-04T00:29:00Z" };
     const stored = new Map(days.slice(0, 3).map((day, i) => [day, D([20, 20.5, 21][i])]));
     const listing = { historyTo: "2026-12-02", providerCurrencyRaw: "USD", exchangeTimezone: "Europe/London" };
     const read = async (entry: SparkListing, now: string) => {
@@ -93,6 +95,10 @@ describe("the recent-sessions request", () => {
     const open = await read(night, "2026-12-04T00:30:00Z");
     expect([open.sparkLast, open.chartLast, open.sessions.openSession]).toEqual(["2026-12-02", "2026-12-02", "2026-12-03"]);
     expect(decideTopUp(listing, stored, open.sessions)).toEqual({ kind: "current" });
+    // Its live quote is for the session the parser holds back, named by the same date (WP31), so
+    // once the 3 December close is stored the quote is not newer than it.
+    const quote = quoteRow({ marketSymbolId: "mkt-n", quote: open.sessions.quote!, fetchedAt: new Date("2026-12-04T00:30:00Z"), fetchId: null }, null);
+    expect(quote).toMatchObject({ row: { sessionDate: open.sessions.openSession } });
     // Twenty minutes after its end it is finished, and appended.
     const settled = await read(night, "2026-12-04T01:20:00Z");
     expect([settled.sparkLast, settled.chartLast]).toEqual(["2026-12-03", "2026-12-03"]);
@@ -215,6 +221,7 @@ describe("euro pairs in the recent-sessions request (WP31)", () => {
       priceHint: 4,
       currencyRaw: "USD",
       quotedAt: new Date("2026-12-07T15:41:59Z"),
+      sessionStart: new Date(DAY.start),
       sessionEnd: new Date(DAY.end),
       exchangeTimezone: "Europe/London"
     });

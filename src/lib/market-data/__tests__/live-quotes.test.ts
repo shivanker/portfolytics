@@ -42,6 +42,7 @@ function answer(over: Partial<ProviderQuote> = {}): ProviderQuote {
     priceHint: 2,
     currencyRaw: "USD",
     quotedAt: new Date("2026-12-07T15:42:10Z"),
+    sessionStart: new Date("2026-12-07T14:30:00Z"),
     sessionEnd: new Date("2026-12-07T21:00:00Z"),
     exchangeTimezone: "America/New_York",
     ...over
@@ -78,14 +79,30 @@ describe("a provider quote as a stored quote", () => {
     expect(quoteRow(write(answer({ exchangeTimezone: "Not/AZone" })), "Also/Wrong")).toEqual({ dropped: "NO_TIME_ZONE" });
   });
 
-  it("needs the session's end, and a trade on that session's date", () => {
+  it("needs the session's end, and a trade in that session, named by its start's date", () => {
     expect(quoteRow(write(answer({ sessionEnd: null })), null)).toEqual({ dropped: "NO_SESSION" });
     // Before today's open the period is today's session while the price is Friday's (whose close is stored).
-    const mondayMorning = answer({ quotedAt: new Date("2026-12-04T21:00:01Z"), sessionEnd: new Date("2026-12-07T21:00:00Z") });
+    const mondayMorning = answer({ quotedAt: new Date("2026-12-04T21:00:01Z") });
     expect(quoteRow(write(mondayMorning, new Date("2026-12-07T13:00:00Z")), null)).toEqual({ dropped: "OTHER_SESSION" });
     // A late report after the close stays on its session.
     const late = answer({ quotedAt: new Date("2026-12-07T21:00:05Z"), sessionEnd: new Date("2026-12-07T21:00:00Z") });
     expect("row" in quoteRow(write(late, new Date("2026-12-07T21:05:00Z")), null)).toBe(true);
+    // A session that ends on the next local date keeps its start's date, as the parser names it:
+    // 17:00 Monday to 16:00 Tuesday in Chicago, traded at 21:00 Monday.
+    const overnight = answer({
+      exchangeTimezone: "America/Chicago",
+      sessionStart: new Date("2026-12-07T23:00:00Z"),
+      sessionEnd: new Date("2026-12-08T22:00:00Z"),
+      quotedAt: new Date("2026-12-08T03:00:00Z")
+    });
+    expect(quoteRow(write(overnight, new Date("2026-12-08T03:01:00Z")), null)).toMatchObject({ row: { sessionDate: "2026-12-07" } });
+    const after = answer({ ...overnight, quotedAt: new Date("2026-12-08T21:30:00Z") });
+    expect(quoteRow(write(after, new Date("2026-12-08T21:31:00Z")), null)).toMatchObject({ row: { sessionDate: "2026-12-07" } });
+    // Without a stated start the period is taken to start a day before its end, as the parser takes it.
+    expect(quoteRow(write(answer({ sessionStart: null }), NOW), null)).toMatchObject({ row: { sessionDate: "2026-12-06" } });
+    // A trade a day and the settle time after the period's start is not that session's.
+    expect(quoteRow(write(answer({ quotedAt: new Date("2026-12-08T14:50:00Z") }), new Date("2026-12-08T14:51:00Z")), null)).toEqual({ dropped: "OTHER_SESSION" });
+    expect("row" in quoteRow(write(answer({ quotedAt: new Date("2026-12-08T14:49:59Z") }), new Date("2026-12-08T14:51:00Z")), null)).toBe(true);
   });
 
   it("refuses a trade more than the clock skew after its fetch", () => {
@@ -123,6 +140,7 @@ function pair(over: Partial<ProviderQuote> = {}, quote = "USD", fetchedAt = NOW)
       priceHint: 4,
       currencyRaw: quote,
       quotedAt: new Date("2026-12-07T15:41:59Z"),
+      sessionStart: new Date("2026-12-07T00:00:00Z"),
       sessionEnd: new Date("2026-12-07T23:59:00Z"),
       exchangeTimezone: "Europe/London",
       ...over

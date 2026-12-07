@@ -107,6 +107,13 @@ last start). What can follow
  * transaction under the same limits), or the FX fill's. Claims are released without waiting for a
  * row lock. Then the pending-instrument count, which may decrypt the whole ledger, and the valuation
  * state (a second allowance of the same size).
+ *
+ * WP31 adds no term: the trigger's body (at most 256 bytes) is read inside the first allowance; the
+ * currency pairs' planning reads come before the first budget check, their claims never wait
+ * (`SKIP LOCKED`), and they ride in the same recent-sessions requests, checked after the claims;
+ * an answer's quotes and live rates are stored in that answer's one transaction; unused pair claims
+ * are given back without waiting for a row lock; and the fingerprint's digests of the quote and
+ * live-rate tables are part of the valuation state's read. 20 + 16 + 32.5 + 35 + 20 = 123.5 s.
  */
 const OPEN_REFRESH_READ_ALLOWANCE_MS = 20_000;
 const OPEN_REFRESH_LAST_START_MS = OPEN_REFRESH_BUDGET_MS - BUDGET_RESERVE_MS;
@@ -197,6 +204,9 @@ describe("function durations", () => {
     // Twenty listings a request (`SPARK_MAX_SYMBOLS`): five requests cover a hundred listings with
     // most of the budget left for fallbacks and the FX fill.
     expect(5 * PRICE_REQUEST_MS).toBeLessThanOrEqual((OPEN_REFRESH_BUDGET_MS - BUDGET_RESERVE_MS) / 2);
+    // The worst case docs/DEPLOYMENT.md states term by term (WP31 adds no term).
+    expect([OPEN_REFRESH_READ_ALLOWANCE_MS, OPEN_REFRESH_LAST_START_MS, PROVIDER_UNIT_MS, MARKET_TX, OPEN_REFRESH_READ_ALLOWANCE_MS]).toEqual([20_000, 16_000, 32_500, 35_000, 20_000]);
+    expect(OPEN_REFRESH_WORST_MS).toBe(123_500);
   });
 
   it("a request's market-data transactions are bounded more tightly than the command line's", () => {

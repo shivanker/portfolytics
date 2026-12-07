@@ -50,13 +50,13 @@ let listingId: string;
 let instrumentId: string;
 
 function providerQuote(over: Partial<ProviderQuote> = {}): ProviderQuote {
-  return { price: "103.25", priceHint: 2, currencyRaw: "USD", quotedAt: QUOTE_AT, sessionEnd: at("2026-12-07T21:00:00Z"), exchangeTimezone: "America/New_York", ...over };
+  return { price: "103.25", priceHint: 2, currencyRaw: "USD", quotedAt: QUOTE_AT, sessionStart: at("2026-12-07T14:30:00Z"), sessionEnd: at("2026-12-07T21:00:00Z"), exchangeTimezone: "America/New_York", ...over };
 }
 
 function pairAnswer(quote: string, price: string, quotedAt = at("2026-12-07T15:41:59Z"), over: Partial<ProviderQuote> = {}): LiveFxWrite {
   return {
     quote,
-    answer: { price, priceHint: 4, currencyRaw: quote, quotedAt, sessionEnd: at("2026-12-07T23:59:00Z"), exchangeTimezone: "Europe/London", ...over },
+    answer: { price, priceHint: 4, currencyRaw: quote, quotedAt, sessionStart: at("2026-12-07T00:00:00Z"), sessionEnd: at("2026-12-07T23:59:00Z"), exchangeTimezone: "Europe/London", ...over },
     fetchedAt: new Date(quotedAt.getTime() + 30_000),
     fetchId: null
   };
@@ -264,16 +264,31 @@ describe.sequential("a build with live data", () => {
     expect(late.rows.positionDays.find((r) => r.date === MONDAY)!.fxRate!.toFixed()).toBe("0.8");
   });
 
-  it("a benchmark's series takes its own quote and the live rates on the valuation date only", async () => {
+  it("a benchmark's series takes its own quote and the build's live rates on the valuation date only", async () => {
     await storeMondayLive();
-    const opts = { live: { valuationDate: MONDAY, timeZone: "Europe/London" } };
-    const live = await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", MONDAY, opts);
+    // The live rates a build stored at 16:00 converted at.
+    const rates = [
+      { currency: "GBP", perEuro: "0.85", quotedAt: "2026-12-07T15:41:59.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" },
+      { currency: "USD", perEuro: "1.0625", quotedAt: "2026-12-07T15:41:59.000Z", sessionEnd: "2026-12-07T23:59:00.000Z" }
+    ];
+    const opts = (over: { rates?: typeof rates; builtAt?: Date } = {}) => ({ live: { valuationDate: MONDAY, timeZone: "Europe/London", rates, builtAt: at("2026-12-07T16:00:00Z"), ...over } });
+    const last = async (o: ReturnType<typeof opts>, to = MONDAY) => (await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", to, o)).at(-1)!;
+    const live = await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", MONDAY, opts());
     expect(live.at(-1)).toMatchObject({ date: MONDAY, stale: false });
     expect(live.at(-1)!.close.toFixed()).toBe("82.6");
     expect(live.find((p) => p.date === "2026-12-06")!.close.toFixed()).toBe("75");
     const daily = await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", MONDAY);
     expect(daily.at(-1)!.close.toFixed()).toBe("75");
     // A series that ends before the valuation date reads nothing live.
-    expect((await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", "2026-12-06", opts)).at(-1)!.close.toFixed()).toBe("75");
+    expect((await last(opts(), "2026-12-06")).close.toFixed()).toBe("75");
+
+    // A live rate stored after the build moves nothing: the point converts at the build's rates.
+    await storeLiveFx(prisma, [pairAnswer("GBP", "0.86", at("2026-12-07T16:05:00Z"))]);
+    expect((await last(opts())).close.toFixed()).toBe("82.6");
+    // A build that converted nothing live: the point converts at the daily rates, as the portfolio's do.
+    expect((await last(opts({ rates: [] }))).close.toFixed(4)).toBe(D("103.25").times("0.84").div("1.12").toFixed(4));
+    // A quote that traded after the build was stored is not used: the last close, at the build's rates.
+    expect((await last(opts({ builtAt: at("2026-12-07T15:42:09Z") }))).close.toFixed()).toBe("80");
+    expect((await last(opts({ builtAt: QUOTE_AT }))).close.toFixed()).toBe("82.6");
   });
 });

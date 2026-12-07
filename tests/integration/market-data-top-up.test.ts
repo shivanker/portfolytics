@@ -845,6 +845,56 @@ describe.sequential("live quotes and rates in the top-up (WP31)", () => {
     expect(exchange.sparkCalls()).toHaveLength(1);
   });
 
+  it("gives the pairs' claims back when the claims used up the budget, never waiting for a pair another writer holds", async () => {
+    const a = await storedListing("SYNA.L");
+    exchange.set("SYNA.L", history());
+    exchange.clock = OPEN_SESSION;
+    await prisma.fxCurrencyNeed.create({ data: { currency: "USD", neededFrom: toDbDate("2026-11-01") } });
+    const asked = new Date(OPEN_SESSION.getTime() - 10 * 60_000);
+    for (const [quote, rate] of [["GBP", "0.85"], ["USD", "1.06"]] as const) {
+      await prisma.liveFxRate.create({ data: { quote, rate, quotedAt: asked, sessionEnd: at(`${THURSDAY}T23:59:00Z`), fetchedAt: asked } });
+    }
+    let clockMs = 0;
+    const budget = timeBudget(20_000, { reserveMs: 4_000, now: () => clockMs });
+    // After the pairs' claim another refresh's transaction holds the USD row, and the claim took two minutes.
+    let releaseHold!: () => void;
+    const held = new Promise<void>((resolve) => (releaseHold = resolve));
+    let holding: Promise<unknown> | null = null;
+    const slowClaims = new Proxy(prisma, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (key !== "$queryRaw" || typeof value !== "function") return typeof value === "function" ? (value as (...rest: unknown[]) => unknown).bind(target) : value;
+        return async (...args: unknown[]) => {
+          const result = await (value as (...rest: unknown[]) => Promise<unknown>).apply(target, args);
+          if (/UPDATE "LiveFxRate" AS r SET "fetchedAt" = /.test((args[0] as { sql?: string }).sql ?? "")) {
+            clockMs += 120_000;
+            let locked!: () => void;
+            const lockTaken = new Promise<void>((resolve) => (locked = resolve));
+            holding = prisma.$transaction(async (tx) => {
+              await tx.$queryRaw`SELECT 1 FROM "LiveFxRate" WHERE "quote" = 'USD' FOR UPDATE`;
+              locked();
+              await held;
+            }, { timeout: 60_000 });
+            await lockTaken;
+          }
+          return result;
+        };
+      }
+    });
+    try {
+      const report = await topUpListings({ prisma: slowClaims, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id], trigger: "open", budget });
+      expect(report).toMatchObject({ claimed: 1, requests: 0, pairsClaimed: 0, budgetExhausted: true });
+    } finally {
+      releaseHold();
+      await holding;
+    }
+    expect(exchange.sparkCalls()).toEqual([]);
+    expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: a.id } })).lastTopUpAt).toBeNull();
+    // GBP is given back; USD, held by the other writer, keeps its claim for the gap.
+    expect((await prisma.liveFxRate.findUniqueOrThrow({ where: { quote: "GBP" } })).fetchedAt).toEqual(asked);
+    expect((await prisma.liveFxRate.findUniqueOrThrow({ where: { quote: "USD" } })).fetchedAt).toEqual(OPEN_SESSION);
+  });
+
   it("reports a rate limit as RATE_LIMITED and stores nothing", async () => {
     const a = await storedListing("SYNA.L");
     exchange.set("SYNA.L", history());
