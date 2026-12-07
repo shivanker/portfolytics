@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EvidenceStrip } from "@/components/analytics/shared/EvidenceStrip";
 import { PageFactsProvider } from "@/components/analytics/shared/PageFacts";
 import { REFRESH_RATE_LIMITED_MS, REFRESH_UP_TO_DATE_MS } from "@/components/analytics/shared/RefreshPricesButton";
-import { AutoValuationUpdates, PREPARE_ON_OPEN_MAX_MS, PRICE_REFRESH_STORAGE_KEY, PRICE_REFRESH_WAIT_MS, UPDATE_POLL_MS } from "@/components/analytics/shared/UpdateNow";
+import { AutoValuationUpdates, PREPARE_ON_OPEN_MAX_MS, PRICE_REFRESH_STORAGE_KEY, PRICE_REFRESH_WAIT_MS, UPDATE_POLL_MS, forgetPriceOperation } from "@/components/analytics/shared/UpdateNow";
 import { UpdatingNotice } from "@/components/analytics/shared/UpdatingNotice";
 import { demoTrust } from "@/lib/analytics/fixtures/demo";
 import type { TrustSummary } from "@/lib/analytics/types";
@@ -93,6 +93,8 @@ beforeEach(() => {
   window.sessionStorage.setItem(PRICE_REFRESH_STORAGE_KEY, String(Date.now()));
 });
 afterEach(() => {
+  // The tab's price refresh lives in page memory; each test is a fresh page load.
+  forgetPriceOperation();
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -377,5 +379,39 @@ describe("a press beside the page-open flow", () => {
     expect(nav.refresh).toHaveBeenCalledTimes(1);
     expect(refreshButton()).toBeEnabled();
     expect(announced()).toBe("Prices refreshed");
+  });
+
+  it("leaves its answer to the page navigated to when the user moves on before it comes", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await mount(<PageWithNotice />);
+    await press(refreshButton());
+    first.unmount();
+    // The page navigated to follows the press's refresh (even with the tab's throttle record gone)
+    // instead of starting one, and its own Refresh waits for it.
+    window.sessionStorage.clear();
+    await mount(<PageWithNotice />);
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(1);
+    expect(refreshButton()).toBeDisabled();
+    await answer("/api/market-data/refresh", refreshAnswer({ status: "UPDATED", quotesChanged: 2, valuationStale: true }));
+    const rebuilds = callsTo(fetchMock, "/api/analytics/recompute");
+    expect(rebuilds).toHaveLength(1);
+    expect(JSON.parse(String((rebuilds[0][1] as RequestInit).body))).toEqual({ force: false });
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" } }));
+    expect(nav.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers for its own refresh while it stays: a page opened afterwards starts its own", async () => {
+    const { fetchMock, answer } = deferredFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await mount(<PageWithNotice />);
+    await press(refreshButton());
+    await answer("/api/market-data/refresh", refreshAnswer({ valuationStale: true }));
+    await answer("/api/analytics/recompute", json({ result: { status: "BUILT", runId: "run-2" } }));
+    first.unmount();
+    window.sessionStorage.clear();
+    await mount(<PageWithNotice />);
+    expect(callsTo(fetchMock, "/api/market-data/refresh")).toHaveLength(2);
+    expect(callsTo(fetchMock, "/api/analytics/recompute")).toHaveLength(1);
   });
 });
