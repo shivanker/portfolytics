@@ -21,6 +21,7 @@ import { listSnapshotSets, snapshotSetAggregates } from "@/lib/vault/repos/broke
 import { listClassifications } from "@/lib/vault/repos/classifications";
 import { listingChoiceAggregates, listListingChoices, type VaultListingChoice } from "@/lib/vault/repos/listing-choices";
 import { latestReconciliationRun } from "@/lib/vault/repos/reconciliation-runs";
+import { compareLedgerOrder } from "@/lib/ledger/day-order";
 import { firstTradeDates, hasInstrumentTransaction, ledgerInstrumentIds, listLedger, transactionAggregates } from "@/lib/vault/repos/transactions";
 import { listTransferDecisions, transferDecisionAggregates, type VaultTransferDecision } from "@/lib/vault/repos/transfer-decisions";
 
@@ -103,13 +104,14 @@ export async function loadAccounts(db: Db, vault: VaultContext): Promise<LoadedA
 }
 
 /**
- * The user's whole ledger in stepper order: trade date, then id (ids are generated in insertion
- * order, so rows that share a trade instant keep the order they were made in; the plaintext
- * creation time is not used, so a database writer cannot reorder them by swapping it).
- * Decrypted through the transaction repository, which checks every row's authenticated copies.
+ * The user's whole ledger in stepper order (`compareLedgerOrder`, `day-order.ts`): the trade
+ * instant, then the type's rank within a day, then the import identity, so rows that share an
+ * instant replay in the same order whatever order they were inserted or listed in (the plaintext
+ * creation time and the row ids are not used). Decrypted through the transaction repository,
+ * which checks every row's authenticated copies.
  */
 export async function loadTransactions(db: Db, vault: VaultContext): Promise<LoadedTransaction[]> {
-  return (await listLedger(db, vault)).map((tx) => ({
+  return (await listLedger(db, vault)).sort(compareLedgerOrder).map((tx) => ({
     id: tx.id,
     accountId: tx.accountId,
     instrumentId: tx.instrumentId,

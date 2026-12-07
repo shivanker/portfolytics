@@ -91,8 +91,9 @@ export function positionKey(accountId: string, instrumentId: string | null): Pos
  * the valuation engine both drive it.
  *
  * `amount` is the net cash movement (fees and taxes are inside it), and each cash leg is
- * counted in the currency the broker settled it in; see `settledCash()`. Feed transactions
- * ordered by trade date, then id (insertion order).
+ * counted in the currency the broker settled it in; see `settledCash()`. Feed transactions in
+ * ledger order (`compareLedgerOrder` in `day-order.ts`: the instant, the rank within a day, then
+ * the import identity).
  */
 export class LedgerStepper {
   private readonly positionStates = new Map<PositionKey, PositionState>();

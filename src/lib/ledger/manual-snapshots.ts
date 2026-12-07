@@ -7,6 +7,7 @@ import {
 } from "@prisma/client";
 import { z } from "zod";
 import { zIsoDateTime } from "@/lib/zod-compat";
+import { statedOffsetMinutes } from "@/lib/ledger/evidence-cutoff";
 import { isFigi, isIsin, isTickerSymbol } from "@/lib/ledger/identifiers";
 import { storeBrokerSnapshots } from "@/lib/ledger/snapshots";
 import { storeRawPayload } from "@/lib/raw-payloads";
@@ -71,8 +72,10 @@ const currency = z
 
 const manualSnapshotSchema = z
   .object({
+    // The offset is read from the text before it becomes a `Date`, which keeps only the instant:
+    // a manual set covers the day it names in the zone of that offset (`evidence-cutoff.ts`).
     asOf: zIsoDateTime({ offset: true })
-      .transform((value) => new Date(value)),
+      .transform((value) => ({ at: new Date(value), offsetMinutes: statedOffsetMinutes(value) })),
     note: z.string().max(MAX_MANUAL_SNAPSHOT_NOTE).optional(),
     positions: z
       .array(
@@ -181,14 +184,16 @@ export function parseManualSnapshot(content: string, now = new Date()) {
     throw statusError("Manual snapshot body is too large", 413);
   }
   const document = parseDocument(content);
-  if (document.asOf.getTime() > now.getTime() + MAX_MANUAL_SNAPSHOT_FUTURE_MS) {
+  if (document.asOf.at.getTime() > now.getTime() + MAX_MANUAL_SNAPSHOT_FUTURE_MS) {
     throw statusError(
       "Snapshot date cannot be more than five minutes in the future",
       400,
     );
   }
   return {
-    asOf: document.asOf,
+    asOf: document.asOf.at,
+    /** The UTC offset the as-of time was written in (minutes; `Z` is 0), or null when not a real offset. */
+    asOfOffsetMinutes: document.asOf.offsetMinutes,
     note: document.note,
     positions: document.positions?.map((position) => ({
       ref: instrumentRefs(position)[0],
@@ -374,6 +379,7 @@ export async function ingestManualSnapshot(params: {
       source: TransactionSource.MANUAL,
       accountId: account.id,
       asOf: document.asOf,
+      statedOffsetMinutes: document.asOfOffsetMinutes,
       positionsComplete: document.positions !== undefined,
       cashComplete: document.cashBalances !== undefined,
       positions: positions.map((position, index) => ({

@@ -105,15 +105,19 @@ occurrences; normalized sets are written only after validation. The reconciliati
 exposes independent completeness controls, including explicit empty domains.
 
 Reconciliation chooses the newest complete position set and newest complete cash set
-independently for each account. Each set is compared with the ledger as the broker saw it: the
-account replayed through its rows dated up to the end of the set's `asOf` day (UTC), per domain,
-since positions and cash can come from sets of different dates. The day, not the instant: a row
-from a source that gives only a date carries a nominal time of day, and the broker's report
-already shows it. So a row dated after the evidence is not a difference, and a later row cannot
-hide a difference on the evidence's day. Evidence without a usable date (not a real instant, or
-a day after today's in UTC) is compared with the present ledger. Each evidence item records
-which ledger it was compared with (`ledgerThrough`: the UTC day, or null for the present
-ledger), and the page shows it. Keys omitted from a selected complete set compare against
+independently for each account. Each set is compared with the ledger as the broker saw it, per
+domain, since positions and cash can come from sets of different dates
+(`src/lib/ledger/evidence-cutoff.ts`). A statement's own evidence is *precise*: its `asOf` is the
+end of the statement's last day in its own zone, and the account is replayed through its rows at
+or before that instant, so a US statement's evening (the next morning in UTC) is never compared
+with the next US session. A manual set or a snapshot file is *dated*: the figures of a day, so the
+account is replayed through the end of that date, inclusive, in the zone of the offset the user
+wrote the time with (kept sealed in `BrokerSnapshotSet.statedOffset`; a set stored before it was
+kept is read in UTC). So a row after the evidence is not a difference, and a later row cannot
+hide a difference before it. Evidence without a usable date (not a real instant, or a date after
+today's in its own zone) is compared with the present ledger. Each evidence item records which
+ledger it was compared with (`ledgerThrough`: the statement's last day or the set's stated date,
+computed from the date itself, or null for the present ledger), and the page shows it. Keys omitted from a selected complete set compare against
 broker zero; a ledger domain with no complete broker set is `STALE` (against the present
 ledger), not implicitly empty or matched. Each reconciliation item stores the exact set that
 supplied its evidence. The ledger and both evidence domains are read from one state of the
@@ -598,8 +602,9 @@ live connections").
 
 `src/lib/ledger/loader.ts` is the one module through which valuation, analytics, and the
 market-data callers read a user's private rows: accounts, transactions (the whole ledger in
-stepper order: trade date, then id; ids are made in creation order and bound to each row's
-ciphertext, so a writer cannot reorder same-instant rows through the plaintext `createdAt`),
+stepper order, `compareLedgerOrder` in `day-order.ts`: the trade instant, then the type's rank
+within a day (cash in, purchases, sales, income and charges, cash out), then the import identity
+in byte order, so neither the insertion order nor the plaintext `createdAt` decides),
 broker position evidence and newest complete evidence per account, the newest reconciliation run, classification overrides, first trade
 date per account, and the cheap aggregates the fingerprint uses. Every function takes the
 request's `VaultContext`, and every row comes decrypted from the vault repositories. The only

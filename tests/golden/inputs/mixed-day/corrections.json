@@ -1,0 +1,29 @@
+{
+  "title": "Mixed day: a split and an adjustment of one holding on one date-only day",
+  "reason": "Synthetic fixture: two rows of the same instant and the same rank whose effects differ in either order, so only the import identity can order them.",
+  "account": { "institutionSlug": "manual", "durableKey": "num:MIX-0001", "name": "Mixed day", "currency": "GBP" },
+  "rows": [
+    {
+      "externalId": "MIX-SPLIT",
+      "type": "SPLIT",
+      "tradeDate": "2026-03-04T00:00:00Z",
+      "currency": "GBP",
+      "amount": "0",
+      "quantity": "15",
+      "description": "Synthetic two-for-one split of the holding of 15",
+      "evidence": "Synthetic fixture",
+      "instrument": { "symbol": "MIXD", "isin": "XS0MIXEDAY04", "name": "Mixed Day Example plc" }
+    },
+    {
+      "externalId": "MIX-ADJUST",
+      "type": "ADJUSTMENT",
+      "tradeDate": "2026-03-04T00:00:00Z",
+      "currency": "GBP",
+      "amount": "0",
+      "quantity": "-20",
+      "description": "Synthetic removal of 20 units",
+      "evidence": "Synthetic fixture",
+      "instrument": { "symbol": "MIXD", "isin": "XS0MIXEDAY04", "name": "Mixed Day Example plc" }
+    }
+  ]
+}

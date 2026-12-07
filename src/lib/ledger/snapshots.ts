@@ -80,6 +80,8 @@ export async function storeBrokerSnapshots(params: {
   source: TransactionSource;
   accountId: string;
   asOf: Date;
+  /** The UTC offset, in minutes, the as-of time was stated in (stored sealed beside the set). */
+  statedOffsetMinutes?: number | null;
   positionsComplete: boolean;
   cashComplete: boolean;
   positions: PositionSnapshotInput[];
@@ -93,6 +95,7 @@ export async function storeBrokerSnapshots(params: {
     source,
     accountId,
     asOf,
+    statedOffsetMinutes,
     positionsComplete,
     cashComplete,
     positions,
@@ -180,6 +183,7 @@ export async function storeBrokerSnapshots(params: {
         rawPayloadId,
         source,
         asOf,
+        statedOffsetMinutes,
         positionsComplete,
         cashComplete,
         positions: positions.map((position) => ({
@@ -248,13 +252,15 @@ export async function storeStatementEvidence(
     source: TransactionSource;
     accountId: string;
     asOf: Date;
+    /** The statement's zone's UTC offset at `asOf`, in minutes, when its zone is known. */
+    statedOffsetMinutes?: number | null;
     positionsComplete: boolean;
     cashComplete: boolean;
     positions: PositionSnapshotInput[];
     cashBalances: CashSnapshotInput[];
   },
 ) {
-  const { importBatchId, rawPayloadId, source, accountId, asOf, positionsComplete, cashComplete, positions, cashBalances } = params;
+  const { importBatchId, rawPayloadId, source, accountId, asOf, statedOffsetMinutes, positionsComplete, cashComplete, positions, cashBalances } = params;
   if (!positionsComplete && !cashComplete) {
     throw Object.assign(new Error("At least one snapshot domain must be complete"), { status: 400 });
   }
@@ -289,6 +295,7 @@ export async function storeStatementEvidence(
     rawPayloadId,
     source,
     asOf,
+    statedOffsetMinutes,
     positionsComplete,
     cashComplete,
     positions: positions.map((position) => ({

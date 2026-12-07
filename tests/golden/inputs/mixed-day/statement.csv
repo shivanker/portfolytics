@@ -1,0 +1,27 @@
+Statement,Header,Field Name,Field Value
+Statement,Data,BrokerName,Interactive Brokers
+Statement,Data,Title,Activity Statement
+Statement,Data,Period,"March 1, 2026 - March 31, 2026"
+Account Information,Header,Field Name,Field Value
+Account Information,Data,Name,Synthetic Mixed Day Holder
+Account Information,Data,Account,U0MIXED01
+Account Information,Data,Base Currency,USD
+Cash Report,Header,Currency Summary,Currency,Total,Securities,Futures
+Cash Report,Data,Starting Cash,USD,0,0,0
+Cash Report,Data,Commissions,USD,-1,-1,0
+Cash Report,Data,Deposits,USD,10000,10000,0
+Cash Report,Data,Net Trades (Purchase),USD,-2000,-2000,0
+Cash Report,Data,Ending Cash,USD,7999,7999,0
+Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value,Unrealized P/L,Code
+Open Positions,Data,Summary,Stocks,USD,STKM,10,1,100.1,1001,100,1000,-1,
+Open Positions,Data,Summary,Mutual Funds,USD,FUNDM,20,1,50,1000,50,1000,0,
+Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Realized P/L,MTM P/L,Code
+Trades,Data,Order,Stocks,USD,STKM,"2026-03-03, 10:15:00",10,100,100,-1000,-1,1001,0,0,O
+Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Trade Date,Quantity,T. Price,C. Price,Proceeds,Comm/Fee,Basis,Realized P/L,MTM P/L,Code
+Trades,Data,Order,Mutual Funds,USD,FUNDM,2026-03-03,20,50,50,-1000,0,1000,0,0,O
+Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount
+Deposits & Withdrawals,Data,USD,2026-03-03,Electronic Fund Transfer,10000
+Deposits & Withdrawals,Data,Total,,,10000
+Financial Instrument Information,Header,Asset Category,Symbol,Description,Conid,Security ID,Underlying,Listing Exch,Multiplier,Type,Code
+Financial Instrument Information,Data,Stocks,STKM,MIXED DAY STOCK INC,910000001,US0STOCKMX02,STKM,NASDAQ,1,COMMON,
+Financial Instrument Information,Data,Mutual Funds,FUNDM,MIXED DAY FUND CLASS A,910000002,IE0FUNDMIX03,,FUNDSERV,1,,

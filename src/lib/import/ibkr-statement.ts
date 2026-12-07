@@ -359,7 +359,8 @@ function longDate(value: string): string {
   return date;
 }
 
-function zoneOffsetMs(instant: number, timeZone: string): number {
+/** How far `timeZone`'s wall clock is ahead of UTC at `instant`, in milliseconds. */
+export function zoneOffsetMs(instant: number, timeZone: string): number {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone,
     hourCycle: "h23",

@@ -23,4 +23,7 @@
 // 12: live prices (WP31): on the valuation date a listing's live quote can price a position
 //    (`MARKET_LIVE`) and live euro rates can convert, and the snapshot summary is format 4 with the
 //    live quotes and rates the build used; the fingerprint reads the quote and live-rate tables.
-export const VALUATION_ENGINE_VERSION = 12;
+// 13: rows that share an instant replay in one order (`compareLedgerOrder`: the type's rank within
+//    a day, then the import identity), not in the order they were inserted, so a date-only day's
+//    purchases come before its sales (docs/simplification/IMPLEMENTATION.md section 1.8).
+export const VALUATION_ENGINE_VERSION = 13;

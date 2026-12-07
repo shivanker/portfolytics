@@ -16,6 +16,8 @@ import { ImportBatchStatus, TransactionSource, type Prisma } from "@prisma/clien
 import { D, Decimal } from "@/lib/decimal";
 import type { StagedEvidence, StatementSummary, EvidenceOutcome } from "@/lib/import/statement-summary";
 import { readStatementSummary } from "@/lib/import/statement-summary";
+import { getFormat } from "@/lib/import/formats";
+import { isTimeZone, zoneOffsetMs } from "@/lib/import/ibkr-statement";
 import { ledgerAccountKey, resolveAccount } from "@/lib/ledger/accounts";
 import { findInstrumentByIdentity, resolveInstrument, type InstrumentLookupOptions, type OwnInstruments } from "@/lib/ledger/instruments";
 import { ownInstruments } from "@/lib/ledger/own-instruments";
@@ -119,6 +121,17 @@ async function setsAt(db: Db, vault: VaultContext, accountId: string, asOf: Date
   return (await listSnapshotSets(db, vault, { accountIds: [accountId] })).filter((set) => set.source === TransactionSource.CSV && set.asOf.getTime() === asOf.getTime());
 }
 
+/**
+ * The UTC offset, in minutes, of the zone a statement's times were read in, at its evidence's
+ * as-of time: the zone the upload chose, else the format's default. Null for a format without a
+ * zone. Kept beside the set so the date its ledger is shown through is the statement's own day.
+ */
+function statementOffsetMinutes(summary: StatementSummary, asOf: Date): number | null {
+  const zone = summary.options.timeZone ?? getFormat(summary.format)?.defaultTimeZone ?? null;
+  if (!zone || !isTimeZone(zone)) return null;
+  return Math.round(zoneOffsetMs(asOf.getTime(), zone) / 60_000);
+}
+
 const CONFLICT_REASON = "Evidence for this account at this time is already stored and differs; it is not replaced.";
 
 /** Preview: what committing this evidence would do now. */
@@ -162,6 +175,7 @@ export async function commitStagedEvidence(tx: Prisma.TransactionClient, vault: 
         source: batch.source,
         accountId: account.id,
         asOf,
+        statedOffsetMinutes: statementOffsetMinutes(summary, asOf),
         positionsComplete: candidate.positionsComplete,
         cashComplete: candidate.cashComplete,
         positions: candidate.positions.map((p) => ({ instrumentId: p.instrumentId, quantity: p.quantity.toFixed(), marketValue: p.marketValue?.toFixed() ?? null, currency: p.currency })),

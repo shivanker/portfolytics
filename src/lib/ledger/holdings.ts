@@ -34,7 +34,7 @@ export type LedgerCash = {
 };
 
 /**
- * Derives holdings and cash from transactions already ordered by trade date.
+ * Derives holdings and cash from transactions already in ledger order (`compareLedgerOrder`).
  *
  * `amount` is the net cash movement (fees and taxes are inside it), and each cash leg is
  * counted in the currency the broker settled it in; see `settledCash()`. The per-transaction
@@ -77,7 +77,7 @@ export function computeLedgerHoldings(transactions: LedgerTransactionInput[]) {
 }
 
 /**
- * The user's whole ledger as stepper inputs, in ledger order (trade date, then id),
+ * The user's whole ledger as stepper inputs, in ledger order (`compareLedgerOrder`),
  * with account and instrument names joined from the user's accounts and the shared catalogue.
  */
 export async function loadLedgerInputs(prisma: PrismaClient | Prisma.TransactionClient, vault: VaultContext): Promise<{ transactions: LoadedTransaction[]; inputs: LedgerTransactionInput[]; catalogue: Map<string, CatalogueInstrument> }> {

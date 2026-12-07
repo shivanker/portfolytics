@@ -1,0 +1,5 @@
+Date,Action,Symbol,ISIN,Name,Quantity,Price,Amount,Currency,Reference
+2026-03-03 09:30:00,Sell,MIXD,XS0MIXEDAY04,Mixed Day Example plc,5,9,45.00,GBP,MIX-5
+2026-03-03,Buy,MIXD,XS0MIXEDAY04,Mixed Day Example plc,10,8,80.00,GBP,MIX-4
+2026-03-02,Buy,MIXD,XS0MIXEDAY04,Mixed Day Example plc,10,5,50.00,GBP,MIX-2
+2026-03-02,Deposit,,,,,,1000.00,GBP,MIX-1

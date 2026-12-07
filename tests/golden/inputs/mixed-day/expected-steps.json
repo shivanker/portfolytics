@@ -1,0 +1,18 @@
+{
+  "description": "The ledger of any.csv, statement.csv, and corrections.json in replay order (the instant, the type's rank within a day, then the import identity in byte order). After each row: the row's position (quantity and book cost) when it has one, and its account's cash in the currency it settled in. Worked out by hand; all figures are synthetic.",
+  "accounts": {
+    "manual:num:MIX-0001": "any.csv (generic CSV, times in UTC, GBP) and corrections.json",
+    "ibkr:num:U0MIXED01": "statement.csv (Interactive Brokers, times in America/New_York, USD)"
+  },
+  "steps": [
+    { "account": "manual:num:MIX-0001", "type": "DEPOSIT", "instant": "2026-03-02T00:00:00.000Z", "dedupKey": "e:615df15883db813a2cce4f5d15f8276d1b3d24405fb42079418ef847cdc6279a", "instrument": null, "quantity": null, "cost": null, "cash": { "currency": "GBP", "balance": "1000" } },
+    { "account": "manual:num:MIX-0001", "type": "BUY", "instant": "2026-03-02T00:00:00.000Z", "dedupKey": "e:339a824f66ec5f0d755fc5d511f6289d208c1c00822ff13cf34260aa03122f4f", "instrument": "MIXD", "quantity": "10", "cost": "50", "cash": { "currency": "GBP", "balance": "950" } },
+    { "account": "manual:num:MIX-0001", "type": "BUY", "instant": "2026-03-03T00:00:00.000Z", "dedupKey": "e:72504d2c69545ffa4491b80c1bc613ecdcaf466f67c4b85d1845a56037bebe49", "instrument": "MIXD", "quantity": "20", "cost": "130", "cash": { "currency": "GBP", "balance": "870" } },
+    { "account": "ibkr:num:U0MIXED01", "type": "DEPOSIT", "instant": "2026-03-03T05:00:00.000Z", "dedupKey": "e:b9084944210ec7839d9cbbb90a6982cbbcb8b0fff4093cdfc07365c1f03d813b", "instrument": null, "quantity": null, "cost": null, "cash": { "currency": "USD", "balance": "10000" } },
+    { "account": "ibkr:num:U0MIXED01", "type": "BUY", "instant": "2026-03-03T05:00:00.000Z", "dedupKey": "e:f701cbe02abba9b93a9ccbf267a09c2e75ef5784342e9155b3c531f96180fe41", "instrument": "FUNDM", "quantity": "20", "cost": "1000", "cash": { "currency": "USD", "balance": "9000" } },
+    { "account": "manual:num:MIX-0001", "type": "SELL", "instant": "2026-03-03T09:30:00.000Z", "dedupKey": "e:a27b4d7fbf04202d7b519f54104372fd9043b229dada4263c9d902e80f3878c8", "instrument": "MIXD", "quantity": "15", "cost": "97.5", "cash": { "currency": "GBP", "balance": "915" } },
+    { "account": "ibkr:num:U0MIXED01", "type": "BUY", "instant": "2026-03-03T15:15:00.000Z", "dedupKey": "e:18d621be0edc5bab7dddbcc758c6da3000b586ad0291c14a891572ccdfe538dd", "instrument": "STKM", "quantity": "10", "cost": "1001", "cash": { "currency": "USD", "balance": "7999" } },
+    { "account": "manual:num:MIX-0001", "type": "ADJUSTMENT", "instant": "2026-03-04T00:00:00.000Z", "dedupKey": "e:775b64970c58a7e439a40d6160cd335f9e0f428716d71bff9d8cfb993942666e", "instrument": "MIXD", "quantity": "-5", "cost": "0", "cash": { "currency": "GBP", "balance": "915" } },
+    { "account": "manual:num:MIX-0001", "type": "SPLIT", "instant": "2026-03-04T00:00:00.000Z", "dedupKey": "e:c0b2014a90990c01d195945648a481a77cf57c52b27996ae6fbe17a154352278", "instrument": "MIXD", "quantity": "10", "cost": "0", "cash": { "currency": "GBP", "balance": "915" } }
+  ]
+}

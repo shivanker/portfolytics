@@ -6,7 +6,9 @@ import {
   TransactionType,
 } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ingestManualSnapshot } from "@/lib/ledger/manual-snapshots";
 import { latestPresentedRun, runReconciliation } from "@/lib/ledger/reconciliation";
+import { insertSnapshotSet, listSnapshotSets } from "@/lib/vault/repos/broker-evidence";
 import { deleteAccountIfEmpty } from "@/lib/vault/repos/accounts";
 import { listReconciliationRuns, RECONCILIATION_RUNS_KEPT } from "@/lib/vault/repos/reconciliation-runs";
 import { storeRawPayload } from "@/lib/raw-payloads";
@@ -238,6 +240,9 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     await row("2026-08-04", { type: TransactionType.DEPOSIT, amount: "50", key: "tue-cash" });
     // The broker saw 10 shares on Monday (the ledger then held 8: a difference that Tuesday's row
     // must not hide), and 150 in cash on Tuesday evening (which the ledger agrees with).
+    // Dated evidence (a manual set, source MANUAL; src/lib/ledger/evidence-cutoff.ts): it covers
+    // the whole day it names, inclusive, so Monday's 15:00 rows count against a set taken at 09:00.
+    // Stored without a stated offset, the day is read in UTC, as before the offset was kept.
     const positions = await seedSnapshotSet(prisma, user.vault, {
       accountId: account.id,
       source: TransactionSource.MANUAL,
@@ -258,6 +263,8 @@ describe.sequential("complete-set reconciliation against Postgres", () => {
     const run = await runReconciliation(prisma, user.vault, { now: new Date("2026-08-20T12:00:00.000Z") });
     const position = run.items.find((item) => item.kind === "POSITION")!;
     expect(position).toMatchObject({ brokerSnapshotSetId: positions.id, status: "MISMATCHED", ledgerThrough: "2026-08-03" });
+    // The date shown is the set's own date, not a day stepped back from an exclusive boundary.
+    expect([position.ledgerThrough, run.items.find((item) => item.kind === "CASH")?.ledgerThrough]).toEqual(["2026-08-03", "2026-08-04"]);
     expect(position.ledgerQuantity?.toString()).toBe("8");
     expect(position.deltaQuantity?.toString()).toBe("-2");
     const cashItem = run.items.find((item) => item.kind === "CASH")!;
@@ -627,3 +634,130 @@ describe.sequential("stored reconciliation runs", () => {
   });
 });
 
+
+describe.sequential("precise and dated evidence (docs/simplification/IMPLEMENTATION.md R1)", () => {
+  /**
+   * An account with 8 shares on Monday afternoon, 1 more on Monday evening in New York (after
+   * midnight UTC), and 2 more in Tuesday's US session.
+   */
+  async function usWeek(email: string) {
+    const { user, account } = await createContext(email);
+    const fund = await createInstrument(`US${email.slice(0, 4).toUpperCase()}`);
+    const shares = (tradeDate: string, quantity: string, key: string) =>
+      seedTransaction(prisma, user.vault, {
+        accountId: account.id,
+        instrumentId: fund.id,
+        source: TransactionSource.CSV,
+        type: TransactionType.ADJUSTMENT,
+        tradeDate: new Date(tradeDate),
+        currency: "USD",
+        quantity,
+        amount: "0",
+        dedupKey: key,
+      });
+    await shares("2026-08-03T15:00:00.000Z", "8", "mon-afternoon");
+    await shares("2026-08-04T02:00:00.000Z", "1", "mon-evening-new-york");
+    await shares("2026-08-04T14:00:00.000Z", "2", "tue-us-session");
+    return { user, account, fund };
+  }
+  const now = new Date("2026-08-20T12:00:00.000Z");
+
+  it("compares a statement's own evidence with the rows up to its instant, so a New York evening is not compared with the next US session", async () => {
+    // A statement ending Monday 3 August in New York: its as-of time is 23:59:59 there (EDT),
+    // which is 03:59:59 on Tuesday in UTC. The broker saw 9 shares; Tuesday's purchase is later.
+    for (const [email, statedOffsetMinutes] of [["precise-kept@example.com", -240], ["precise-legacy@example.com", null]] as const) {
+      const { user, account, fund } = await usWeek(email);
+      const set = await insertSnapshotSet(prisma, user.vault, {
+        accountId: account.id,
+        rawPayloadId: null,
+        source: TransactionSource.CSV,
+        asOf: new Date("2026-08-04T03:59:59.000Z"),
+        statedOffsetMinutes,
+        positionsComplete: true,
+        cashComplete: false,
+        positions: [{ instrumentId: fund.id, quantity: "9" }],
+        cashBalances: [],
+      });
+      const run = await runReconciliation(prisma, user.vault, { now });
+      const item = run.items.find((entry) => entry.kind === "POSITION" && entry.brokerSnapshotSetId === set.id);
+      // With or without the zone's offset kept, the date shown is the statement's last day.
+      expect(item).toMatchObject({ status: "MATCHED", ledgerThrough: "2026-08-03" });
+      expect(item?.ledgerQuantity?.toString()).toBe("9");
+    }
+  });
+
+  it("counts a row at the statement's as-of instant, and none a millisecond after it", async () => {
+    const { user, account, fund } = await usWeek("precise-edge@example.com");
+    await seedTransaction(prisma, user.vault, {
+      accountId: account.id,
+      instrumentId: fund.id,
+      source: TransactionSource.CSV,
+      type: TransactionType.ADJUSTMENT,
+      tradeDate: new Date("2026-08-04T03:59:59.000Z"),
+      currency: "USD",
+      quantity: "3",
+      amount: "0",
+      dedupKey: "at-as-of",
+    });
+    await seedTransaction(prisma, user.vault, {
+      accountId: account.id,
+      instrumentId: fund.id,
+      source: TransactionSource.CSV,
+      type: TransactionType.ADJUSTMENT,
+      tradeDate: new Date("2026-08-04T03:59:59.001Z"),
+      currency: "USD",
+      quantity: "5",
+      amount: "0",
+      dedupKey: "after-as-of",
+    });
+    await insertSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      rawPayloadId: null,
+      source: TransactionSource.CSV,
+      asOf: new Date("2026-08-04T03:59:59.000Z"),
+      statedOffsetMinutes: -240,
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: fund.id, quantity: "12" }],
+      cashBalances: [],
+    });
+    const run = await runReconciliation(prisma, user.vault, { now });
+    expect(run.items.find((entry) => entry.kind === "POSITION")).toMatchObject({ status: "MATCHED", ledgerThrough: "2026-08-03" });
+  });
+
+  it("compares a manual set with the rows up to the end of its stated day in the zone of the offset it was written with", async () => {
+    const { user, account, fund } = await usWeek("dated-offset@example.com");
+    const raw = await ingestManualSnapshot({
+      prisma,
+      vault: user.vault,
+      accountId: account.id,
+      content: JSON.stringify({ asOf: "2026-08-03T23:30:00-04:00", positions: [{ instrumentId: fund.id, quantity: "9" }] }),
+    });
+    const [set] = await listSnapshotSets(prisma, user.vault);
+    expect(set).toMatchObject({ id: raw.snapshotSetId, statedOffset: { offsetMinutes: -240 } });
+    const run = await runReconciliation(prisma, user.vault, { now });
+    // Monday in New York ends at 04:00 on Tuesday in UTC: the evening row counts, Tuesday's does not.
+    expect(run.items.find((entry) => entry.kind === "POSITION")).toMatchObject({ status: "MATCHED", ledgerThrough: "2026-08-03" });
+  });
+
+  it("treats evidence dated after today in its own zone as having no usable date", async () => {
+    const { user, account, fund } = await usWeek("dated-future@example.com");
+    await insertSnapshotSet(prisma, user.vault, {
+      accountId: account.id,
+      rawPayloadId: null,
+      source: TransactionSource.MANUAL,
+      asOf: new Date("2026-08-04T03:30:00.000Z"),
+      statedOffsetMinutes: -240,
+      positionsComplete: true,
+      cashComplete: false,
+      positions: [{ instrumentId: fund.id, quantity: "11" }],
+      cashBalances: [],
+    });
+    // At 03:45 UTC on Tuesday it is still Monday in New York: the set's day (Monday) is today there.
+    const sameDay = await runReconciliation(prisma, user.vault, { now: new Date("2026-08-04T03:45:00.000Z") });
+    expect(sameDay.items.find((entry) => entry.kind === "POSITION")).toMatchObject({ ledgerThrough: "2026-08-03" });
+    // On Sunday the set's Monday is still ahead: compared with the present ledger, and it says so.
+    const early = await runReconciliation(prisma, user.vault, { now: new Date("2026-08-02T12:00:00.000Z") });
+    expect(early.items.find((entry) => entry.kind === "POSITION")).toMatchObject({ status: "MATCHED", ledgerThrough: null });
+  });
+});

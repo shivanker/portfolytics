@@ -1133,3 +1133,25 @@ describe("a commit checks again what its preview decided against the other impor
     await expect(commitImportBatch(prisma, vault, current.id)).resolves.toMatchObject({ insertedCount: 13 });
   });
 });
+
+describe("the order of a date-only day (docs/simplification/IMPLEMENTATION.md R1)", () => {
+  const symbol = "ZZNEWEST";
+  afterAll(() => prisma.instrument.deleteMany({ where: { symbol } }));
+
+  it("replays a newest-first file's purchase before the sale listed above it on the same day: the remaining cost is 65, not 80", async () => {
+    // Held 10 at a book cost of 50; on one later day a purchase of 10 at 8 and a sale of 10,
+    // which the file (newest first, dates only) lists first.
+    const file = [
+      "Date,Action,Symbol,ISIN,Name,Quantity,Price,Amount,Currency",
+      `2026-02-10,Sell,${symbol},XS0NEWESTF03,Newest First Example plc,10,9,90.00,GBP`,
+      `2026-02-10,Buy,${symbol},XS0NEWESTF03,Newest First Example plc,10,8,80.00,GBP`,
+      `2026-02-03,Buy,${symbol},XS0NEWESTF03,Newest First Example plc,10,5,50.00,GBP`
+    ].join("\n");
+    const preview = await upload(file, "newest-first.csv", { formatId: "generic-csv", account: { mode: "new", institutionSlug: "manual", name: "Newest first", currency: "GBP" } });
+    expect(preview.counts).toMatchObject({ rows: 3, new: 3, heldOut: 0 });
+    await commitImportBatch(prisma, vault, preview.id);
+
+    const holdings = await getLedgerHoldings(prisma, vault);
+    expect(holdings.holdings.map((h) => [h.symbol, h.quantity.toFixed(), h.bookCost.toFixed()])).toEqual([[symbol, "10", "65"]]);
+  });
+});
