@@ -5,6 +5,7 @@ import { listingRouteError, readListingBody } from "@/lib/listings/errors";
 import type { ChooseListingRequest, ClearListingChoiceRequest } from "@/lib/listings/types";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): as the
@@ -37,6 +38,7 @@ export async function PUT(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const body = await readListingBody(request, putSchema);
     return noStoreJson(await chooseListing({ prisma, providers: body.kind === "LISTING" ? requestProviders() : null }, vault, body));
@@ -50,6 +52,7 @@ export async function DELETE(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const body = await readListingBody(request, deleteSchema);
     return noStoreJson(await clearListingChoice({ prisma, providers: null }, vault, body));

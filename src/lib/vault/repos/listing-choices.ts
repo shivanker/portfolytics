@@ -24,6 +24,7 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { instrumentIndex } from "@/lib/vault/indexes";
 import { checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 import { zIsoDateTime } from "@/lib/zod-compat";
 
 export type ListingChoiceValue = { kind: "LISTING"; provider: "yahoo"; symbol: string } | { kind: "NO_MARKET_DATA" };
@@ -147,39 +148,41 @@ export async function saveListingChoice(
   vault: VaultContext,
   input: Omit<VaultListingChoice, "id" | "revision" | "updatedAt"> & { expectedRevision: number | null }
 ): Promise<VaultListingChoice> {
-  const index = instrumentIndex(vault, input.instrumentId);
-  const payload: ListingChoicePayload = {
-    instrumentId: input.instrumentId,
-    choice: input.choice.kind === "LISTING" ? { kind: "LISTING", provider: input.choice.provider, symbol: input.choice.symbol } : { kind: "NO_MARKET_DATA" },
-    origin: input.origin,
-    checkAtChoice: input.checkAtChoice,
-    chosenAt: input.chosenAt.toISOString()
-  };
-  const key = { userId_instrumentIndex: { userId: vault.userId, instrumentIndex: index } };
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const index = instrumentIndex(vault, input.instrumentId);
+    const payload: ListingChoicePayload = {
+      instrumentId: input.instrumentId,
+      choice: input.choice.kind === "LISTING" ? { kind: "LISTING", provider: input.choice.provider, symbol: input.choice.symbol } : { kind: "NO_MARKET_DATA" },
+      origin: input.origin,
+      checkAtChoice: input.checkAtChoice,
+      chosenAt: input.chosenAt.toISOString()
+    };
+    const key = { userId_instrumentIndex: { userId: vault.userId, instrumentIndex: index } };
 
-  if (input.expectedRevision === null) {
-    const id = newRowId();
-    const sealed = sealColumn(vault, LISTING_CHOICE_PAYLOAD, column(id), payload);
-    const created = await db.userListingChoice.createMany({ data: [{ id, userId: vault.userId, instrumentIndex: index, revision: firstRevision(), payload: sealed }], skipDuplicates: true });
-    if (created.count !== 1) throw new ListingChoiceConflict();
-    const row = await db.userListingChoice.findUnique({ where: { id }, select: SELECT });
+    if (input.expectedRevision === null) {
+      const id = newRowId();
+      const sealed = sealColumn(vault, LISTING_CHOICE_PAYLOAD, column(id), payload);
+      const created = await tx.userListingChoice.createMany({ data: [{ id, userId: vault.userId, instrumentIndex: index, revision: firstRevision(), payload: sealed }], skipDuplicates: true });
+      if (created.count !== 1) throw new ListingChoiceConflict();
+      const row = await tx.userListingChoice.findUnique({ where: { id }, select: SELECT });
+      if (!row) throw new ListingChoiceConflict();
+      return decode(vault, row);
+    }
+
+    const existing = await tx.userListingChoice.findUnique({ where: key, select: SELECT });
+    if (!existing || existing.revision !== input.expectedRevision) throw new ListingChoiceConflict();
+    // Opening the stored row first refuses to replace a row that is not what its index says.
+    decode(vault, existing);
+    const sealed = sealColumn(vault, LISTING_CHOICE_PAYLOAD, column(existing.id), payload);
+    const updated = await tx.userListingChoice.updateMany({
+      where: { id: existing.id, userId: vault.userId, instrumentIndex: index, revision: input.expectedRevision },
+      data: { payload: sealed, revision: { increment: 1 } }
+    });
+    if (updated.count !== 1) throw new ListingChoiceConflict();
+    const row = await tx.userListingChoice.findUnique({ where: { id: existing.id }, select: SELECT });
     if (!row) throw new ListingChoiceConflict();
     return decode(vault, row);
-  }
-
-  const existing = await db.userListingChoice.findUnique({ where: key, select: SELECT });
-  if (!existing || existing.revision !== input.expectedRevision) throw new ListingChoiceConflict();
-  // Opening the stored row first refuses to replace a row that is not what its index says.
-  decode(vault, existing);
-  const sealed = sealColumn(vault, LISTING_CHOICE_PAYLOAD, column(existing.id), payload);
-  const updated = await db.userListingChoice.updateMany({
-    where: { id: existing.id, userId: vault.userId, instrumentIndex: index, revision: input.expectedRevision },
-    data: { payload: sealed, revision: { increment: 1 } }
   });
-  if (updated.count !== 1) throw new ListingChoiceConflict();
-  const row = await db.userListingChoice.findUnique({ where: { id: existing.id }, select: SELECT });
-  if (!row) throw new ListingChoiceConflict();
-  return decode(vault, row);
 }
 
 /**
@@ -188,8 +191,10 @@ export async function saveListingChoice(
  * (`firstRevision`), so a revision read before the delete does not match it.
  */
 export async function deleteListingChoice(db: Db, vault: VaultContext, instrumentId: string, expectedRevision: number): Promise<void> {
-  const deleted = await db.userListingChoice.deleteMany({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId), revision: expectedRevision } });
-  if (deleted.count !== 1) throw new ListingChoiceConflict();
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const deleted = await tx.userListingChoice.deleteMany({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId), revision: expectedRevision } });
+    if (deleted.count !== 1) throw new ListingChoiceConflict();
+  });
 }
 
 /** The fingerprint digest of a set of choices: `${count}:${md5 of "id:revision" sorted by id}`. */

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { UserMoved } from "@/lib/security/move-lock";
 
 /**
  * Every API response is private and never stored by a browser, proxy, or CDN
@@ -17,7 +18,9 @@ export function jsonError(error: unknown, fallback = "Something went wrong") {
       : 500;
   const message =
     status < 500 && error instanceof Error ? error.message : fallback;
-  return NextResponse.json({ error: message }, { status, headers: { "Cache-Control": PRIVATE_NO_STORE } });
+  // A moved user's write (409) says so by code, so a client can tell it from other conflicts.
+  const body = error instanceof UserMoved ? { error: message, code: error.code } : { error: message };
+  return NextResponse.json(body, { status, headers: { "Cache-Control": PRIVATE_NO_STORE } });
 }
 
 export function noStoreJson<T>(payload: T, init?: ResponseInit) {

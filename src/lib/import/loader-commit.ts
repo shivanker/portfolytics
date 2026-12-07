@@ -269,7 +269,7 @@ async function discardEverything(
   }
   for (const id of unattached) {
     try {
-      const deleted = await withSerializableRetry(prisma, (tx) => deleteRawPayloadIfUnreferenced(tx, vault, id));
+      const deleted = await withSerializableRetry(prisma, vault, (tx) => deleteRawPayloadIfUnreferenced(tx, vault, id));
       if (!deleted) leftover.push(`stored file ${id}`);
     } catch {
       leftover.push(`stored file ${id}`);

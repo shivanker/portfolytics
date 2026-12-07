@@ -9,6 +9,7 @@ import { listMarketLinks, MarketLinkError, setManualMarketLink, YAHOO_SYMBOL_PAT
 import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import { prisma } from "@/lib/prisma";
 import { requireApiUser, requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /** Market-link status for every instrument (ADMIN only; links are global, not user data). */
 export async function GET() {
@@ -57,6 +58,7 @@ function badRequest(message: string) {
 export async function PUT(request: Request) {
   try {
     const user = await requireApiUser();
+    refuseMovedWrite(user);
     if (user.role !== UserRole.ADMIN) {
       throw Object.assign(new Error("Only an admin can change market links"), { status: 403 });
     }

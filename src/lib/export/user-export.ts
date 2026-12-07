@@ -16,8 +16,10 @@
  * decimal strings; times are ISO 8601 strings.
  *
  * - `user`: id, email, base currency, role, creation time. `settings`: analytics preferences.
+ * - `movedAt` and `note`, only for a user who has moved to the new version: when, and that these
+ *   are the records as of the move.
  * - `accounts`: every account (name, type, currency, ledger key, external ids, institution).
- * - `transactions`: the whole ledger in ledger order, each with its account id, batch and raw
+ * - `transactions`: the whole ledger by trade date and then id, each with its account id, batch and raw
  *   payload links, dedupe key, and every economic field.
  * - `rawPayloads`: every stored upload and evidence document with its content exactly as
  *   received, its SHA-256, provider, source reference, metadata, and processing status.
@@ -141,7 +143,14 @@ export function streamUserExport(prisma: PrismaClient, vault: VaultContext, opti
   async function* members(): AsyncGenerator<Member> {
     yield ["format", USER_EXPORT_FORMAT];
     yield ["exportedAt", now().toISOString()];
-    yield ["user", await prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true, baseCurrency: true, role: true, createdAt: true } })];
+    const { docMigratedAt, ...user } = (await prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true, baseCurrency: true, role: true, createdAt: true, docMigratedAt: true } })) ?? { docMigratedAt: null };
+    yield ["user", "id" in user ? user : null];
+    // A user who has moved to the new version gets this release's records as they were at the
+    // move, labelled as such (docs/simplification/IMPLEMENTATION.md R2); nothing is added for others.
+    if (docMigratedAt) {
+      yield ["movedAt", docMigratedAt.toISOString()];
+      yield ["note", `records as of your move on ${docMigratedAt.toISOString().slice(0, 10)}; later changes are in the new version`];
+    }
     const settings = await prisma.userAnalyticsSettings.findUnique({
       where: { userId },
       select: { timeZone: true, concentrationThreshold: true, defaultBenchmarkId: true, updatedAt: true }

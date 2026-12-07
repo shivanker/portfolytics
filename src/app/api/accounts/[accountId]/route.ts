@@ -4,6 +4,7 @@ import { readTextBody, requireJsonContentType } from "@/lib/api/request-body";
 import { ACCOUNT_TYPES } from "@/lib/analytics/types";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import { setAccountType } from "@/lib/vault/repos/accounts";
 
 const MAX_BODY_BYTES = 4096;
@@ -24,6 +25,7 @@ function statusError(message: string, status: number) {
 export async function PATCH(request: Request, { params }: { params: Promise<{ accountId: string }> }) {
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     requireJsonContentType(request);
     const text = await readTextBody(request, MAX_BODY_BYTES);
     let json: unknown;

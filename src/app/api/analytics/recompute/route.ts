@@ -7,6 +7,7 @@ import { env } from "@/lib/env";
 import { log, safeError } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): a
@@ -62,6 +63,7 @@ export async function POST(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const force = await readForce(request);
     const answer = await recomputeValuation({ prisma, getValuationStatus, demo: env.ANALYTICS_DEMO_DATA }, vault, { force });

@@ -3,6 +3,7 @@ import { loadUserInstrumentFacts } from "@/lib/ledger/instrument-facts";
 import { prepareMarketData } from "@/lib/market-data/jobs";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import { rebuildValuation } from "@/lib/valuation/persist";
 
 /**
@@ -30,6 +31,7 @@ export const maxDuration = 245;
 export async function POST() {
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     const facts = await loadUserInstrumentFacts(prisma, vault);
     const progress = await prepareMarketData({ prisma }, facts);
     let valuation: { status: string; runId?: string } | null = null;

@@ -5,6 +5,7 @@ import { MAX_TRANSFER_DECISIONS_PER_REQUEST, recordTransferDecisions } from "@/l
 import { log, safeError } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { transfersToReviewAfter } from "@/lib/valuation/snapshot-store";
 
@@ -44,6 +45,7 @@ export async function POST(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     requireJsonContentType(request);
     const text = await readTextBody(request, MAX_BODY_BYTES);

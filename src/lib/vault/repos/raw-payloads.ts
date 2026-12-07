@@ -16,6 +16,7 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { contentIdentityIndex } from "@/lib/vault/indexes";
 import { checkCopies, checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 import { zJson, type JsonValue } from "@/lib/vault/repos/json";
 
 export function sha256(content: string): string {
@@ -102,22 +103,24 @@ export async function createRawPayload(
   vault: VaultContext,
   input: { kind: RawPayloadKind; provider: string; sourceRef?: string; content: string; metadata?: Record<string, unknown> }
 ): Promise<VaultRawPayloadWithContent> {
-  const id = newRowId();
-  const digest = sha256(input.content);
-  const payload: RawPayloadPayload = { kind: input.kind, provider: input.provider, sourceRef: input.sourceRef ?? null, sha256: digest, metadata: asStoredJson(input.metadata) };
-  const row = await db.rawPayload.create({
-    data: {
-      id,
-      userId: vault.userId,
-      kind: input.kind,
-      sizeBytes: Buffer.byteLength(input.content, "utf8"),
-      contentIndex: contentIdentityIndex(vault, digest),
-      content: sealColumn(vault, RAW_PAYLOAD_CONTENT, column(id, "content"), input.content, { compress: true }),
-      payload: sealColumn(vault, RAW_PAYLOAD_PAYLOAD, column(id, "payload"), payload)
-    },
-    select: SELECT
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const id = newRowId();
+    const digest = sha256(input.content);
+    const payload: RawPayloadPayload = { kind: input.kind, provider: input.provider, sourceRef: input.sourceRef ?? null, sha256: digest, metadata: asStoredJson(input.metadata) };
+    const row = await tx.rawPayload.create({
+      data: {
+        id,
+        userId: vault.userId,
+        kind: input.kind,
+        sizeBytes: Buffer.byteLength(input.content, "utf8"),
+        contentIndex: contentIdentityIndex(vault, digest),
+        content: sealColumn(vault, RAW_PAYLOAD_CONTENT, column(id, "content"), input.content, { compress: true }),
+        payload: sealColumn(vault, RAW_PAYLOAD_PAYLOAD, column(id, "payload"), payload)
+      },
+      select: SELECT
+    });
+    return { ...decode(vault, row), content: input.content };
   });
-  return { ...decode(vault, row), content: input.content };
 }
 
 /** One of the user's raw payloads without its content, or null. */
@@ -164,27 +167,33 @@ export async function getRawPayloadForClaim(db: Db, vault: VaultContext, id: str
  * deleted. Used when a staged upload is discarded.
  */
 export async function deleteRawPayloadIfUnreferenced(db: Db, vault: VaultContext, id: string): Promise<boolean> {
-  const deleted = await db.rawPayload.deleteMany({
-    where: { id, userId: vault.userId, importBatch: { is: null }, transactions: { none: {} }, brokerSnapshotSets: { none: {} } }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const deleted = await tx.rawPayload.deleteMany({
+      where: { id, userId: vault.userId, importBatch: { is: null }, transactions: { none: {} }, brokerSnapshotSets: { none: {} } }
+    });
+    return deleted.count === 1;
   });
-  return deleted.count === 1;
 }
 
 export async function claimRawPayload(db: Db, vault: VaultContext, id: string): Promise<boolean> {
-  const claim = await db.rawPayload.updateMany({
-    where: { id, userId: vault.userId, replayStatus: ReplayStatus.PENDING },
-    data: { replayStatus: ReplayStatus.PARSED, errorMessage: null }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const claim = await tx.rawPayload.updateMany({
+      where: { id, userId: vault.userId, replayStatus: ReplayStatus.PENDING },
+      data: { replayStatus: ReplayStatus.PARSED, errorMessage: null }
+    });
+    return claim.count === 1;
   });
-  return claim.count === 1;
 }
 
 /** PENDING to FAILED with a sealed reason, atomically; false when it was already processed. */
 export async function failRawPayload(db: Db, vault: VaultContext, id: string, message: string): Promise<boolean> {
-  const failed = await db.rawPayload.updateMany({
-    where: { id, userId: vault.userId, replayStatus: ReplayStatus.PENDING },
-    data: { replayStatus: ReplayStatus.FAILED, errorMessage: sealColumn(vault, RAW_PAYLOAD_ERROR, column(id, "errorMessage"), message) }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const failed = await tx.rawPayload.updateMany({
+      where: { id, userId: vault.userId, replayStatus: ReplayStatus.PENDING },
+      data: { replayStatus: ReplayStatus.FAILED, errorMessage: sealColumn(vault, RAW_PAYLOAD_ERROR, column(id, "errorMessage"), message) }
+    });
+    return failed.count === 1;
   });
-  return failed.count === 1;
 }
 
 /** The user's raw payloads with this content (same SHA-256), newest first, without content. */

@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
     instrument: { findUniqueOrThrow: vi.fn() },
     benchmark: { findMany: vi.fn() },
     userAnalyticsSettings: { findUnique: vi.fn(), upsert: vi.fn() },
+    // The user-row lock every private writer takes first (src/lib/security/move-lock.ts): not moved.
+    $queryRaw: vi.fn(async () => [{ docMigratedAt: null }]),
     $transaction: vi.fn()
   }
 }));

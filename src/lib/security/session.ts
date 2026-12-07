@@ -57,7 +57,7 @@ export async function resolveSessionToken(db: PrismaClient, token: string | unde
       }
       const keys = verifyDataKey(user, dataKey);
       if (!keys) return reject("key_mismatch", user.id);
-      return { ok: true, user, context: new VaultContext({ userId: user.id, role: user.role, keys, debug: debugActive(user, keys.indexKey, now) }) };
+      return { ok: true, user, context: new VaultContext({ userId: user.id, role: user.role, keys, debug: debugActive(user, keys.indexKey, now), movedAt: user.docMigratedAt }) };
     } finally {
       dataKey.fill(0);
     }

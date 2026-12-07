@@ -1,5 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { connection } from "next/server";
+import { MovedPage } from "@/components/MovedPage";
+import { currentMove } from "@/lib/security/auth";
 import { colors } from "@/lib/ui/tokens";
 import "./globals.css";
 
@@ -19,12 +21,16 @@ export const viewport: Viewport = { themeColor: colors.panel };
  * (`src/proxy.ts`), and Next.js can put it on its inline scripts only when it renders the page
  * for that request. A page prerendered at build time would carry no nonce and its scripts would
  * be blocked.
+ *
+ * A signed-in user who has moved to the new version sees the read-only page in place of every
+ * page (docs/simplification/IMPLEMENTATION.md R2); their writes are refused on the server.
  */
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   await connection();
+  const movedAt = await currentMove();
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body>{movedAt ? <MovedPage movedAt={movedAt} /> : children}</body>
     </html>
   );
 }

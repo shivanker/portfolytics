@@ -9,6 +9,7 @@ import type { z } from "zod";
 import { readTextBody, requireJsonContentType } from "@/lib/api/request-body";
 import { PRIVATE_NO_STORE } from "@/lib/api/response";
 import { log, safeError } from "@/lib/log";
+import { UserMoved } from "@/lib/security/move-lock";
 import type { ListingErrorBody, ListingErrorCode, ListingEvidence } from "@/lib/listings/types";
 
 export class ListingRouteError extends Error {
@@ -33,7 +34,8 @@ export type ListingRouteEvent =
 
 /**
  * How a listing route answers a failure: a `ListingRouteError` as its body; another error with a
- * 4xx status (the session check, the body checks) with `INVALID_REQUEST` and its message; anything
+ * 4xx status (the session check, the body checks) with `INVALID_REQUEST` and its message (a moved
+ * user's write with `USER_MOVED`); anything
  * else as a 500 with a fixed message and no code. A 5xx is logged once, redacted (`safeError`),
  * with the user id; a 4xx is not logged (the user already has its message).
  */
@@ -47,7 +49,7 @@ export function listingRouteError(event: ListingRouteEvent, userId: string | nul
     const candidate = Number((error as { status: unknown }).status);
     if (Number.isInteger(candidate) && candidate >= 400 && candidate <= 499 && error instanceof Error) {
       status = candidate;
-      body = { error: error.message, code: "INVALID_REQUEST" };
+      body = { error: error.message, code: error instanceof UserMoved ? "USER_MOVED" : "INVALID_REQUEST" };
     } else if (Number.isInteger(candidate) && candidate >= 500 && candidate <= 599) {
       status = candidate;
     }

@@ -3,6 +3,7 @@ import { importRouteError } from "@/lib/import/route-errors";
 import { discardStagedImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): above
@@ -21,6 +22,7 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const { id } = await params;
     return noStoreJson(await discardStagedImportBatch(prisma, vault, id));

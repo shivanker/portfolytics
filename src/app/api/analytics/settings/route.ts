@@ -3,6 +3,7 @@ import { analyticsSettingsSchema, getAnalyticsSettings, updateAnalyticsSettings 
 import { readJsonBody } from "@/lib/analytics/services/route-helpers";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 export async function GET() {
   try {
@@ -17,6 +18,7 @@ export async function GET() {
 export async function PUT(request: Request) {
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     const input = await readJsonBody(request, analyticsSettingsSchema);
     return noStoreJson(await updateAnalyticsSettings(prisma, vault.userId, input));
   } catch (error) {

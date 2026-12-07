@@ -5,6 +5,7 @@ import { previewStatementUpload, type AccountRequest } from "@/lib/import/statem
 import { formFromBody, inflateUpload, readBoundedBody, UploadError } from "@/lib/import/upload";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): above
@@ -65,6 +66,7 @@ export async function POST(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const body = await readBoundedBody(request);
     const form = await formFromBody(body, request.headers.get("content-type"));

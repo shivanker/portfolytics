@@ -7,6 +7,7 @@
  * keep concurrent operations from overwriting each other's keys, the session epoch, and
  * throttling. Nothing here logs secrets: callers log ids and outcomes only.
  */
+import { withUserWriteLock } from "@/lib/security/move-lock";
 import { randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient, type User, type UserRole } from "@prisma/client";
 import {
@@ -365,7 +366,8 @@ export const DEBUG_MAX_MINUTES = 120;
 export async function setDebugWindow(db: Db, vault: VaultContext, minutes: number | null, now = new Date()): Promise<Date | null> {
   const until = minutes === null ? null : new Date(now.getTime() + Math.min(Math.max(1, Math.floor(minutes)), DEBUG_MAX_MINUTES) * 60_000);
   const debugTag = until === null ? null : debugWindowTag(vault.keys.indexKey, vault.userId, until);
-  await db.user.update({ where: { id: vault.userId }, data: { debugUntil: until, debugTag } });
+  // A private write of the user's own row: refused once the user has moved (move-lock.ts).
+  await withUserWriteLock(db, vault.userId, (tx) => tx.user.update({ where: { id: vault.userId }, data: { debugUntil: until, debugTag } }));
   return until;
 }
 

@@ -6,6 +6,7 @@ import {
 } from "@/lib/ledger/manual-snapshots";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 export async function POST(
   request: Request,
@@ -13,6 +14,7 @@ export async function POST(
 ) {
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     requireJsonContentType(request);
     const content = await readTextBody(request, MAX_MANUAL_SNAPSHOT_BYTES);
     const { accountId } = await params;

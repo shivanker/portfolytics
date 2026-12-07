@@ -4,6 +4,7 @@
  * classification write first checks the instrument is visible to that user (404 otherwise), as
  * the manual-evidence route does for accounts.
  */
+import { lockUserForWrite, withUserWriteLock } from "@/lib/security/move-lock";
 import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { defaultSeedIndex, resolveClassification, sanitizeClassification, type PartialClassification } from "@/lib/analytics/classification/resolve";
@@ -63,6 +64,7 @@ async function resultFor(prisma: PrismaClient, vault: VaultContext, instrumentId
 export async function setClassificationOverride(prisma: PrismaClient, vault: VaultContext, instrumentId: string, input: ClassificationOverrideInput): Promise<ClassificationResult> {
   await assertVisibleInstrument(prisma, vault, instrumentId);
   await prisma.$transaction(async (tx) => {
+    await lockUserForWrite(tx, vault.userId);
     const existing = (await loadClassificationOverrides(tx, vault, [instrumentId]))[0] ?? null;
     if (input.expectedUpdatedAt !== undefined) {
       const current = existing?.updatedAt.toISOString() ?? null;
@@ -131,6 +133,6 @@ export async function updateAnalyticsSettings(prisma: PrismaClient, userId: stri
     data.concentrationThreshold = value.toFixed(6);
   }
   if (input.timeZone !== undefined) data.timeZone = input.timeZone;
-  await prisma.userAnalyticsSettings.upsert({ where: { userId }, create: { userId, ...data }, update: data });
+  await withUserWriteLock(prisma, userId, (tx) => tx.userAnalyticsSettings.upsert({ where: { userId }, create: { userId, ...data }, update: data }));
   return loadSettings(prisma, userId, benchmarks);
 }

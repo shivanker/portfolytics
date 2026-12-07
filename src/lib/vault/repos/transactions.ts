@@ -24,6 +24,7 @@ import type { VaultContext } from "@/lib/vault/context";
 import { importIdentityIndex, instrumentIndex, instrumentIndexOrNull } from "@/lib/vault/indexes";
 import { isPlainJson, zJson, type JsonValue } from "@/lib/vault/repos/json";
 import { checkCopies, checkIndex, newRowId, openColumn, sealColumn, storedNumeric, storedNumericOrNull, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 
 const transactionPayload = z
   .object({
@@ -274,8 +275,10 @@ function rowData(vault: VaultContext, input: NewTransaction): Prisma.Transaction
  * when it already existed.
  */
 export async function insertTransactionIfNew(db: Db, vault: VaultContext, input: NewTransaction): Promise<VaultTransaction | null> {
-  const [row] = await db.transaction.createManyAndReturn({ data: [rowData(vault, input)], skipDuplicates: true, select: SELECT });
-  return row ? decode(vault, row) : null;
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const [row] = await tx.transaction.createManyAndReturn({ data: [rowData(vault, input)], skipDuplicates: true, select: SELECT });
+    return row ? decode(vault, row) : null;
+  });
 }
 
 /**
@@ -284,20 +287,24 @@ export async function insertTransactionIfNew(db: Db, vault: VaultContext, input:
  * `inputs`, the stored row or null where one already existed.
  */
 export async function insertTransactionsIfNew(db: Db, vault: VaultContext, inputs: readonly NewTransaction[]): Promise<Array<VaultTransaction | null>> {
-  const rows = inputs.map((input) => rowData(vault, input));
-  const stored = new Map<string, VaultTransaction>();
-  for (let i = 0; i < rows.length; i += 1000) {
-    const created = await db.transaction.createManyAndReturn({ data: rows.slice(i, i + 1000), skipDuplicates: true, select: SELECT });
-    for (const row of created) stored.set(row.id, decode(vault, row));
-  }
-  return rows.map((row) => stored.get(row.id as string) ?? null);
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const rows = inputs.map((input) => rowData(vault, input));
+    const stored = new Map<string, VaultTransaction>();
+    for (let i = 0; i < rows.length; i += 1000) {
+      const created = await tx.transaction.createManyAndReturn({ data: rows.slice(i, i + 1000), skipDuplicates: true, select: SELECT });
+      for (const row of created) stored.set(row.id, decode(vault, row));
+    }
+    return rows.map((row) => stored.get(row.id as string) ?? null);
+  });
 }
 
 /** Inserts transactions in the given order (ids sort in that order) and returns their ids. */
 export async function insertTransactions(db: Db, vault: VaultContext, inputs: NewTransaction[]): Promise<string[]> {
-  const rows = inputs.map((input) => rowData(vault, input));
-  for (let i = 0; i < rows.length; i += 2000) await db.transaction.createMany({ data: rows.slice(i, i + 2000) });
-  return rows.map((row) => row.id as string);
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const rows = inputs.map((input) => rowData(vault, input));
+    for (let i = 0; i < rows.length; i += 2000) await tx.transaction.createMany({ data: rows.slice(i, i + 2000) });
+    return rows.map((row) => row.id as string);
+  });
 }
 
 /** The account's transaction with this dedupe key, or null. */
@@ -505,7 +512,9 @@ export async function transactionIdsOfBatch(db: Db, vault: VaultContext, importB
 
 /** Deletes the batch's transactions (a rollback); the import rows' links clear through the foreign key. */
 export async function deleteTransactionsOfBatch(db: Db, vault: VaultContext, importBatchId: string): Promise<number> {
-  return (await db.transaction.deleteMany({ where: { userId: vault.userId, importBatchId } })).count;
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    return (await tx.transaction.deleteMany({ where: { userId: vault.userId, importBatchId } })).count;
+  });
 }
 
 /** Count and newest `updatedAt` of the user's transactions, for the valuation fingerprint (metadata only). */

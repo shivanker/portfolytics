@@ -17,6 +17,7 @@
  *
  * The pure functions here take the decrypted ledger; `recordTransferDecisions` is the one writer.
  */
+import { lockUserForWrite } from "@/lib/security/move-lock";
 import { TransferDecisionKind, type PrismaClient } from "@prisma/client";
 import { addDays, daysBetween, toLocalDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
@@ -583,7 +584,10 @@ export async function recordTransferDecisions(
     await hooks.afterRead?.();
     // The user's decision lock, then the accounts, then read the rows again: a rollback or an
     // account deletion that committed meanwhile is seen, and none can commit until this
-    // transaction does. Nothing is written before both locks are held.
+    // transaction does. Nothing is written before both locks are held. The user's row lock comes
+    // first of all the locks (src/lib/security/move-lock.ts); this transaction is READ COMMITTED,
+    // so taking it after the first read still refuses a moved user before any write.
+    await lockUserForWrite(tx, vault.userId);
     await lockUserTransferDecisions(tx, vault);
     const accountIds = [...new Set([...first.values()].map((row) => row.accountId))];
     const locked = await lockTransferAccounts(tx, vault, accountIds);

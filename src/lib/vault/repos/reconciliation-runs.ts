@@ -25,6 +25,7 @@ import { definePayloadCodec, zFiniteDecimal } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { zJson, asJson, type JsonValue } from "@/lib/vault/repos/json";
 import { checkCopies, newRowId, openColumn, sealColumn, storedNumericOrNull, type Db } from "@/lib/vault/rows";
+import { lockUserForWrite, withUserWriteLock } from "@/lib/security/move-lock";
 
 export const RECONCILIATION_RUNS_KEPT = 20;
 
@@ -127,10 +128,6 @@ function itemOf(item: NewReconciliationItem): VaultReconciliationItem {
   };
 }
 
-function inTransaction<T>(db: Db, run: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
-  return "$transaction" in db ? (db as Prisma.DefaultPrismaClient).$transaction(run) : run(db);
-}
-
 /**
  * Stores one run, sealed, and deletes the user's runs beyond the newest
  * `RECONCILIATION_RUNS_KEPT` (by as-of time, creation time, then id), in one transaction.
@@ -143,7 +140,7 @@ export async function createReconciliationRun(
   const id = newRowId();
   const asOf = input.asOf ?? new Date();
   const payload: RunPayload = { status: input.status, asOf, tolerance: asJson(input.tolerance), items: input.items.map(itemOf) };
-  return inTransaction(db, async (tx) => {
+  return withUserWriteLock(db, vault.userId, async (tx) => {
     const row = await tx.reconciliationRun.create({
       data: { id, userId: vault.userId, status: input.status, asOf, createdAt: asOf, payload: sealColumn(vault, RECONCILIATION_RUN_PAYLOAD, column(id), payload) },
       select: SELECT
@@ -187,6 +184,7 @@ export async function reconciliationItemCounts(db: Db, vault: VaultContext, acco
  * is never removed. Run inside the transaction that deletes the account.
  */
 export async function removeAccountFromRuns(tx: Prisma.TransactionClient, vault: VaultContext, accountId: string): Promise<number> {
+  await lockUserForWrite(tx, vault.userId);
   let removed = 0;
   for (const run of await listReconciliationRuns(tx, vault)) {
     const kept = run.items.filter((item) => item.accountId !== accountId);
@@ -209,6 +207,7 @@ export async function removeAccountFromRuns(tx: Prisma.TransactionClient, vault:
  */
 export async function deleteRunsUsingSets(tx: Prisma.TransactionClient, vault: VaultContext, setIds: readonly string[]): Promise<number> {
   if (setIds.length === 0) return 0;
+  await lockUserForWrite(tx, vault.userId);
   const removed = new Set(setIds);
   const stale = (await listReconciliationRuns(tx, vault)).filter((run) => run.items.some((item) => item.brokerSnapshotSetId !== null && removed.has(item.brokerSnapshotSetId)));
   if (stale.length === 0) return 0;

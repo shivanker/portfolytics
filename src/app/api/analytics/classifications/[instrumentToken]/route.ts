@@ -5,6 +5,7 @@ import { readJsonBody } from "@/lib/analytics/services/route-helpers";
 import { resolveInstrumentToken } from "@/lib/ledger/instrument-token";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import type { VaultContext } from "@/lib/vault/context";
 
 type Params = { params: Promise<{ instrumentToken: string }> };
@@ -25,6 +26,7 @@ async function instrumentOf(vault: VaultContext, params: Params["params"]): Prom
 export async function PUT(request: Request, { params }: Params) {
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     const instrumentId = await instrumentOf(vault, params);
     const input = await readJsonBody(request, classificationOverrideSchema);
     return noStoreJson(await setClassificationOverride(prisma, vault, instrumentId, input));
@@ -37,6 +39,7 @@ export async function PUT(request: Request, { params }: Params) {
 export async function DELETE(_request: Request, { params }: Params) {
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     const instrumentId = await instrumentOf(vault, params);
     return noStoreJson(await clearClassificationOverride(prisma, vault, instrumentId));
   } catch (error) {

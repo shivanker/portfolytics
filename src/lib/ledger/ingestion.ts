@@ -1,3 +1,4 @@
+import { lockUserForWrite } from "@/lib/security/move-lock";
 import type { PrismaClient } from "@prisma/client";
 import {
   ImportRowDisposition,
@@ -577,6 +578,7 @@ export async function createImportPreview(params: {
 
   const batch = await prisma
     .$transaction(async (tx) => {
+      await lockUserForWrite(tx, vault.userId);
       if (!(await claimRawPayload(tx, vault, rawPayloadId))) {
         throw Object.assign(new Error("Raw payload has already been processed"), { status: 409 });
       }
@@ -698,11 +700,19 @@ export function isSerializationFailure(error: unknown): boolean {
 
 export async function withSerializableRetry<T>(
   prisma: PrismaClient,
+  owner: { userId: string },
   operation: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
+  // The user's row lock is each attempt's first statement (src/lib/security/move-lock.ts): an
+  // attempt whose snapshot predates a move fails it with a serialization error and retries into
+  // `UserMoved`, which is not retried.
+  const locked = async (tx: Prisma.TransactionClient) => {
+    await lockUserForWrite(tx, owner.userId);
+    return operation(tx);
+  };
   for (let attempt = 1; attempt <= serializableAttempts; attempt += 1) {
     try {
-      return await prisma.$transaction(operation, {
+      return await prisma.$transaction(locked, {
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
         maxWait: LEDGER_TRANSACTION_LIMITS.maxWaitMs,
         timeout: LEDGER_TRANSACTION_LIMITS.timeoutMs,
@@ -777,7 +787,7 @@ function expectationProblem(expect: CommitExpectation | undefined, rowNumber: nu
 }
 
 export async function commitImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string, options: CommitOptions = {}) {
-  return withSerializableRetry(prisma, async (tx) => {
+  return withSerializableRetry(prisma, vault, async (tx) => {
     await requireLoaderGroup(tx, vault, importBatchId, undefined);
     const group = newCommitGroup(tx, vault, [importBatchId], options);
     await resolveTradedLines(tx, vault, importBatchId, group);
@@ -861,7 +871,7 @@ export type StrictCommitOptions = Omit<CommitOptions, "expect"> & {
  */
 export async function commitImportBatches(prisma: PrismaClient, vault: VaultContext, importBatchIds: string[], options: StrictCommitOptions): Promise<CommittedBatch[]> {
   const { before, after, loaderGroup, ...commitOptions } = options;
-  return withSerializableRetry(prisma, async (tx) => {
+  return withSerializableRetry(prisma, vault, async (tx) => {
     for (const id of importBatchIds) await requireLoaderGroup(tx, vault, id, loaderGroup);
     const problems = before ? await before(tx) : [];
     if (problems.length) throw new CommitRefused(problems);
@@ -1107,7 +1117,7 @@ async function batchesRecordingMatchesTo(tx: Prisma.TransactionClient, vault: Va
 }
 
 export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string) {
-  return withSerializableRetry(prisma, async (tx) => {
+  return withSerializableRetry(prisma, vault, async (tx) => {
     const batch = await getImportBatch(tx, vault, importBatchId);
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status === ImportBatchStatus.ROLLED_BACK) return batch;
@@ -1154,7 +1164,7 @@ export async function rollbackImportBatch(prisma: PrismaClient, vault: VaultCont
  * that import instead) or one still being staged. The ledger is unchanged.
  */
 export async function deleteUnimportedUpload(prisma: PrismaClient, vault: VaultContext, rawPayloadId: string, now = new Date()): Promise<{ id: string; status: "DELETED" }> {
-  return withSerializableRetry(prisma, async (tx) => {
+  return withSerializableRetry(prisma, vault, async (tx) => {
     const payload = await getRawPayloadForClaim(tx, vault, rawPayloadId);
     if (!payload) throw Object.assign(new Error("Upload not found"), { status: 404 });
     if (payload.importBatchId || payload.snapshotSetCount > 0 || payload.replayStatus === ReplayStatus.PARSED) {
@@ -1178,7 +1188,7 @@ export async function deleteUnimportedUpload(prisma: PrismaClient, vault: VaultC
  * it back. Nothing expires on its own; only its user discards a preview.
  */
 export async function discardStagedImportBatch(prisma: PrismaClient, vault: VaultContext, importBatchId: string): Promise<{ id: string; status: "DISCARDED"; rawPayloadDeleted: boolean }> {
-  return withSerializableRetry(prisma, async (tx) => {
+  return withSerializableRetry(prisma, vault, async (tx) => {
     const batch = await getImportBatch(tx, vault, importBatchId);
     if (!batch) throw Object.assign(new Error("Import batch not found"), { status: 404 });
     if (batch.status !== ImportBatchStatus.STAGED) {

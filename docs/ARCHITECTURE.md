@@ -841,6 +841,43 @@ detail outside production, and in production only for a user whose debug window 
   `Cross-Origin-Opener-Policy: same-origin`, and a `Permissions-Policy` that grants no camera,
   microphone, location, payment, USB, serial, Bluetooth, or topics to every response.
 
+## The Move Marker And The Write Freeze
+
+The move to the new version (docs/simplification/IMPLEMENTATION.md, R2) copies a user's rows in
+one transaction that first locks the user's row and ends by setting `User.docMigratedAt`. From
+then on this application must not change that user's records, or the copy would miss the change.
+
+- **The lock** (`src/lib/security/move-lock.ts`). Every writer of a user's private rows runs
+  `SELECT "docMigratedAt" FROM "User" WHERE id = $1 FOR UPDATE` before it writes
+  (`lockUserForWrite`) and throws `UserMoved` (409 `USER_MOVED`) when the marker is set. A READ
+  COMMITTED writer that waited for the mover reads the row again and sees the marker; a
+  SERIALIZABLE writer whose snapshot predates the mover's commit fails the locking read with a
+  serialization error, and `withSerializableRetry` retries into the refusal. The lock is the first
+  statement of each writer's transaction, except `recordTransferDecisions` (READ COMMITTED), which
+  takes it just before its other locks and its first write, after the rows it decides on are read
+  once.
+- **Where it is taken.** Every repository function that writes (`src/lib/vault/repos/`) runs
+  under `withUserWriteLock`: handed the root client it opens a short transaction of its own with
+  the lock first; handed a transaction it takes the lock there unless that transaction already
+  holds it. So does the analytics settings upsert and the debug window. The valuation build's
+  lease, stored build, and release each take it, so a build that was running when the user moved
+  stores nothing. A static test (`src/lib/security/__tests__/write-sites.test.ts`) lists every
+  Prisma write call and raw query under `src/` and `scripts/` by class (guarded, read-only,
+  shared, session, throttle), checks that every guarded one sits in a function that takes the
+  lock, and that every write of a private model is guarded.
+- **What a moved user can do.** Sign in, sign out, sign out everywhere, change their password,
+  recover the account, and reissue the recovery code (these re-wrap keys in the user row, in the
+  columns and formats the new version reads), and download their data: `GET /api/export` adds
+  `movedAt` and the note "records as of your move on <date>; later changes are in the new
+  version". Every other route that writes refuses them first from the session's copy of the
+  marker (`refuseMovedWrite`, `VaultContext.movedAt`), and the lock refuses anything that gets
+  further. The root layout shows every page as the read-only page (`src/components/MovedPage.tsx`:
+  "Portfolytics has moved on. Reload to open the new version.", Download your data, Sign out).
+- **Until the move exists** nothing sets the marker, and the freeze costs one locking read per
+  write transaction. Two requests of one user that write now run one after the other; a sign-in
+  waits for a running write of the same user (its throttle update and session creation touch the
+  user row).
+
 ## Inline Jobs And The Cron Route
 
 There is no background worker or job queue. Everything that touches a user's data runs inside that
@@ -1050,7 +1087,7 @@ choice, `chosenAt`, revision, `updatedAt`), including choices of instruments the
 holds; their instruments join `instruments`.
 
 The export is streamed, never held whole: `streamUserExport` writes the document piece by piece
-(`src/lib/export/json-stream.ts`), reading the ledger (`pageLedger`, in ledger order), each
+(`src/lib/export/json-stream.ts`), reading the ledger (`pageLedger`, by trade date and then id, not in the replay order of `compareLedgerOrder`), each
 batch's rows (`pageImportRows`), and the evidence (`pageSnapshotSets`) 500 at a time and the
 uploads one at a time (`listRawPayloadIds`, `getRawPayloadWithContent`), and the route sends it
 as a byte stream pulled by the client. Its text is exactly `JSON.stringify(document, null, 2)`

@@ -19,6 +19,7 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { instrumentIndex } from "@/lib/vault/indexes";
 import { checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 
 export const CLASSIFICATION_FIELDS = ["assetClass", "vehicle", "sector", "region", "country"] as const;
 export type ClassificationOverrideField = (typeof CLASSIFICATION_FIELDS)[number];
@@ -79,20 +80,22 @@ export async function getClassification(db: Db, vault: VaultContext, instrumentI
 
 /** Creates or replaces the user's override for one instrument (all five fields as given). */
 export async function saveClassification(db: Db, vault: VaultContext, instrumentId: string, fields: ClassificationOverrideFields): Promise<VaultClassification> {
-  const index = instrumentIndex(vault, instrumentId);
-  const existing = await db.userInstrumentClassification.findUnique({ where: { userId_instrumentIndex: { userId: vault.userId, instrumentIndex: index } }, select: { id: true } });
-  const id = existing?.id ?? newRowId();
-  const payload: ClassificationPayload = { instrumentId, ...pickFields(fields) };
-  const sealed = sealColumn(vault, CLASSIFICATION_PAYLOAD, column(id), payload);
-  const row = existing
-    ? await db.userInstrumentClassification.update({ where: { id }, data: { payload: sealed }, select: SELECT })
-    : await db.userInstrumentClassification.create({ data: { id, userId: vault.userId, instrumentIndex: index, payload: sealed }, select: SELECT });
-  return decode(vault, row);
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const index = instrumentIndex(vault, instrumentId);
+    const existing = await tx.userInstrumentClassification.findUnique({ where: { userId_instrumentIndex: { userId: vault.userId, instrumentIndex: index } }, select: { id: true } });
+    const id = existing?.id ?? newRowId();
+    const payload: ClassificationPayload = { instrumentId, ...pickFields(fields) };
+    const sealed = sealColumn(vault, CLASSIFICATION_PAYLOAD, column(id), payload);
+    const row = existing
+      ? await tx.userInstrumentClassification.update({ where: { id }, data: { payload: sealed }, select: SELECT })
+      : await tx.userInstrumentClassification.create({ data: { id, userId: vault.userId, instrumentIndex: index, payload: sealed }, select: SELECT });
+    return decode(vault, row);
+  });
 }
 
 /** Deletes the user's override for one instrument; returns whether there was one. */
 export async function deleteClassification(db: Db, vault: VaultContext, instrumentId: string): Promise<boolean> {
-  const deleted = await db.userInstrumentClassification.deleteMany({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId) } });
+  const deleted = await withUserWriteLock(db, vault.userId, (tx) => tx.userInstrumentClassification.deleteMany({ where: { userId: vault.userId, instrumentIndex: instrumentIndex(vault, instrumentId) } }));
   return deleted.count > 0;
 }
 

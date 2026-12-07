@@ -21,6 +21,7 @@
  * most one chart request and one FX request. Nothing "pending" is stored: the request holds until
  * its fetch ends. Neither the symbol's evidence nor the user's figures are logged.
  */
+import { lockUserForWrite } from "@/lib/security/move-lock";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { addDays, fromDbDate, todayIn, toDbDate } from "@/lib/analytics/dates";
 import type { LocalDate } from "@/lib/analytics/types";
@@ -312,6 +313,8 @@ export async function chooseListing(deps: ListingDeps, vault: VaultContext, req:
 
   await saveChoice(() =>
     deps.prisma.$transaction(async (tx) => {
+      // 0. The user's row lock, before anything else (src/lib/security/move-lock.ts).
+      await lockUserForWrite(tx, vault.userId);
       // 1. The listing, locked; its currency must still be the one the check read.
       const locked = await lockListing(tx, decided.listingSymbol);
       const read = decided.store?.currencyRead ?? decided.storedCurrency;

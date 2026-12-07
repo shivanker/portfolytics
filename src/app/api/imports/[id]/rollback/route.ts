@@ -4,6 +4,7 @@ import { importBatchOutcome } from "@/lib/import/batch-outcome";
 import { rollbackImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 
 /**
@@ -22,6 +23,7 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const { id } = await params;
     const batch = await rollbackImportBatch(prisma, vault, id);

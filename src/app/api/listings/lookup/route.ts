@@ -6,6 +6,7 @@ import { lookupListings } from "@/lib/listings/lookup";
 import type { LookupListingsRequest } from "@/lib/listings/types";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /**
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the
@@ -26,6 +27,7 @@ export async function POST(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const body = await readListingBody(request, bodySchema);
     return noStoreJson(await lookupListings({ prisma, providers: requestProviders() }, vault, body));

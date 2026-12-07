@@ -12,6 +12,11 @@
  *   not-found page, `/api/auth/me`, and the ADMIN check on shared market links). They verify
  *   the same cookie the same way (epoch and data-key proof included).
  *
+ * - The context and the identity carry `movedAt`, set once the user has moved to the new version:
+ *   a route that writes refuses them first (`refuseMovedWrite`, 409 `USER_MOVED`), and
+ *   `currentMove()` gives the page layout the date, to show the read-only page. That is the early
+ *   answer; the lock every writer takes (`move-lock.ts`) is the freeze itself.
+ *
  * Pages redirect to /login when there is no valid session; routes throw a 401 error that
  * `jsonError` turns into a response. Resolution is memoised per request with React's
  * `cache` (scoped to one server render; no state survives the request).
@@ -40,11 +45,11 @@ function unauthorized(): Error {
  * Who is signed in: identity and preferences (metadata), never key material. `debugUntil` is
  * the end of the debug window only when the window is honoured (its tag verified), else null.
  */
-export type SessionUser = Pick<User, "id" | "email" | "role" | "baseCurrency" | "debugUntil">;
+export type SessionUser = Pick<User, "id" | "email" | "role" | "baseCurrency" | "debugUntil"> & { movedAt: Date | null };
 
 function identityOf(session: Extract<ResolvedSession, { ok: true }>): SessionUser {
   const { user, context } = session;
-  return { id: user.id, email: user.email, role: user.role, baseCurrency: user.baseCurrency, debugUntil: context.debug ? user.debugUntil : null };
+  return { id: user.id, email: user.email, role: user.role, baseCurrency: user.baseCurrency, debugUntil: context.debug ? user.debugUntil : null, movedAt: user.docMigratedAt };
 }
 
 /** The signed-in user, or null. */
@@ -93,4 +98,10 @@ export async function requireApiSession(): Promise<{ user: User; context: VaultC
   const session = await currentSession();
   if (!session.ok) throw unauthorized();
   return { user: session.user, context: session.context };
+}
+
+/** When the signed-in user moved to the new version, or null (no session, or not moved). */
+export async function currentMove(): Promise<Date | null> {
+  const session = await currentSession();
+  return session.ok ? session.user.docMigratedAt : null;
 }

@@ -16,6 +16,7 @@ import { accountIdentityIndex } from "@/lib/vault/indexes";
 import { reconciliationItemCounts, removeAccountFromRuns } from "@/lib/vault/repos/reconciliation-runs";
 import { deleteTransferDecisionsOfAccount, lockUserTransferDecisions } from "@/lib/vault/repos/transfer-decisions";
 import { checkIndex, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 
 export type VaultAccount = {
   id: string;
@@ -119,50 +120,52 @@ function retryableIdentityRace(): Error {
  * concurrent creation of the same account is reported as retryable.
  */
 export async function upsertImportedAccount(db: Prisma.TransactionClient, vault: VaultContext, input: ImportedAccount): Promise<VaultAccount> {
-  const existing = await findAccountByKey(db, vault, input.durableKey);
-  if (existing) {
-    const next: AccountPayload = {
-      institutionSlug: existing.institutionSlug,
-      name: input.name,
-      accountType: input.accountType ?? existing.accountType,
-      currency: input.currency === undefined ? existing.currency : input.currency,
-      durableKey: existing.durableKey,
-      externalId: input.externalId === undefined ? existing.externalId : input.externalId,
-      brokerAccountRef: input.brokerAccountRef === undefined ? existing.brokerAccountRef : input.brokerAccountRef
-    };
-    const row = await db.account.update({
-      where: { id: existing.id },
-      data: { payload: sealColumn(vault, ACCOUNT_PAYLOAD, binding(existing.id), next), isActive: true },
-      select: SELECT
-    });
-    return decode(vault, row);
-  }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const existing = await findAccountByKey(tx, vault, input.durableKey);
+    if (existing) {
+      const next: AccountPayload = {
+        institutionSlug: existing.institutionSlug,
+        name: input.name,
+        accountType: input.accountType ?? existing.accountType,
+        currency: input.currency === undefined ? existing.currency : input.currency,
+        durableKey: existing.durableKey,
+        externalId: input.externalId === undefined ? existing.externalId : input.externalId,
+        brokerAccountRef: input.brokerAccountRef === undefined ? existing.brokerAccountRef : input.brokerAccountRef
+      };
+      const row = await tx.account.update({
+        where: { id: existing.id },
+        data: { payload: sealColumn(vault, ACCOUNT_PAYLOAD, binding(existing.id), next), isActive: true },
+        select: SELECT
+      });
+      return decode(vault, row);
+    }
 
-  const id = newRowId();
-  const payload: AccountPayload = {
-    institutionSlug: input.institutionSlug,
-    name: input.name,
-    accountType: input.accountType ?? AccountType.OTHER,
-    currency: input.currency ?? null,
-    durableKey: input.durableKey,
-    externalId: input.externalId ?? null,
-    brokerAccountRef: input.brokerAccountRef ?? null
-  };
-  try {
-    const row = await db.account.create({
-      data: {
-        id,
-        userId: vault.userId,
-        identityIndex: accountIdentityIndex(vault, input.durableKey),
-        payload: sealColumn(vault, ACCOUNT_PAYLOAD, binding(id), payload)
-      },
-      select: SELECT
-    });
-    return decode(vault, row);
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw retryableIdentityRace();
-    throw error;
-  }
+    const id = newRowId();
+    const payload: AccountPayload = {
+      institutionSlug: input.institutionSlug,
+      name: input.name,
+      accountType: input.accountType ?? AccountType.OTHER,
+      currency: input.currency ?? null,
+      durableKey: input.durableKey,
+      externalId: input.externalId ?? null,
+      brokerAccountRef: input.brokerAccountRef ?? null
+    };
+    try {
+      const row = await tx.account.create({
+        data: {
+          id,
+          userId: vault.userId,
+          identityIndex: accountIdentityIndex(vault, input.durableKey),
+          payload: sealColumn(vault, ACCOUNT_PAYLOAD, binding(id), payload)
+        },
+        select: SELECT
+      });
+      return decode(vault, row);
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw retryableIdentityRace();
+      throw error;
+    }
+  });
 }
 
 /**
@@ -183,7 +186,7 @@ export async function setAccountType(db: Db, vault: VaultContext, id: string, ac
     await tx.account.update({ where: { id }, data: { payload: sealColumn(vault, ACCOUNT_PAYLOAD, binding(id), { ...payload, accountType }) } });
     return true;
   };
-  return "$transaction" in db ? (db as Prisma.DefaultPrismaClient).$transaction(run) : run(db);
+  return withUserWriteLock(db, vault.userId, run);
 }
 
 /** Count and newest `updatedAt` of the user's accounts, for the valuation fingerprint (metadata only). */
@@ -217,7 +220,7 @@ export async function deleteAccountIfEmpty(db: Db, vault: VaultContext, id: stri
     await deleteTransferDecisionsOfAccount(tx, vault, id);
     return true;
   };
-  return "$transaction" in db ? (db as Prisma.DefaultPrismaClient).$transaction(run) : run(db);
+  return withUserWriteLock(db, vault.userId, run);
 }
 
 /** What references an account, for the empty-account script's report. */

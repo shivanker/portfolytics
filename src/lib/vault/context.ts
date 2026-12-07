@@ -22,6 +22,8 @@ export interface VaultContextInit {
   readonly role: UserRole;
   readonly keys: VaultKeys;
   readonly debug: boolean;
+  /** When the user moved to the new version (`User.docMigratedAt`), from the session; absent otherwise. */
+  readonly movedAt?: Date | null;
 }
 
 export class VaultContext {
@@ -29,6 +31,12 @@ export class VaultContext {
   readonly role: UserRole;
   /** True while this user's time-boxed debug window is open; `log.debug` reads it. */
   readonly debug: boolean;
+  /**
+   * When the user moved to the new version, as the session read it (null when not moved, and in
+   * scripts and tests). Routes that write refuse a moved user early with it (`refuseMovedWrite`);
+   * the writers' lock (`src/lib/security/move-lock.ts`) does not rely on it.
+   */
+  readonly movedAt: Date | null;
   readonly #keys: VaultKeys;
   readonly #prepared: { readonly payloadKey: PreparedPayloadKey; readonly indexKey: PreparedIndexKey };
 
@@ -36,6 +44,7 @@ export class VaultContext {
     this.userId = init.userId;
     this.role = init.role;
     this.debug = init.debug;
+    this.movedAt = init.movedAt ?? null;
     this.#keys = Object.freeze({ ...init.keys });
     this.#prepared = Object.freeze({ payloadKey: preparePayloadKey(this.#keys.payloadKey), indexKey: prepareIndexKey(this.#keys.indexKey) });
     Object.freeze(this);

@@ -1,3 +1,4 @@
+import { lockUserForWrite } from "@/lib/security/move-lock";
 import {
   ImportBatchStatus,
   Prisma,
@@ -120,6 +121,7 @@ export async function storeBrokerSnapshots(params: {
 
   return prisma
     .$transaction(async (tx) => {
+      await lockUserForWrite(tx, vault.userId);
       const rawPayload = await getRawPayloadForClaim(tx, vault, rawPayloadId);
       if (!rawPayload) {
         throw Object.assign(new Error("Raw payload not found"), { status: 404 });

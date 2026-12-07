@@ -13,6 +13,7 @@ import { createDefaultMarketDataProviders } from "@/lib/market-data/providers";
 import { createDefaultSuggestionProvider, createSuggestionSource } from "@/lib/market-data/suggestions";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite, UserMoved } from "@/lib/security/move-lock";
 import type { VaultContext } from "@/lib/vault/context";
 import { checkListing } from "@/lib/listings/choose";
 import { ListingRouteError } from "@/lib/listings/errors";
@@ -156,6 +157,7 @@ export async function POST(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     if (!listingSuggestionsEnabled()) throw new ListingRouteError("Listing suggestions are not available on this server.", 503, "SUGGESTIONS_DISABLED");
     requireJsonContentType(request);
@@ -200,7 +202,7 @@ export async function POST(request: Request) {
     }
     const status = typeof error === "object" && error !== null && "status" in error ? Number((error as { status: unknown }).status) : 500;
     if (Number.isInteger(status) && status >= 400 && status < 500 && error instanceof Error) {
-      return listingError(status, { error: error.message, code: "INVALID_REQUEST" });
+      return listingError(status, { error: error.message, code: error instanceof UserMoved ? "USER_MOVED" : "INVALID_REQUEST" });
     }
     log.error("listings.suggest_failed", { userId, error: safeError(error) });
     return listingError(Number.isInteger(status) && status >= 500 && status <= 599 ? status : 500, { error: "Could not suggest listings. Please try again.", code: "PROVIDER_ERROR" });

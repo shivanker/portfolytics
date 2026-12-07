@@ -42,6 +42,7 @@ import { definePayloadCodec, zFiniteDecimal } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { transferEndIndex, transferPairIndex, type TransferRowName } from "@/lib/vault/indexes";
 import { checkCopies, checkIndex, newRowId, openColumn, sealColumn, storedNumeric, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 
 export type { TransferRowName } from "@/lib/vault/indexes";
 
@@ -106,30 +107,32 @@ export class TransferRowTakenError extends Error {
 }
 
 async function insert(db: Db, vault: VaultContext, kind: TransferDecisionKind, pairs: ReadonlyArray<{ out: TransferEnd; in: TransferEnd }>): Promise<string[]> {
-  const ids: string[] = [];
-  for (const pair of pairs) {
-    const id = newRowId();
-    const payload: DecisionPayload = { kind, out: endOf(pair.out, "out.amount"), in: endOf(pair.in, "in.amount") };
-    const indexes = indexesOf(vault, kind, pair.out, pair.in);
-    const data = { id, userId: vault.userId, kind, ...indexes, payload: sealColumn(vault, TRANSFER_DECISION_PAYLOAD, column(id), payload) };
-    if (kind === TransferDecisionKind.LINK) {
-      try {
-        await db.transferDecision.create({
-          data: { ...data, ends: { create: [{ userId: vault.userId, endIndex: indexes.outEndIndex! }, { userId: vault.userId, endIndex: indexes.inEndIndex! }] } },
-          select: { id: true }
-        });
-      } catch (error) {
-        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw new TransferRowTakenError();
-        throw error;
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const ids: string[] = [];
+    for (const pair of pairs) {
+      const id = newRowId();
+      const payload: DecisionPayload = { kind, out: endOf(pair.out, "out.amount"), in: endOf(pair.in, "in.amount") };
+      const indexes = indexesOf(vault, kind, pair.out, pair.in);
+      const data = { id, userId: vault.userId, kind, ...indexes, payload: sealColumn(vault, TRANSFER_DECISION_PAYLOAD, column(id), payload) };
+      if (kind === TransferDecisionKind.LINK) {
+        try {
+          await tx.transferDecision.create({
+            data: { ...data, ends: { create: [{ userId: vault.userId, endIndex: indexes.outEndIndex! }, { userId: vault.userId, endIndex: indexes.inEndIndex! }] } },
+            select: { id: true }
+          });
+        } catch (error) {
+          if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw new TransferRowTakenError();
+          throw error;
+        }
+        ids.push(id);
+      } else {
+        // A pair dismissed before stays dismissed once: the unique pair index skips the repeat.
+        const created = await tx.transferDecision.createMany({ data: [data], skipDuplicates: true });
+        if (created.count === 1) ids.push(id);
       }
-      ids.push(id);
-    } else {
-      // A pair dismissed before stays dismissed once: the unique pair index skips the repeat.
-      const created = await db.transferDecision.createMany({ data: [data], skipDuplicates: true });
-      if (created.count === 1) ids.push(id);
     }
-  }
-  return ids;
+    return ids;
+  });
 }
 
 /**
@@ -164,18 +167,20 @@ export function insertTransferDismissals(db: Db, vault: VaultContext, pairs: Rea
  * compute the same assignment, so they agree.
  */
 export async function ensureTransferLinkEnds(db: Db, vault: VaultContext): Promise<number> {
-  return db.$executeRaw(Prisma.sql`
-    INSERT INTO "TransferLinkEnd" ("userId", "endIndex", "decisionId")
-    SELECT DISTINCT ON ("endIndex") ${vault.userId}, "endIndex", "decisionId" FROM (
-      SELECT "outEndIndex" AS "endIndex", id AS "decisionId", 0 AS "role"
-        FROM "TransferDecision" WHERE "userId" = ${vault.userId} AND "kind" = 'LINK' AND "outEndIndex" IS NOT NULL
-      UNION ALL
-      SELECT "inEndIndex", id, 1
-        FROM "TransferDecision" WHERE "userId" = ${vault.userId} AND "kind" = 'LINK' AND "inEndIndex" IS NOT NULL
-    ) AS ends
-    ORDER BY "endIndex", "decisionId" COLLATE "C", "role"
-    ON CONFLICT ("userId", "endIndex") DO UPDATE SET "decisionId" = EXCLUDED."decisionId"
-      WHERE "TransferLinkEnd"."decisionId" IS DISTINCT FROM EXCLUDED."decisionId"`);
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    return tx.$executeRaw(Prisma.sql`
+      INSERT INTO "TransferLinkEnd" ("userId", "endIndex", "decisionId")
+      SELECT DISTINCT ON ("endIndex") ${vault.userId}, "endIndex", "decisionId" FROM (
+        SELECT "outEndIndex" AS "endIndex", id AS "decisionId", 0 AS "role"
+          FROM "TransferDecision" WHERE "userId" = ${vault.userId} AND "kind" = 'LINK' AND "outEndIndex" IS NOT NULL
+        UNION ALL
+        SELECT "inEndIndex", id, 1
+          FROM "TransferDecision" WHERE "userId" = ${vault.userId} AND "kind" = 'LINK' AND "inEndIndex" IS NOT NULL
+      ) AS ends
+      ORDER BY "endIndex", "decisionId" COLLATE "C", "role"
+      ON CONFLICT ("userId", "endIndex") DO UPDATE SET "decisionId" = EXCLUDED."decisionId"
+        WHERE "TransferLinkEnd"."decisionId" IS DISTINCT FROM EXCLUDED."decisionId"`);
+  });
 }
 
 /** The first key of the user's decision lock (an advisory lock's namespace: "trns"). */
@@ -242,9 +247,11 @@ export async function getTransferLink(db: Db, vault: VaultContext, id: string): 
 
 /** Deletes the user's decisions of this kind with these ids; returns how many were deleted. */
 export async function deleteTransferDecisions(db: Db, vault: VaultContext, kind: TransferDecisionKind, ids: readonly string[]): Promise<number> {
-  if (ids.length === 0) return 0;
-  const deleted = await db.transferDecision.deleteMany({ where: { userId: vault.userId, kind, id: { in: [...new Set(ids)] } } });
-  return deleted.count;
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    if (ids.length === 0) return 0;
+    const deleted = await tx.transferDecision.deleteMany({ where: { userId: vault.userId, kind, id: { in: [...new Set(ids)] } } });
+    return deleted.count;
+  });
 }
 
 /**
@@ -252,10 +259,12 @@ export async function deleteTransferDecisions(db: Db, vault: VaultContext, kind:
  * The account id is sealed, so the user's decisions are read and the matching ones deleted.
  */
 export async function deleteTransferDecisionsOfAccount(db: Db, vault: VaultContext, accountId: string): Promise<number> {
-  const ids = (await listTransferDecisions(db, vault)).filter((d) => d.out.accountId === accountId || d.in.accountId === accountId).map((d) => d.id);
-  if (ids.length === 0) return 0;
-  const deleted = await db.transferDecision.deleteMany({ where: { userId: vault.userId, id: { in: ids } } });
-  return deleted.count;
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const ids = (await listTransferDecisions(tx, vault)).filter((d) => d.out.accountId === accountId || d.in.accountId === accountId).map((d) => d.id);
+    if (ids.length === 0) return 0;
+    const deleted = await tx.transferDecision.deleteMany({ where: { userId: vault.userId, id: { in: ids } } });
+    return deleted.count;
+  });
 }
 
 /**

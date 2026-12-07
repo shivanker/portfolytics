@@ -30,6 +30,7 @@ import { z } from "zod";
 import type { Decimal } from "@/lib/decimal";
 import { definePayloadCodec, zFiniteDecimal } from "@/lib/vault/codec";
 import { zInteger } from "@/lib/zod-compat";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 import type { VaultContext } from "@/lib/vault/context";
 import { checkCopies, newRowId, openColumn, sealColumn, storedNumeric, storedNumericOrNull, type Db } from "@/lib/vault/rows";
 
@@ -163,7 +164,7 @@ export async function insertSnapshotSet(db: Db, vault: VaultContext, input: NewS
     })),
     cashBalances: input.cashBalances.map((cash) => ({ currency: cash.currency, balance: storedNumeric(cash.balance, "Cash balance") }))
   };
-  const row = await db.brokerSnapshotSet.create({
+  const row = await withUserWriteLock(db, vault.userId, (tx) => tx.brokerSnapshotSet.create({
     data: {
       id,
       userId: vault.userId,
@@ -180,7 +181,7 @@ export async function insertSnapshotSet(db: Db, vault: VaultContext, input: NewS
       ...(options.createdAt ? { createdAt: options.createdAt } : {})
     },
     select: SELECT
-  });
+  }));
   return decode(vault, row);
 }
 
@@ -245,10 +246,12 @@ export async function pageSnapshotSets(db: Db, vault: VaultContext, cursor: { cr
  * transaction.
  */
 export async function deleteSnapshotSetsOfPayload(db: Db, vault: VaultContext, rawPayloadId: string): Promise<string[]> {
-  const rows = await db.brokerSnapshotSet.findMany({ where: { userId: vault.userId, rawPayloadId }, select: { id: true } });
-  if (rows.length === 0) return [];
-  await db.brokerSnapshotSet.deleteMany({ where: { userId: vault.userId, id: { in: rows.map((row) => row.id) } } });
-  return rows.map((row) => row.id);
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const rows = await tx.brokerSnapshotSet.findMany({ where: { userId: vault.userId, rawPayloadId }, select: { id: true } });
+    if (rows.length === 0) return [];
+    await tx.brokerSnapshotSet.deleteMany({ where: { userId: vault.userId, id: { in: rows.map((row) => row.id) } } });
+    return rows.map((row) => row.id);
+  });
 }
 
 /** One of the user's snapshot sets, or null when the id is unknown or another user's. */

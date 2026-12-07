@@ -10,6 +10,7 @@ import { openRefreshScope, refreshStatus, type MarketRefreshAnswer } from "@/lib
 import { log, safeError } from "@/lib/log";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import { getValuationState } from "@/lib/valuation/persist";
 
 /**
@@ -78,6 +79,7 @@ export async function POST(request: Request) {
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const trigger = await readTrigger(request);
     if (!env.MARKET_DATA_ENABLED || env.ANALYTICS_DEMO_DATA) {

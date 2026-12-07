@@ -5,6 +5,7 @@ import { readBoundedBody } from "@/lib/import/upload";
 import { commitImportBatch } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 import { rebuildAfterLedgerChange } from "@/lib/valuation/jobs";
 import { transfersToReviewAfter } from "@/lib/valuation/snapshot-store";
 
@@ -51,6 +52,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const { id } = await params;
     const options = await commitOptions(request);

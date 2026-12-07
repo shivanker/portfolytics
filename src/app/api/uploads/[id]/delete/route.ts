@@ -3,6 +3,7 @@ import { importRouteError } from "@/lib/import/route-errors";
 import { deleteUnimportedUpload } from "@/lib/ledger/ingestion";
 import { prisma } from "@/lib/prisma";
 import { requireApiVault } from "@/lib/security/auth";
+import { refuseMovedWrite } from "@/lib/security/move-lock";
 
 /**
  * Deletes one of the user's uploads that no import uses: a file that failed to parse, or one
@@ -14,6 +15,7 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   let userId: string | null = null;
   try {
     const vault = await requireApiVault();
+    refuseMovedWrite(vault);
     userId = vault.userId;
     const { id } = await params;
     return noStoreJson(await deleteUnimportedUpload(prisma, vault, id));

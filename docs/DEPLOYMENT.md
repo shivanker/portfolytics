@@ -859,6 +859,15 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   the older code rebuilds it (any rebuild replaces it; `npx tsx scripts/valuation.ts rebuild
   --user <email>` from the host). Deploy step 0 before package 1 so a single Instant Rollback
   never goes past it.
+- **v1-final (the day order, the two kinds of evidence, the write freeze).** The migration
+  `20261210010000_doc_migrated_marker` only adds two nullable columns that the older code neither
+  reads nor writes (`BrokerSnapshotSet.statedOffset`, `User.docMigratedAt`), so the older code
+  runs against it unchanged. Evidence stored with its offset opens there (the set's payload is the
+  same) and is compared in UTC again. Builds made under engine version 13 are stale to the older
+  code, whose next rebuild replaces them; the summary format is unchanged (4). Before the move to
+  the new version exists nothing sets the marker, so rolling back loses nothing. **Once any user
+  has the marker, never roll back past v1-final**: the release before it does not refuse a moved
+  user's writes, and a change made there would not be in the new version.
 
 ## 11. When a migration fails
 

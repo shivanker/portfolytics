@@ -25,6 +25,7 @@ import type { EncodedSnapshot } from "@/lib/valuation/snapshot";
 import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { checkCopies, openBytes, openColumn, sealBytes, sealColumn, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 
 /** A build lease older than this is treated as abandoned by a crashed or timed-out request. */
 export const STALE_BUILD_AFTER_MS = 15 * 60 * 1_000;
@@ -142,15 +143,17 @@ export async function readSnapshotState(db: Db, vault: VaultContext, now: Date =
  * both win.
  */
 export async function claimBuildLease(db: Db, userId: string, buildId: string, now: Date = new Date()): Promise<boolean> {
-  const staleBefore = new Date(now.getTime() - STALE_BUILD_AFTER_MS);
-  const rows = await db.$queryRaw<Array<{ userId: string }>>(Prisma.sql`
-    INSERT INTO "ValuationSnapshot" ("userId", "pendingBuildId", "buildingSince")
-    VALUES (${userId}, ${buildId}, ${now})
-    ON CONFLICT ("userId") DO UPDATE
-      SET "pendingBuildId" = EXCLUDED."pendingBuildId", "buildingSince" = EXCLUDED."buildingSince"
-      WHERE "ValuationSnapshot"."buildingSince" IS NULL OR "ValuationSnapshot"."buildingSince" < ${staleBefore}
-    RETURNING "userId"`);
-  return rows.length === 1;
+  return withUserWriteLock(db, userId, async (tx) => {
+    const staleBefore = new Date(now.getTime() - STALE_BUILD_AFTER_MS);
+    const rows = await tx.$queryRaw<Array<{ userId: string }>>(Prisma.sql`
+      INSERT INTO "ValuationSnapshot" ("userId", "pendingBuildId", "buildingSince")
+      VALUES (${userId}, ${buildId}, ${now})
+      ON CONFLICT ("userId") DO UPDATE
+        SET "pendingBuildId" = EXCLUDED."pendingBuildId", "buildingSince" = EXCLUDED."buildingSince"
+        WHERE "ValuationSnapshot"."buildingSince" IS NULL OR "ValuationSnapshot"."buildingSince" < ${staleBefore}
+      RETURNING "userId"`);
+    return rows.length === 1;
+  });
 }
 
 export type SnapshotWrite = {
@@ -176,42 +179,46 @@ export type SnapshotWrite = {
  * stale limit and another build took over); the stored build is then left alone.
  */
 export async function storeBuild(db: Db, vault: VaultContext, write: SnapshotWrite): Promise<boolean> {
-  const meta: SnapshotMetaPayload = {
-    engineVersion: write.engineVersion,
-    inputsHash: write.inputsHash,
-    baseCurrency: write.baseCurrency,
-    timeZone: write.timeZone,
-    fromDate: write.fromDate,
-    toDate: write.toDate,
-    latestPriceDate: write.latestPriceDate
-  };
-  const { count } = await db.valuationSnapshot.updateMany({
-    where: { userId: vault.userId, pendingBuildId: write.buildId },
-    data: {
-      buildId: write.buildId,
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const meta: SnapshotMetaPayload = {
       engineVersion: write.engineVersion,
       inputsHash: write.inputsHash,
-      meta: sealColumn(vault, SNAPSHOT_META_PAYLOAD, column(write.buildId, "meta"), meta),
-      buildStartedAt: write.buildStartedAt,
-      builtAt: write.builtAt,
-      durationMs: write.durationMs,
-      computeMs: write.computeMs,
-      summary: sealBytes(vault, column(write.buildId, "summary"), write.blobs.summary),
-      accountDays: sealBytes(vault, column(write.buildId, "accountDays"), write.blobs.accountDays),
-      positionDays: sealBytes(vault, column(write.buildId, "positionDays"), write.blobs.positionDays),
-      pendingBuildId: null,
-      buildingSince: null,
-      lastFailedAt: null
-    }
+      baseCurrency: write.baseCurrency,
+      timeZone: write.timeZone,
+      fromDate: write.fromDate,
+      toDate: write.toDate,
+      latestPriceDate: write.latestPriceDate
+    };
+    const { count } = await tx.valuationSnapshot.updateMany({
+      where: { userId: vault.userId, pendingBuildId: write.buildId },
+      data: {
+        buildId: write.buildId,
+        engineVersion: write.engineVersion,
+        inputsHash: write.inputsHash,
+        meta: sealColumn(vault, SNAPSHOT_META_PAYLOAD, column(write.buildId, "meta"), meta),
+        buildStartedAt: write.buildStartedAt,
+        builtAt: write.builtAt,
+        durationMs: write.durationMs,
+        computeMs: write.computeMs,
+        summary: sealBytes(vault, column(write.buildId, "summary"), write.blobs.summary),
+        accountDays: sealBytes(vault, column(write.buildId, "accountDays"), write.blobs.accountDays),
+        positionDays: sealBytes(vault, column(write.buildId, "positionDays"), write.blobs.positionDays),
+        pendingBuildId: null,
+        buildingSince: null,
+        lastFailedAt: null
+      }
+    });
+    return count === 1;
   });
-  return count === 1;
 }
 
 /** Releases this build's lease after a failure and records when it failed. Content is kept. */
 export async function releaseFailedBuild(db: Db, userId: string, buildId: string, now: Date = new Date()): Promise<void> {
-  await db.valuationSnapshot.updateMany({
-    where: { userId, pendingBuildId: buildId },
-    data: { pendingBuildId: null, buildingSince: null, lastFailedAt: now }
+  return withUserWriteLock(db, userId, async (tx) => {
+    await tx.valuationSnapshot.updateMany({
+      where: { userId, pendingBuildId: buildId },
+      data: { pendingBuildId: null, buildingSince: null, lastFailedAt: now }
+    });
   });
 }
 

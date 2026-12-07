@@ -20,6 +20,7 @@ import { definePayloadCodec } from "@/lib/vault/codec";
 import type { VaultContext } from "@/lib/vault/context";
 import { zJson, type JsonValue } from "@/lib/vault/repos/json";
 import { checkCopies, newRowId, openColumn, sealColumn, type Db } from "@/lib/vault/rows";
+import { withUserWriteLock } from "@/lib/security/move-lock";
 
 const batchPayload = z
   .object({
@@ -179,31 +180,33 @@ export async function createImportBatch(
   vault: VaultContext,
   input: { rawPayloadId: string; source: TransactionSource; filename: string | null; counts: ImportCounts; rows: NewImportRow[]; statement?: JsonValue }
 ): Promise<VaultImportBatchWithRows> {
-  const id = newRowId();
-  const rows = input.rows.map((row) => {
-    const rowId = newRowId();
-    const payload: RowPayload = { importBatchId: id, rowNumber: row.rowNumber, disposition: row.disposition, canonical: row.canonical, errors: row.errors, dedupKey: row.dedupKey };
-    return { id: rowId, rowNumber: row.rowNumber, disposition: row.disposition, transactionId: row.transactionId, payload: sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(rowId), payload) };
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const id = newRowId();
+    const rows = input.rows.map((row) => {
+      const rowId = newRowId();
+      const payload: RowPayload = { importBatchId: id, rowNumber: row.rowNumber, disposition: row.disposition, canonical: row.canonical, errors: row.errors, dedupKey: row.dedupKey };
+      return { id: rowId, rowNumber: row.rowNumber, disposition: row.disposition, transactionId: row.transactionId, payload: sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(rowId), payload) };
+    });
+    const created = await tx.importBatch.create({
+      data: {
+        id,
+        userId: vault.userId,
+        rawPayloadId: input.rawPayloadId,
+        source: input.source,
+        payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), batchPayloadOf(input)),
+        rowCount: input.counts.rowCount ?? input.rows.length,
+        insertedCount: input.counts.insertedCount,
+        skippedCount: input.counts.skippedCount ?? 0,
+        duplicateCount: input.counts.duplicateCount,
+        conflictCount: input.counts.conflictCount,
+        errorCount: input.counts.errorCount,
+        heldOutCount: input.counts.heldOutCount ?? 0,
+        rows: { create: rows }
+      },
+      select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } }
+    });
+    return { ...decodeBatch(vault, created), rows: created.rows.map((row) => decodeRow(vault, row)) };
   });
-  const created = await db.importBatch.create({
-    data: {
-      id,
-      userId: vault.userId,
-      rawPayloadId: input.rawPayloadId,
-      source: input.source,
-      payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), batchPayloadOf(input)),
-      rowCount: input.counts.rowCount ?? input.rows.length,
-      insertedCount: input.counts.insertedCount,
-      skippedCount: input.counts.skippedCount ?? 0,
-      duplicateCount: input.counts.duplicateCount,
-      conflictCount: input.counts.conflictCount,
-      errorCount: input.counts.errorCount,
-      heldOutCount: input.counts.heldOutCount ?? 0,
-      rows: { create: rows }
-    },
-    select: { ...BATCH_SELECT, rows: { select: ROW_SELECT, orderBy: { rowNumber: "asc" } } }
-  });
-  return { ...decodeBatch(vault, created), rows: created.rows.map((row) => decodeRow(vault, row)) };
 }
 
 /** One of the user's batches, or null. */
@@ -256,10 +259,12 @@ export async function updateImportRow(
   row: VaultImportRow,
   change: { disposition: ImportRowDisposition; dedupKey: string | null; transactionId: string | null; errors: JsonValue | null }
 ): Promise<void> {
-  const payload: RowPayload = { importBatchId: row.importBatchId, rowNumber: row.rowNumber, disposition: change.disposition, canonical: row.canonical, errors: change.errors, dedupKey: change.dedupKey };
-  await db.importRow.update({
-    where: { id: row.id },
-    data: { disposition: change.disposition, transactionId: change.transactionId, payload: sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), payload) }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const payload: RowPayload = { importBatchId: row.importBatchId, rowNumber: row.rowNumber, disposition: change.disposition, canonical: row.canonical, errors: change.errors, dedupKey: change.dedupKey };
+    await tx.importRow.update({
+      where: { id: row.id },
+      data: { disposition: change.disposition, transactionId: change.transactionId, payload: sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), payload) }
+    });
   });
 }
 
@@ -274,18 +279,20 @@ export type ImportRowUpdate = {
  * are touched.
  */
 export async function updateImportRows(db: Db, vault: VaultContext, updates: readonly ImportRowUpdate[]): Promise<void> {
-  for (let i = 0; i < updates.length; i += 500) {
-    const values = updates.slice(i, i + 500).map(({ row, change }) => {
-      const payload: RowPayload = { importBatchId: row.importBatchId, rowNumber: row.rowNumber, disposition: change.disposition, canonical: row.canonical, errors: change.errors, dedupKey: change.dedupKey };
-      const sealed = Buffer.from(sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), payload));
-      return Prisma.sql`(${row.id}, ${change.disposition}::"ImportRowDisposition", ${change.transactionId}::text, ${sealed}::bytea)`;
-    });
-    await db.$executeRaw(Prisma.sql`
-      UPDATE "ImportRow" AS r
-      SET disposition = v.disposition, "transactionId" = v.transaction_id, payload = v.payload
-      FROM (VALUES ${Prisma.join(values)}) AS v(id, disposition, transaction_id, payload)
-      WHERE r.id = v.id AND r."importBatchId" IN (SELECT id FROM "ImportBatch" WHERE "userId" = ${vault.userId})`);
-  }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    for (let i = 0; i < updates.length; i += 500) {
+      const values = updates.slice(i, i + 500).map(({ row, change }) => {
+        const payload: RowPayload = { importBatchId: row.importBatchId, rowNumber: row.rowNumber, disposition: change.disposition, canonical: row.canonical, errors: change.errors, dedupKey: change.dedupKey };
+        const sealed = Buffer.from(sealColumn(vault, IMPORT_ROW_PAYLOAD, rowColumn(row.id), payload));
+        return Prisma.sql`(${row.id}, ${change.disposition}::"ImportRowDisposition", ${change.transactionId}::text, ${sealed}::bytea)`;
+      });
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "ImportRow" AS r
+        SET disposition = v.disposition, "transactionId" = v.transaction_id, payload = v.payload
+        FROM (VALUES ${Prisma.join(values)}) AS v(id, disposition, transaction_id, payload)
+        WHERE r.id = v.id AND r."importBatchId" IN (SELECT id FROM "ImportBatch" WHERE "userId" = ${vault.userId})`);
+    }
+  });
 }
 
 /**
@@ -294,26 +301,30 @@ export async function updateImportRows(db: Db, vault: VaultContext, updates: rea
  * the same file name and authenticated copies.
  */
 export async function markImportCommitted(db: Db, vault: VaultContext, id: string, counts: ImportCounts, statement?: { batch: VaultImportBatch; value: JsonValue }): Promise<void> {
-  await db.importBatch.updateMany({
-    where: { id, userId: vault.userId },
-    data: {
-      ...(statement
-        ? { payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), batchPayloadOf({ ...statement.batch, statement: statement.value })) }
-        : {}),
-      status: ImportBatchStatus.COMMITTED,
-      insertedCount: counts.insertedCount,
-      skippedCount: counts.skippedCount ?? 0,
-      duplicateCount: counts.duplicateCount,
-      conflictCount: counts.conflictCount,
-      errorCount: counts.errorCount,
-      committedAt: new Date()
-    }
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    await tx.importBatch.updateMany({
+      where: { id, userId: vault.userId },
+      data: {
+        ...(statement
+          ? { payload: sealColumn(vault, IMPORT_BATCH_PAYLOAD, batchColumn(id), batchPayloadOf({ ...statement.batch, statement: statement.value })) }
+          : {}),
+        status: ImportBatchStatus.COMMITTED,
+        insertedCount: counts.insertedCount,
+        skippedCount: counts.skippedCount ?? 0,
+        duplicateCount: counts.duplicateCount,
+        conflictCount: counts.conflictCount,
+        errorCount: counts.errorCount,
+        committedAt: new Date()
+      }
+    });
   });
 }
 
 /** Marks a batch rolled back (its transactions are deleted by the caller in the same transaction). */
 export async function markImportRolledBack(db: Db, vault: VaultContext, id: string): Promise<void> {
-  await db.importBatch.updateMany({ where: { id, userId: vault.userId }, data: { status: ImportBatchStatus.ROLLED_BACK, rolledBackAt: new Date() } });
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    await tx.importBatch.updateMany({ where: { id, userId: vault.userId }, data: { status: ImportBatchStatus.ROLLED_BACK, rolledBackAt: new Date() } });
+  });
 }
 
 /**
@@ -323,11 +334,13 @@ export async function markImportRolledBack(db: Db, vault: VaultContext, id: stri
  * `deleteRawPayloadIfUnreferenced`.
  */
 export async function deleteStagedImportBatch(db: Prisma.TransactionClient, vault: VaultContext, id: string): Promise<boolean> {
-  const staged = await db.importBatch.findFirst({ where: { id, userId: vault.userId, status: ImportBatchStatus.STAGED }, select: { id: true } });
-  if (!staged) return false;
-  await db.importRow.deleteMany({ where: { importBatchId: id } });
-  const deleted = await db.importBatch.deleteMany({ where: { id, userId: vault.userId, status: ImportBatchStatus.STAGED, transactions: { none: {} } } });
-  return deleted.count === 1;
+  return withUserWriteLock(db, vault.userId, async (tx) => {
+    const staged = await tx.importBatch.findFirst({ where: { id, userId: vault.userId, status: ImportBatchStatus.STAGED }, select: { id: true } });
+    if (!staged) return false;
+    await tx.importRow.deleteMany({ where: { importBatchId: id } });
+    const deleted = await tx.importBatch.deleteMany({ where: { id, userId: vault.userId, status: ImportBatchStatus.STAGED, transactions: { none: {} } } });
+    return deleted.count === 1;
+  });
 }
 
 /**
