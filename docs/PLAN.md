@@ -2659,8 +2659,13 @@ answers 404 with `"code": "Not Found"`. So: chunks of at most 20 (`SPARK_MAX_SYM
 adapter refuses to send more), a symbol missing from the answer is "no answer for this listing",
 and "Not Found" is every symbol missing. Each entry is read by the chart parser's own rules
 (`interpretChartResult`, shared with `parseYahooChart`, whose output is unchanged): dates in the
-exchange's zone, `cleanClose`, the settled-quote fill, and no bar for a session until
-`SESSION_SETTLE_MS` (20 minutes) after its end. A `User-Agent` other than the configured default
+exchange's zone, `cleanClose`, the settled-quote fill, and no bar for a session until it is
+established as finished: with a known session end, not until `SESSION_SETTLE_MS` (20 minutes)
+after it; when the answer names no session end, only a bar whose date is before the exchange's
+local date 20 minutes ago (`firstUnsettledDate`); and with no usable exchange zone either (bars
+dated in UTC), only a bar whose date is before that date in UTC−12, the last zone in which a
+day ends. The rule is the chart parser's, so every caller (the top-up, its fallback, the cron,
+prepare, resolution, a listing check) keeps it. A `User-Agent` other than the configured default
 was answered 429 in the probe; the default is used.
 
 **Append only, and how each case is decided.** `decideTopUp` accepts a listing's answer only to
@@ -2686,9 +2691,21 @@ and handles a currency change). The rules, in order:
 | Otherwise | | append the new closes; with an exactly matching overlap no split falls after them, so they are as traded |
 
 The append runs in one transaction with the answer's audit row: it locks the listings it writes,
-leaves alone one whose `historyTo`, currency, or zone another writer changed since it was read
-("superseded"), inserts with `skipDuplicates`, and moves `historyTo` and `lastChangedAt` (so
-valuations go stale). `lastFetchedAt` stays the full fetch's, so the cron still refetches the
+leaves alone one whose `historyTo`, currency, zone, or version (`lastChangedAt`) another writer
+changed since it was read before the claim ("superseded"), inserts with `skipDuplicates`, and
+moves `historyTo` and `lastChangedAt` (so valuations go stale).
+
+**Publication.** Every writer of a listing's closes publishes only over the version it read
+before its provider request started (`ListingVersion` in `store.ts`: the listing's
+`lastChangedAt`, or no row). Under the listing's row lock, a version that moved means another
+writer published closes since: the answer may be the older one, so it is discarded, nothing is
+written, and the listing stays due (a full fetch leaves `lastFetchedAt` alone; a superseded
+top-up keeps its claim, the other writer having just published). `markListingChanged` stamps
+every change with the database's time of the write and at least a millisecond after the stored
+value, so `lastChangedAt` never goes backwards and every change is a new version. The writers:
+the full and incremental per-listing fetch (`fetchListing`, the cron's, prepare's, and the
+top-up's fallback), the top-up's append, and resolution's stored closes
+(`storeAcceptedListing`, which also serves a manual link and a listing check or choice). `lastFetchedAt` stays the full fetch's, so the cron still refetches the
 listing in full the next morning and corrects anything the top-up could not see.
 
 **Scope.** The usable shared links of the instruments in the user's ledger, the stored listings
@@ -2701,6 +2718,10 @@ row per instrument rather than the ledger. Only tickers and the fixed range leav
 nullable column). Each chunk's listings are claimed with one conditional `UPDATE … RETURNING`
 just before its request: claimed only if neither a top-up nor any fetch (`lastFetchedAt`: the
 cron, a prepare step) touched it within the gap. Two tabs or users at once claim disjoint sets.
+The claim never waits for a row lock (`FOR UPDATE SKIP LOCKED`): a listing whose row another
+writer holds is being written now and needs no request, and a wait (up to the cron's 120 s
+transaction) would start the request after the budget. The budget is checked again after the
+claim, and claims whose request does not start are released (`lastTopUpAt` back to null).
 A separate column, not `lastFetchedAt`, because the cron skips listings fetched in the last six
 hours and must still make its full fetch. The cheap skip (`noSessionSince`): a listing already
 holding today's close in its exchange's zone, or the last weekday's at a weekend (except
@@ -2712,12 +2733,20 @@ the gap (`fxDue`, from the latest Frankfurter audit row's `checkedAt`).
 
 **One flow on open.** `AutoValuationUpdates` (the analytics shell) owns the order: price refresh
 first (once per page load, at most once per tab every 10 minutes), then, if the answer counts
-pending instruments, up to four prepare steps within 90 s, then one unforced rebuild if stale. The
-rebuild stays with the existing consumer hooks (`UpdatingNotice`, the not-built state), which
-now wait until the price phase settles; so WP27's rules hold (none after FAILED, none for an
-empty ledger) and there is one build, not one per phase. A refresh answer of `valuationStale`
-starts that rebuild on a page that opened CURRENT. A prepare step that built refreshes the page
-and no rebuild follows. A failed refresh shows no banner; Update now stays the manual path.
+pending instruments, up to four prepare steps, then one unforced rebuild if stale. The page's
+wait is bounded: the refresh request is aborted after 45 s (`PRICE_REFRESH_WAIT_MS`) and the
+prepare loop after 90 s in all (`PREPARE_ON_OPEN_MAX_MS`), each by aborting the request at its
+deadline, after which the price phase settles. What is bounded is the page's waiting, not the
+server: a step already running finishes on the server and its stored work stays. The rebuild
+stays with the existing consumer hooks (`UpdatingNotice`, the not-built state), which wait until
+the price phase settles; so WP27's rules hold (none after FAILED or while UPDATING, none for an
+empty ledger) and there is one build per page open, not one per phase. The settled phase says
+what follows (`afterPrices`): "built" when a prepare step built, and no rebuild follows whatever
+state the page opened in; "rebuild" when the refresh answered `valuationStale` or a prepare step
+stored prices, and exactly one rebuild follows (one ticket across consumers, `takeRebuild`),
+on a page that opened CURRENT or stale alike, past the per-tab automatic-update throttle; "none"
+otherwise, when a stale page rebuilds under WP27's rules. A failed refresh shows no banner;
+Update now stays the manual path.
 
 **Pacing.** `MARKET_DATA_MIN_INTERVAL_MS` from 1,500 to 250 ms: twelve unpaced chart requests in
 a row from the development host all answered, about 0.08 s each, and the top-up's requests carry
@@ -2732,9 +2761,11 @@ deployed environment can still override it (`MARKET_DATA_MIN_INTERVAL_MS`, read 
 currency, `quotedAt`, the session end, the exchange zone) and returned in `TopUpReport.quotes`
 with its answer's fetch audit id and fetch time. Nothing stores it.
 
-**Route.** `POST /api/market-data/refresh`, `maxDuration` 160: the scope reads (20 s allowance),
-the 20 s budget's last start at 16 s, a fallback's two chart requests (32.5 s each) and its
-transaction (35 s), and the pending count and valuation state (20 s): 156 s. It never rebuilds.
+**Route.** `POST /api/market-data/refresh`, `maxDuration` 130: the scope reads (20 s allowance),
+the 20 s budget's last start at 16 s, one provider request (32.5 s) and one transaction (35 s)
+after it, and the pending count and valuation state (20 s): 123.5 s. No claim waits for a lock,
+and the budget is checked after each claim and immediately before each per-listing request (a
+revision's full refetch included), so nothing starts after 16 s. It never rebuilds.
 
 ### Tests
 
@@ -2749,7 +2780,11 @@ transaction (35 s), and the pending count and valuation state (20 s): 156 s. It 
   listing each fall back to the chart fetch, which stores the split and un-adjusted closes; a 429
   stops the run with nothing written and keeps the claim; FX once per gap; and a user's scope
   (links, choices, benchmarks) topped up, the valuation stale, and the rebuild pricing the new
-  session.
+  session. From the review: an answer without a trading period stores no unfinished session
+  through the fallback; a full fetch held while a top-up publishes is discarded, a top-up held
+  while a full fetch publishes is discarded, and so is one whose stored closes were revised
+  between its read and its lock; the claim skips a locked row without waiting; and a claim that
+  spends the budget starts no request and gives its claims back.
 - Privacy (`market-data-privacy.test.ts`): after the route's loader reads, the top-up touches
   shared tables only; the request carries the tickers, range, and interval only; the audit row
   holds nothing user-derived. The log canary drives the route signed in and under every forced
@@ -2757,7 +2792,9 @@ transaction (35 s), and the pending count and valuation state (20 s): 156 s. It 
 - Components (`price-refresh.test.tsx`): the strip's "updating" text; one refresh and no build
   when current; one unforced rebuild after a stale answer, with the page refreshed; a stale page
   waiting for the refresh; failures quiet; the throttle; nothing on demo data; none after FAILED;
-  the prepare loop to a build, to its step bound, and stopping on a failed step.
+  the prepare loop to a build, to its step bound, and stopping on a failed step. From the review:
+  a stale answer rebuilds a stale page inside the throttle, once for two consumers; a prepare
+  build on a stale page is the only build; and the 45 s and 90 s deadlines abort the wait.
 - `platform-config.test.ts`: the route's worst case, the pacing, and the open budget.
 
 ### As built
@@ -2789,6 +2826,40 @@ transaction (35 s), and the pending count and valuation state (20 s): 156 s. It 
   refresh; a tab closed between the two leaves the valuation stale for the next open.
 - The suspect-move ratio (1.2) sends a genuine one-day move of 20% to the per-listing fetch,
   which then stores it: slower, not wrong.
+- The route's duration counts the connection pool's wait only for transactions (their
+  `maxWait`), not for plain reads, as every other derivation here does.
+- A bar dated in UTC, in an answer with neither an exchange zone nor a trading period, is
+  stored only from 12:20 UTC the next day (its date's end in UTC−12), up to a day later than
+  needed; such answers have not been seen.
+
+**Review.** A separate model read the three WP30 commits and reported six defects, all fixed. It
+found sound the atomic disjoint claim, the ordinary fast path, ordinary appends changing the
+fingerprint, the user-scoped loader query, the outbound requests, the migration, and the 250 ms
+default being wired through.
+
+- An answer with no trading period could store the session in progress: the top-up fell back on
+  `session_unknown`, but the chart fetch kept every bar. The chart parser now keeps a bar only
+  when its session is established as finished, for every caller (the rule under "The request").
+- A full fetch whose request started before a top-up could publish its older answer over the
+  top-up's newer close, and move `lastChangedAt` back to its start time. Every writer of closes
+  now publishes only over the version it read before its request (`lockForPublication`, the
+  top-up's lock), discarding its answer otherwise, and `lastChangedAt` is the database's time of
+  the write, never earlier than before. Changed: the per-listing fetch (full and incremental),
+  the top-up's append, resolution's stored closes (and so a manual link and a listing check or
+  choice), and the trade-inferred currency clear's stamp. Already safe: FX (writes no closes) and
+  the claim (writes only `lastTopUpAt`).
+- The 156 s derivation left out the claim's wait for a row another writer held, which could run
+  to the cron's 120 s transaction. The claim now skips a locked row, the budget is checked after
+  the claim and before each per-listing request, and unused claims are released; the route's
+  worst case is 123.5 s and its `maxDuration` 130.
+- A page that opened stale inside the per-tab automatic-update throttle stayed stale when the
+  refresh stored new prices. A `valuationStale` answer (or prepare storing prices) now leads to
+  exactly one rebuild whatever state the page opened in (FAILED and UPDATING apart, WP27's rule).
+- A prepare step that completed a build did not stop the stale page's own recompute, so the page
+  built twice. A build in the price phase is now the page open's one build.
+- The prepare loop's 90 s only stopped new steps from starting, so a slow step held the page for
+  its whole duration. The page now aborts its wait at 90 s, and the refresh request at 45 s,
+  then settles the price phase; the server's step finishes and its work stays stored.
 
 ## WP31: live prices (planned 2026-12-06, revised 2026-12-07)
 

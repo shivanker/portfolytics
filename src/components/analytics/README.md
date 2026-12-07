@@ -330,11 +330,16 @@ the usual failure text, and the retry is a forced rebuild.
 
 Before any of that, `AutoValuationUpdates` refreshes prices once per page load (WP30): it posts
 `POST /api/market-data/refresh` (at most once per tab every `PRICE_REFRESH_THROTTLE_MS`, ten
-minutes, `claimPriceRefresh`), drives up to `PREPARE_ON_OPEN_MAX_STEPS` prepare steps within
-`PREPARE_ON_OPEN_MAX_MS` when the answer counts pending instruments (and refreshes the page if a
-step built), and only then lets an automatic update start (`prices === "settled"`), so a page
-makes one build and it includes the new closes. An answer with `valuationStale` starts one
-unforced update on a page that opened CURRENT too. A failed refresh shows nothing.
+minutes, `claimPriceRefresh`), drives up to `PREPARE_ON_OPEN_MAX_STEPS` prepare steps when the
+answer counts pending instruments (and refreshes the page if a step built), and only then lets an
+automatic update start (`prices === "settled"`), so a page open makes one build and it includes
+the new closes. The page waits at most `PRICE_REFRESH_WAIT_MS` (45 s) for the refresh and
+`PREPARE_ON_OPEN_MAX_MS` (90 s) for the whole prepare loop: at each deadline the request is
+aborted and the phase settles (the server's step still finishes). The settled phase's
+`afterPrices` says what follows: `"built"` (a prepare step built; no automatic update follows),
+`"rebuild"` (the answer said `valuationStale`, or a step stored prices: exactly one unforced
+update, through `takeRebuild`, on a CURRENT or STALE page alike and past the two-minute throttle;
+never on FAILED or UPDATING), or `"none"` (the usual rules). A failed refresh shows nothing.
 `usePageUpdating()` is true while the refresh or an automatic update runs; the evidence strip
 then reads "Prices at <date> · updating" (`aria-busy` on that item) and shows the new date after
 the refresh.

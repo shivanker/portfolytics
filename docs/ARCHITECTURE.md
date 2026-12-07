@@ -922,12 +922,17 @@ refresh, and it reads no user's rows. The cron route also deletes expired sessio
   the rebuild. Since WP30 a page first refreshes prices: `AutoValuationUpdates` (in the
   analytics shell) posts `POST /api/market-data/refresh` once per page load and at most once per
   tab every 10 minutes (`PRICE_REFRESH_THROTTLE_MS`, `sessionStorage`), drives up to four
-  `prepare` steps within 90 s when instruments are pending (a step that builds refreshes the
-  page), and only then lets the rebuild start; while either runs, the evidence strip reads
-  "Prices at <date> · updating". The rebuild below waits for that, so a page makes one build,
-  with the new closes. An answer saying the valuation is now stale starts the unforced rebuild
-  on a page that opened CURRENT too (outside the two-minute throttle, since the refresh's own
-  throttle bounds it). A failed refresh shows nothing and the page goes on as if prices had not
+  `prepare` steps when instruments are pending (a step that builds refreshes the page), and
+  only then lets the rebuild start; while either runs, the evidence strip reads
+  "Prices at <date> · updating". The page's wait is bounded: it aborts the refresh request after
+  45 s (`PRICE_REFRESH_WAIT_MS`) and the prepare loop after 90 s in all
+  (`PREPARE_ON_OPEN_MAX_MS`), then goes on; a step already running still finishes on the server
+  and keeps what it stored. The rebuild below waits for that, so a page open makes one build,
+  with the new closes. A prepare step that built is that build: no rebuild follows, whatever
+  state the page opened in. An answer saying the valuation is now stale, or a prepare step that
+  stored prices, starts exactly one unforced rebuild on a page that opened CURRENT or STALE alike
+  (outside the two-minute throttle, since the refresh's own throttle bounds it; never on FAILED
+  or UPDATING). A failed refresh shows nothing and the page goes on as if prices had not
   changed. Then an analytics page that opens on a STALE valuation, or on NOT_BUILT while the
   ledger has transactions, renders the stored figures at once and sends the unforced request
   from the client (`useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`),
@@ -1316,6 +1321,21 @@ Daily closes, split events, and FX rates are shared reference data with no user 
 - **The fetch audit's keys name no user's figures.** OpenFIGI's audit row has the fixed key
   `openfigi mapping`, not a count of the identifiers asked about (its stored request body still
   lists them, which is what was sent).
+- **A session's bar is stored only once the session is established as finished**
+  (`interpretChartResult`, for every caller). With the session's end in the answer
+  (`currentTradingPeriod.regular.end`), not until `SESSION_SETTLE_MS` (20 minutes) after it.
+  Without it, only a bar whose date is before the exchange's local date 20 minutes ago
+  (`firstUnsettledDate`); with no usable exchange zone either, the bars are dated in UTC and the
+  date is taken in UTC−12 (`LATEST_ZONE`), where a day ends last.
+- **Publication over a version.** Every writer of a listing's closes reads the listing's version
+  before its provider request (`readListingVersion`: `lastChangedAt`, or no row) and publishes
+  only if it is unchanged under the listing's row lock (`lockForPublication`; the top-up's own
+  lock compares it too); otherwise another writer published since the request started, the
+  answer is discarded (`superseded`) and the listing stays due. `markListingChanged` stamps each
+  change with the database's time of the write, at least a millisecond after the stored value, so
+  `lastChangedAt` never goes back. The writers: `fetchListing` (full and incremental: the cron,
+  prepare, the top-up's fallback), the top-up's append, and `storeAcceptedListing`
+  (resolution, a manual link, a listing check or choice).
 - The provider publishes a session's daily close some hours late (it arrives as null). Once
   the session has ended and settled, the parser takes that close from the quote's
   regular-market price, which is what the provider later publishes. A later refresh
@@ -1349,8 +1369,8 @@ waiting for the next cron, cheaply enough to do on every open.
   More than 20 symbols is refused by the provider (400), so the adapter refuses to send more
   (`SPARK_MAX_SYMBOLS`); a symbol it does not know is left out of the answer, and "Not Found"
   (none known) is read as every symbol missing. Each entry is read by the chart's own rules
-  (`interpretChartResult`): exchange-zone dates, cleaned closes, and no bar for a session until
-  `SESSION_SETTLE_MS` (20 minutes) after its end. Same headers, no redirect, a 1 MiB cap.
+  (`interpretChartResult`): exchange-zone dates, cleaned closes, and no bar for a session until it
+  is established as finished (above). Same headers, no redirect, a 1 MiB cap.
 - **Append only.** A listing's answer is accepted only to add closes after its newest stored one
   (`historyTo`), checked by `decideTopUp`; a stored close is never rewritten. Every case it
   cannot establish goes to the cron's full per-listing fetch for that listing
@@ -1364,13 +1384,17 @@ waiting for the next cron, cheaply enough to do on every open.
   pence slip). With no split possible after an exactly matching overlap, the new closes are as
   traded. The appended rows name the request's fetch audit row (`MarketDataFetch`, request key
   `spark A,B,…`, report `purpose: "recent-sessions"` with each symbol's outcome), and the listing's
-  `historyTo` and `lastChangedAt` move, so valuations that use it go stale. `lastFetchedAt` is
+  `historyTo` and `lastChangedAt` move, so valuations that use it go stale. A listing whose
+  version, `historyTo`, currency, or zone moved since it was read is left alone (`superseded`):
+  another writer published meanwhile. `lastFetchedAt` is
   left to the full fetch, so the cron still refetches the listing next morning.
 - **The gap and the skip.** `MarketSymbol.lastTopUpAt` holds the shared minimum gap
   (`TOP_UP_MIN_GAP_MS`, one hour, the one constant every caller reads). A listing is claimed by
   one conditional update just before its request, and only when neither a top-up nor any fetch
   (the cron's, a prepare step's) touched it within the gap, so two tabs or two users holding it
-  make one request. A listing that already holds today's close in its exchange's zone, or the
+  make one request. The claim never waits for a row lock (`FOR UPDATE SKIP LOCKED`): a listing
+  another writer holds is being written now, and a wait would start the request after the
+  budget; the budget is checked again after each claim. A listing that already holds today's close in its exchange's zone, or the
   last weekday's at a weekend (except types that trade daily, `CRYPTOCURRENCY`), is not claimed
   (`noSessionSince`); nor is one disabled, backing off, or without history (a backfill is
   prepare's). Claims whose request did not start (a spent budget, a 429) are released; the

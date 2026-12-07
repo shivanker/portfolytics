@@ -543,15 +543,20 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
 - The page-open price top-up (WP30, `docs/ARCHITECTURE.md` "Price Top-Up on Open"):
   `src/lib/market-data/top-up.ts` has `openRefreshScope` (a user's listing ids from their
   instrument ids and choices: usable links, chosen listings, benchmarks), `topUpListings` (claim
-  each listing against the shared gap `TOP_UP_MIN_GAP_MS` on `MarketSymbol.lastTopUpAt`, ask
-  twenty at a time, append, fall back to `fetchListingsNow` in `refresh.ts`, then FX when
-  `fxDue`), the pure rule `decideTopUp` (append only after `historyTo`, exact overlap, every
+  each listing against the shared gap `TOP_UP_MIN_GAP_MS` on `MarketSymbol.lastTopUpAt`, never
+  waiting for a locked row (`SKIP LOCKED`), check the budget again, ask twenty at a time, append,
+  fall back to `fetchListingsNow` in `refresh.ts`, then FX when `fxDue`), the pure rule `decideTopUp` (append only after `historyTo`, exact overlap, every
   other case a `FallbackReason`), `noSessionSince` (the cheap skip), and the quotes it returns
   unstored (`QuoteBatch`). The request is `fetchRecentSessions` in `providers/yahoo.ts`
   (`/v7/finance/spark`, `parseYahooSpark`, `SPARK_MAX_SYMBOLS` 20; each entry read by the chart's
   `interpretChartResult`; `parseProviderQuote` gives the `ProviderQuote` of `providers/types.ts`).
   `refreshOnOpen` and `mayHavePendingInstruments` are in `jobs.ts` (`OPEN_REFRESH_BUDGET_MS`),
-  behind `POST /api/market-data/refresh` (`src/app/api/market-data/refresh/route.ts`).
+  behind `POST /api/market-data/refresh` (`src/app/api/market-data/refresh/route.ts`). Every
+  writer of a listing's closes publishes only over the version it read before its provider
+  request (`readListingVersion`, `lockForPublication`, and `markListingChanged` in `store.ts`;
+  the top-up's append compares the same `lastChangedAt`); a moved version discards the answer
+  (`superseded`). The chart parser stores no bar of a session it cannot establish as finished
+  (`firstUnsettledDate` in `providers/yahoo.ts` when the answer names no session end).
 - Listing choices (WP28, `docs/ARCHITECTURE.md` "Listing Choices"): a user's own listing for an
   instrument, which wins over the shared link for that user and never writes it.
   `src/lib/listings/types.ts` is the review's DTOs (exactly the plan's text); `review.ts` builds the
