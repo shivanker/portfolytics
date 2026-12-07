@@ -18,7 +18,8 @@ import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export type Suite = "unit" | "integration";
-export type FileEvidence = { file: string; status: string; passed: number; notRun: number };
+/** `notRun` is every test of the file that did not run and pass, by full name, with vitest's status for it. */
+export type FileEvidence = { file: string; status: string; passed: number; notRun: Array<{ name: string; status: string }> };
 export type ShardEvidence = { suite: Suite; phase: string; index: number; total: number; files: FileEvidence[] };
 
 /**
@@ -34,8 +35,8 @@ const INTEGRATION_DIR = "tests/integration/";
 const ALONE_FILE = "tests/integration/setup/alone.json";
 const ALLOWED_SKIPS_FILE = "tests/shards/allowed-skips.json";
 
-/** How many of a file's tests may be skipped in CI, and why; every other skip fails the run. */
-export type AllowedSkips = Readonly<Record<string, { tests: number; reason: string }>>;
+/** The tests CI may skip, by file and full name, and why; every other test that does not run and pass fails the run. */
+export type AllowedSkips = Readonly<Record<string, { tests: readonly string[]; reason: string }>>;
 
 export function suiteOf(file: string): Suite | null {
   if (!TEST_FILE.test(file)) return null;
@@ -51,7 +52,7 @@ export function expectedFiles(tracked: readonly string[]): Record<Suite, string[
   return expected;
 }
 
-type VitestReport = { testResults: Array<{ name: string; status: string; assertionResults: Array<{ status: string }> }> };
+type VitestReport = { testResults: Array<{ name: string; status: string; assertionResults: Array<{ status: string; fullName: string }> }> };
 
 export function evidenceOf(suite: Suite, phase: string, index: number, total: number, report: VitestReport, root: string): ShardEvidence {
   if (!PHASES[suite].includes(phase)) throw new Error(`The ${suite} suite has no phase '${phase}'`);
@@ -59,15 +60,12 @@ export function evidenceOf(suite: Suite, phase: string, index: number, total: nu
     throw new Error(`There is no shard ${index} of ${total}`);
   }
   // Vitest lists a skipped or todo test beside the ones that ran, and calls its file passed.
-  const files = report.testResults.map((result) => {
-    const passed = result.assertionResults.filter((test) => test.status === "passed").length;
-    return {
-      file: relative(root, result.name).split(sep).join("/"),
-      status: result.status,
-      passed,
-      notRun: result.assertionResults.length - passed
-    };
-  });
+  const files = report.testResults.map((result) => ({
+    file: relative(root, result.name).split(sep).join("/"),
+    status: result.status,
+    passed: result.assertionResults.filter((test) => test.status === "passed").length,
+    notRun: result.assertionResults.filter((test) => test.status !== "passed").map((test) => ({ name: test.fullName, status: test.status }))
+  }));
   return { suite, phase, index, total, files };
 }
 
@@ -127,9 +125,10 @@ export function problemsIn(
         if (suiteOf(entry.file) !== suite) problems.push(`${suite}: ${entry.file} is not one of this suite's test files`);
         if (entry.status !== "passed") problems.push(`${suite}: ${entry.file} ${entry.status}`);
         if (entry.passed < 1) problems.push(`${suite}: ${entry.file} ran no tests`);
-        const allowed = Object.hasOwn(allowedSkips, entry.file) ? allowedSkips[entry.file].tests : 0;
-        if (entry.notRun > allowed) {
-          problems.push(`${suite}: ${entry.file} has ${entry.notRun} tests that did not run and pass (skipped, todo, or failed)${allowed > 0 ? `; ${allowed} may be skipped` : ""}`);
+        const allowed = Object.hasOwn(allowedSkips, entry.file) ? allowedSkips[entry.file].tests : [];
+        for (const test of entry.notRun) {
+          // Only a skip is ever allowed, and only of a test named in the list.
+          if (test.status !== "skipped" || !allowed.includes(test.name)) problems.push(`${suite}: ${entry.file}: "${test.name}" did not run and pass (${test.status})`);
         }
       }
     }
@@ -176,8 +175,9 @@ function main(argv: readonly string[]): number {
       process.stdout.write(`${suite}: ${expected[suite].length} test files tracked, ${ran} ran in ${shards.length} shards, ${tests} tests passed\n`);
     }
     if (problems.length === 0) {
-      const skipped = evidence.flatMap((shard) => shard.files).filter((entry) => entry.notRun > 0);
-      for (const entry of skipped) process.stdout.write(`::notice::${entry.file}: ${entry.notRun} skipped, as allowed (${allowedSkips[entry.file].reason})\n`);
+      for (const entry of evidence.flatMap((shard) => shard.files)) {
+        for (const test of entry.notRun) process.stdout.write(`::notice::${entry.file}: "${test.name}" skipped, as allowed (${allowedSkips[entry.file].reason})\n`);
+      }
       process.stdout.write("Every tracked test file ran exactly once, and every test in it ran and passed or is an allowed skip.\n");
       return 0;
     }

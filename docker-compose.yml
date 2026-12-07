@@ -25,12 +25,12 @@ services:
     ports:
       - "127.0.0.1:5442:5432"
 
-  # Data lives on tmpfs: every `up` starts empty and `down` discards it. Nothing here is kept,
-  # so crash safety is off (as in CI); the integration suite runs several files at once, each
-  # on a database of its own, hence the connection limit.
+  # Data lives on tmpfs: every `up` starts empty and `down` discards it. The integration suite
+  # runs several files at once, each on a database of its own, hence the connection limit;
+  # durability settings stay at their defaults, since some tests time database writes.
   postgres-test:
     image: postgres:16-alpine
-    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "max_connections=300"]
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_DB: portfolytics_test
       POSTGRES_USER: portfolytics

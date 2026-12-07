@@ -38,7 +38,18 @@ runs:
       shell: bash
       env:
         PRISMA_SKIP_POSTINSTALL_GENERATE: "1"
+    # Prisma's install fetches its engines and carries on when a download fails; a tree
+    # without them is not kept.
     - if: steps.modules.outputs.cache-hit != 'true'
+      id: engines
+      run: |
+        if ls node_modules/@prisma/engines/libquery_engine-*.so.node node_modules/@prisma/engines/schema-engine-* > /dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Prisma's engines were not installed; node_modules is not kept for later runs."
+        fi
+      shell: bash
+    - if: steps.modules.outputs.cache-hit != 'true' && steps.engines.outputs.present == 'true'
       uses: actions/cache/save@v4
       with:
         path: node_modules

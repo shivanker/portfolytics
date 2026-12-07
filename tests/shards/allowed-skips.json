@@ -1,6 +1,6 @@
 {
   "src/lib/import/__tests__/pdf-text.test.ts": {
-    "tests": 1,
-    "reason": "One test runs the host's pdftotext, which GitHub's runner image does not have; it runs wherever the tool is installed."
+    "tests": ["readStatementText reads a PDF whose name begins with a dash, and records the tool's version"],
+    "reason": "It runs the host's pdftotext, which GitHub's runner image does not have; it runs wherever the tool is installed."
   }
 }

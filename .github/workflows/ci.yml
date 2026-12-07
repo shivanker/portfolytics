@@ -35,14 +35,6 @@ jobs:
       - run: npx next typegen
       - name: Refuse generated changes to tracked files
         run: git diff --exit-code
-      # tsc's own incremental state (`incremental` in tsconfig.json): it re-reads and hashes
-      # every file and checks again whatever a change can reach. Kept per commit, and started
-      # from the newest one for the same dependencies and compiler options.
-      - uses: actions/cache@v4
-        with:
-          path: tsconfig.tsbuildinfo
-          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-${{ github.sha }}
-          restore-keys: tsbuildinfo-${{ runner.os }}-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-
       - run: npm run typecheck
 
   lint:

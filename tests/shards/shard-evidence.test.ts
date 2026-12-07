@@ -7,7 +7,8 @@ const expected = {
 };
 const alone = ["tests/integration/d.test.ts"];
 
-const ran = (file: string, status = "passed", passed = 3, notRun = 0) => ({ file, status, passed, notRun });
+const skip = (name: string, status = "skipped") => ({ name, status });
+const ran = (file: string, status = "passed", passed = 3, notRun: Array<{ name: string; status: string }> = []) => ({ file, status, passed, notRun });
 
 const complete = (): ShardEvidence[] => [
   { suite: "unit", phase: "all", index: 1, total: 2, files: [ran("src/a.test.ts")] },
@@ -88,11 +89,15 @@ describe("the evidence that CI's shards ran every test file once", () => {
     empty[0].files = [ran("src/a.test.ts", "passed", 0)];
     expect(problems(empty)).toEqual(["unit: src/a.test.ts ran no tests"]);
     const skipped = complete();
-    skipped[0].files = [ran("src/a.test.ts", "passed", 2, 1)];
-    expect(problems(skipped)).toEqual(["unit: src/a.test.ts has 1 tests that did not run and pass (skipped, todo, or failed)"]);
+    skipped[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool")])];
+    expect(problems(skipped)).toEqual(['unit: src/a.test.ts: "a needs a tool" did not run and pass (skipped)']);
     const allSkipped = complete();
-    allSkipped[0].files = [ran("src/a.test.ts", "passed", 0, 4)];
-    expect(problems(allSkipped)).toEqual(["unit: src/a.test.ts ran no tests", "unit: src/a.test.ts has 4 tests that did not run and pass (skipped, todo, or failed)"]);
+    allSkipped[0].files = [ran("src/a.test.ts", "passed", 0, [skip("a one"), skip("a two", "todo")])];
+    expect(problems(allSkipped)).toEqual([
+      "unit: src/a.test.ts ran no tests",
+      'unit: src/a.test.ts: "a one" did not run and pass (skipped)',
+      'unit: src/a.test.ts: "a two" did not run and pass (todo)'
+    ]);
     const foreign = complete();
     foreign[0].files.push(ran("tests/integration/c.test.ts"));
     expect(problems(foreign)).toEqual(["unit: tests/integration/c.test.ts is not one of this suite's test files"]);
@@ -104,18 +109,24 @@ describe("the evidence that CI's shards ran every test file once", () => {
     expect(problems(untracked)).toEqual(["unit: src/z.test.ts ran but git does not track it"]);
   });
 
-  it("allows only the skips that are written down, up to their number, in files that exist", () => {
-    const allowed = { "src/a.test.ts": { tests: 1, reason: "needs a tool the runner lacks" } };
-    const one = complete();
-    one[0].files = [ran("src/a.test.ts", "passed", 2, 1)];
-    expect(problemsIn(expected, one, alone, allowed)).toEqual([]);
-    const two = complete();
-    two[0].files = [ran("src/a.test.ts", "passed", 2, 2)];
-    expect(problemsIn(expected, two, alone, allowed)).toEqual(["unit: src/a.test.ts has 2 tests that did not run and pass (skipped, todo, or failed); 1 may be skipped"]);
-    const other = complete();
-    other[1].files = [ran("src/b.test.tsx", "passed", 2, 1)];
-    expect(problemsIn(expected, other, alone, allowed)).toEqual(["unit: src/b.test.tsx has 1 tests that did not run and pass (skipped, todo, or failed)"]);
-    expect(problemsIn(expected, complete(), alone, { "src/gone.test.ts": { tests: 1, reason: "renamed" } })).toEqual([
+  it("allows a skip only of the test that is written down, by name, in its file, and only as a skip", () => {
+    const allowed = { "src/a.test.ts": { tests: ["a needs a tool"], reason: "the runner lacks the tool" } };
+    const named = complete();
+    named[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool")])];
+    expect(problemsIn(expected, named, alone, allowed)).toEqual([]);
+    const another = complete();
+    another[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a pipe")])];
+    expect(problemsIn(expected, another, alone, allowed)).toEqual(['unit: src/a.test.ts: "a needs a pipe" did not run and pass (skipped)']);
+    const both = complete();
+    both[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool"), skip("a needs a pipe")])];
+    expect(problemsIn(expected, both, alone, allowed)).toEqual(['unit: src/a.test.ts: "a needs a pipe" did not run and pass (skipped)']);
+    const todo = complete();
+    todo[0].files = [ran("src/a.test.ts", "passed", 2, [skip("a needs a tool", "todo")])];
+    expect(problemsIn(expected, todo, alone, allowed)).toEqual(['unit: src/a.test.ts: "a needs a tool" did not run and pass (todo)']);
+    const elsewhere = complete();
+    elsewhere[1].files = [ran("src/b.test.tsx", "passed", 2, [skip("a needs a tool")])];
+    expect(problemsIn(expected, elsewhere, alone, allowed)).toEqual(['unit: src/b.test.tsx: "a needs a tool" did not run and pass (skipped)']);
+    expect(problemsIn(expected, complete(), alone, { "src/gone.test.ts": { tests: ["x"], reason: "renamed" } })).toEqual([
       "src/gone.test.ts may skip tests but is not a tracked test file"
     ]);
   });
@@ -129,14 +140,35 @@ describe("the evidence that CI's shards ran every test file once", () => {
 
   it("reads a vitest report into file names relative to the repository, counting only tests that passed", () => {
     const report = {
-      testResults: [{ name: "/work/repo/src/a.test.ts", status: "passed", assertionResults: [{ status: "passed" }, { status: "passed" }, { status: "skipped" }, { status: "todo" }] }]
+      testResults: [
+        {
+          name: "/work/repo/src/a.test.ts",
+          status: "passed",
+          assertionResults: [
+            { status: "passed", fullName: "a one" },
+            { status: "passed", fullName: "a two" },
+            { status: "skipped", fullName: "a three" },
+            { status: "todo", fullName: "a four" }
+          ]
+        }
+      ]
     };
     expect(evidenceOf("unit", "all", 2, 4, report, "/work/repo")).toEqual({
       suite: "unit",
       phase: "all",
       index: 2,
       total: 4,
-      files: [{ file: "src/a.test.ts", status: "passed", passed: 2, notRun: 2 }]
+      files: [
+        {
+          file: "src/a.test.ts",
+          status: "passed",
+          passed: 2,
+          notRun: [
+            { name: "a three", status: "skipped" },
+            { name: "a four", status: "todo" }
+          ]
+        }
+      ]
     });
     expect(() => evidenceOf("unit", "all", 5, 4, report, "/work/repo")).toThrow("no shard 5 of 4");
     expect(() => evidenceOf("unit", "all", 0, 4, report, "/work/repo")).toThrow("no shard 0 of 4");
