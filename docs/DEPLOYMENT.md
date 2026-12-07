@@ -371,9 +371,9 @@ https://vercel.com/docs/schedules/cron-jobs/manage-cron-jobs].
   (docs/ARCHITECTURE.md "Price Top-Up on Open").
   Instruments new to a user are not left to the cron: their listings and history are found in
   that user's requests after an import (`POST /api/market-data/prepare`): the import form's
-  prepare loop while the user stays (at most five minutes), else the next page the user opens
-  (an analytics page, or the Instrument prices page while it lists instruments still being
-  matched), within the page-open throttle (WP32 phase 1). The import commit itself makes no
+  prepare loop while the user stays (at most five minutes), else a later visit to an analytics
+  page, or to the Instrument prices page while it lists instruments still being matched, within
+  the page-open throttle and a few steps a visit (WP32 phase 1). No other page continues it. The import commit itself makes no
   market-data request.
 - **What a missed run costs.** That day's closes and FX rates arrive with the next run, which
   fetches from where each listing stopped, so nothing is lost permanently. Meanwhile valuation

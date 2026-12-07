@@ -3951,9 +3951,8 @@ Built as specified above, with no schema change and no migration; nothing of pha
   server). `retryAfterMs` is not read, since phase 1's prepare answer has no such field.
 - **Summary.** The loop reports whether instruments were still pending when it ended, from the
   last answer it read (or the commit's count if it read none). `PostImportListings` takes this as
-  `leftPending`, and `summarySentence` then adds "They are matched the next time you open
-  Portfolytics." (`MATCHED_NEXT_VISIT`) to the pending sentence, only when the summary has
-  pending instruments.
+  `leftPending`, and `summarySentence` then adds a sentence (`MATCHING_CARRIES_ON`, see "Wording
+  after review" below) to the pending sentence, only when the summary has pending instruments.
 - **Instrument prices page.** `InstrumentReview` wraps its body in WP30's
   `AutoValuationUpdates`. It is enabled once per visit, when the page opens with
   `counts.pending > 0` and market data on, so it shares the per-tab `claimPriceRefresh` throttle
@@ -3982,6 +3981,14 @@ Built as specified above, with no schema change and no migration; nothing of pha
   on `fetch` to show that no request leaves the host. The demo-page component tests now start
   with this tab's price refresh marked as just run, so the page-open flow stays out of tests
   that are not about it.
+- **Wording after review (2026-12-07).** A separate model's reading found the plan's promise
+  broader than the build: only the analytics pages and the Instrument prices page (while it lists
+  pending instruments) carry the matching on, within the page-open throttle and a few steps a
+  visit; Imports, Transactions, Reconciliation, and Settings start nothing. The form now says
+  "Your rows are saved. You can leave this page: the search for market prices for 12 new
+  instruments carries on when you open Overview or Instrument prices, or now if you stay.", and
+  the summary adds "Matching carries on when you open Overview or Instrument prices." The phase 1
+  text above keeps the plan's original sentences.
 - **Unverified.** The commit was not timed again without the backfill, and nothing ran in a
   browser against a dev server. As the plan's known limits say, "found the next time you open
   Portfolytics" depends on WP30's on-open preparation, which is built but not deployed.

@@ -207,7 +207,8 @@ On the development host a 20,000-row file (the upload cap) previews in about 7 s
 about 15 s, inside the commit's 30-second serializable transaction; the commit route then counts
 the user's instruments still without a market listing (no provider request) and rebuilds the
 valuation. Since WP32 phase 1 the commit makes no market-data request: the import form's prepare
-loop matches new instruments while the user stays, and the next page the user opens does if not.
+loop matches new instruments while the user stays; if not, a later visit to an analytics page or
+to the Instrument prices page carries on, a few steps a visit.
 
 ## Statement Formats
 
@@ -1374,7 +1375,7 @@ Daily closes, split events, and FX rates are shared reference data with no user 
   re-derived and history survives a delisting.
 - The cron route refreshes and prunes on whatever schedule the platform gives it; newly seen
   instruments are resolved in the user's own requests: the import form's prepare loop, and the
-  page-open preparation of the next page the user opens (the command-line import still backfills
+  page-open preparation of a later analytics or Instrument prices visit (the command-line import still backfills
   in-request; see "Inline Jobs And The Cron Route"). Requests are serial with a minimum gap, bounded retries, and back-off on HTTP 429
   (short for request-scoped callers, long for the CLI).
 - `scripts/market-data.ts` is the operations CLI: `status`, `resolve [--dry-run | --suggest]`

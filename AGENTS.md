@@ -606,7 +606,7 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   through `usePageOpenPrices` when that settles), `ReviewTable`,
   `ChangePanel` (alternatives, check, lookup, suggest, acknowledgement, 409 reload, undo),
   `EvidenceLine`, `PostImportListings` (the import form's summary after the prepare loop;
-  `leftPending` adds that what is still pending is matched on the next visit),
+  `leftPending` adds that matching carries on when Overview or Instrument prices is opened),
   `api.ts`, and `review-model.ts`; fixtures are in `src/lib/listings/fixtures.ts`.
 - `src/lib/valuation/`: price and FX resolvers, the fallback chain, the split check, and the
   day-loop engine (`computeValuation` is a pure function of its inputs). `persist.ts` has
