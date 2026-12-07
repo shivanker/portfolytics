@@ -1058,7 +1058,27 @@ shards, the Postgres suite as three shards, and the Postgres files that time dat
   `src/lib/deploy/__tests__/ci-workflow.test.ts` holds these properties of the two workflow
   files.
 
-What was measured and what was left alone is in `docs/DEPLOYMENT.md` "CI run times".
+Measured on GitHub's hosted runners on 2026-12-07. Before the split, the last twenty green
+runs took 111 to 184 s, about 155 s in the middle: two jobs, one after the other inside each
+(`npm ci` 13 s, typecheck 17 s, lint 17 s, unit tests 49 s, build 28 s of which about 18 s was
+the repeated type check; and the Postgres suite 77 s after 37 s of setup). After it, three
+runs of the pull request that made the change took 70 s (nothing kept between runs yet), 106 s
+(the run that first stored `node_modules`, in which two finished jobs were reported complete
+45 s late), and 61 s (everything restored; one job on a runner that took 21 s to install where
+the others took 5 to 10 s). In the last one, a job's steps were: install 5 to 10 s, typecheck
+4 s, lint 15 s, build 15 s, a unit shard 11 to 17 s, a Postgres shard 12 to 20 s, the files that
+run alone 20 s, and `CI passed` 6 s after the slowest job. A run is as slow as its slowest
+runner, so more shards would not make it much faster: the longest single test files
+(`market-data.test.ts` at about 15 s, `statement-upload.test.ts` at about 14 s) and the 15 s of
+lint and of build are what is left.
+
+Three audits of the slowest test files found no large duplication between tests, and no test
+was removed. What they found and what was not done: five tamper tests in
+`vault-integrity.test.ts` whose cases `vault-tamper.test.ts` also makes (about 0.2 s);
+read-only component tests that each render the same page again (a few seconds of CPU across
+`performance`, `overview`, `holdings-view`, and `diversification/view`); the 2,600-row commit
+in `statement-upload.test.ts`, where 2,001 rows cross the same chunk boundaries; and the
+synthetic demo fixture, whose module evaluation each importing test file pays.
 
 ## Installable App
 
