@@ -412,6 +412,12 @@ export type BenchmarkCoverage = {
   coverageStart: LocalDate | null;
   /** Withdrawals larger than the shadow's value, clamped to a full sale (SHADOW_CLAMPED). */
   clampedWithdrawals: number;
+  /**
+   * The live inputs behind the benchmark's valuation-date point (WP31): its own quote and the live
+   * rates it was converted at; null when none, when the window does not end on the valuation date,
+   * or when the comparison is unavailable. The portfolio's own are `ResolvedQuery.live`.
+   */
+  live: LiveMark | null;
 };
 
 // ---------------------------------------------------------------------------

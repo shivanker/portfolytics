@@ -49,7 +49,8 @@ function proxy(first: string): BenchmarkCloses {
     closes,
     reason: null,
     firstQuoteDate: first,
-    closeOn: (date) => [...closes].reverse().find((c) => c.date <= date)?.close ?? null
+    closeOn: (date) => [...closes].reverse().find((c) => c.date <= date)?.close ?? null,
+    live: null
   };
 }
 

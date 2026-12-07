@@ -1231,7 +1231,7 @@ const SHADOW_IRR = (() => {
   flows.push({ date: END, amount: toStatFloat(r2(SHADOW_FINAL)) });
   return returnFigure(xirr(flows), "MWR", { start: START, end: END }, false);
 })();
-const BENCHMARK_COVERAGE: BenchmarkCoverage = { status: "FULL", reason: null, firstQuoteDate: "2019-07-23", coverageStart: START, clampedWithdrawals };
+const BENCHMARK_COVERAGE: BenchmarkCoverage = { status: "FULL", reason: null, firstQuoteDate: "2019-07-23", coverageStart: START, clampedWithdrawals, live: null };
 const IRR_GAP = IRR_ALL.value !== null && SHADOW_IRR.value !== null ? round6(IRR_ALL.value - SHADOW_IRR.value) : null;
 
 const FLOW_DAYS = new Set(GRID.filter((d) => PORTFOLIO.get(d)!.flowCount > 0));
@@ -2292,12 +2292,37 @@ export function demoLiveHoldingsFor(state: DemoLiveState, status: "OPEN" | "CLOS
   };
 }
 
+/**
+ * The benchmark's own live mark in a state (`BenchmarkCoverage.live`): the London proxy's quote while
+ * quotes are live (15 minutes late when `delayed`, the latest after the close), none with rates only
+ * (a pound proxy needs no rate).
+ */
+export function demoBenchmarkLiveMark(state: DemoLiveState): LiveMark | null {
+  if (state === "ratesOnly") return null;
+  if (state === "afterClose") return { quote: { quotedAt: `${END}T16:35:00.000Z`, localDate: END, localTime: "16:35", sessionOpen: false, delayed: false }, rates: [] };
+  return state === "delayed"
+    ? { quote: { quotedAt: `${END}T15:25:00.000Z`, localDate: END, localTime: "15:25", sessionOpen: true, delayed: true }, rates: [] }
+    : { quote: { quotedAt: `${END}T15:40:00.000Z`, localDate: END, localTime: "15:40", sessionOpen: true, delayed: false }, rates: [] };
+}
+
+/** Overview with the benchmark's live mark set to `benchmark` (the portfolio's own marks are the query's). */
+export function withBenchmarkLive(data: OverviewData, benchmark: LiveMark | null): OverviewData {
+  const headline = data.headline.benchmark;
+  return headline ? { ...data, headline: { ...data.headline, benchmark: { ...headline, coverage: { ...headline.coverage, live: benchmark } } } } : data;
+}
+
+/** Performance with the shadow's benchmark live mark set to `benchmark`. */
+export function withDuelLive(data: PerformanceData, benchmark: LiveMark | null): PerformanceData {
+  const duel = data.benchmarkDuel;
+  return duel ? { ...data, benchmarkDuel: { ...duel, coverage: { ...duel.coverage, live: benchmark } } } : data;
+}
+
 export function demoLiveOverview(state: DemoLiveState): OverviewData {
-  return { ...demoOverview, query: demoLiveQuery(state), trust: demoLiveTrust(state) };
+  return withBenchmarkLive({ ...demoOverview, query: demoLiveQuery(state), trust: demoLiveTrust(state) }, demoBenchmarkLiveMark(state));
 }
 
 export function demoLivePerformance(state: DemoLiveState): PerformanceData {
-  return { ...demoPerformance, query: demoLiveQuery(state) };
+  return withDuelLive({ ...demoPerformance, query: demoLiveQuery(state) }, demoBenchmarkLiveMark(state));
 }
 
 /** NVIDIA's detail with its live quote (in the states that quote it) and the live USD rate; the price series ends with the live point. */

@@ -163,7 +163,7 @@ async function computePerformance(ctx: AnalyticsContext): Promise<PerformanceDat
     if (!ctx.benchmark) return null;
     const b = ctx.benchmark;
     const closing = valueAt(series, end);
-    const unavailable = { status: "UNAVAILABLE" as const, reason: "NO_HISTORY" as const, firstQuoteDate: null, coverageStart: null, clampedWithdrawals: 0 };
+    const unavailable = { status: "UNAVAILABLE" as const, reason: "NO_HISTORY" as const, firstQuoteDate: null, coverageStart: null, clampedWithdrawals: 0, live: null };
     const comparison = bench ? compareWithBenchmark(series, bench, start, end, irr) : null;
     const shadow = new Map((comparison?.shadow?.points ?? []).map((p) => [p.date, p.value]));
     const from = series.start !== null && openingDate >= series.start ? openingDate : start;

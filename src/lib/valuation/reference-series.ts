@@ -10,7 +10,17 @@ import type { ValuationLiveRate } from "@/lib/valuation/live-fx";
 import type { LiveFxUse } from "@/lib/valuation/snapshot";
 import { MARKET_FRESH_DAYS } from "@/lib/valuation/market-fresh";
 
-export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolean };
+/**
+ * The live inputs a valuation-date point used (WP31): the listing's quote it was priced from (null
+ * when the carried close was used), and each live euro leg its conversion used (EUR never appears;
+ * empty when it converted at daily rates). Set only on a point that used at least one.
+ */
+export type BaseCurrencyLiveUse = {
+  quote: { quotedAt: Date; sessionEnd: Date | null; delayed: boolean } | null;
+  rates: LiveFxUse[];
+};
+
+export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolean; live?: BaseCurrencyLiveUse };
 
 /**
  * A listing's close on every calendar day from `from` to `to`, converted to `base` at that
@@ -25,7 +35,8 @@ export type BaseCurrencyPoint = { date: LocalDate; close: Decimal; stale: boolea
  * - With `live` (WP31), on its valuation date the listing's live quote replaces the carried close
  *   under the holdings' rule (`decideQuote`, with the listing's stored splits), so a benchmark is
  *   compared at the same time as the portfolio; `fx` then carries the build's live rates
- *   (`createFxResolver` with sealed live options), applied as the build applied them.
+ *   (`createFxResolver` with sealed live options), applied as the build applied them. That point
+ *   reports what it used (`live`: its quote, and each leg of `live.rates` its conversion used).
  */
 export function buildBaseCurrencySeries(params: {
   closes: Array<{ date: LocalDate; close: Decimal }>;
@@ -35,7 +46,7 @@ export function buildBaseCurrencySeries(params: {
   fx: FxResolver;
   from: LocalDate;
   to: LocalDate;
-  live?: { valuationDate: LocalDate; quote: ValuationQuote | null; providerCurrency: boolean };
+  live?: { valuationDate: LocalDate; quote: ValuationQuote | null; providerCurrency: boolean; rates?: readonly LiveFxUse[] };
 }): BaseCurrencyPoint[] {
   const closes = [...params.closes].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   const factors = new SplitFactors(params.splits.filter((s) => s.exDate <= params.to).map((s) => ({ date: s.exDate, ratio: s.ratio })));
@@ -61,13 +72,33 @@ export function buildBaseCurrencySeries(params: {
     const adjusted = live?.use ? live.price.div(factors.after(date)) : close.div(factors.after(closeDate));
     const converted = params.fx.convert(adjusted, quote, params.base, date);
     if (!converted) continue;
-    points.push({
+    const point: BaseCurrencyPoint = {
       date,
       close: converted.value.toDecimalPlaces(PRICE_DECIMALS),
       stale: converted.stale || daysBetween(live?.use ? live.sessionDate : closeDate, date) > MARKET_FRESH_DAYS
-    });
+    };
+    if (params.live && date === params.live.valuationDate) {
+      const used = liveUse(params, quote, date, live?.use ? params.live.quote : null);
+      if (used) point.live = used;
+    }
+    points.push(point);
   }
   return points;
+}
+
+/** What a valuation-date point used live: the quote it was priced from, and the legs of a live conversion. */
+function liveUse(
+  params: { base: string; fx: FxResolver; live?: { rates?: readonly LiveFxUse[] } },
+  quoteCurrency: string,
+  date: LocalDate,
+  quote: ValuationQuote | null
+): BaseCurrencyLiveUse | null {
+  const legs = [...new Set([majorCurrency(quoteCurrency), majorCurrency(params.base)])].filter((currency) => currency !== "EUR");
+  const convertedLive = legs.length > 0 && params.fx.rate(quoteCurrency, params.base, date)?.source === "LIVE";
+  const byCurrency = new Map((params.live?.rates ?? []).map((use) => [use.currency, use]));
+  const rates = convertedLive ? legs.flatMap((currency) => (byCurrency.has(currency) ? [byCurrency.get(currency)!] : [])) : [];
+  if (!quote && rates.length === 0) return null;
+  return { quote: quote ? { quotedAt: quote.quotedAt, sessionEnd: quote.sessionEnd, delayed: quote.delayed } : null, rates };
 }
 
 /**
@@ -86,7 +117,8 @@ export type BaseCurrencySeriesLive = { valuationDate: LocalDate; timeZone: strin
 /**
  * Daily, calendar-filled close of a listing converted to `base`; used for benchmarks by WP3. With
  * `live` and `to` its valuation date (WP31), the last day takes the listing's live quote and the
- * build's live rates by the holdings' rules (`BaseCurrencySeriesLive`).
+ * build's live rates by the holdings' rules (`BaseCurrencySeriesLive`), and reports which of them it
+ * used (`BaseCurrencyPoint.live`).
  */
 export async function loadBaseCurrencySeries(
   prisma: PrismaClient,
@@ -153,6 +185,6 @@ export async function loadBaseCurrencySeries(
     fx: createFxResolver(fxRowList, "EUR", [], live ? { rates: liveRates, valuationDate: live.valuationDate, timeZone: live.timeZone, sealed: true } : undefined),
     from,
     to,
-    ...(live ? { live: { valuationDate: live.valuationDate, quote, providerCurrency: listingCurrencyOrigin(listing) === "provider" } } : {})
+    ...(live ? { live: { valuationDate: live.valuationDate, quote, providerCurrency: listingCurrencyOrigin(listing) === "provider", rates: live.rates } } : {})
   });
 }

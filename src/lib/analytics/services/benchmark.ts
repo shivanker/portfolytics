@@ -7,20 +7,39 @@ import { addDays, daysBetween, fromDbDate } from "@/lib/analytics/dates";
 import { statRatio, toStatFloat } from "@/lib/analytics/math/boundary";
 import { annualise, unavailableReturn, windowMwr } from "@/lib/analytics/math/returns";
 import { shadowCashFlows, shadowPortfolio, type ShadowResult } from "@/lib/analytics/math/shadow";
+import { quoteMark, rateMark } from "@/lib/analytics/services/live";
 import { memo } from "@/lib/analytics/services/memo";
 import { loadSnapshotView, valueAt, windowSum, type ScopeSeries } from "@/lib/analytics/services/load";
 import type { AnalyticsContext } from "@/lib/analytics/services/query";
 import { scopeMwr } from "@/lib/analytics/services/series-returns";
 import { pennies } from "@/lib/analytics/services/shared";
-import type { BenchmarkCoverage, LocalDate, ReturnFigure } from "@/lib/analytics/types";
+import type { BenchmarkCoverage, LiveMark, LocalDate, ReturnFigure } from "@/lib/analytics/types";
 import { D, Decimal } from "@/lib/decimal";
+import type { BaseCurrencyLiveUse } from "@/lib/valuation/reference-series";
 
 export type BenchmarkCloses = {
   closes: Array<{ date: LocalDate; close: Decimal }>;
   reason: null | "NO_HISTORY" | "MISSING_FX";
   firstQuoteDate: LocalDate | null;
   closeOn: (date: LocalDate) => Decimal | null;
+  /** The live inputs behind the valuation-date point (WP31), as a page shows them; null when it used none. */
+  live: { date: LocalDate; mark: LiveMark } | null;
 };
+
+/**
+ * The benchmark point's live inputs as a `LiveMark`, by the builders the portfolio's marks use: the
+ * quote's times in the valuation time zone, `sessionOpen` by the request clock, and the rate it was
+ * converted at as base currency per unit of the benchmark's currency. null when it used none.
+ */
+export function benchmarkLiveMark(used: BaseCurrencyLiveUse | undefined, quoteCurrency: string | null, base: string, timeZone: string, now: Date): LiveMark | null {
+  if (!used) return null;
+  const quote = used.quote
+    ? quoteMark({ quotedAt: used.quote.quotedAt.toISOString(), sessionEnd: used.quote.sessionEnd?.toISOString() ?? null, delayed: used.quote.delayed }, timeZone, now)
+    : null;
+  const rate = quoteCurrency && used.rates.length > 0 ? rateMark(quoteCurrency, base, used.rates, timeZone) : null;
+  if (!quote && !rate) return null;
+  return { quote, rates: rate ? [rate] : [] };
+}
 
 function lookup(closes: Array<{ date: LocalDate; close: Decimal }>): (date: LocalDate) => Decimal | null {
   return (date) => {
@@ -50,6 +69,11 @@ export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkClo
     // holdings' rules (WP31), so "ahead" or "behind" compares the two at the same rates and time.
     const live = ctx.run ? { live: { valuationDate: ctx.valuationDate, timeZone: ctx.timeZone, rates: (await loadSnapshotView(ctx)).liveFx(), builtAt: ctx.run.builtAt } } : {};
     const raw = await ctx.deps.loadBaseCurrencySeries(ctx.prisma, benchmark.marketSymbolId, ctx.baseCurrency, from, ctx.valuationDate, live);
+    const used = raw.find((r) => r.date === ctx.valuationDate)?.live;
+    const quoteCurrency = used?.rates.length
+      ? ((await ctx.prisma.marketSymbol.findUnique({ where: { id: benchmark.marketSymbolId }, select: { quoteCurrency: true } }))?.quoteCurrency ?? null)
+      : null;
+    const mark = benchmarkLiveMark(used, quoteCurrency, ctx.baseCurrency, ctx.timeZone, ctx.deps.now());
     const closes = raw
       .map((r) => ({ date: r.date, close: D(r.close.toString()) }))
       .filter((r) => r.close.gt(0))
@@ -61,7 +85,13 @@ export function loadBenchmarkCloses(ctx: AnalyticsContext): Promise<BenchmarkClo
       reason = anyPrice ? "MISSING_FX" : "NO_HISTORY";
       firstQuoteDate = anyPrice ? fromDbDate(anyPrice.date) : null;
     }
-    return { closes, reason, firstQuoteDate: benchmark.historyFrom && firstQuoteDate && benchmark.historyFrom < firstQuoteDate ? benchmark.historyFrom : firstQuoteDate, closeOn: lookup(closes) };
+    return {
+      closes,
+      reason,
+      firstQuoteDate: benchmark.historyFrom && firstQuoteDate && benchmark.historyFrom < firstQuoteDate ? benchmark.historyFrom : firstQuoteDate,
+      closeOn: lookup(closes),
+      live: mark ? { date: ctx.valuationDate, mark } : null
+    };
   });
 }
 
@@ -82,7 +112,7 @@ export type BenchmarkComparison = {
 export function compareWithBenchmark(series: ScopeSeries, bench: BenchmarkCloses, start: LocalDate, end: LocalDate, portfolioIrr: ReturnFigure): BenchmarkComparison {
   const opening = valueAt(series, addDays(start, -1));
   const unavailable = (reason: BenchmarkCoverage["reason"]): BenchmarkComparison => ({
-    coverage: { status: "UNAVAILABLE", reason, firstQuoteDate: bench.firstQuoteDate, coverageStart: null, clampedWithdrawals: 0 },
+    coverage: { status: "UNAVAILABLE", reason, firstQuoteDate: bench.firstQuoteDate, coverageStart: null, clampedWithdrawals: 0, live: null },
     shadow: null,
     shadowIrr: unavailableReturn("MWR", "NO_BENCHMARK", { start, end, days: daysBetween(start, end) + 1 }),
     matchedIrr: null,
@@ -110,7 +140,9 @@ export function compareWithBenchmark(series: ScopeSeries, bench: BenchmarkCloses
       reason: full ? null : "STARTS_AFTER_PERIOD_START",
       firstQuoteDate: bench.firstQuoteDate,
       coverageStart: shadow.coverageStart,
-      clampedWithdrawals: shadow.clampedWithdrawals
+      clampedWithdrawals: shadow.clampedWithdrawals,
+      // Only a window that ends on the point the live inputs moved.
+      live: bench.live && bench.live.date === end ? bench.live.mark : null
     },
     shadow,
     shadowIrr,

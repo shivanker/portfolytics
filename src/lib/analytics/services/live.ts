@@ -25,8 +25,8 @@ import type { LiveFxUse, LiveQuoteUse } from "@/lib/valuation/snapshot";
 /** Digits a live rate mark keeps (a display rate; the figures used the exact legs). */
 const RATE_PLACES = 10;
 
-/** A stored build's live quote as a page shows it. */
-export function quoteMark(use: LiveQuoteUse, timeZone: string, now: Date): LiveQuoteMark {
+/** A stored build's live quote (or a benchmark point's quote) as a page shows it. */
+export function quoteMark(use: Pick<LiveQuoteUse, "quotedAt" | "sessionEnd" | "delayed">, timeZone: string, now: Date): LiveQuoteMark {
   const quotedAt = new Date(use.quotedAt);
   return {
     quotedAt: quotedAt.toISOString(),

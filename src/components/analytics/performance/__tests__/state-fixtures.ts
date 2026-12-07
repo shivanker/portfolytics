@@ -43,7 +43,7 @@ export const demoPerformanceBenchmarkUnavailable: PerformanceData = {
   ...demoPerformance,
   benchmarkDuel: {
     ...duel,
-    coverage: { status: "UNAVAILABLE", reason: "STARTS_AFTER_PERIOD_START", firstQuoteDate: "2027-01-04", coverageStart: null, clampedWithdrawals: 0 },
+    coverage: { status: "UNAVAILABLE", reason: "STARTS_AFTER_PERIOD_START", firstQuoteDate: "2027-01-04", coverageStart: null, clampedWithdrawals: 0, live: null },
     points: duel.points.map((p) => ({ ...p, shadow: null })),
     shadowFinal: null,
     aheadBy: null,
@@ -64,7 +64,7 @@ export const demoPerformanceBenchmarkPartial: PerformanceData = {
   ...demoPerformance,
   benchmarkDuel: {
     ...duel,
-    coverage: { status: "PARTIAL", reason: "STARTS_AFTER_PERIOD_START", firstQuoteDate: "2021-03-01", coverageStart: "2021-03-02", clampedWithdrawals: 1 },
+    coverage: { status: "PARTIAL", reason: "STARTS_AFTER_PERIOD_START", firstQuoteDate: "2021-03-01", coverageStart: "2021-03-02", clampedWithdrawals: 1, live: null },
     points: duel.points.map((p) => (p.date < "2021-03-01" ? { ...p, shadow: null } : p)),
     matchedIrr: PARTIAL_MATCHED,
     irrGap: PARTIAL_MATCHED.value! - duel.shadowIrr.value!,

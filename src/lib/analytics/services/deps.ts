@@ -10,13 +10,16 @@ import type { LocalDate } from "@/lib/analytics/types";
 import type { Decimal } from "@/lib/decimal";
 import { prisma as defaultPrisma } from "@/lib/prisma";
 import { getValuationState, type ValuationState } from "@/lib/valuation/persist";
-import { loadBaseCurrencySeries, type BaseCurrencySeriesLive } from "@/lib/valuation/reference-series";
+import { loadBaseCurrencySeries, type BaseCurrencyLiveUse, type BaseCurrencySeriesLive } from "@/lib/valuation/reference-series";
 import type { VaultContext } from "@/lib/vault/context";
 
 export type ValuationStateSnapshot = ValuationState;
 
-/** Daily, calendar-filled close of a listing converted to `base`. */
-export type BaseCurrencyClose = { date: LocalDate; close: Decimal; stale: boolean };
+/**
+ * Daily, calendar-filled close of a listing converted to `base`; `live` on the valuation-date point
+ * names the live inputs it used (WP31), absent when it used none.
+ */
+export type BaseCurrencyClose = { date: LocalDate; close: Decimal; stale: boolean; live?: BaseCurrencyLiveUse };
 
 export type GetValuationState = (prisma: PrismaClient, vault: VaultContext) => Promise<ValuationStateSnapshot>;
 export type LoadBaseCurrencySeries = (

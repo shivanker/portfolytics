@@ -297,7 +297,7 @@ describe("getOverview on the seeded run", () => {
     expect(o.headline.benchmark).toMatchObject({
       code: "FTSE_ALL_WORLD",
       symbol: "VWRP.L",
-      coverage: { status: "FULL", reason: null, coverageStart: "2025-01-01", clampedWithdrawals: 0 },
+      coverage: { status: "FULL", reason: null, coverageStart: "2025-01-01", clampedWithdrawals: 0, live: null },
       openingSeed: "0.00",
       shadowValue: "2910.00",
       aheadBy: "-422.00"
