@@ -705,7 +705,14 @@ instruments by token (`instrumentToken` on the row DTOs), never by catalogue id.
   opens on a stale or unbuilt valuation (`{ "force": false }`; the client side is
   `useValuationUpdate` in `src/components/analytics/shared/UpdateNow.tsx`, which waits for the
   page-open price refresh `AutoValuationUpdates` runs first; `usePageUpdating` feeds the evidence
-  strip's "updating").
+  strip's "updating"). The page-open refresh in flight is one `PriceOperation` in page memory
+  (module state of `UpdateNow.tsx`, written only from browser effects and client actions, holding
+  nothing of the user's), so the page navigated to follows a request the page left behind to its
+  answer and takes its rebuild ticket (`takeRebuild`) once. The evidence strip's Refresh control
+  (`shared/RefreshPricesButton.tsx`, WP31) runs `refreshPricesNow` there: the same refresh with
+  `trigger: "manual"`, behind `useRefreshGate`, sharing that operation and ticket; the live marks
+  it shows are built by `shared/live.ts` and `LiveTag.tsx` from the DTOs (`PageFacts.tsx` gives
+  client components the page's facts). `src/components/analytics/README.md` has the rules.
 - `src/lib/analytics/fixtures/demo.ts`: synthetic demo DTOs for development and component
   tests.
 - `src/app/`: pages (Overview, Performance, Diversification, Holdings, and the Ledger pages)

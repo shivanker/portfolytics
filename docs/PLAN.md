@@ -99,7 +99,7 @@ an unlocked script, never by an operator alone.
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
-| WP31 | Live prices and live exchange rates for today's value, with a refresh control | planned 2026-12-07; step 0 (the reader) built 2026-12-07, not deployed; package 1 (data and valuation) built 2026-12-07 on its branch, not merged |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | built 2026-12-07 (reader, data and valuation, interface), merged; a review's eight findings are being fixed; not deployed |
 | WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 built 2026-12-07, not deployed; phase 2 waits for a measurement |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
