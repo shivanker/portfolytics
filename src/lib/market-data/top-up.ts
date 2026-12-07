@@ -40,7 +40,7 @@ import { hasTimeFor, type TimeBudget } from "@/lib/market-data/budget";
 import { refreshFx, type FxRefreshReport } from "@/lib/market-data/fx";
 import type { MarketDataProviders, ProviderQuote, RecentSessions } from "@/lib/market-data/providers/types";
 import { fetchListingsNow, type ListingFetchRun } from "@/lib/market-data/refresh";
-import { fetchOutcome, recordFetch, REQUEST_TRANSACTION_OPTIONS, YAHOO, type TransactionLimits } from "@/lib/market-data/store";
+import { fetchOutcome, markListingChanged, recordFetch, REQUEST_TRANSACTION_OPTIONS, YAHOO, type TransactionLimits } from "@/lib/market-data/store";
 import { unadjustCloses } from "@/lib/market-data/unadjust";
 
 /** A listing is topped up at most once in this long, by anyone (a top-up, the cron, or a prepare step). */
@@ -198,29 +198,45 @@ export type TopUpReport = {
 /** One multi-listing answer's quotes (`ProviderQuote`), never stored here. */
 export type QuoteBatch = { fetchId: string; fetchedAt: Date; quotes: Map<string, ProviderQuote> };
 
-type Candidate = { id: string; symbol: string; historyTo: Date; providerCurrencyRaw: string | null; exchangeTimezone: string | null };
+/** A listing to top up, as read before its claim and request; `lastChangedAt` is its version (`ListingVersion`). */
+type Candidate = { id: string; symbol: string; historyTo: Date; providerCurrencyRaw: string | null; exchangeTimezone: string | null; lastChangedAt: Date };
 
 /**
  * Claims the listings for a top-up: sets `lastTopUpAt` on each that neither a top-up nor a fetch
  * touched within the gap, in one statement, and returns the ids it claimed. Two requests at the same
  * moment claim disjoint sets.
+ *
+ * The claim never waits for a row lock (`SKIP LOCKED`): a listing whose row another writer holds is
+ * being written at this moment (a fetch's or another top-up's transaction, which may run for the
+ * cron's 120 s limit), so it needs no request from this run, and waiting would let the request start
+ * after the budget is spent. Skipping costs nothing a lock timeout would buy: the listing is left as
+ * the other writer leaves it, as if fetched within the gap.
  */
 async function claimListings(prisma: PrismaClient, ids: string[], now: Date, gapMs: number): Promise<Set<string>> {
   if (ids.length === 0) return new Set();
   const cutoff = new Date(now.getTime() - gapMs);
   const rows = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
     UPDATE "MarketSymbol" SET "lastTopUpAt" = ${now}
-    WHERE id = ANY(${ids}::text[])
-      AND ("lastTopUpAt" IS NULL OR "lastTopUpAt" <= ${cutoff})
-      AND ("lastFetchedAt" IS NULL OR "lastFetchedAt" <= ${cutoff})
+    WHERE id IN (
+      SELECT id FROM "MarketSymbol"
+      WHERE id = ANY(${ids}::text[])
+        AND ("lastTopUpAt" IS NULL OR "lastTopUpAt" <= ${cutoff})
+        AND ("lastFetchedAt" IS NULL OR "lastFetchedAt" <= ${cutoff})
+      FOR UPDATE SKIP LOCKED
+    )
     RETURNING id`);
   return new Set(rows.map((row) => row.id));
 }
 
-/** Gives back claims this run made but did not use (the budget ran out before their fetch). */
+/**
+ * Gives back claims this run made but did not use (no request started for them). It never waits for
+ * a row lock either: a listing another writer holds keeps its claim for the gap.
+ */
 async function releaseClaims(prisma: PrismaClient, ids: string[], now: Date): Promise<void> {
   if (ids.length === 0) return;
-  await prisma.$executeRaw(Prisma.sql`UPDATE "MarketSymbol" SET "lastTopUpAt" = NULL WHERE id = ANY(${ids}::text[]) AND "lastTopUpAt" = ${now}`);
+  await prisma.$executeRaw(Prisma.sql`
+    UPDATE "MarketSymbol" SET "lastTopUpAt" = NULL
+    WHERE id IN (SELECT id FROM "MarketSymbol" WHERE id = ANY(${ids}::text[]) AND "lastTopUpAt" = ${now} FOR UPDATE SKIP LOCKED)`);
 }
 
 /** Whether an FX request is due: no successful one was checked within the gap (any caller's). */
@@ -245,7 +261,8 @@ function chunk<T>(items: T[], size: number): T[][] {
 /**
  * Tops up the given listings (see the module comment): claim, ask for each chunk's recent sessions,
  * append what `decideTopUp` accepts, fetch the rest one by one, then fill FX. Within `budget`: no
- * request starts once it is spent, and a claimed listing whose request did not start is released.
+ * request starts once it is spent (it is checked after each claim and immediately before each
+ * per-listing request), and a claimed listing whose request did not start is released.
  * A 429 stops the run: the listings of the refused request stay claimed for the gap (a back-off),
  * every other claim whose request did not start is released.
  */
@@ -283,7 +300,7 @@ export async function topUpListings(p: {
   const rows = p.marketSymbolIds.length
     ? await prisma.marketSymbol.findMany({
         where: { id: { in: [...p.marketSymbolIds] }, provider: YAHOO },
-        select: { id: true, symbol: true, status: true, nextAttemptAt: true, historyTo: true, providerCurrencyRaw: true, exchangeTimezone: true, instrumentType: true, lastFetchedAt: true, lastTopUpAt: true },
+        select: { id: true, symbol: true, status: true, nextAttemptAt: true, historyTo: true, providerCurrencyRaw: true, exchangeTimezone: true, instrumentType: true, lastFetchedAt: true, lastTopUpAt: true, lastChangedAt: true },
         orderBy: { symbol: "asc" }
       })
     : [];
@@ -293,7 +310,7 @@ export async function topUpListings(p: {
     const recent = (row.lastFetchedAt?.getTime() ?? 0) > cutoff || (row.lastTopUpAt?.getTime() ?? 0) > cutoff;
     // A listing without history is a backfill (the prepare step's), not a top-up.
     if (row.status === MarketSymbolStatus.DISABLED || backingOff || recent || row.historyTo === null || noSessionSince(row, now)) continue;
-    candidates.push({ id: row.id, symbol: row.symbol, historyTo: row.historyTo, providerCurrencyRaw: row.providerCurrencyRaw, exchangeTimezone: row.exchangeTimezone });
+    candidates.push({ id: row.id, symbol: row.symbol, historyTo: row.historyTo, providerCurrencyRaw: row.providerCurrencyRaw, exchangeTimezone: row.exchangeTimezone, lastChangedAt: row.lastChangedAt });
   }
   report.skipped = p.marketSymbolIds.length - candidates.length;
 
@@ -316,6 +333,13 @@ export async function topUpListings(p: {
     const listings = group.filter((listing) => claimed.has(listing.id));
     report.claimed += listings.length;
     if (listings.length === 0) continue;
+    // Checked again after the claim: no request starts once the budget is spent, however long the
+    // claim took (a pool wait); the claims are given back.
+    if (!hasTimeFor(p.budget)) {
+      report.budgetExhausted = true;
+      await releaseClaims(prisma, listings.map((listing) => listing.id), now);
+      break;
+    }
     const symbols = listings.map((listing) => listing.symbol);
     const result = await providers.prices.fetchRecentSessions!(symbols);
     report.requests += 1;
@@ -353,9 +377,9 @@ export async function topUpListings(p: {
     }
   }
 
-  if (p.fx !== false && !report.rateLimited) {
+  if (p.fx !== false && !report.rateLimited && (await fxDue(prisma, now, gapMs))) {
     if (!hasTimeFor(p.budget)) report.budgetExhausted = true;
-    else if (await fxDue(prisma, now, gapMs)) report.fx = await refreshFx(prisma, providers.fx, now, transactions);
+    else report.fx = await refreshFx(prisma, providers.fx, now, transactions);
   }
   report.changedMarketSymbolIds = [...changed].sort();
   return report;
@@ -407,10 +431,12 @@ async function storeAnswer(
     }
     report.quotes.push({ fetchId: fetch.id, fetchedAt: p.raw?.startedAt ?? now, quotes });
     const appending = decisions.filter((entry) => entry.decision.kind === "append").map((entry) => entry.listing.id);
-    // Writers of a listing's closes wait for this one; a listing another writer moved since it was read is left to it.
+    // Writers of a listing's closes wait for this one. A listing whose version moved since it was
+    // read (before the claim and the request) had closes published by another writer meanwhile:
+    // this answer may be the older one, so it is left to that writer (`lockForPublication`'s rule).
     const locked = appending.length
-      ? await tx.$queryRaw<Array<{ id: string; historyTo: Date | null; providerCurrencyRaw: string | null; exchangeTimezone: string | null }>>(Prisma.sql`
-          SELECT id, "historyTo", "providerCurrencyRaw", "exchangeTimezone" FROM "MarketSymbol" WHERE id = ANY(${appending}::text[]) ORDER BY id FOR UPDATE`)
+      ? await tx.$queryRaw<Array<{ id: string; historyTo: Date | null; providerCurrencyRaw: string | null; exchangeTimezone: string | null; lastChangedAt: Date }>>(Prisma.sql`
+          SELECT id, "historyTo", "providerCurrencyRaw", "exchangeTimezone", "lastChangedAt" FROM "MarketSymbol" WHERE id = ANY(${appending}::text[]) ORDER BY id FOR UPDATE`)
       : [];
     const lockedById = new Map(locked.map((row) => [row.id, row]));
     let rowsWritten = 0;
@@ -429,6 +455,7 @@ async function storeAnswer(
         row !== undefined &&
         row.historyTo !== null &&
         row.historyTo.getTime() === listing.historyTo.getTime() &&
+        row.lastChangedAt.getTime() === listing.lastChangedAt.getTime() &&
         row.providerCurrencyRaw === listing.providerCurrencyRaw &&
         row.exchangeTimezone === listing.exchangeTimezone;
       if (!unchanged) {
@@ -443,10 +470,8 @@ async function storeAnswer(
         })
       ).count;
       const newest = decision.closes[decision.closes.length - 1].date;
-      await tx.marketSymbol.update({
-        where: { id: listing.id },
-        data: { historyTo: toDbDate(newest), ...(inserted > 0 ? { lastChangedAt: now } : {}) }
-      });
+      await tx.marketSymbol.update({ where: { id: listing.id }, data: { historyTo: toDbDate(newest) } });
+      if (inserted > 0) await markListingChanged(tx, listing.id);
       outcomes[listing.symbol] = `append:${inserted}`;
       rowsWritten += inserted;
       if (inserted > 0) {

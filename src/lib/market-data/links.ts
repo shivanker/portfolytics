@@ -169,6 +169,7 @@ export async function setManualMarketLink(p: {
     processed: Extract<typeof evaluation, { accepted: true }>["processed"];
     range: { from: string; to: string };
     fetchId: string | null;
+    version: Extract<typeof evaluation, { accepted: true }>["version"];
     quoteCurrency: string;
     currencySource: "provider" | "stored" | "admin";
     currencyRead: ListingCurrency | null;
@@ -220,6 +221,7 @@ export async function setManualMarketLink(p: {
       processed: accepted.processed,
       range: accepted.range,
       fetchId: accepted.fetchId,
+      version: accepted.version,
       statedCurrency: accepted.currencySource === "admin" ? accepted.quoteCurrency : null,
       now
     });

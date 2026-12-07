@@ -49,8 +49,10 @@ import {
   sameListingCurrency,
   TRANSACTION_OPTIONS,
   type TransactionLimits,
+  readListingVersion,
   writeListingFetch,
   type ListingCurrency,
+  type ListingVersion,
   type OkBars,
   type ProcessedBars
 } from "@/lib/market-data/store";
@@ -438,7 +440,8 @@ export function candidateRange(facts: Pick<InstrumentFacts, "neededFrom">, now: 
   return { from: addDays(todayIn("UTC", facts.neededFrom), -BACKFILL_LEAD_DAYS), to: todayIn("UTC", now) };
 }
 
-type CachedFetch = { range: { from: LocalDate; to: LocalDate }; result: DailyBarsResult; fetchId: string | null };
+/** One candidate's fetch, with the listing's version read before its request (`readListingVersion`). */
+type CachedFetch = { range: { from: LocalDate; to: LocalDate }; result: DailyBarsResult; fetchId: string | null; version: ListingVersion };
 
 /** Why a trade the cross-check would have converted was not compared (`fxSkipReasons`). */
 export type FxSkipReason =
@@ -504,6 +507,8 @@ export function createResolutionContext(p: {
 async function fetchCandidate(ctx: ResolutionContext, symbol: string, range: { from: LocalDate; to: LocalDate }): Promise<CachedFetch> {
   const cached = ctx.cache.get(symbol);
   if (cached && cached.range.from <= range.from && cached.range.to >= range.to) return cached;
+  // Read before the request: storing these closes publishes only over this version.
+  const version = await readListingVersion(ctx.prisma, { symbol });
   const result = await ctx.providers.prices.fetchDaily(symbol, range);
   ctx.requests.yahoo += 1;
   let fetchId: string | null = null;
@@ -521,7 +526,7 @@ async function fetchCandidate(ctx: ResolutionContext, symbol: string, range: { f
     });
     fetchId = fetch.id;
   }
-  const entry = { range, result, fetchId };
+  const entry = { range, result, fetchId, version };
   ctx.cache.set(symbol, entry);
   return entry;
 }
@@ -628,6 +633,8 @@ export type CandidateEvaluation =
       processed: ProcessedBars;
       range: { from: LocalDate; to: LocalDate };
       fetchId: string | null;
+      /** The listing's version read before the fetch (`storeAcceptedListing` publishes only over it). */
+      version: ListingVersion;
       quoteCurrency: string;
       /** Where the currency the closes were read in came from (`candidateCurrency`). */
       currencySource: CurrencySource;
@@ -655,6 +662,7 @@ export type CandidateEvaluation =
         processed: ProcessedBars;
         range: { from: LocalDate; to: LocalDate };
         fetchId: string | null;
+        version: ListingVersion;
         quoteCurrency: string | null;
         currencySource: CurrencySource | null;
         currencyInferred: boolean;
@@ -678,7 +686,7 @@ export async function evaluateCandidate(
 ): Promise<CandidateEvaluation> {
   const sources = options.sources?.length ? options.sources : [method];
   const range = candidateRange(facts, ctx.now);
-  const { result, fetchId, range: fetchedRange } = await fetchCandidate(ctx, symbol, range);
+  const { result, fetchId, version, range: fetchedRange } = await fetchCandidate(ctx, symbol, range);
   if (result.kind === "error" && result.rateLimited) throw new RateLimitedAbort("yahoo");
   if (result.kind === "not_found") {
     const record: CandidateRecord = { symbol, method, outcome: "not_found", detail: "provider has no data for this symbol" };
@@ -700,6 +708,7 @@ export async function evaluateCandidate(
     processed,
     range: fetchedRange,
     fetchId,
+    version,
     quoteCurrency: currency.ok ? currency.currency : null,
     currencySource: currency.ok ? currency.source : null,
     currencyInferred: currency.ok ? currency.source === "admin" : false,
@@ -753,6 +762,7 @@ export async function evaluateCandidate(
     processed,
     range: fetchedRange,
     fetchId,
+    version,
     quoteCurrency: currency.currency,
     currencySource: currency.source,
     currencyInferred: currency.source === "admin",
@@ -815,6 +825,8 @@ export async function storeAcceptedListing(
     processed: ProcessedBars;
     range: { from: LocalDate; to: LocalDate };
     fetchId: string | null;
+    /** The listing's version read before the candidate's fetch: the closes are stored only over it (`lockForPublication`). */
+    version: ListingVersion;
     /** The currency an admin stated for a listing whose provider states none (a manual link, or a user's own check). */
     statedCurrency?: string | null;
     now: Date;
@@ -847,6 +859,7 @@ export async function storeAcceptedListing(
     fetchId,
     now: params.now,
     isFullHistory: true,
+    version: params.version,
     statedCurrency: params.statedCurrency ?? null
   });
   await tx.marketDataFetch.update({
@@ -1430,6 +1443,7 @@ export async function resolveInstrumentLinks(p: {
             processed: accepted.processed,
             range: accepted.range,
             fetchId: accepted.fetchId,
+            version: accepted.version,
             now
           });
           marketSymbolId = stored.marketSymbolId;

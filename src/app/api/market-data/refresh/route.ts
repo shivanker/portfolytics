@@ -13,13 +13,14 @@ import { getValuationState } from "@/lib/valuation/persist";
  * Seconds the platform lets this function run (docs/DEPLOYMENT.md "Function durations"): the reads
  * of the user's instruments and choices before the budget starts (a 20 s allowance); the last
  * provider request of the 20 s page-open budget starts by 16 s (`OPEN_REFRESH_BUDGET_MS` less
- * `BUDGET_RESERVE_MS`), and the longest thing it can start is a fallback's per-listing fetch: two
- * provider requests (a full refetch follows a revised overlap) and its transaction under a
- * request's limits (`REQUEST_TRANSACTION_OPTIONS`); then the pending-instrument count, which may
- * decrypt the whole ledger (a 20 s allowance), and the valuation state. A refresh normally ends in
- * a second or two.
+ * `BUDGET_RESERVE_MS`), because the budget is checked after each claim (which never waits for a
+ * row lock) and immediately before each per-listing request, a full refetch included; what follows
+ * that start is one provider request and one transaction under a request's limits
+ * (`REQUEST_TRANSACTION_OPTIONS`); then the pending-instrument count, which may decrypt the whole
+ * ledger, and the valuation state (a 20 s allowance): 123.5 s. A refresh normally ends in a second
+ * or two.
  */
-export const maxDuration = 160;
+export const maxDuration = 130;
 
 /**
  * The page-open price refresh (WP30): tops up the closes of the listings the session user's

@@ -1,7 +1,18 @@
 /**
  * Persistence for market data (TECH_PLAN 1.4 and 2.5): the fetch audit with the gzipped
  * response, un-adjusted closes and splits diffed against what is stored, and the listing's
- * status. `lastChangedAt` moves only when a stored close or split is inserted or changes.
+ * status. `lastChangedAt` moves only when a stored close, a split, or the listing's currency
+ * changes (`markListingChanged`): to the time of the write, and always forward.
+ *
+ * Publication (WP30 review): a writer of a listing's closes reads the listing's version
+ * (`readListingVersion`: its `lastChangedAt`, or null when no listing row exists) before its
+ * provider request starts, and publishes only while the listing still has that version under the
+ * listing's row lock (`lockForPublication`). Otherwise another writer published closes after this
+ * one's request started, so this answer may be older than what is stored: it is discarded and the
+ * listing stays due. Every writer of closes goes through this: the cron's full and incremental
+ * fetches and the fallback (`writeListingFetch` from `refresh.ts`), the top-up (`top-up.ts`), and
+ * the closes stored by resolution, a manual link, and a user's listing check or choice
+ * (`storeAcceptedListing`).
  */
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -24,6 +35,45 @@ export const OVERLAP_TOLERANCE = D("0.005");
 export const LISTING_BACKOFF_DAYS = [1, 7, 30];
 /** Transport or parse failures in a row before a listing is marked FAILING. */
 export const FAILING_AFTER = 3;
+/**
+ * A listing as a writer read it before its provider request started: its `lastChangedAt`, or
+ * null when no listing row existed. See the module comment.
+ */
+export type ListingVersion = { lastChangedAt: Date } | null;
+
+/** Reads a listing's version (`ListingVersion`), by id or by provider symbol. Read it before the provider request. */
+export async function readListingVersion(db: Db, where: { id: string } | { symbol: string }): Promise<ListingVersion> {
+  const row =
+    "id" in where
+      ? await db.marketSymbol.findUnique({ where: { id: where.id }, select: { lastChangedAt: true } })
+      : await db.marketSymbol.findUnique({ where: { provider_symbol: { provider: YAHOO, symbol: where.symbol } }, select: { lastChangedAt: true } });
+  return row ? { lastChangedAt: row.lastChangedAt } : null;
+}
+
+/**
+ * Locks the listing's row for the rest of the transaction and says whether a writer that read
+ * `version` before its request may publish: the listing's `lastChangedAt` is still the one it read,
+ * or, when no listing existed then, the listing still holds no closes.
+ */
+export async function lockForPublication(tx: Db, marketSymbolId: string, version: ListingVersion): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ lastChangedAt: Date; historyTo: Date | null }>>(Prisma.sql`
+    SELECT "lastChangedAt", "historyTo" FROM "MarketSymbol" WHERE id = ${marketSymbolId} FOR UPDATE`);
+  const row = rows[0];
+  if (!row) return false;
+  if (version === null) return row.historyTo === null;
+  return row.lastChangedAt.getTime() === version.lastChangedAt.getTime();
+}
+
+/**
+ * Records that a listing's closes, splits, or currency changed: `lastChangedAt` becomes the time
+ * of the write (the database's transaction time), and at least a millisecond later than before,
+ * so it never moves backwards and every change gives a new version.
+ */
+export async function markListingChanged(tx: Db, marketSymbolId: string): Promise<void> {
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "MarketSymbol" SET "lastChangedAt" = GREATEST("lastChangedAt" + interval '1 millisecond', now()) WHERE id = ${marketSymbolId}`);
+}
+
 /** A transaction's limits, as Prisma takes them. */
 export type TransactionLimits = { readonly timeout: number; readonly maxWait: number };
 /** The limits of a market-data transaction on the command line and in the daily cron. */
@@ -149,11 +199,17 @@ export type ListingWriteResult = {
   splitsMissingFromProvider: LocalDate[];
   currencyChange: { from: string | null; to: string | null } | null;
   listingChanged: boolean;
+  /** Another writer published closes after this writer's request started: nothing was written. */
+  superseded: boolean;
 };
+
+const SUPERSEDED: ListingWriteResult = { inserted: 0, changed: 0, splitsInserted: 0, splitsChanged: 0, splitsMissingFromProvider: [], currencyChange: null, listingChanged: false, superseded: true };
 
 /**
  * Writes one successful fetch for a listing: closes and splits (diffed), the listing's
- * metadata, status, and history range. Run inside the transaction that recorded the fetch.
+ * metadata, status, and history range. Run inside the transaction that recorded the fetch. Writes
+ * nothing, and answers `superseded`, when the listing no longer has the version read before the
+ * request (`lockForPublication`); the listing then stays due.
  */
 export async function writeListingFetch(
   db: Db,
@@ -165,6 +221,8 @@ export async function writeListingFetch(
     fetchId: string;
     now: Date;
     isFullHistory: boolean;
+    /** The listing's version read before the provider request started (`readListingVersion`). */
+    version: ListingVersion;
     /**
      * From a manual link, when the provider states no currency: the currency the admin stated.
      * Written only while the provider states none, as an admin's statement (`listingCurrencyOrigin`).
@@ -176,6 +234,7 @@ export async function writeListingFetch(
 ): Promise<ListingWriteResult> {
   const { listing, processed, fetchId, now } = params;
   const marketSymbolId = listing.id;
+  if (!(await lockForPublication(db, marketSymbolId, params.version))) return SUPERSEDED;
 
   let inserted = 0;
   let changed = 0;
@@ -252,12 +311,12 @@ export async function writeListingFetch(
       lastFullFetchAt: params.isFullHistory ? now : undefined,
       consecutiveFailures: 0,
       nextAttemptAt: null,
-      lastError: null,
-      lastChangedAt: listingChanged ? now : undefined
+      lastError: null
     }
   });
+  if (listingChanged) await markListingChanged(db, marketSymbolId);
 
-  return { inserted, changed, splitsInserted, splitsChanged, splitsMissingFromProvider, currencyChange, listingChanged };
+  return { inserted, changed, splitsInserted, splitsChanged, splitsMissingFromProvider, currencyChange, listingChanged, superseded: false };
 }
 
 /**
@@ -294,8 +353,9 @@ export function sameListingCurrency(a: ListingCurrency, b: ListingCurrency): boo
 export async function clearTradeInferredCurrency(db: Db, now: Date, marketSymbolId: string): Promise<boolean> {
   const cleared = await db.marketSymbol.updateMany({
     where: { id: marketSymbolId, currencyInferred: true },
-    data: { quoteCurrency: null, providerCurrencyRaw: null, currencyInferred: false, lastChangedAt: now }
+    data: { quoteCurrency: null, providerCurrencyRaw: null, currencyInferred: false }
   });
+  if (cleared.count > 0) await markListingChanged(db, marketSymbolId);
   return cleared.count > 0;
 }
 

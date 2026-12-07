@@ -184,7 +184,7 @@ function withHeldAdminCurrency(evaluation: CandidateEvaluation, adminCurrency: s
     sources: evaluation.sources,
     sharedRecord: record,
     fxSkips: [],
-    fetched: { result: fetched.result, processed: fetched.processed, range: fetched.range, fetchId: fetched.fetchId, quoteCurrency: null, currencySource: null, currencyInferred: false, currencyRead: read }
+    fetched: { result: fetched.result, processed: fetched.processed, range: fetched.range, fetchId: fetched.fetchId, version: fetched.version, quoteCurrency: null, currencySource: null, currencyInferred: false, currencyRead: read }
   };
 }
 
@@ -237,7 +237,7 @@ export async function checkListing(deps: ListingDeps, vault: VaultContext, req: 
     await deps.prisma.$transaction(async (tx) => {
       const locked = await lockListing(tx, listingSymbol);
       if (bars.currencyRead !== null && !sameListingCurrency(locked.currency, bars.currencyRead)) return;
-      await storeAcceptedListing(tx, { symbol, result: bars.result, processed: bars.processed, range: bars.range, fetchId: bars.fetchId, now: deps.now ?? new Date() });
+      await storeAcceptedListing(tx, { symbol, result: bars.result, processed: bars.processed, range: bars.range, fetchId: bars.fetchId, version: bars.version, now: deps.now ?? new Date() });
     }, TX_OPTIONS);
   }
   const fetched = evaluation.accepted ? evaluation : evaluation.fetched;
@@ -320,7 +320,7 @@ export async function chooseListing(deps: ListingDeps, vault: VaultContext, req:
       }
       // 2. Its closes, when this request fetched them.
       if (decided.store) {
-        await storeAcceptedListing(tx, { symbol, result: decided.store.result, processed: decided.store.processed, range: decided.store.range, fetchId: decided.store.fetchId, now });
+        await storeAcceptedListing(tx, { symbol, result: decided.store.result, processed: decided.store.processed, range: decided.store.range, fetchId: decided.store.fetchId, version: decided.store.version, now });
       }
       // 3. Its need, so the cron keeps it fresh (shared, no user, no instrument).
       await lowerListingNeed(tx, locked.id, facts.neededFrom);

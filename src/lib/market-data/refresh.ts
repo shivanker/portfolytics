@@ -41,6 +41,7 @@ import {
   requestKey,
   TRANSACTION_OPTIONS,
   type TransactionLimits,
+  readListingVersion,
   writeListingFetch
 } from "@/lib/market-data/store";
 
@@ -61,6 +62,8 @@ export type MarketDataRefreshReport = {
   budgetExhausted: boolean;
   /** Due listings not fetched because the budget ran out (or a rate limit stopped the run). */
   listingsDeferred: number;
+  /** Listings whose answer was discarded because another writer published since its request started (they stay due). */
+  superseded: string[];
 };
 
 const USABLE_LINKS: MarketLinkStatus[] = [MarketLinkStatus.RESOLVED, MarketLinkStatus.RESOLVED_UNVERIFIED, MarketLinkStatus.MANUAL];
@@ -170,7 +173,12 @@ type RunState = {
   report: MarketDataRefreshReport;
   changed: Set<string>;
   transactions: TransactionLimits;
+  /** Checked immediately before each chart request (`fetchListingsNow` only). */
+  budget?: TimeBudget;
 };
+
+/** A budgeted per-listing fetch found its budget spent just before its request. */
+class BudgetSpentBeforeRequest extends Error {}
 
 async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Prisma.InputJsonValue | null = null): Promise<void> {
   const { prisma, providers, now, report } = state;
@@ -179,6 +187,11 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
   const full = plan.full || listing.historyTo === null;
   const range = { from: full ? plan.desiredFrom : incrementalFrom(listing.historyTo!), to: to };
   if (range.from > range.to) range.from = range.to;
+  // Read before the request: the write publishes only over this version (`lockForPublication`).
+  const version = await readListingVersion(prisma, { id: listing.id });
+  // A budgeted caller's check sits immediately before the request, after every query (the full
+  // refetch after a revised overlap is checked too, so at most one request follows a last check).
+  if (state.budget && !hasTimeFor(state.budget)) throw new BudgetSpentBeforeRequest();
   const result = await providers.prices.fetchDaily(listing.symbol, range);
   report.listingsFetched += 1;
   const key = requestKey(listing.symbol, range);
@@ -188,7 +201,7 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
     const message = result.kind === "not_found" ? "Provider reports no data for this symbol" : result.message;
     report.failures.push({ symbol: listing.symbol, outcome, message: message.slice(0, 300) });
     if (result.kind === "error" && result.rateLimited) {
-      await recordFetch(prisma, { provider: "yahoo", marketSymbolId: listing.id, requestKey: key, raw: result.raw, outcome, errorMessage: message });
+      await prisma.$transaction((tx) => recordFetch(tx, { provider: "yahoo", marketSymbolId: listing.id, requestKey: key, raw: result.raw, outcome, errorMessage: message }), state.transactions);
       throw new RateLimitedAbort("yahoo");
     }
     await prisma.$transaction(async (tx) => {
@@ -212,14 +225,20 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
         newPastSplits,
         incrementalRange: range
       };
-      await recordFetch(prisma, {
-        provider: "yahoo",
-        marketSymbolId: listing.id,
-        requestKey: key,
-        raw: result.raw,
-        outcome: MarketDataFetchOutcome.OK,
-        report: { range, action: "history revised; full refetch", ...reason } as Prisma.InputJsonValue
-      });
+      // In a transaction under the caller's limits: the audit row references the listing, so its
+      // insert waits while another writer holds the listing's row lock.
+      await prisma.$transaction(
+        (tx) =>
+          recordFetch(tx, {
+            provider: "yahoo",
+            marketSymbolId: listing.id,
+            requestKey: key,
+            raw: result.raw,
+            outcome: MarketDataFetchOutcome.OK,
+            report: { range, action: "history revised; full refetch", ...reason } as Prisma.InputJsonValue
+          }),
+        state.transactions
+      );
       report.fullRefetches.push(listing.symbol);
       await fetchListing(state, { ...plan, full: true }, reason as Prisma.InputJsonValue);
       return;
@@ -235,7 +254,14 @@ async function fetchListing(state: RunState, plan: ListingPlan, fullReason: Pris
       outcome: MarketDataFetchOutcome.OK,
       isFullHistory: full
     });
-    const written = await writeListingFetch(tx, { listing, result, processed, range, fetchId: fetch.id, now, isFullHistory: full });
+    const written = await writeListingFetch(tx, { listing, result, processed, range, fetchId: fetch.id, now, isFullHistory: full, version });
+    if (written.superseded) {
+      // Another writer published this listing's closes after this request started: this answer
+      // may be the older one. Nothing is written and the listing stays due (its fetch time is not set).
+      report.superseded.push(listing.symbol);
+      await tx.marketDataFetch.update({ where: { id: fetch.id }, data: { rowsWritten: 0, report: { range, action: "superseded: another writer published since this request started" } } });
+      return;
+    }
     const rows = written.inserted + written.changed + written.splitsInserted + written.splitsChanged;
     report.rowsWritten += rows;
     if (written.listingChanged) state.changed.add(listing.id);
@@ -273,6 +299,8 @@ export type ListingFetchRun = {
   budgetExhausted: boolean;
   /** Listings planned but not fetched (the budget ran out or a rate limit stopped the run). */
   deferredIds: string[];
+  /** Listings whose answer another writer's publication superseded (they stay due). */
+  superseded: string[];
 };
 
 /**
@@ -303,11 +331,12 @@ export async function fetchListingsNow(p: {
     failures: [],
     listingsSkipped: 0,
     budgetExhausted: false,
-    listingsDeferred: 0
+    listingsDeferred: 0,
+    superseded: []
   };
-  const run: ListingFetchRun = { listingsFetched: 0, rowsWritten: 0, fullRefetches: [], failures: [], changedMarketSymbolIds: [], rateLimited: false, budgetExhausted: false, deferredIds: [] };
+  const run: ListingFetchRun = { listingsFetched: 0, rowsWritten: 0, fullRefetches: [], failures: [], changedMarketSymbolIds: [], rateLimited: false, budgetExhausted: false, deferredIds: [], superseded: [] };
   if (p.ids.length === 0) return run;
-  const state: RunState = { prisma: p.prisma, providers: p.providers, now: p.now, report, changed: new Set(), transactions: p.transactions ?? TRANSACTION_OPTIONS };
+  const state: RunState = { prisma: p.prisma, providers: p.providers, now: p.now, report, changed: new Set(), transactions: p.transactions ?? TRANSACTION_OPTIONS, budget: p.budget };
   const { plans } = await planListings(p.prisma, p.now, { full: false, symbols: null, newOnly: false, skipFetchedWithinMs: null, ids: p.ids });
   for (const [index, plan] of plans.entries()) {
     if (!hasTimeFor(p.budget)) {
@@ -323,6 +352,12 @@ export async function fetchListingsNow(p: {
         run.deferredIds = plans.slice(index + 1).map((entry) => entry.listing.id);
         break;
       }
+      if (error instanceof BudgetSpentBeforeRequest) {
+        // This listing's request did not start (or its full refetch did not): it stays due.
+        run.budgetExhausted = true;
+        run.deferredIds = plans.slice(index).map((entry) => entry.listing.id);
+        break;
+      }
       throw error;
     }
   }
@@ -332,6 +367,7 @@ export async function fetchListingsNow(p: {
     rowsWritten: report.rowsWritten,
     fullRefetches: report.fullRefetches,
     failures: report.failures,
+    superseded: report.superseded,
     changedMarketSymbolIds: [...state.changed].sort()
   };
 }
@@ -377,7 +413,8 @@ export async function refreshMarketData(p: {
     failures: [],
     listingsSkipped: 0,
     budgetExhausted: false,
-    listingsDeferred: 0
+    listingsDeferred: 0,
+    superseded: []
   };
   // A currency an earlier build inferred from one user's trades is no currency: every such listing
   // loses it before anything else runs, fetched in this run or not (`clearTradeInferredCurrency`;

@@ -41,6 +41,20 @@ import type {
 
 /** A bar for the exchange's current session is kept only this long after the session ends. */
 export const SESSION_SETTLE_MS = 20 * 60 * 1_000;
+/**
+ * The zone in which every calendar date ends last (UTC-12; IANA names it with the sign reversed).
+ * A date that has ended here, plus the settle time, has ended and settled everywhere.
+ */
+export const LATEST_ZONE = "Etc/GMT+12";
+
+/**
+ * The first date whose bar may still be an unfinished session, for an answer that names no regular
+ * session end: the exchange's local date `SESSION_SETTLE_MS` ago, or with no usable exchange zone,
+ * that date in `LATEST_ZONE`. A bar on or after it is not kept (`interpretChartResult`).
+ */
+export function firstUnsettledDate(exchangeTimezone: string | null, now: Date): LocalDate {
+  return toLocalDate(new Date(now.getTime() - SESSION_SETTLE_MS), exchangeTimezone ?? LATEST_ZONE);
+}
 
 export type YahooProviderOptions = {
   baseUrl: string;
@@ -243,14 +257,29 @@ function interpretChartResult(
     byDate.set(date, bar);
   });
 
+  // A bar is kept only for a session established as finished and settled, for every caller (the
+  // cron's fetches, resolution, the listing routes, and the top-up):
+  // - with a regular session end in the answer, the session that ends then has no bar until
+  //   `SESSION_SETTLE_MS` after that end (and is named `openSession`);
+  // - with none, a bar is kept only when its date is before `firstUnsettledDate`: the exchange's
+  //   local date `SESSION_SETTLE_MS` ago, or, with no usable exchange zone either (bars are then
+  //   dated in UTC), that date in UTC-12, where every date ends last.
   let currentSession: LocalDate | null = null;
   let filledFromQuote: LocalDate | null = null;
   let openSession: LocalDate | null = null;
-  if (regularSessionEnd && now.getTime() < regularSessionEnd.getTime() + SESSION_SETTLE_MS) {
+  if (!regularSessionEnd) {
+    const firstUnsettled = firstUnsettledDate(parsedMeta.exchangeTimezone, now);
+    for (const date of [...byDate.keys()].sort()) {
+      if (date < firstUnsettled) continue;
+      byDate.delete(date);
+      currentSession = date;
+      openSession = date;
+    }
+  } else if (now.getTime() < regularSessionEnd.getTime() + SESSION_SETTLE_MS) {
     const sessionDate = toLocalDate(regularSessionEnd, timeZone);
     openSession = sessionDate;
     if (byDate.delete(sessionDate)) currentSession = sessionDate;
-  } else if (regularSessionEnd && pendingClose) {
+  } else if (pendingClose) {
     // The latest regular session has ended and settled, but its daily close is still null.
     // The quote's regular-market price is then that session's last regular price, which is
     // what Yahoo later publishes as the close. Without it the previous close would carry
