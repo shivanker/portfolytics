@@ -667,11 +667,14 @@ export function TimeSeriesChart({
               <p className="font-[650]">{formatLocalDate(activeDatum.date)}</p>
               {rows.map((row) => (
                 <p key={row.key} className="flex items-start justify-between gap-3">
-                  <span className="flex min-w-0 items-baseline gap-1.5">
+                  <span className="flex shrink-0 items-baseline gap-1.5">
                     {row.glyph}
                     {row.label}
                   </span>
-                  <span className="whitespace-nowrap tabular-nums">{row.value}</span>
+                  {/* A long value (a price's source with its live quote and rate) wraps inside the
+                      readout's width instead of running over its label; figures are short and stay
+                      on one line. */}
+                  <span className="min-w-0 text-right tabular-nums">{row.value}</span>
                 </p>
               ))}
               {quality === "ESTIMATED" ? <p className="text-pine-benchmark">≈ Includes estimated prices</p> : null}
