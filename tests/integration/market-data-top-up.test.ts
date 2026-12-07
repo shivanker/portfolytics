@@ -62,6 +62,8 @@ class SyntheticExchange {
   readonly sparkOmits = new Set<string>();
   /** Euro pairs the spark answer knows (WP31): pair symbol → units per euro; others are left out. */
   readonly pairs = new Map<string, string>();
+  /** Fields laid over one symbol's spark metadata (a malformed answer for that symbol alone). */
+  readonly sparkMeta = new Map<string, Record<string, unknown>>();
   sparkStatus: number | null = null;
   /** Answers without `currentTradingPeriod` (the session's end unknown), spark and chart alike. */
   noTradingPeriod = false;
@@ -158,7 +160,11 @@ class SyntheticExchange {
       const result = [
         ...symbols.filter((symbol) => this.series.has(symbol) && !this.sparkOmits.has(symbol)).map((symbol) => ({ symbol, response: [this.result(symbol, days, false)] })),
         ...symbols.filter((symbol) => this.pairs.has(symbol)).map((symbol) => ({ symbol, response: [this.pairResult(symbol)] }))
-      ];
+      ].map((entry) => {
+        const over = this.sparkMeta.get(entry.symbol);
+        const first = entry.response[0] as { meta: Record<string, unknown> };
+        return over ? { ...entry, response: [{ ...first, meta: { ...first.meta, ...over } }] } : entry;
+      });
       return this.held("spark", new Response(JSON.stringify({ spark: { result, error: null } }), { status: 200 }));
     }
     const symbol = decodeURIComponent(url.pathname.split("/").pop() ?? "");
@@ -829,6 +835,54 @@ describe.sequential("live quotes and rates in the top-up (WP31)", () => {
     expect(again).toMatchObject({ requests: 0 });
     expect(refreshStatus(again)).toBe("NOTHING_NEW");
     expect(exchange.sparkCalls()).toHaveLength(2);
+  });
+
+  it("asks every pair once with twenty or more needed currencies and no stored pair rows, each beside a listing", async () => {
+    const a = await storedListing("SYNA.L");
+    const b = await storedListing("SYNB.L");
+    exchange.set("SYNA.L", history());
+    exchange.set("SYNB.L", history());
+    // GBP and 21 other currencies some ledger needs: 22 pairs, none stored yet.
+    const others = Array.from({ length: 21 }, (_, i) => `Q${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`);
+    await prisma.fxCurrencyNeed.createMany({ data: others.map((currency) => ({ currency, neededFrom: toDbDate("2026-11-01") })) });
+    const needed = ["GBP", ...others].sort();
+    for (const currency of needed) exchange.pairs.set(`EUR${currency}=X`, "1.25");
+    exchange.clock = OPEN_SESSION;
+
+    const report = await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id, b.id], trigger: "open" });
+    const calls = exchange.sparkCalls().map((_, i) => sparkSymbols(i));
+    expect(calls.length).toBe(2);
+    for (const symbols of calls) {
+      expect(symbols.length).toBeLessThanOrEqual(20);
+      expect(symbols.some((symbol) => symbol.endsWith(".L"))).toBe(true);
+    }
+    expect(calls.flat().filter((symbol) => symbol.endsWith("=X")).sort()).toEqual(needed.map((currency) => `EUR${currency}=X`));
+    expect(report).toMatchObject({ claimed: 2, pairs: 22, pairsClaimed: 22, ratesStored: 22 });
+    expect((await prisma.liveFxRate.findMany({ select: { quote: true } })).map((row) => row.quote).sort()).toEqual(needed);
+  });
+
+  it("stores the valid quotes, rates, and closes of an answer in which one quote and one rate have an out-of-range time", async () => {
+    const a = await storedListing("SYNA.L");
+    const b = await storedListing("SYNB.L");
+    exchange.set("SYNA.L", history());
+    exchange.set("SYNB.L", history());
+    await prisma.fxCurrencyNeed.create({ data: { currency: "USD", neededFrom: toDbDate("2026-11-01") } });
+    exchange.pairs.set("EURGBP=X", "0.8512");
+    exchange.pairs.set("EURUSD=X", "1.0563");
+    // Finite, but past JavaScript's date range: an invalid Date that would throw when stored.
+    exchange.sparkMeta.set("SYNB.L", { regularMarketTime: 1e20 });
+    exchange.sparkMeta.set("EURUSD=X", { regularMarketTime: 1e20, currentTradingPeriod: { regular: { start: -1e20, end: 1e20 } } });
+    // Thursday 17:00: Thursday's session has settled, so its close is appended.
+    exchange.clock = at("2026-12-03T17:00:00Z");
+
+    const report = await topUpListings({ prisma, providers: providers(), now: exchange.clock, marketSymbolIds: [a.id, b.id], trigger: "open" });
+    expect(report).toMatchObject({ requests: 1, appended: 2, quotesStored: 1, ratesStored: 1 });
+    expect((await closesOf(a.id)).get(THURSDAY)?.close).toBe(D(history()[THURSDAY]).toString());
+    expect((await closesOf(b.id)).get(THURSDAY)?.close).toBe(D(history()[THURSDAY]).toString());
+    expect(await prisma.marketQuote.findUnique({ where: { marketSymbolId: a.id } })).not.toBeNull();
+    expect(await prisma.marketQuote.findUnique({ where: { marketSymbolId: b.id } })).toBeNull();
+    expect((await prisma.liveFxRate.findUniqueOrThrow({ where: { quote: "GBP" } })).rate.toString()).toBe("0.8512");
+    expect(await prisma.liveFxRate.findUnique({ where: { quote: "USD" } })).toBeNull();
   });
 
   it("never asks for a pair the provider does not know on its own", async () => {

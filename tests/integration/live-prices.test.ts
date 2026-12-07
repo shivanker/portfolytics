@@ -23,12 +23,13 @@ vi.mock("@/lib/prisma", async () => {
   return { prisma: new Client({ datasourceUrl: process.env.TEST_DATABASE_URL }) };
 });
 
-import { getHoldings } from "@/lib/analytics/services";
+import { getHoldings, getOverview, getPerformance } from "@/lib/analytics/services";
 import { resetAnalyticsDeps, setAnalyticsDeps } from "@/lib/analytics/services/deps";
 import { D } from "@/lib/decimal";
 import { storeLiveFx, type LiveFxWrite } from "@/lib/market-data/live-fx";
 import type { ProviderQuote } from "@/lib/market-data/providers/types";
 import { storeQuotes } from "@/lib/market-data/quotes";
+import { readListingVersion, writeListingFetch } from "@/lib/market-data/store";
 import { prisma } from "@/lib/prisma";
 import { marketDataVersion } from "@/lib/valuation/fingerprint";
 import { getValuationState, rebuildValuation } from "@/lib/valuation/persist";
@@ -290,5 +291,133 @@ describe.sequential("a build with live data", () => {
     // A quote that traded after the build was stored is not used: the last close, at the build's rates.
     expect((await last(opts({ builtAt: at("2026-12-07T15:42:09Z") }))).close.toFixed()).toBe("80");
     expect((await last(opts({ builtAt: QUOTE_AT }))).close.toFixed()).toBe("82.6");
+  });
+});
+
+describe.sequential("what the review of live prices found (WP31)", () => {
+  it("a full fetch that only states the admin's currency moves the fingerprint, so an unforced rebuild uses the quote that now passes", async () => {
+    // The admin stated USD; the provider's chart stated none, and neither does the quote.
+    await prisma.marketSymbol.update({ where: { id: listingId }, data: { providerCurrencyRaw: null, currencyInferred: false } });
+    await storeQuotes(prisma, [{ marketSymbolId: listingId, quote: providerQuote({ currencyRaw: null }), fetchedAt: at("2026-12-07T15:42:30Z"), fetchId: null }]);
+    await storeLiveFx(prisma, [pairAnswer("GBP", "0.85"), pairAnswer("USD", "1.0625")]);
+    const now = at("2026-12-07T16:00:00Z");
+    const before = await build(now);
+    expect(before.rows.positionDays.find((r) => r.date === MONDAY)).toMatchObject({ priceSource: "MARKET", priceDate: "2026-12-04" });
+    expect((await getValuationState(prisma, vault, { now })).isCurrent).toBe(true);
+
+    // A full fetch now states USD, with the closes unchanged: nothing that stamps the listing moves.
+    const listing = await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listingId } });
+    const version = await readListingVersion(prisma, { id: listingId });
+    const fetch = await prisma.marketDataFetch.create({ data: { provider: "yahoo", marketSymbolId: listingId, requestKey: "SYNU full", url: "https://prices.example.invalid/full", outcome: "OK", startedAt: now, durationMs: 1 } });
+    const days = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"];
+    const written = await writeListingFetch(prisma, {
+      listing,
+      result: {
+        kind: "ok",
+        symbol: "SYNU",
+        meta: { currencyRaw: "USD", exchangeName: "NMS", exchangeTimezone: "America/New_York", instrumentType: "EQUITY", firstTradeDate: null, regularSessionEnd: null },
+        bars: days.map((date) => ({ date, adjustedClose: "100" })),
+        splits: [],
+        raw: { url: "https://prices.example.invalid/full", status: 200, body: "{}", startedAt: now, durationMs: 1 }
+      },
+      processed: { closes: days.map((date) => ({ date, close: D(100) })), ranges: [], splits: [], dropped: [] },
+      range: { from: "2026-12-01", to: "2026-12-04" },
+      fetchId: fetch.id,
+      now,
+      isFullHistory: true,
+      version
+    });
+    expect(written).toMatchObject({ superseded: false, listingChanged: false, inserted: 0, changed: 0 });
+    expect((await prisma.marketSymbol.findUniqueOrThrow({ where: { id: listingId } })).lastChangedAt).toEqual(listing.lastChangedAt);
+
+    // The fingerprint names the currency's origin: the build is stale, and an unforced rebuild prices Monday from the quote.
+    expect((await getValuationState(prisma, vault, { now })).isCurrent).toBe(false);
+    const rebuilt = await rebuildValuation(prisma, vault, { now });
+    expect(rebuilt.status).toBe("BUILT");
+    const blobs = await readSnapshotBlobs(prisma, vault, rebuilt.runId!);
+    const monday = decodeAllRows(blobs!).positionDays.find((r) => r.date === MONDAY)!;
+    expect(monday).toMatchObject({ priceSource: "MARKET_LIVE", priceDate: MONDAY });
+    expect(monday.value.toFixed(2)).toBe("826.00");
+  });
+
+  it("a benchmark keeps converting at a morning build's live rates after that day's daily fixing is stored, as the cash does", async () => {
+    // Live rates at 11:00 London, before Monday's 14:15 Frankfurt fixing: the build decides them against Friday's.
+    await storeLiveFx(prisma, [pairAnswer("GBP", "0.85", at("2026-12-07T11:00:00Z")), pairAnswer("USD", "1.0625", at("2026-12-07T11:00:00Z"))]);
+    const now = at("2026-12-07T11:30:00Z");
+    const { summary, rows } = await build(now);
+    expect(rows.positionDays.find((r) => r.date === MONDAY)!.fxRate!.toFixed()).toBe("0.8");
+    expect(summary.liveFx.map((r) => r.currency)).toEqual(["GBP", "USD"]);
+    const builtAt = (await getValuationState(prisma, vault, { now })).snapshot!.builtAt;
+
+    // Monday's daily rates arrive after the build (fixed at 14:15 Frankfurt, after the live rates traded).
+    await dailyRates([MONDAY], "0.845", "1.1");
+    const live = { valuationDate: MONDAY, timeZone: "Europe/London", rates: summary.liveFx, builtAt: new Date(builtAt) };
+    const point = (await loadBaseCurrencySeries(prisma, listingId, "GBP", "2026-12-01", MONDAY, { live })).at(-1)!;
+    // The last close at the build's rates (100 × 0.85 / 1.0625), never at the newer daily fixing.
+    expect(point.close.toFixed()).toBe("80");
+    expect(point.live).toEqual({ quote: null, rates: summary.liveFx });
+
+    // The services' cash on the same date converts at the same rates.
+    setAnalyticsDeps({ prisma, now: () => at("2026-12-07T15:00:00Z") });
+    try {
+      const holdings = await getHoldings(vault, {});
+      expect(holdings.summary.cash.find((c) => c.currency === "USD")).toMatchObject({ value: "800.00" });
+    } finally {
+      resetAnalyticsDeps();
+    }
+  });
+
+  it("marks a live benchmark point although the portfolio has no live inputs", async () => {
+    // A pound benchmark with closes from 20 Nov and a quote this morning (before any build), and no
+    // quote or live rate for the portfolio's own share.
+    const bench = await prisma.marketSymbol.create({
+      data: { provider: "yahoo", symbol: "SYNB.L", quoteCurrency: "GBP", providerCurrencyRaw: "GBP", exchangeTimezone: "Europe/London", historyFrom: toDbDate("2026-11-20"), historyTo: toDbDate("2026-12-04") }
+    });
+    const days = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"];
+    await prisma.marketPrice.createMany({ data: days.map((d) => ({ marketSymbolId: bench.id, date: toDbDate(d), close: "50", fetchedAt: new Date() })) });
+    await prisma.benchmark.create({ data: { id: "bench-syn", code: "SYN_BENCH", name: "Synthetic Index (SYNB)", marketSymbolId: bench.id } });
+    const quotedAt = at("2026-12-07T08:30:00Z");
+    const stored = await storeQuotes(prisma, [
+      {
+        marketSymbolId: bench.id,
+        quote: { price: "50.5", priceHint: 2, currencyRaw: "GBP", quotedAt, sessionStart: at("2026-12-07T08:00:00Z"), sessionEnd: at("2026-12-07T16:30:00Z"), exchangeTimezone: "Europe/London" },
+        fetchedAt: at("2026-12-07T08:30:20Z"),
+        fetchId: null
+      }
+    ]);
+    expect(stored.stored).toBe(1);
+    await build(at("2026-12-07T16:00:00Z"));
+
+    setAnalyticsDeps({ prisma, now: () => at("2026-12-07T16:00:00Z") });
+    try {
+      const mark = { quote: { quotedAt: quotedAt.toISOString(), localDate: MONDAY, localTime: "08:30", sessionOpen: true, delayed: false }, rates: [] };
+      const performance = await getPerformance(vault, { benchmark: "SYN_BENCH" });
+      expect(performance.errors).toEqual([]);
+      expect(performance.query.live).toBeNull();
+      expect(performance.benchmarkDuel?.points.at(-1)?.date).toBe(MONDAY);
+      expect(performance.benchmarkDuel?.coverage).toMatchObject({ status: "FULL", live: mark });
+      const overview = await getOverview(vault, { benchmark: "SYN_BENCH" });
+      expect(overview.query.live).toBeNull();
+      expect(overview.headline.benchmark?.coverage.live).toEqual(mark);
+      // A window that ends before the valuation date has no live benchmark point.
+      const earlier = await getPerformance(vault, { benchmark: "SYN_BENCH", period: "CUSTOM", from: "2026-12-01", to: "2026-12-04" });
+      expect(earlier.benchmarkDuel?.coverage.live).toBeNull();
+    } finally {
+      resetAnalyticsDeps();
+    }
+  });
+
+  it("stores the valid quotes and rates beside one with an out-of-range time, and drops only that one", async () => {
+    const outOfRange = new Date(1e20 * 1_000);
+    const quotes = await storeQuotes(prisma, [
+      { marketSymbolId: listingId, quote: providerQuote({ quotedAt: outOfRange }), fetchedAt: at("2026-12-07T15:42:30Z"), fetchId: null },
+      { marketSymbolId: listingId, quote: providerQuote(), fetchedAt: at("2026-12-07T15:42:30Z"), fetchId: null }
+    ]);
+    expect(quotes).toMatchObject({ stored: 1, changed: 1, dropped: { BAD_TIME: 1 } });
+    expect((await prisma.marketQuote.findUniqueOrThrow({ where: { marketSymbolId: listingId } })).quotedAt).toEqual(QUOTE_AT);
+    // The fetch time is the run's own clock; only the provider's trade time is out of range.
+    const rates = await storeLiveFx(prisma, [pairAnswer("GBP", "0.85"), { ...pairAnswer("USD", "1.0625", outOfRange), fetchedAt: at("2026-12-07T15:42:29Z") }]);
+    expect(rates).toMatchObject({ stored: 1, changed: 1, dropped: { BAD_TIME: 1 } });
+    expect((await prisma.liveFxRate.findMany({ select: { quote: true } })).map((r) => r.quote)).toEqual(["GBP"]);
   });
 });
