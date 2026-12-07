@@ -215,7 +215,11 @@ Props: `user`, `title`, `filters`, `query`, `valuation` (`TrustSummary["valuatio
 `breadcrumb?` (holding detail back link: `<Link href={pageHref("/holdings", q)} className="link-action">Holdings ↗</Link> / NVDA`),
 `subtitle?` (replaces "17 Aug 2020 – 20 Nov 2026 · Since inception", e.g. add "· NVDA ·
 Trading 212 ISA"), `demo?`, `showControls?`, `toolbarExtra?` (controls after the account
-control), `children`.
+control), `children`. It wraps the content in `AutoValuationUpdates` (off on demo data) and
+`PageFactsProvider` (`shared/PageFacts.tsx`, WP31): `marketData` (`MARKET_DATA_ENABLED` and not
+demo data, which turns on the evidence strip's Refresh) and `timeZone`
+(`filters.settings.timeZone`, named in the strip's live heading). Read them with
+`usePageFacts()`; outside the shell both are off.
 
 **`FallbackShell`** (server) — header + title for "services unavailable" or page failures.
 Props: `user`, `title`, `subtitle?`, `children`.
@@ -345,7 +349,44 @@ most one automatic update: `takeRebuild` hands it out from page memory, so it ho
 storage blocked or full. A failed refresh shows nothing.
 `usePageUpdating()` is true while the refresh or an automatic update runs; the evidence strip
 then reads "Prices at <date> · updating" (`aria-busy` on that item) and shows the new date after
-the refresh.
+the refresh. The refresh posts `{ "trigger": "open" }`; `useAutomaticUpdatesEnabled()` says
+whether the flow runs on this page.
+
+**`RefreshPricesButton`** (client, `shared/RefreshPricesButton.tsx`, WP31) — "↻ Refresh"
+(accessible name "Refresh prices") at the end of the evidence strip's collapsed line, outside
+its `<summary>`. A press runs `refreshPricesNow` (`shared/UpdateNow.tsx`): the same refresh
+request as the page open with `{ "trigger": "manual" }` (the server asks the provider only for
+listings and pairs last asked a minute or more ago), then, when the answer says
+`valuationStale`, one unforced rebuild (`{ "force": false }`, following a running build when
+BUSY), then `router.refresh()` when anything new was stored. Its words replace "Refresh" in place
+and are announced in a polite live region: "Refreshing prices…" and "Updating figures…"
+(disabled, `aria-busy`), "Prices are up to date" for 5 s (`REFRESH_UP_TO_DATE_MS`), "Couldn't
+refresh prices. Try again." (loss ink, enabled), "The price provider is busy. Try again in a
+few minutes." (disabled for two minutes, `REFRESH_RATE_LIMITED_MS`, on the route's
+`RATE_LIMITED` or an HTTP 429); a refresh that brought something new announces "Prices
+refreshed". A failed rebuild refreshes the page, so the strip shows "last build failed", and
+the control returns to idle. Disabled while the page's own refresh or automatic rebuild runs.
+Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
+strip shows it only when `useAutomaticUpdatesEnabled()` and `usePageFacts().marketData` are
+both true, and then leaves out its expanded "Update now"; the Update now in `UpdatingNotice`
+and on the Instrument prices page stays.
+
+**`LiveTag`** (`shared/LiveTag.tsx`, WP31, server and client) — `live` (a `LiveMark`). The
+word "Live" in the meta text style (pine-muted on pine) with a title naming the time
+("Includes live quotes at 15:42.", "Includes the latest quotes at 16:35." after the close,
+"Includes live exchange rates at 08:10." with rates alone), which screen readers hear too.
+Renders nothing without live inputs. Place it with `liveOfView(query)` (`shared/live.ts`): the
+query's `live` only when the view ends on the valuation date. Used beside Overview's value,
+gain (`Metric.tag`) and IRR (`IrrLead tag`), Holdings' portfolio value, and the label of a
+Period detail row whose `end` is the valuation date (`PeriodTable live`). It never replaces
+"≈" or "Estimated"; a figure that is both shows both.
+
+**Live wording** (`shared/live.ts`, pure) — `liveState`, `liveWord`, `quoteText` ("Live quote ·
+15:42 · delayed", "Latest quote · 16:35"), `quoteShortText` ("Live · 15:42"), `rateText`
+("USD at live rate 1.3007 (08:10)"), `formatLiveRate`, `exchangeRatesLine`,
+`LIVE_EXPLANATION`, `liveOfView`, `liveTagTitle`, `provisionalLabel`, `provisionalPoint`,
+`holdingLive`. Times come from the services already in the valuation time zone; nothing here
+converts a zone.
 
 **`InspectorButton`** (client, `shared/Inspector.tsx`) — the 18px ⓘ (44px hit area) or text
 button that opens a labelled dialog with `rows` (`{label, value, strong?}`) and explanatory
@@ -359,7 +400,8 @@ Close, Escape and the ⓘ return focus to the ⓘ; an outside click also closes 
 ### Figures and summaries
 
 **`MetricStrip`** — four comparable figures, 2×2 on phones. `metrics[{key, label, value
-(formatted node), tone?, sub?, inspector?, href?, hrefLabel?}]`, `label`. *Design: "Summary
+(formatted node), tone?, sub?, inspector?, href?, hrefLabel?, tag?}]`, `label`; `tag` sits after
+the figure (a `LiveTag`). *Design: "Summary
 strip", Holdings "Register summary", holding detail snapshot.*
 
 **`PineLead` + `IrrLead`** — the pine hero: `PineLead({lead, children, label?})` lays out the
@@ -368,7 +410,8 @@ right padding below 900px), stacked at 765px and below, where the chart would ke
 of plot. A `LeadRow` may carry a `note` printed beneath it in 12px pine-muted (Overview puts
 the timing sentence under "Timing effect (IRR − TWR)"; `formatPpWords` spells out "percentage
 points" for screen readers). `IrrLead({eyebrow?, figure, subject?,
-basisSuffix?, rows[{key,label,value}], rowsTitle?, inspector?})` prints the rate in mint with its
+basisSuffix?, rows[{key,label,value}], rowsTitle?, inspector?, tag?})` (`tag` follows the basis
+line, e.g. a `LiveTag`) prints the rate in mint with its
 basis and reason; Performance uses rows for "Shadow IRR" and "Portfolio minus shadow" (with
 partial benchmark coverage, `rowsTitle="Comparison from <date>"` groups the matched-window
 portfolio IRR, the shadow IRR and their gap under the full-period hero, so the gap can be
@@ -390,6 +433,17 @@ issues, broker evidence per account, Update now when the valuation is not curren
 to Reconciliation and Settings. Every analytics page ends with it (Overview places it under the
 summary). Wording lives in `shared/evidence.ts`.
 
+Live prices (WP31, from `coverage.live`): with a live quote the item reads "Prices at 5 Dec 2026,
+15:42 · live · 99.5% market-priced" ("· live, some delayed" when a quote is delayed; no word once
+the sessions are over, "Prices at 5 Dec 2026, 16:35"); with live exchange rates alone "Prices at
+5 Dec 2026 · live exchange rates · …". Rates never set the time. Expanded: the heading "Prices at
+5 Dec 2026, 15:42: live quotes for 3 holdings, closing prices for the rest (times in
+Europe/London)" (`priceHeading`; the zone from `PageFacts`), a "Priced from live quotes" list
+("Live quote · 15:42", " · delayed"), "Exchange rates: live for USD (1.3007 at 08:10); the
+European Central Bank's daily rate for the rest.", and `LIVE_EXPLANATION`. The bed is a flex row:
+the `<details>` takes the remaining width and `RefreshPricesButton` sits at its right when market
+data is on; on phones the control wraps to its own line, aligned left.
+
 **`TimeSeriesChart`** (client) — Recharts `ComposedChart` on a true time axis. *Design:
 "Time-series chart" (growth, shadow, IRR history, price, units, cost, drawdown).* Props:
 
@@ -408,6 +462,7 @@ summary). Wording lives in `shared/evidence.ts`.
 | `readoutRows?` | `(datum, index) => [{key,label,value}]` extra readout rows (client callers only) |
 | `maxPoints?` | sampling threshold (keeps extrema, ends, marker dates) |
 | `annotations?` | `{ date, label }[]` — dated dashed vertical rules with a short label at the top of the plot (WP4b: the since-inception IRR's basis transition; holding detail: "10-for-1 split" at the position chart's step). Optional; omitted means none. |
+| `provisional?` | `{ date, label, keys? }` (WP31) — today's point from live quotes or rates: the end dot of each series in `keys` (every series without it) is a hollow ring, and the readout and its announcement add `label` ("Live quotes at 15:42; this point moves until the close.", "Live exchange rates; this point can move until tomorrow."). Build it with `provisionalPoint(liveOfView(query), lastPointDate)`. Overview's growth chart (not the net-invested reference), Performance's shadow chart, and the holding's price and market-value charts use it. |
 
 Interaction is built in: pointer crosshair, touch tap pins / second tap clears, ←/→ by date,
 PageUp/PageDown, Home/End, Escape; keyboard moves announce through a polite live region. One
