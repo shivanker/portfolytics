@@ -99,6 +99,8 @@ an unlocked script, never by an operator alone.
 | WP28 | A user's own listing choice (sealed), the instrument review page, the post-import summary | built 2026-12-04; not deployed |
 | WP29 | Model-suggested listings (Claude Haiku), checked against the user's trades | built 2026-12-04, off until the model key is set; not deployed |
 | WP30 | Opening a page tops up the newest closes in multi-listing requests, then rebuilds once | built 2026-12-06; not deployed |
+| WP31 | Live prices and live exchange rates for today's value, with a refresh control | planned 2026-12-07; step 0 (the reader) built 2026-12-07, not deployed |
+| WP32 | An import that carries on without the page | planned 2026-12-07; phase 1 to build, phase 2 waits for a measurement |
 
 Order: WP1 and WP2 ran in parallel. WP3 and WP4 are independent of each other and run in
 parallel (WP4 in a worktree). WP5 needs both. WP6 follows WP5, then WP7, with WP8 reviewing
@@ -3634,6 +3636,9 @@ None blocks the build. One the owner may want to change:
    rates only while a held share's session is open? **Recommended: keep it; it is the simpler rule
    and the value is truthful at the rates of the moment.**
 
+Not asked as a question. The lead told the owner on 2026-12-07 that the build keeps it, and the
+owner can change it.
+
 ## WP32: an import that carries on without the page (planned 2026-12-07)
 
 After an import's ledger rows are committed, two things remain: finding a market listing for
@@ -4402,6 +4407,11 @@ result before deploy, starting from the parity suite and the claim and after-res
 6. Keep Vercel Queues, Workflows, and Schedules out until a measured need? **Recommended: yes.**
 7. Should the Instrument prices page start the preparation on open when rows are pending, as
    WP30's analytics pages do? **Recommended: yes, in phase 1.**
+
+**Answered 2026-12-07.** The owner answered question 1: phase 1 now, and phase 2 only after
+WP30's on-open preparation is measured on the deployment. Questions 2 to 7 were not put to the
+owner; the lead takes each recommended answer, and the owner can change any of them. Only
+question 7 affects phase 1.
 
 ## Later: identity questions, saved account profiles, model extraction (sketch)
 
