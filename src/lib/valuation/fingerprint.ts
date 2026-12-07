@@ -14,8 +14,11 @@ type MarketDataVersionRow = { links: string; listings: string; fx: string; quote
  *
  * - market links: a digest of every link's instrument, status, and listing (what a valuation
  *   reads from a link; the links carry no update time, which an import could have set);
- * - listings: for each listing, its quote currency, `lastChangedAt`, newest stored close date,
- *   and split count (the last two are index probes that also catch rows written without a
+ * - listings: for each listing, its quote currency and where that currency came from (provider,
+ *   admin, or trade-inferred, as `listingCurrencyOrigin` reads it: a quote that states no currency
+ *   is used only for a provider's currency, so a full fetch that only states the stored currency
+ *   can change today's value), `lastChangedAt`, newest stored close date, and split count (the
+ *   origin and the last two are read from the row itself, so they also catch writes without a
  *   `lastChangedAt` bump);
  * - FX: newest `fetchedAt` and row count;
  * - live quotes and live rates (WP31): a digest of every `MarketQuote` row (price, session, trade
@@ -33,7 +36,10 @@ export async function marketDataVersion(prisma: PrismaClient | Prisma.Transactio
                 ',' ORDER BY "instrumentId"), ''))
          FROM "InstrumentMarketLink") AS links,
       (SELECT md5(coalesce(string_agg(
-                s.id || ':' || coalesce(s."quoteCurrency", '') || ':' || extract(epoch FROM s."lastChangedAt")::text || ':' ||
+                s.id || ':' || coalesce(s."quoteCurrency", '') || ':' ||
+                CASE WHEN s."quoteCurrency" IS NULL THEN '' WHEN s."currencyInferred" THEN 'inferred'
+                     WHEN s."providerCurrencyRaw" IS NOT NULL THEN 'provider' ELSE 'admin' END || ':' ||
+                extract(epoch FROM s."lastChangedAt")::text || ':' ||
                 coalesce((SELECT max(p.date)::text FROM "MarketPrice" p WHERE p."marketSymbolId" = s.id), '') || ':' ||
                 (SELECT count(*) FROM "MarketSplit" ms WHERE ms."marketSymbolId" = s.id)::text,
                 ',' ORDER BY s.id), ''))
