@@ -1,0 +1,20 @@
+name: Install
+description: Node, the locked dependencies, and the generated Prisma client. Run after checkout.
+
+inputs:
+  prisma:
+    description: Generate the Prisma client. The build job leaves it to `npm run build`.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+        cache: npm
+    - run: npm ci
+      shell: bash
+    - if: inputs.prisma == 'true'
+      run: npm run prisma:generate
+      shell: bash

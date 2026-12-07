@@ -9,7 +9,7 @@
     "build": "prisma generate && next build",
     "vercel-build": "tsx scripts/deploy-migrations.ts check && npm run build && tsx scripts/deploy-migrations.ts apply",
     "start": "next start",
-    "lint": "eslint .",
+    "lint": "eslint . --concurrency=auto",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:integration": "sh scripts/test-integration.sh",
