@@ -350,7 +350,13 @@ storage blocked or full. A failed refresh shows nothing.
 `usePageUpdating()` is true while the refresh or an automatic update runs; the evidence strip
 then reads "Prices at <date> · updating" (`aria-busy` on that item) and shows the new date after
 the refresh. The refresh posts `{ "trigger": "open" }`; `useAutomaticUpdatesEnabled()` says
-whether the flow runs on this page.
+whether the flow runs on this page. The refresh and its prepare steps live in the page's memory
+(this module), not in the page that started them: a page navigated to while they run (the
+Instrument prices page included) follows them instead of starting another, whatever the tab's
+throttle record says, and applies their answer exactly once; an answer that came while no page ran
+the flow is applied by the next page that does, within the ten-minute refresh throttle. A prepare
+step counts once it is sent, so one that answers an error or fails in transit owes the unforced
+rebuild. Tests call `forgetPriceOperation()` after each test (a page load starts with none).
 
 **`RefreshPricesButton`** (client, `shared/RefreshPricesButton.tsx`, WP31) — "↻ Refresh"
 (accessible name "Refresh prices") at the end of the evidence strip's collapsed line, outside
@@ -373,7 +379,8 @@ reads no browser storage. A press that rebuilds takes the ticket (`takeRebuild`)
 there, so no automatic rebuild starts beside or after it, and rebuilds without it otherwise; a
 build already running answers BUSY and is followed. The press's request has no deadline: it is
 followed to its answer (the route's `maxDuration` bounds it) and the control says "Refreshing
-prices…" until then. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
+prices…" until then. If the user moves to another page before it answers, that page follows the
+press's refresh (as it follows a page-open refresh still running) and applies its answer. Nothing polls: quotes are asked for only when a page opens and when the user presses it. The
 strip shows it only when `useAutomaticUpdatesEnabled()` and `usePageFacts().marketData` are
 both true, and then leaves out its expanded "Update now"; the Update now in `UpdatingNotice`
 and on the Instrument prices page stays.
