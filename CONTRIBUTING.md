@@ -31,8 +31,7 @@ Postgres databases, `npm ci`, and no secrets or accounts with anyone.
 npm run typecheck
 npm run lint
 npm test
-docker compose -p portfolytics up -d --wait postgres-test
-npm run test:integration        # for anything touching the database, the vault, or imports
+npm run test:integration        # for anything touching the database, the vault, or imports (starts its own Postgres in docker)
 npm run build                   # for anything touching the build or deployment
 ```
 

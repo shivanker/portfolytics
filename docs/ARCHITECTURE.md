@@ -1047,6 +1047,18 @@ shards, the Postgres suite as three shards, and the Postgres files that time dat
   job on a Postgres with default settings on disk, as the whole suite used to run. The other
   Postgres jobs use a memory-backed server with crash safety off; no test in them observes
   durability, and locks, isolation, and serialization failures do not depend on it.
+- **Where the Postgres comes from.** Run from the host, `scripts/test-integration.sh` starts a
+  throwaway server in docker on a free local port and removes it when the run ends, on success,
+  failure, or a signal; the server also stops itself after an hour, so a run killed outright
+  leaves nothing for long. Given `TEST_DATABASE_URL` it uses that server and starts none, which
+  is what CI's database jobs do with the server they start in the background.
+- **Retries.** A failed test gets one more attempt only if it is a component test (the
+  `components` project in `vitest.config.ts`: every `.test.tsx`, all of them rendering pages in
+  jsdom, which time out on a busy machine) or a Postgres test marked `TIMED`
+  (`tests/integration/helpers/timed.ts`: the page-latency test and the upload test that bounds
+  a refusal's time). Nothing else is retried, because a second attempt would hide an
+  intermittent fault, a race above all. `tests/shards/retry-reporter.ts` prints every retry
+  that was needed and makes it a warning on the commit in CI.
 - **What is kept between runs.** Only `node_modules`, under a key of the runner image and its
   version, the exact Node version, `package.json`, and the lockfile, so any change to what an
   install depends on is a plain `npm ci`; a tree without Prisma's engines is not kept, and the
