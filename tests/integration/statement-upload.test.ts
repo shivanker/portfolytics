@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 import { ImportBatchStatus, PrismaClient, RawPayloadKind, ReplayStatus, TransactionSource, TransactionType } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { isTestDatabase } from "./helpers/test-database";
+import { TIMED } from "./helpers/timed";
 import { Decimal } from "@/lib/decimal";
 import { getFormat } from "@/lib/import/formats";
 import { readStatementSummary, STATEMENT_SUMMARY_VERSION, type StatementSummary } from "@/lib/import/statement-summary";
@@ -361,7 +362,7 @@ describe("uploading a file that does not name its account", () => {
 describe("bounding a file's lines and rows before it is stored (review 2, finding 1)", () => {
   const account = { mode: "new" as const, institutionSlug: "manual", name: "Bounded", currency: "GBP" };
 
-  it("refuses 16 MiB of two-byte lines quickly, without exhausting memory, storing nothing", async () => {
+  it("refuses 16 MiB of two-byte lines quickly, without exhausting memory, storing nothing", TIMED, async () => {
     const content = inflateUpload(gzipSync(Buffer.from("Date,Action,Amount\n" + "x\n".repeat(8 * 1024 * 1024 - 10), "utf8")));
     const heap = process.memoryUsage().heapUsed;
     const started = performance.now();

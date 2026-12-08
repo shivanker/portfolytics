@@ -22,6 +22,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The Postgres each database job starts for itself. Given an address, the suite's script uses
+  # it and starts no server of its own.
+  CI_POSTGRES: postgresql://portfolytics:portfolytics@127.0.0.1:5443/portfolytics_test?schema=public
+
 jobs:
   typecheck:
     name: Typecheck
@@ -71,7 +76,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/install
-      - run: npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=default --reporter=json --outputFile.json=evidence/report.json
+      - run: npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+        env:
+          VITEST_JSON_REPORT: evidence/report.json
       - run: node scripts/ci/shard-evidence.ts record unit all ${{ matrix.shard }} ${{ strategy.job-total }} evidence/report.json evidence/unit-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
@@ -106,9 +113,11 @@ jobs:
       - name: Wait for Postgres
         run: sh scripts/ci/wait-for-postgres.sh postgres-test "$RUNNER_TEMP/postgres.log"
       # Every file but the ones that run alone (the `alone` job).
-      - run: npm run test:integration -- --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=default --reporter=json --outputFile.json=evidence/report.json
+      - run: npm run test:integration -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           INTEGRATION_ONLY: parallel
+          TEST_DATABASE_URL: ${{ env.CI_POSTGRES }}
+          VITEST_JSON_REPORT: evidence/report.json
       - run: node scripts/ci/shard-evidence.ts record integration parallel ${{ matrix.shard }} ${{ strategy.job-total }} evidence/report.json evidence/integration-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@v4
         with:
@@ -135,9 +144,11 @@ jobs:
       - uses: ./.github/actions/install
       - name: Wait for Postgres
         run: sh scripts/ci/wait-for-postgres.sh postgres-test "$RUNNER_TEMP/postgres.log"
-      - run: npm run test:integration -- --reporter=default --reporter=json --outputFile.json=evidence/report.json
+      - run: npm run test:integration
         env:
           INTEGRATION_ONLY: alone
+          TEST_DATABASE_URL: ${{ env.CI_POSTGRES }}
+          VITEST_JSON_REPORT: evidence/report.json
       - run: node scripts/ci/shard-evidence.ts record integration alone 1 1 evidence/report.json evidence/integration-alone.json
       - uses: actions/upload-artifact@v4
         with:

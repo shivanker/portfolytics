@@ -1,5 +1,6 @@
 import { configDefaults, defineConfig } from "vitest/config";
 import { ALONE, integrationPhase, integrationWorkers } from "./tests/integration/setup/workers";
+import { reporters } from "./tests/shards/reporters";
 import { BalancedSequencer } from "./tests/shards/sequencer";
 
 /**
@@ -16,6 +17,7 @@ export default defineConfig({
     globals: true,
     include: phase === "alone" ? [...ALONE] : ["tests/integration/**/*.test.ts"],
     exclude: phase === "parallel" ? [...configDefaults.exclude, ...ALONE] : configDefaults.exclude,
+    reporters: reporters(),
     globalSetup: ["tests/integration/setup/global.ts"],
     setupFiles: ["tests/integration/setup/file.ts"],
     pool: "forks",

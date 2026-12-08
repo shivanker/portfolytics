@@ -20,6 +20,7 @@ import { cpus, loadavg } from "node:os";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isTestDatabase } from "./helpers/test-database";
 import { dayList, seedLatencyPortfolio } from "./helpers/analytics-seed";
+import { TIMED } from "./helpers/timed";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
@@ -110,7 +111,7 @@ async function time(page: () => Promise<unknown>): Promise<number> {
 }
 
 describe("page latency at about 50,000 position-days", () => {
-  it("meets the plan's target", async () => {
+  it("meets the plan's target", { ...TIMED, timeout: 300_000 }, async () => {
     expect(counts.positionDays).toBeGreaterThan(45_000);
     expect(counts.positionDays).toBeLessThan(60_000);
     const services: Record<string, () => Promise<unknown>> = {
@@ -159,5 +160,5 @@ describe("page latency at about 50,000 position-days", () => {
     );
     console.table(results);
     for (const [name, r] of Object.entries(results)) expect([name, Math.min(r.median, r.remeasured ?? Infinity) < bound]).toEqual([name, true]);
-  }, 300_000);
+  });
 });

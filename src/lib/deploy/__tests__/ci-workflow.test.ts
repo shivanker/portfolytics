@@ -67,7 +67,7 @@ describe("the CI workflow", () => {
   });
 
   it("writes each suite's number of shards once: the matrix, which every command reads", () => {
-    const shardFlags = [...ci.matchAll(/--shard=(.+?) --reporter/g)].map((match) => match[1]);
+    const shardFlags = [...ci.matchAll(/--shard=(.+)$/gm)].map((match) => match[1]);
     expect(ci.split("--shard=")).toHaveLength(3);
     expect(shardFlags).toHaveLength(2);
     for (const flag of shardFlags) expect(flag).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
@@ -92,8 +92,24 @@ describe("the CI workflow", () => {
     expect(ALONE.length).toBeGreaterThan(0);
     for (const file of ALONE) expect([file, fs.existsSync(path.join(ROOT, file))]).toEqual([file, true]);
     const script = read("scripts/test-integration.sh");
-    expect(script).toContain("INTEGRATION_ONLY=parallel vitest run --config vitest.integration.config.ts\n");
-    expect(script).toContain("INTEGRATION_ONLY=alone exec vitest run --config vitest.integration.config.ts\n");
+    expect(script).toMatch(/\nINTEGRATION_ONLY=parallel run_vitest\nINTEGRATION_ONLY=alone run_vitest\n$/);
+    // Each database job runs against the server it started, and every shard writes the report its record is read from.
+    for (const id of ["integration", "alone"]) expect([id, jobs.get(id)!.includes("TEST_DATABASE_URL: ${{ env.CI_POSTGRES }}")]).toEqual([id, true]);
+    expect(ci).toContain("CI_POSTGRES: postgresql://portfolytics:portfolytics@127.0.0.1:5443/portfolytics_test?schema=public");
+    for (const id of ["unit", "integration", "alone"]) expect([id, jobs.get(id)!.includes("VITEST_JSON_REPORT: evidence/report.json")]).toEqual([id, true]);
+  });
+
+  it("retries only component tests and tests marked as timed, once, and never a whole suite", () => {
+    const unit = read("vitest.config.ts");
+    expect(unit.split("retry:")).toHaveLength(2);
+    expect(unit).toMatch(/name: "components", include: \["\*\*\/\*\.\{test,spec\}\.\?\(c\|m\)\[jt\]sx"\], exclude, retry: 1 \}/);
+    expect(read("vitest.integration.config.ts")).not.toContain("retry");
+    expect(read("tests/integration/helpers/timed.ts")).toContain("export const TIMED = { retry: 1 } as const;");
+    const marked = fs
+      .readdirSync(path.join(ROOT, "tests/integration"))
+      .filter((name) => name.endsWith(".test.ts") && /\bTIMED\b/.test(read(`tests/integration/${name}`)))
+      .sort();
+    expect(marked).toEqual(["analytics-latency.test.ts", "statement-upload.test.ts"]);
   });
 
   it("leaves the build's type check out only in the build job, beside a job that makes the same check", () => {
