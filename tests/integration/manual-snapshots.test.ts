@@ -5,6 +5,7 @@ import {
   TransactionType,
 } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import {
   ingestManualSnapshot,
   MAX_MANUAL_SNAPSHOT_BYTES,
@@ -29,7 +30,7 @@ if (!testDatabaseUrl) {
   );
 }
 const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
-if (databaseName !== "portfolytics_test") {
+if (!isTestDatabase(databaseName)) {
   throw new Error(
     `Refusing to run integration tests against database '${databaseName}'`,
   );
@@ -93,7 +94,7 @@ beforeAll(async () => {
   const [database] = await prisma.$queryRaw<Array<{ name: string }>>`
     SELECT current_database() AS name
   `;
-  if (database?.name !== "portfolytics_test") {
+  if (!isTestDatabase(database?.name)) {
     throw new Error(
       `Refusing to run integration tests against database '${database?.name}'`,
     );

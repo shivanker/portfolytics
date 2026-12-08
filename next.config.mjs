@@ -7,9 +7,20 @@ import { fileURLToPath } from "node:url";
  */
 const root = dirname(fileURLToPath(import.meta.url));
 
+/**
+ * `next build` type-checks the whole project with `tsc`. CI makes the same check in a job of
+ * its own (`next typegen && tsc --noEmit`, the `typecheck` job in `.github/workflows/ci.yml`),
+ * so its build job, and only that job, leaves the build's copy of it out. All three conditions
+ * must hold: inside GitHub Actions, the workflow's own variable, and not a Vercel build, so a
+ * deployment's build always checks types whatever variables the project has.
+ */
+const typesCheckedInItsOwnJob =
+  process.env.GITHUB_ACTIONS === "true" && process.env.CI_TYPES_CHECKED_IN_OWN_JOB === "1" && !process.env.VERCEL;
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   outputFileTracingRoot: root,
+  typescript: { ignoreBuildErrors: typesCheckedInItsOwnJob },
   poweredByHeader: false,
   /**
    * Sent with every response, static files included. The Content-Security-Policy is set per

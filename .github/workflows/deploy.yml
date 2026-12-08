@@ -16,7 +16,7 @@ on:
 
 permissions:
   contents: read
-  checks: read
+  actions: read
 
 concurrency:
   group: deploy-production
@@ -40,21 +40,24 @@ jobs:
             exit 1
           fi
 
+      # A check-run's name alone could come from any workflow, so the proof is a run of
+      # `ci.yml` itself, started by a push to `main`, on this commit, that succeeded and whose
+      # last job (`CI passed`: every job succeeded and every test file ran) succeeded.
       - name: Refuse a commit that has not passed CI
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
-            --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv')
-          failed=0
-          for name in "Typecheck, lint, unit tests, build" "Postgres integration tests"; do
-            if ! printf '%s\n' "$runs" | grep -Fxq "$(printf '%s\tcompleted\tsuccess' "$name")"; then
-              echo "::error::CI check \"$name\" has not passed on $GITHUB_SHA."
-              failed=1
-            fi
-          done
-          if [ "$failed" -ne 0 ]; then
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          if [ -z "$run_id" ]; then
+            echo "::error::The CI workflow has not passed on $GITHUB_SHA for a push to main."
             echo "CI runs on a push to main, for the newest commit of each push. Deploy a commit it passed on."
+            exit 1
+          fi
+          gate=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "CI passed") | [.status, (.conclusion // "")] | @tsv')
+          if [ "$gate" != "$(printf 'completed\tsuccess')" ]; then
+            echo "::error::CI run $run_id on $GITHUB_SHA has no successful \"CI passed\" job."
             exit 1
           fi
 

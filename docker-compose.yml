@@ -25,9 +25,14 @@ services:
     ports:
       - "127.0.0.1:5442:5432"
 
-  # Data lives on tmpfs: every `up` starts empty and `down` discards it.
+  # For running the integration suite against a server that stays up (set TEST_DATABASE_URL to
+  # it); without that the suite starts and removes its own. Data lives on tmpfs: every `up`
+  # starts empty and `down` discards it. The suite runs several files at once, each on a
+  # database of its own, hence the connection limit; durability settings stay at their
+  # defaults, since some tests time database writes.
   postgres-test:
     image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_DB: portfolytics_test
       POSTGRES_USER: portfolytics

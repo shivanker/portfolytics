@@ -6,6 +6,7 @@
  */
 import { AccountType, PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { loadTransactionsView, parseTransactionFilter, resolveTransactionFilter, TRANSACTIONS_PAGE_LIMIT, transactionsHref } from "@/lib/ledger/transaction-filter";
 import type { VaultContext } from "@/lib/vault/context";
@@ -14,7 +15,7 @@ import { createVaultUser } from "./helpers/vault-user";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
-if (new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") throw new Error("Refusing to run against a non-test database");
+if (!isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) throw new Error("Refusing to run against a non-test database");
 
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 const EMAILS = ["tx-filter-owner@example.test", "tx-filter-other@example.test"];

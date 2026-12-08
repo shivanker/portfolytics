@@ -1,5 +1,15 @@
 name: CI
 
+# Every check runs in a job of its own, at once, and the last job (`CI passed`) succeeds only
+# when all of them did and the test shards together ran every tracked test file exactly once.
+# `deploy.yml` deploys only a commit this workflow passed on a push to `main`.
+#
+# The unit suite runs as several shards and the Postgres suite as several more; a shard is
+# `--shard=<index>/<count>` with the count taken from the matrix (`strategy.job-total`), so the
+# list of shards below is the only place their number is written. `tests/shards/` splits the
+# files; `scripts/ci/shard-evidence.ts` checks what ran. docs/ARCHITECTURE.md "Continuous
+# Integration" has the reasons.
+
 on:
   push:
     branches: [main]
@@ -12,48 +22,165 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The Postgres each database job starts for itself. Given an address, the suite's script uses
+  # it and starts no server of its own.
+  CI_POSTGRES: postgresql://portfolytics:portfolytics@127.0.0.1:5443/portfolytics_test?schema=public
+
 jobs:
-  checks:
-    name: Typecheck, lint, unit tests, build
+  typecheck:
+    name: Typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run prisma:generate
+      - uses: ./.github/actions/install
+      # The route types `next build` generates and checks against; without them `tsc` would
+      # check less than the build does.
+      - run: npx next typegen
+      - name: Refuse generated changes to tracked files
+        run: git diff --exit-code
       - run: npm run typecheck
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/install
       - run: npm run lint
-      - run: npm test
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/install
+        with:
+          prisma: "false"
+      # The `typecheck` job makes the check the build would repeat (next.config.mjs).
       - run: npm run build
+        env:
+          CI_TYPES_CHECKED_IN_OWN_JOB: "1"
+
+  unit:
+    name: Unit tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/install
+      - run: npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+        env:
+          VITEST_JSON_REPORT: evidence/report.json
+      - run: node scripts/ci/shard-evidence.ts record unit all ${{ matrix.shard }} ${{ strategy.job-total }} evidence/report.json evidence/unit-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-unit-${{ matrix.shard }}
+          path: evidence/unit-${{ matrix.shard }}.json
+          if-no-files-found: error
+          # As long as a failed job of this run can still be run again.
+          retention-days: 30
 
   integration:
-    name: Postgres integration tests
+    name: Postgres integration tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: portfolytics_test
-          POSTGRES_USER: portfolytics
-          POSTGRES_PASSWORD: portfolytics
-        ports:
-          - 5443:5432
-        options: >-
-          --health-cmd "pg_isready -U portfolytics -d portfolytics_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
+      # Started first, in the background, so the image is pulled while the dependencies
+      # install. A throwaway database: memory-backed and without crash safety, which no test
+      # here observes (locks, isolation levels, and serialization failures do not depend on
+      # them). The files that time database work run in the `alone` job instead.
+      - name: Start Postgres
+        run: |
+          nohup docker run --rm --name postgres-test -p 127.0.0.1:5443:5432 \
+            -e POSTGRES_DB=portfolytics_test -e POSTGRES_USER=portfolytics -e POSTGRES_PASSWORD=portfolytics \
+            --tmpfs /var/lib/postgresql/data \
+            postgres:16-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 \
+            > "$RUNNER_TEMP/postgres.log" 2>&1 &
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/install
+      - name: Wait for Postgres
+        run: sh scripts/ci/wait-for-postgres.sh postgres-test "$RUNNER_TEMP/postgres.log"
+      # Every file but the ones that run alone (the `alone` job).
+      - run: npm run test:integration -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+        env:
+          INTEGRATION_ONLY: parallel
+          TEST_DATABASE_URL: ${{ env.CI_POSTGRES }}
+          VITEST_JSON_REPORT: evidence/report.json
+      - run: node scripts/ci/shard-evidence.ts record integration parallel ${{ matrix.shard }} ${{ strategy.job-total }} evidence/report.json evidence/integration-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v4
         with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run prisma:generate
+          name: evidence-integration-${{ matrix.shard }}
+          path: evidence/integration-${{ matrix.shard }}.json
+          if-no-files-found: error
+          # As long as a failed job of this run can still be run again.
+          retention-days: 30
+
+  alone:
+    name: Postgres integration tests (alone)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The files that hold database work to a wall-clock bound run here one at a time, on a
+      # Postgres with its default settings on the runner's disk, as the whole suite used to.
+      - name: Start Postgres
+        run: |
+          nohup docker run --rm --name postgres-test -p 127.0.0.1:5443:5432 \
+            -e POSTGRES_DB=portfolytics_test -e POSTGRES_USER=portfolytics -e POSTGRES_PASSWORD=portfolytics \
+            postgres:16-alpine \
+            > "$RUNNER_TEMP/postgres.log" 2>&1 &
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/install
+      - name: Wait for Postgres
+        run: sh scripts/ci/wait-for-postgres.sh postgres-test "$RUNNER_TEMP/postgres.log"
       - run: npm run test:integration
+        env:
+          INTEGRATION_ONLY: alone
+          TEST_DATABASE_URL: ${{ env.CI_POSTGRES }}
+          VITEST_JSON_REPORT: evidence/report.json
+      - run: node scripts/ci/shard-evidence.ts record integration alone 1 1 evidence/report.json evidence/integration-alone.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-integration-alone
+          path: evidence/integration-alone.json
+          if-no-files-found: error
+          # As long as a failed job of this run can still be run again.
+          retention-days: 30
+
+  passed:
+    name: CI passed
+    # Always runs, so a failed or cancelled job makes this one fail instead of skipping it.
+    if: always()
+    needs: [typecheck, lint, build, unit, integration, alone]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(printf '%s' "$NEEDS" | jq -r 'to_entries | map(select(.value.result != "success")) | map("\(.key) \(.value.result)") | join(", ")')
+          if [ -n "$failed" ]; then
+            echo "::error::Not every job succeeded: $failed"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-*
+          path: evidence
+          merge-multiple: true
+      # The runner's own Node runs the script (it strips the types); no install is needed.
+      - name: Every tracked test file ran exactly once
+        run: node --version && node scripts/ci/shard-evidence.ts verify evidence

@@ -183,17 +183,22 @@ npm run lint
 npm run build      # needs no secrets; a production server (next start) refuses to start without them
 ```
 
-The Postgres integration suite runs from the host against a throwaway database on tmpfs:
+The Postgres integration suite runs from the host and brings its own database server:
 
 ```bash
-docker compose -p portfolytics up -d --wait postgres-test   # port 5443
-npm run test:integration                                    # applies migrations, then runs vitest
-docker compose -p portfolytics rm -sf postgres-test         # discard it (it starts empty next time)
+npm run test:integration                                    # starts a throwaway Postgres, runs vitest, removes it
+npm run test:integration -- tests/integration/auth.test.ts  # one file
 ```
 
-`npm run test:integration` targets `127.0.0.1:5443/portfolytics_test` unless
-`TEST_DATABASE_URL` says otherwise, refuses any database not named `portfolytics_test`, keeps
-market data disabled, and passes extra arguments to vitest (for example one test file).
+With no `TEST_DATABASE_URL`, `npm run test:integration` starts a throwaway Postgres in docker
+(data in memory, on a free local port) and removes it when the run ends, however it ends, so
+nothing is left running. Each run migrates a fresh template database and gives every test file
+its own copy, runs several files at once (`INTEGRATION_WORKERS`, 4 by default), keeps market
+data disabled, and passes extra arguments to vitest. To use a server that is already running,
+set `TEST_DATABASE_URL` to an address naming a database called `portfolytics_test` (for example
+`docker compose -p portfolytics up -d --wait postgres-test`, then
+`postgresql://portfolytics:portfolytics@127.0.0.1:5443/portfolytics_test?schema=public`); the
+run then makes its own databases beside that one and drops them when it ends.
 
 ## Contributing and security
 

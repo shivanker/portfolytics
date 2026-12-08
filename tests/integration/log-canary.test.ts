@@ -48,6 +48,7 @@ import { format } from "node:util";
 import { gzipSync } from "node:zlib";
 import { createElement, isValidElement, type ReactElement } from "react";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 
 const H = vi.hoisted(() => {
   const random = (bytes: number) => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -137,7 +138,7 @@ function canaryVault(keys: VaultKeys): VaultContext {
 }
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-if (!testDatabaseUrl || new URL(testDatabaseUrl).pathname.replace(/^\//, "") !== "portfolytics_test") {
+if (!testDatabaseUrl || !isTestDatabase(new URL(testDatabaseUrl).pathname.replace(/^\//, ""))) {
   throw new Error("TEST_DATABASE_URL must point to the portfolytics_test database");
 }
 const db = new PrismaClient({ datasourceUrl: testDatabaseUrl });

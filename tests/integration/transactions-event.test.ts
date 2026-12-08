@@ -4,6 +4,7 @@
  */
 import { AccountType, PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { isTestDatabase } from "./helpers/test-database";
 import { addDays } from "@/lib/analytics/dates";
 import { instrumentToken } from "@/lib/ledger/instrument-token";
 import { loadTransactionsView, TRANSACTIONS_PAGE_LIMIT, transactionsHref, withLedgerEvent } from "@/lib/ledger/transaction-filter";
@@ -15,7 +16,7 @@ import { createVaultUser } from "./helpers/vault-user";
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL must point to a dedicated integration-test database");
 const databaseName = new URL(testDatabaseUrl).pathname.replace(/^\//, "");
-if (databaseName !== "portfolytics_test") throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
+if (!isTestDatabase(databaseName)) throw new Error(`Refusing to run integration tests against database '${databaseName}'`);
 
 const prisma = new PrismaClient({ datasourceUrl: testDatabaseUrl });
 let owner: string;

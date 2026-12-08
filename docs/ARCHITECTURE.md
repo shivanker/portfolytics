@@ -1003,6 +1003,99 @@ documentation, which locally, and which only the first deployment can confirm.
   buffered response is bounded (lists at most 500 rows, the preview at most 500 rows and 500
   held-out rows, the commit and rollback their outcome) and the export streams.
 
+## Continuous Integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request. Each check is a
+job of its own and all start at once: `typecheck`, `lint`, `build`, the unit suite as four
+shards, the Postgres suite as three shards, and the Postgres files that time database work
+(`alone`). The last job, `CI passed`, needs all of them.
+
+- **One type check.** `next build` runs the project's `tsc` over the whole tsconfig project,
+  which is the check `npm run typecheck` makes. CI makes it once, in `typecheck`, after
+  `next typegen` has written the route types the build would check against; the `build` job
+  sets `CI_TYPES_CHECKED_IN_OWN_JOB`, which `next.config.mjs` honours only inside GitHub
+  Actions and never on Vercel, so the build compiles, collects page data, and prerenders
+  without repeating it. A deployment's build always checks types.
+- **Shards.** `--shard=<index>/<count>` takes one shard of a suite. `tests/shards/partition.ts`
+  splits the files by measured running time (`tests/shards/weights.json`; a file with no weight
+  gets a default, so a stale weight costs balance only), the same way on every machine, and
+  `tests/shards/sequencer.ts` gives vitest that split in place of its own split by path hash.
+  The number of shards is written once per suite, as the job's matrix.
+- **Every test file runs exactly once.** Each shard records the files it ran
+  (`scripts/ci/shard-evidence.ts record`), and `CI passed` compares all the records with the
+  test files git tracks (`verify`): a file no shard ran, a file two shards ran, a shard that
+  never reported, a file that did not pass, or a test that was skipped fails the run (a skipped
+  test is not coverage, so CI allows only a skip of a test named in
+  `tests/shards/allowed-skips.json` with its reason: today the one test that runs the host's
+  `pdftotext`, which the runner lacks). The expected list comes from git, not from vitest's
+  configuration or the splitting code.
+- **The Postgres suite.** Each run makes its own template database and migrates it from
+  nothing, so every run also applies the migrations to an empty database. Each test file then
+  runs in a fresh process on its own copy of that template (`tests/integration/setup/`), so a
+  file starts from the migrated schema and the rows the migrations seed, whichever files ran
+  before it; several files run at once. A run's databases carry its id, are created and never
+  replaced, and are dropped by that run only, so two runs against one Postgres do not meet. A
+  run that is killed outright leaves its databases behind; recreating the throwaway Postgres
+  clears them.
+  Every file still refuses any database but its own (`isTestDatabase`,
+  `tests/integration/helpers/test-database.ts`). `TEST_DATABASE_URL` names `portfolytics_test`
+  as before; the run uses its address and credentials and never opens that database.
+- **Files that time database work run alone.** `analytics-latency.test.ts` holds each page to
+  its target and falls back to a looser bound on a busy host, and `market-data-top-up.test.ts`
+  holds a claim and its writes to a bound. They run one at a time with nothing beside them (the
+  list in `tests/integration/setup/alone.json`): the script's second phase, and CI's `alone`
+  job on a Postgres with default settings on disk, as the whole suite used to run. The other
+  Postgres jobs use a memory-backed server with crash safety off; no test in them observes
+  durability, and locks, isolation, and serialization failures do not depend on it.
+- **Where the Postgres comes from.** Run from the host, `scripts/test-integration.sh` starts a
+  throwaway server in docker on a free local port and removes it when the run ends, on success,
+  failure, or a signal; the server also stops itself after an hour, so a run killed outright
+  leaves nothing for long. Given `TEST_DATABASE_URL` it uses that server and starts none, which
+  is what CI's database jobs do with the server they start in the background.
+- **Retries.** A failed test gets one more attempt only if it is a component test (the
+  `components` project in `vitest.config.ts`: every `.test.tsx`, all of them rendering pages in
+  jsdom, which time out on a busy machine) or a Postgres test marked `TIMED`
+  (`tests/integration/helpers/timed.ts`: the page-latency test and the upload test that bounds
+  a refusal's time). Nothing else is retried, because a second attempt would hide an
+  intermittent fault, a race above all. `tests/shards/retry-reporter.ts` prints every retry
+  that was needed and makes it a warning on the commit in CI.
+- **What is kept between runs.** Only `node_modules`, under a key of the runner image and its
+  version, the exact Node version, `package.json`, and the lockfile, so any change to what an
+  install depends on is a plain `npm ci`; a tree without Prisma's engines is not kept, and the
+  Prisma client is generated in every job and never taken from it. No test result is kept, and
+  neither is `tsc`'s incremental state: restored from an earlier commit it can miss an error a
+  cold check reports (when a file stops declaring a global, for one), so the type check is
+  always cold.
+- **The gate.** `CI passed` always runs and fails unless every job it needs succeeded and the
+  shard records are complete. `deploy.yml` deploys a commit only when a run of `ci.yml` for a
+  push to `main` succeeded on it and that run's `CI passed` job succeeded.
+  `src/lib/deploy/__tests__/ci-workflow.test.ts` holds these properties of the two workflow
+  files.
+
+Measured on GitHub's hosted runners on 2026-12-07. Before the split, the last twenty green
+runs took 111 to 184 s, about 155 s in the middle: two jobs, one after the other inside each
+(`npm ci` 13 s, typecheck 17 s, lint 17 s, unit tests 49 s, build 28 s of which about 18 s was
+the repeated type check; and the Postgres suite 77 s after 37 s of setup). After it, six runs of the pull request that made
+the change took 70, 106, 61, 90, 57, and 78 s. The 57 s run is what a run costs when nothing
+goes wrong: about 8 s to install from the kept `node_modules`, then typecheck 21 s, lint 13 s,
+build 16 s, a unit shard 13 to 19 s, a Postgres shard 14 to 18 s, the files that run alone 20 s,
+and `CI passed` 8 s after the slowest job. The slower runs were slower for reasons outside the
+workflow: in two of them GitHub reported some finished jobs complete 20 to 45 s after their last
+step (never more than 4 s in the runs before the split or in the other four), one waited 24 s
+for runners, and in most a runner or two took twice as long as the rest to install. A run is as
+slow as its slowest job, so twelve jobs meet such a delay more often than two did, and more
+shards would not make a run much faster: the longest single test files (`market-data.test.ts`
+at about 15 s, `statement-upload.test.ts` at about 14 s), the 21 s type check, and the 15 s of
+lint and of build are what is left.
+
+Three audits of the slowest test files found no large duplication between tests, and no test
+was removed. What they found and what was not done: five tamper tests in
+`vault-integrity.test.ts` whose cases `vault-tamper.test.ts` also makes (about 0.2 s);
+read-only component tests that each render the same page again (a few seconds of CPU across
+`performance`, `overview`, `holdings-view`, and `diversification/view`); the 2,600-row commit
+in `statement-upload.test.ts`, where 2,001 rows cross the same chunk boundaries; and the
+synthetic demo fixture, whose module evaluation each importing test file pays.
+
 ## Installable App
 
 A browser can install the app to a home screen or a dock, where it opens in its own window
